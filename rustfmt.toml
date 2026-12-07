@@ -1,0 +1,6 @@
+# The workspace's format (`cargo fmt`). Lines go as wide as the code was written; calls, struct
+# literals, chains and `let … else` stay on one line while they fit, and lists of short items
+# (keywords) fill their lines. Comments are not rewrapped: they keep their 100 columns.
+max_width = 160
+use_small_heuristics = "Max"
+short_array_element_width_threshold = 32

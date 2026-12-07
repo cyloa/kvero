@@ -1,0 +1,37 @@
+[package]
+name = "kvero"
+description = "A small, fast query tool for MSSQL, MySQL, PostgreSQL and SQLite behind SSH hosts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# `state::testing`: what the app's own tests read and change of the state, so its fields stay
+# private. Only the dev-dependency below turns it on, so the binary never carries it.
+testing = []
+
+[dependencies]
+kvero-platform.workspace = true
+kvero-core.workspace = true
+kvero-engine.workspace = true
+kvero-ui.workspace = true
+kvero-ssh.workspace = true
+# The MCP bridge (`kvero mcp`) speaks JSON-RPC on stdio.
+serde_json.workspace = true
+
+[build-dependencies]
+# Puts the icon into the Windows binary (`build.rs`): the resource compiler of the MSVC or
+# MinGW toolchain, run only when building for Windows.
+embed-resource = "3"
+
+[dev-dependencies]
+# This crate's own tests and examples get `testing` through here, and the isolated engine and
+# the in-memory keyring of the crates below theirs.
+kvero = { path = ".", features = ["testing"] }
+kvero-core = { workspace = true, features = ["testing"] }
+kvero-engine = { workspace = true, features = ["testing"] }
+kvero-ui = { workspace = true, features = ["testing"] }
+# The Docker rig of the end-to-end tests.
+kvero-testkit.workspace = true
+tempfile = "3"

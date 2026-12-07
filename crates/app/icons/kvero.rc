@@ -1,0 +1,3 @@
+// The icon of kvero.exe, as resource 1: the first icon is the one Explorer shows, and the
+// window loads it by this number (`WindowOptions::icon_resource`).
+1 ICON "kvero.ico"

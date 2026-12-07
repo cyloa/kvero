@@ -1,0 +1,55 @@
+//! Kvero: the core thread, the database drivers, the Local scratch database and history.
+//!
+//! The application talks to the engine through [`Engine`]: it sends [`Command`]s and receives
+//! [`Event`]s, and a wake callback it supplies tells it that events are waiting. The engine runs
+//! one tokio current-thread runtime on its own thread (PLAN section 6). It owns the SSH sessions
+//! (through [`kvero_ssh::SshManager`]), one database session per query tab, one schema session
+//! per connection, the Local scratch database and the history file.
+//!
+//! Drivers: PostgreSQL, SQL Server, MySQL and MariaDB, SQLite, and Azure Monitor Logs, each implementing the
+//! `Driver` trait of `driver.rs`. They stay inside the crate: the application reaches a database
+//! only through the protocol. The few types it needs from the modules are re-exported here, and
+//! the `testing` feature opens a driver session to the engine's own integration tests.
+
+// Azure Monitor Logs: KQL over HTTPS (PLAN-APPINSIGHTS).
+mod azure_logs;
+mod cancel;
+mod catalog;
+mod delivery;
+mod driver;
+mod entra;
+mod history;
+// The HTTPS client, which Azure Monitor Logs speaks.
+mod http;
+mod local;
+mod login;
+mod mssql;
+mod mysql;
+mod plan;
+mod postgres;
+mod prompt;
+mod runtime;
+// Programs the user names, run before connecting (PLAN-CONNECT-SCRIPT).
+mod script;
+mod secret_queue;
+mod session;
+mod sqlite;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+mod tls;
+mod watch;
+
+pub use history::{History, HistoryEntry, HistoryLimits, HistoryRun, NewHistoryEntry, Source as HistorySource};
+/// The proxy settings of [`EngineOptions::proxy`].
+pub use http::ProxyEnv;
+/// The SSH types that appear in [`PromptKind`] and [`Answer`].
+pub use kvero_ssh::{ChainHop, Destination, HopChain, HostKeyDecision, KeyboardInteractive, LoginTarget, SshEnv, UnknownHostKey};
+pub use local::{LOCAL_CONNECTION_ID, PinColumn, PinInfo, Pinned, local_connection};
+pub use prompt::{Answer, PromptKind};
+pub use runtime::{
+    Command, Delivery, Engine, EngineOptions, Estimate, Event, ExportId, ExportSource, JobEnd, PinRequest, PinStage, RefreshId, Refusal, RunEvent, RunId,
+    SessionId, Split, TabEvent, TabId, TabState, TargetColumn, TemporaryEvent, UploadEvent, UploadId, UploadPrepared, UploadSource, UploadSpec, UploadStage,
+    Uploaded, Wake,
+};
+pub use script::{ScriptEvent, ScriptReason};
+pub use session::{SessionInfo, SignedIn, TxState};

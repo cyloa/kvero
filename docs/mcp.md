@@ -1,0 +1,160 @@
+# MCP
+
+Kvero includes a Model Context Protocol (MCP) server so AI coding assistants (such as Claude Code)
+can help write, validate, and run queries without ever seeing your database data. **The client
+writes the query, Kvero executes it in the GUI, and the client only receives result metadata.**
+
+## Quick start
+
+1. Open Kvero and enable MCP on the connections you want to expose (set `mcp = "schema"` or
+   `mcp = "run"` in the connection form or `connections.toml`).
+2. Run `kvero mcp --print-config` to print the Claude Code registration command and recommended
+   sandbox settings, then apply them.
+3. From inside the AI client's shell, run `kvero mcp --check-sandbox` to verify that direct paths
+   to your credentials and databases are blocked.
+
+## Setup and sandbox checks
+
+`kvero mcp` runs as a stdio MCP server started by your AI client and forwards tool calls to the
+open Kvero window (if the window is not running, tool calls return an error).
+
+Because an AI client with shell access could bypass Kvero and read database credentials directly
+(via CLI database tools, SSH, the Azure CLI, credential directories `~/.azure`, `~/.azd`,
+`~/.Azure`, and `.IdentityService`, the keyring, clipboard, or query history), those paths must be
+blocked in the client's own sandbox settings:
+
+- `kvero mcp --print-config` prints the Claude Code registration command along with recommended
+  sandbox settings to block those paths (it never modifies client config itself).
+- `kvero mcp --check-sandbox` (run from inside the client's shell) checks each path and reports
+  whether it is `blocked` or `reachable`.
+- `kvero --exec` also refuses to run when `CLAUDECODE` is set, preventing query output from landing
+  in the model's context.
+
+Sandbox caveats:
+- **`AZURE_CONFIG_DIR` and `AZD_CONFIG_DIR`:** The Azure CLI and `azd` resolve relative paths (and
+  unexpanded `~` paths) against their current working directory, which sandbox rules cannot
+  reliably match. Both commands warn if either variable is relative, and `--check-sandbox` reports
+  `unsure`. Set them to absolute paths.
+- **No `XDG_RUNTIME_DIR` (including Windows by default):** When `XDG_RUNTIME_DIR` is unset, Kvero
+  uses a private fallback runtime folder instead of a shared session runtime folder, so the snippet
+  from `--print-config` cannot block other session sockets (such as D-Bus or Wayland) by denying
+  that directory.
+
+## Per-connection access levels
+
+Connections are hidden from MCP clients by default. Enable access per connection in the connection
+form (next to the environment selector) or from a group's context menu:
+
+| `mcp` | Allowed tools |
+| --- | --- |
+| `off` | None; the connection is not listed |
+| `schema` | `list_connections`, `describe` (tables, columns, keys, indexes, row estimates), `check_sql` (prepares a single statement without running it), `propose` (opens SQL in a background tab with the client's note at the top, marked unread until opened) |
+| `run` | Everything in `schema`, plus `explain` and `run` (both require user approval) |
+
+## Approval workflow
+
+When an MCP client requests `run` or `explain`, Kvero shows a badge in the status bar (and sends a
+desktop notification if the window is not focused). Press `Ctrl+Shift+A` or click the badge to open
+the approval card, which shows:
+- The requesting client's project directory
+- The target connection (in its environment color)
+- Syntax-highlighted SQL with numbered statements
+- The client's note, plus the query planner estimate for `run`
+
+From the card you can:
+- **Run** the request as written
+- **Edit** it in the connection's MCP tab (pressing `Ctrl+Enter` submits the entire editor; a bar
+  above the editor controls whether your edits are returned to the client)
+- **Reject** it with a message sent back to the client
+
+The approval card never pops open automatically, and its buttons stay disabled for 1 second after
+appearing or regaining window focus to prevent accidental confirmation. Use `Tab` to move through
+the reason field, switches, and buttons, `PageUp`/`PageDown` to cycle through queued requests, and
+`Esc` to close the card while leaving the request pending.
+
+On `dev` and `staging` connections, the card offers an option to allow read-only runs for the
+remainder of the client session or for 15 minutes (rate-limited to 60 runs per minute). On `prod`
+and connections without an environment, every run requires individual approval.
+
+## Execution and data isolation
+
+Approved queries run in the connection's dedicated **MCP tab** (which keeps its last 10 results):
+
+- Sessions open read-only on the server.
+- Only plain read-only statements are permitted (no writes, `ANALYZE`, `SHOW`, `INTO`, or variable
+  assignments).
+- On engines that support it (PostgreSQL and MySQL), each statement is verified as a single
+  statement via server-side prepare.
+- Queries execute inside a read-only transaction that is always rolled back.
+- On SQL Server, logins with any write permission are refused for MCP runs because
+  `BEGIN TRAN ... ROLLBACK` does not undo all side effects; use a login with `db_datareader` (and
+  `SHOWPLAN` for `explain`).
+- MCP tabs never prompt to approve pre-connect scripts; if a connection or its SSH profile uses a
+  `before` script that has not been approved yet, the MCP connect fails until you open and approve
+  it once in Kvero (see [`scripts.md`](scripts.md)).
+
+You see the full result rows in the grid, while the MCP client receives only:
+- Column names and types
+- Row counts (unless `mcp_counts = false`)
+- Whether more rows exist
+- Coarse execution duration
+- Outcome status
+
+Errors return only the server error code, error position, and Kvero's own message, not raw server
+error text. Server messages are returned only as a count. Query history tags MCP runs and records
+the SQL of rejected requests.
+
+## Azure Monitor Logs (KQL)
+
+On `azure-logs` connections, MCP clients write KQL using the same tools, with the following
+differences:
+
+- **`check_sql`** validates the query using `getschema` over a 1-minute time range without executing
+  it. Syntax and semantic errors return the KQL error code (`SYN0002`, `SEM0100`), position in the
+  client's text, and Kvero's own message.
+- **`describe`** returns table columns and types from workspace or App Insights metadata.
+- **`explain`** is not supported (Azure Monitor Logs has no query plans).
+- **Timespan handling:** `propose` and `run` accept an optional `timespan` (`P1D`, `PT1H`, `query`
+  for "Set in query", or an ISO 8601 `start/end` pair). If omitted, `run` uses the MCP tab's
+  current range (new MCP tabs inherit the profile's default). The approval card shows the range and
+  whether the client requested it. Run responses return the resolved `start/end` range (or `query`)
+  and omit `rolled_back` since KQL is read-only.
+
+### KQL validation rules
+
+Both `run` and `propose` enforce strict fail-closed checks so data values cannot leak through
+dynamically generated column names or external calls:
+
+- **Single query per call:** Multi-block text (separated by blank lines) and multi-statement
+  queries (separated by `;` outside brackets) are rejected. Allowed leading declarations are
+  `let x = ...`, `set option = value`, `declare query_parameters (...)`, `declare pattern P`,
+  `alias database d = ...`, and `restrict access to (...)`. (For example,
+  `let pattern = ...; pattern;` counts as two queries and is rejected.)
+- **Disallowed operators and commands:**
+  - `fork` and `facet` (branches cannot be statically validated)
+  - Management commands (starting with `.`) and `externaldata`
+  - Cross-resource functions: `workspace()`, `app()`, `resource()`, `adx()`, `arg()`, `cluster()`,
+    and `database()`, including bracketed forms (`['database'](...)`, `[@'database'](...)`)
+  - Wildcard `union`, `search`, and `find` (`union *`, `find in (App*)`), as well as `search` or
+    `find` without `in (...)`, which also read views (`KQL_WILDCARD`)
+- **`evaluate` plugin allowlist (`KQL_PLUGIN`):** Only plugins whose output columns are fixed,
+  derived from input columns, or named in the query are allowed: `narrow`, `dcount_intersect`,
+  `rows_near`, `schema_merge`, `autocluster`, `basket`, `diffpatterns`, `diffpatterns_text`,
+  `ipv4_lookup`, `ipv6_lookup`, `geo_line_lookup`, `geo_polygon_lookup`, and user analytics plugins
+  (`active_users_count`, `activity_counts_metrics`, `activity_engagement`, `activity_metrics`,
+  `new_activity_metrics`, `funnel_sequence_completion`, `sequence_detect`, `session_count`,
+  `sliding_window_counts`). Plugins such as `pivot` and `bag_unpack` (which name columns from data
+  values) and `request`, `ai_*`, `python`, and `r` (which make outbound calls) are rejected.
+- **Functions and views (`KQL_FUNCTION`):** Only built-in KQL functions and query-local `let`
+  functions are allowed. Saved functions and views (including keyword-named ones like `with()`), as
+  well as `table()`, `materialized_view()`, `external_table()`, and `graph()`, are rejected because
+  their definitions could derive column names from data values (or leak values via patterns like
+  `project-keep ['hun*']`).
+- **Table verification (`KQL_NOT_A_TABLE`, `KQL_TABLES_UNREAD`):** Every table name referenced at
+  the start of a query or in `union`, `join`, `lookup`, `in (...)`, or `toscalar(...)` must exist
+  in the target's metadata or be defined in the query itself (for example, `PivotF | count` is
+  rejected if `PivotF` is a saved function). If metadata cannot be fetched, the request is rejected.
+- **Column metadata filtering:** A column name is returned to the client only if it belongs to the
+  target schema, appears explicitly in the client's query, is predicted by query shape (same logic
+  as completion), or is generated by an allowed plugin; any other column name is replaced with
+  `(withheld)`. Column types must be standard KQL type names, otherwise `(withheld)`.

@@ -1,0 +1,20 @@
+[package]
+name = "kvero-testkit"
+description = "Kvero: the Docker rig, SSH keys and certificates the tests of every crate share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Only ever a dev-dependency (CLAUDE.md): no crate that ships depends on it, and it depends on
+# none of ours, so every crate's tests can use it.
+[dependencies]
+# The rig's keys, certificates and the files of the test that uses it live in a temporary folder
+# that goes with the rig.
+tempfile = "3"
+# The fake HTTPS server (`https`): TLS with the `aws-lc-rs` provider, as everywhere in the project,
+# and gzipped answers. Not `prefer-post-quantum`: this crate's features join those of the crate
+# whose tests use it, and the engine's own must be what puts the hybrid key exchange first in the
+# app (see its Cargo.toml). The server asks for that exchange by name instead.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

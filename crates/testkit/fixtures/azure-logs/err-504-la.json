@@ -1,0 +1,1 @@
+{"error":{"message":"Gateway timeout","code":"GatewayTimeout","correlationId":"2186c11a-103a-4b6d-b86c-9c7cf07ef58d","innererror":{"code":"GatewayTimeout","message":"ADX query timed out"}}}

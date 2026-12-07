@@ -1,0 +1,404 @@
+//! Session restore (PLAN section 10): the open tabs with their text, connection, caret and file
+//! (with the file's modification time and size and the hash of its bytes as the tab last knew
+//! them, so a file changed on disk meanwhile is noticed), the kind of chart picked for their
+//! results and, on Azure Monitor Logs, their time range as chosen, the active tab, the sizes of the
+//! sidebar and the editor, the sidebar's folded headers, and the choices of the last export
+//! ([`ExportChoices`]), kept in `session` in the state directory. It is written on exit and a few seconds after an edit, and read on start; the
+//! tabs come back without connecting until one is used.
+//!
+//! The file holds what the editors held, which can be customer data, so it is private to the
+//! user (`kvero_platform::paths`). Its format is plain lines of `key value`; each tab's text is
+//! stored with its length in bytes, so any text comes back as it was.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use kvero_core::driver::TimeRange;
+use kvero_core::result::chart::{Choice, Combine, Kind};
+use kvero_platform::paths::NewFile;
+
+use crate::export::ExportChoices;
+
+/// The first line, naming the format.
+const MAGIC: &str = "kvero session 1";
+
+/// One tab as it is saved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedTab {
+    pub connection: String,
+    pub text: String,
+    /// The caret as line and byte index in the line.
+    pub caret: (usize, usize),
+    pub file: Option<PathBuf>,
+    /// The text differs from the file's.
+    pub modified: bool,
+    /// The file's modification time and size when the tab last read or wrote it, and below the
+    /// hash of the bytes it read or wrote ([`crate::files::Seen`]): on restore, a file that
+    /// changed since under unsaved changes in the tab is said to have changed, and Ctrl+S asks
+    /// before replacing it.
+    pub stamp: Option<crate::files::Stamp>,
+    /// [`crate::files::digest`] of those bytes, in hex in the file.
+    pub digest: Option<u64>,
+    /// The kind of chart last picked for the tab's results ([`crate::results::chart::TabChart`]),
+    /// by the name KQL's `render` gives it.
+    pub chart: Option<Kind>,
+    /// The chart's columns, combining and running total last picked in the chart setup
+    /// ([`crate::results::chart::TabChart::columns`]), a line each: `chart-x`, `chart-y` and
+    /// `chart-series` (once per column), `chart-no-series`, `chart-combine`, `chart-accumulate`.
+    pub chart_columns: Choice,
+    /// The tab's time range as chosen (Azure Monitor Logs), by its key ([`TimeRange::key`]): a
+    /// tab restored without one, or with one that cannot be read, takes its profile's.
+    pub range: Option<TimeRange>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    pub tabs: Vec<SavedTab>,
+    pub active: usize,
+    /// The sidebar's width and the editor's height, logical pixels.
+    pub sidebar: Option<f32>,
+    pub editor: Option<f32>,
+    /// The sidebar's headers folded shut, by key.
+    pub folded: Vec<String>,
+    /// What the next export dialog starts from; `None` in a file from before they were kept.
+    pub export: Option<ExportChoices>,
+}
+
+impl Session {
+    pub fn encode(&self) -> String {
+        let mut s = format!("{MAGIC}\nactive {}\n", self.active);
+        if let Some(w) = self.sidebar {
+            s.push_str(&format!("sidebar {w}\n"));
+        }
+        if let Some(h) = self.editor {
+            s.push_str(&format!("editor {h}\n"));
+        }
+        for key in &self.folded {
+            s.push_str(&format!("fold {}\n", key.replace('\n', " ")));
+        }
+        for (key, value) in self.export.iter().flat_map(ExportChoices::encode) {
+            s.push_str(&format!("{key} {value}\n"));
+        }
+        for t in &self.tabs {
+            s.push_str(&format!("tab {}\n", t.connection.replace('\n', " ")));
+            s.push_str(&format!("caret {} {}\n", t.caret.0, t.caret.1));
+            if let Some(f) = &t.file {
+                s.push_str(&format!("file {}\n", f.to_string_lossy().replace('\n', " ")));
+            }
+            if t.modified {
+                s.push_str("modified\n");
+            }
+            if let Some((time, len)) = t.stamp
+                && let Ok(d) = time.duration_since(SystemTime::UNIX_EPOCH)
+            {
+                s.push_str(&format!("stamp {} {} {len}\n", d.as_secs(), d.subsec_nanos()));
+            }
+            if let Some(digest) = t.digest {
+                s.push_str(&format!("digest {digest:016x}\n"));
+            }
+            if let Some(kind) = t.chart {
+                s.push_str(&format!("chart {}\n", kind.key()));
+            }
+            encode_columns(&mut s, &t.chart_columns);
+            if let Some(range) = t.range {
+                s.push_str(&format!("range {}\n", range.key()));
+            }
+            s.push_str(&format!("text {}\n{}\n", t.text.len(), t.text));
+        }
+        s
+    }
+
+    /// Reads a session back; `None` for a file in another format. What it does not know it
+    /// skips, so a damaged file loses at most a tab.
+    pub fn decode(src: &str) -> Option<Session> {
+        let rest = src.strip_prefix(MAGIC)?.strip_prefix('\n')?;
+        let mut s = Session::default();
+        let mut at = 0;
+        while at < rest.len() {
+            let end = rest[at..].find('\n').map_or(rest.len(), |i| at + i);
+            let line = &rest[at..end];
+            at = (end + 1).min(rest.len());
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            match key {
+                "active" => s.active = value.parse().unwrap_or(0),
+                "sidebar" => s.sidebar = value.parse().ok().filter(|v: &f32| v.is_finite()),
+                "editor" => s.editor = value.parse().ok().filter(|v: &f32| v.is_finite()),
+                "fold" => s.folded.push(value.to_string()),
+                k if k.starts_with("export-") => {
+                    s.export.get_or_insert_with(ExportChoices::default).decode(k, value);
+                }
+                "tab" => s.tabs.push(SavedTab { connection: value.to_string(), ..SavedTab::default() }),
+                "caret" => {
+                    let mut it = value.split(' ').map(|v| v.parse::<usize>().unwrap_or(0));
+                    if let Some(t) = s.tabs.last_mut() {
+                        t.caret = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+                    }
+                }
+                "file" => {
+                    if let Some(t) = s.tabs.last_mut() {
+                        t.file = Some(PathBuf::from(value));
+                    }
+                }
+                "modified" => {
+                    if let Some(t) = s.tabs.last_mut() {
+                        t.modified = true;
+                    }
+                }
+                "stamp" => {
+                    let v: Vec<u64> = value.split(' ').filter_map(|v| v.parse().ok()).collect();
+                    if let (Some(t), [secs, nanos, len]) = (s.tabs.last_mut(), v.as_slice())
+                        && let Some(time) = SystemTime::UNIX_EPOCH.checked_add(Duration::new(*secs, (*nanos).min(999_999_999) as u32))
+                    {
+                        t.stamp = Some((time, *len));
+                    }
+                }
+                "digest" => {
+                    if let (Some(t), Ok(d)) = (s.tabs.last_mut(), u64::from_str_radix(value, 16)) {
+                        t.digest = Some(d);
+                    }
+                }
+                "chart" => {
+                    if let Some(t) = s.tabs.last_mut() {
+                        t.chart = Kind::parse(value).filter(|k| *k != Kind::Table);
+                    }
+                }
+                "chart-x" | "chart-y" | "chart-series" | "chart-no-series" | "chart-combine" | "chart-accumulate" => {
+                    if let Some(t) = s.tabs.last_mut() {
+                        decode_column(&mut t.chart_columns, key, value);
+                    }
+                }
+                "range" => {
+                    if let Some(t) = s.tabs.last_mut() {
+                        t.range = TimeRange::parse(value);
+                    }
+                }
+                "text" => {
+                    // The text's length in bytes, then the text and a line break. One cut short,
+                    // or not ending where its length says (a damaged file), loses its tab and
+                    // ends the file. `get` takes only whole characters, so `at` stays on one.
+                    let text = value
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|len| rest.get(at..at.checked_add(len)?))
+                        .filter(|text| matches!(rest[at + text.len()..].chars().next(), None | Some('\n')));
+                    let Some(text) = text else {
+                        s.tabs.pop();
+                        break;
+                    };
+                    if let Some(t) = s.tabs.last_mut() {
+                        t.text = text.to_string();
+                    }
+                    at = (at + text.len() + 1).min(rest.len());
+                }
+                _ => {}
+            }
+        }
+        s.active = s.active.min(s.tabs.len().saturating_sub(1));
+        Some(s)
+    }
+
+    /// Reads the session file; `None` when there is none or it cannot be read.
+    pub fn load(path: &Path) -> Option<Session> {
+        let text = std::fs::read_to_string(path).ok()?;
+        Session::decode(&text)
+    }
+
+    /// Writes the session file, private to the user, through a temporary file so a crash
+    /// leaves the old one whole. Each save has a temporary file of its own
+    /// (`.session.<process>-<n>.kvero-tmp`, see [`kvero_platform::paths::replace`]): two
+    /// windows saving at once never write into one file, and the save that completes last is
+    /// the session. A session file that is a symbolic link stays one; the file it points to is
+    /// written.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+        if let Some(dir) = path.parent() {
+            kvero_platform::paths::create_private_dir(dir).map_err(fail)?;
+        }
+        kvero_platform::paths::replace(path, self.encode().as_bytes(), NewFile::Private).map_err(fail)
+    }
+}
+
+/// Writes the chart setup's picks of a tab, a line each; a name with a line break in it is
+/// left out, as no line holds it.
+fn encode_columns(s: &mut String, c: &Choice) {
+    let ok = |n: &&String| !n.contains('\n');
+    if let Some(x) = c.x_column.as_ref().filter(ok) {
+        s.push_str(&format!("chart-x {x}\n"));
+    }
+    for y in c.y_columns.iter().flatten().filter(ok) {
+        s.push_str(&format!("chart-y {y}\n"));
+    }
+    match &c.series {
+        Some(v) if v.is_empty() => s.push_str("chart-no-series\n"),
+        Some(v) => v.iter().filter(ok).for_each(|n| s.push_str(&format!("chart-series {n}\n"))),
+        None => {}
+    }
+    if let Some(how) = c.combine {
+        s.push_str(&format!("chart-combine {}\n", how.key()));
+    }
+    if let Some(on) = c.accumulate {
+        s.push_str(&format!("chart-accumulate {on}\n"));
+    }
+}
+
+/// Reads a line [`encode_columns`] wrote back into `c`; one it cannot read is left out.
+fn decode_column(c: &mut Choice, key: &str, value: &str) {
+    match key {
+        "chart-x" => c.x_column = Some(value.to_string()),
+        "chart-y" => c.y_columns.get_or_insert_default().push(value.to_string()),
+        "chart-series" => c.series.get_or_insert_default().push(value.to_string()),
+        "chart-no-series" => c.series = Some(Vec::new()),
+        "chart-combine" => c.combine = Combine::parse(value),
+        "chart-accumulate" => c.accumulate = value.parse().ok(),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let s = Session {
+            tabs: vec![
+                SavedTab {
+                    connection: "a".into(),
+                    text: "SELECT 1;\ntab\nmore\n".into(),
+                    caret: (1, 2),
+                    file: None,
+                    modified: false,
+                    stamp: None,
+                    digest: None,
+                    chart: Some(Kind::Pie),
+                    chart_columns: Choice {
+                        x_column: Some("day of week".into()),
+                        y_columns: Some(vec!["n".into(), "total sum".into()]),
+                        series: Some(Vec::new()),
+                        combine: Some(Combine::Avg),
+                        accumulate: Some(true),
+                        ..Choice::default()
+                    },
+                    range: Some(TimeRange::default()),
+                },
+                SavedTab {
+                    connection: "local".into(),
+                    text: "text 5\nnot a key\n\nä".into(),
+                    caret: (0, 0),
+                    file: Some("/tmp/x y.sql".into()),
+                    modified: true,
+                    stamp: Some((SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789), 42)),
+                    digest: Some(0x00f0_0000_0000_beef),
+                    chart: None,
+                    chart_columns: Choice::default(),
+                    range: TimeRange::parse("2026-12-01T00:00:00Z/2026-12-02T00:00:30Z"),
+                },
+                SavedTab {
+                    connection: "b".into(),
+                    text: String::new(),
+                    caret: (0, 0),
+                    file: None,
+                    modified: false,
+                    stamp: None,
+                    digest: None,
+                    chart: Some(Kind::Time),
+                    chart_columns: Choice { series: Some(vec!["host".into(), "region".into()]), ..Choice::default() },
+                    range: Some(TimeRange::Query),
+                },
+            ],
+            active: 1,
+            sidebar: Some(300.5),
+            editor: Some(200.0),
+            folded: vec!["connections".into(), "group ACME prod".into(), "schema".into()],
+            export: Some(ExportChoices { format: crate::export::Format::Tsv, delimiter: '\t', header: false, bom: true, csv_null: "\\N", tsv_null: "" }),
+        };
+        assert_eq!(Session::decode(&s.encode()), Some(s));
+        assert_eq!(Session::decode("something else"), None);
+        // A chart kind is read in any case; a table, or a kind Kvero does not draw, is none.
+        let kinds = Session::decode("kvero session 1\ntab a\nchart BarChart\ntext 0\n\ntab b\nchart table\ntext 0\n\ntab c\nchart card\ntext 0\n\n").unwrap();
+        assert_eq!(kinds.tabs.iter().map(|t| t.chart).collect::<Vec<_>>(), [Some(Kind::Bar), None, None]);
+        // A range is read by its key; one that cannot be read is none, and the tab takes its
+        // profile's.
+        let ranges = Session::decode("kvero session 1\ntab a\nrange PT30M\ntext 0\n\ntab b\nrange P1M\ntext 0\n\ntab c\ntext 0\n\n").unwrap();
+        assert_eq!(ranges.tabs.iter().map(|t| t.range).collect::<Vec<_>>(), [TimeRange::parse("PT30M"), None, None]);
+        // Cut short: the damaged tab goes.
+        let text = Session { tabs: vec![SavedTab { connection: "a".into(), text: "abc".into(), ..SavedTab::default() }], ..Session::default() }.encode();
+        let cut = Session::decode(&text[..text.len() - 3]).unwrap();
+        assert!(cut.tabs.is_empty());
+        // Damaged in other ways: the tab goes, the ones before it stay, and nothing panics
+        // (the app reads the file as it starts).
+        let good = "kvero session 1\ntab a\ntext 1\nx\n";
+        for damaged in [
+            "tab local\ntext 1\naé\n",
+            "tab local\ntext 2\naé\n",
+            "tab local\ntext 1\nab\n",
+            "tab local\ntext 18446744073709551615\nx\n",
+            "tab local\ntext 99999999999999999999\nx\n",
+            "tab local\ntext -1\nx\n",
+        ] {
+            let s = Session::decode(&format!("{good}{damaged}")).unwrap_or_else(|| panic!("{damaged:?}"));
+            assert_eq!(s.tabs.iter().map(|t| (t.connection.as_str(), t.text.as_str())).collect::<Vec<_>>(), [("a", "x")], "{damaged:?}");
+        }
+        let s = Session::decode("kvero session 1\ntab local\ntext 3\naé\n").unwrap();
+        assert_eq!(s.tabs[0].text, "aé", "a text with its length right");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state").join("session");
+        let s = Session { tabs: vec![SavedTab { connection: "a".into(), text: "x".into(), ..SavedTab::default() }], ..Session::default() };
+        s.save(&path).unwrap();
+        assert_eq!(Session::load(&path), Some(s));
+        if let Some(m) = kvero_platform::paths::mode(&path) {
+            assert_eq!(m, 0o600);
+        }
+    }
+
+    /// Q13: a session file that is a symbolic link stays a link, and the file it points to is
+    /// written, private: the first save creates it where the link points, the next replaces it.
+    #[cfg(unix)]
+    #[test]
+    #[allow(deprecated)] // `soft_link` is the portable way to make a link for the test.
+    fn saving_through_a_symlink_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("kept").join("session");
+        kvero_platform::paths::create_private_dir(real.parent().unwrap()).unwrap();
+        let link = dir.path().join("state").join("session");
+        kvero_platform::paths::create_private_dir(link.parent().unwrap()).unwrap();
+        std::fs::soft_link("../kept/session", &link).unwrap();
+        for text in ["first", "second"] {
+            let s = Session { tabs: vec![SavedTab { connection: "a".into(), text: text.into(), ..SavedTab::default() }], ..Session::default() };
+            s.save(&link).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "{text}");
+            assert_eq!(Session::load(&real), Some(s), "{text}");
+            if let Some(m) = kvero_platform::paths::mode(&real) {
+                assert_eq!(m, 0o600, "{text}");
+            }
+        }
+    }
+
+    /// Two windows saving the session at once: each save writes a temporary file of its own, so
+    /// every save succeeds and the file is one of them whole.
+    #[test]
+    fn saves_at_once_do_not_share_a_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state").join("session");
+        let sessions: Vec<Session> = (0..2)
+            .map(|k| Session {
+                tabs: vec![SavedTab { connection: "a".into(), text: k.to_string().repeat(256 * 1024), ..SavedTab::default() }],
+                ..Session::default()
+            })
+            .collect();
+        std::thread::scope(|s| {
+            for one in &sessions {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..40 {
+                        one.save(path).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(sessions.contains(&Session::load(&path).unwrap()), "one save's session whole");
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["session"]);
+    }
+}

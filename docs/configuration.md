@@ -1,0 +1,227 @@
+# Configuration
+
+All configuration files are plain TOML and can be edited by hand. Kvero reloads `connections.toml`
+automatically when the window regains focus after the file changes.
+
+See [File locations](#file-locations) below for where config and state files live on Linux and
+Windows.
+
+## `connections.toml`
+
+```toml
+# Optional pre-connect script (see scripts.md)
+# [script.azure-fw]
+# run = ["~/.local/bin/allow-my-ip"]
+# timeout = 30                  # seconds (default 30, max 600)
+# when = "first"                # first (default) | always
+
+[ssh.acme-jump]
+host = "jump.acme.example"      # hostname or alias from ~/.ssh/config
+user = "andreas"
+port = 2222
+auth = "key"                    # agent (default) | key | password
+key  = "~/.ssh/id_ed25519"
+# jump = "other-profile"        # ProxyJump through another SSH profile
+# via  = "system"               # use system `ssh -W` instead (see ssh.md)
+# before = "azure-fw"           # pre-connect script name (see scripts.md)
+
+[[connection]]
+id = "k3f9q2"                   # stable ID used to key saved passwords, so renaming is safe
+name = "ACME ERP prod"
+group = "ACME"
+env = "prod"                    # prod | staging | dev (tab color; prod prompts before writes)
+engine = "mssql"                # postgres | mssql | mysql | sqlite | azure-logs (see below)
+ssh = "acme-jump"
+# before = "azure-fw"           # pre-connect script name (see scripts.md)
+host = "10.0.4.12"              # reachable from the SSH host
+port = 1435
+database = "erp"
+user = "report"
+# auth = "windows"              # SQL Server on Windows only: sign in as current Windows user
+                                # (no user or password); default is "sql"
+# auth = "entra-cli"            # Azure SQL: get a Microsoft Entra ID token from the Azure CLI
+                                # for the signed-in `az login` account (no user or password);
+                                # host must be the server name (*.database.windows.net), not an IP
+# auth = "entra-token"          # Azure SQL: paste an Entra ID token on connect (kept in memory
+                                # until expiry, never written to disk)
+# tenant = "contoso.onmicrosoft.com"  # entra-cli: target tenant (defaults to az's current tenant)
+# account = "ann@contoso.com"   # entra-cli: reject tokens belonging to any other account
+# tls = "prefer"                # off | prefer | require | verify (default: verify, or prefer behind SSH;
+                                # always verify for Entra ID logins)
+# tls_ca = "~/certs/acme-ca.pem"
+# tls_legacy = true             # SQL Server only: allow outdated TLS via OpenSSL
+# instance = "SALES"            # SQL Server only: named instance (host\SALES); without a port,
+                                # resolved via SQL Server Browser (not supported behind SSH)
+# read_only = true              # open PostgreSQL and MySQL sessions read-only
+# mcp = "schema"                # off (default) | schema | run (see mcp.md)
+# mcp_schemas = ["dbo"]         # restrict MCP visibility to these schemas (databases on MySQL)
+# mcp_details = false           # expose defaults, checks, enum values, comments, and view bodies
+# mcp_counts = true             # include row counts in MCP run results
+
+[[connection]]
+id = "a1b2c3"
+name = "Scratch file"
+engine = "sqlite"
+database = "~/data/scratch.sqlite"
+```
+
+### Passwords and keyring
+
+Passwords are never written to `connections.toml`:
+
+- **Linux:** Stored in the Secret Service keyring under `kvero/<id>`.
+- **Windows:** Stored in Windows Credential Manager as generic credentials named
+  `<kind>@kvero/<owner>` (for example, `database-password@kvero/k3f9q2`). Secrets are limited to
+  1,280 UTF-16 characters by Credential Manager; longer values stay in memory for the session only.
+- **No keyring:** If no keyring service is available (or `KVERO_KEYRING=off` is set), Kvero prompts
+  once per session and keeps secrets in memory.
+
+### TLS certificates
+
+When `tls = "verify"`, Kvero validates server certificates against `tls_ca` (if set), `$SSL_CERT_FILE`
+(if set), and the system's trusted root certificates (system CA bundles on Linux; the Windows
+certificate store on Windows).
+
+### Entra ID notes (Azure SQL)
+
+Entra ID logins fetch a token before opening a network connection, so **Test** shows a "Sign-in
+token" stage first. If `az` is not signed in, Kvero prompts you to run `az login` (with `--tenant`
+if the connection specifies one). Tokens from `az` are cached in memory until shortly before they
+expire, so multiple connections in the same tenant only invoke `az` once.
+
+Most Entra ID users only exist in a specific database, so set `database` explicitly; otherwise the
+login defaults to `master` and is rejected. For paused serverless Azure SQL databases (with any auth
+method), the first login fails after ~15 seconds with a waking-up error; wait about a minute and
+try again.
+
+## Azure Monitor Logs
+
+An `azure-logs` connection queries Application Insights or a Log Analytics workspace using KQL over
+the Azure Monitor query API. It does not use `host`, `port`, `database`, `user`, or `password`; it
+targets a resource by ID and authenticates via the Azure CLI.
+
+```toml
+[[connection]]
+id = "k3m9tq"
+name = "Shop telemetry"
+engine = "azure-logs"
+app_id = "6d1c..."              # Application Insights Application ID (classic tables)
+# workspace = "a9f2..."         # Log Analytics Workspace ID (workspace tables); set one or the other
+auth = "entra-cli"              # only supported option, and the default
+# tenant = "contoso.onmicrosoft.com"  # passed to az via --tenant
+# account = "someone@contoso.com"     # reject tokens for any other account
+timespan = "P1D"                # default time range for new tabs, or "query" for "Set in query"
+wait = 180                      # server-side timeout in seconds (max 600)
+env = "prod"
+# ssh = "contoso-jump"          # optional: tunnel HTTPS traffic through an SSH profile
+# endpoint = "https://..."      # optional: override API host (see restrictions below)
+# tls_ca = "~/ca.pem"           # optional: custom CA cert (useful with a local test endpoint)
+```
+
+- **Target ID:** Find an Application Insights Application ID on its "API Access" page in the Azure
+  portal, or via `az monitor app-insights component show --app <name> -g <group> --query appId`. It
+  exposes classic table names (`requests`, `traces`, `customDimensions`). Find a Log Analytics
+  Workspace ID on its "Overview" page; it exposes all workspace tables (`AppRequests`, `AppTraces`,
+  VM/container tables, and custom `_CL` tables).
+- **Permissions:** The signed-in account needs **Log Analytics Reader** on the workspace, and
+  **Reader** on the Application Insights resource for App Insights targets. Newly assigned roles can
+  take up to an hour to take effect in Azure.
+- **Authentication:** Uses `az login` via the `[azure] cli` setting below (the same flow as Entra ID
+  for Azure SQL). API keys are not supported.
+- **`timespan`:** Default range for new tabs: an ISO 8601 duration (`PT30M`, `PT4H`, `P1D`, `P7D`),
+  a `start/end` pair, or `query` (omit the API timespan so the query's own `where` clause controls
+  it). Defaults to `P1D`. All times are UTC. Each tab can override its range from the toolbar above
+  the editor, the status bar, or `Ctrl+Shift+T` (presets, "Set in query", or "Custom..."). Tab
+  ranges are saved with the session, and loading a query from history restores its original range.
+- **`wait`:** Server-side timeout in seconds (default `180`, maximum `600`, matching Azure's cap).
+- **`endpoint`:** Overrides the API host. Because the bearer token is sent with every request, only
+  Azure Monitor query API hosts (`api.loganalytics.azure.com`, `api.loganalytics.io`,
+  `api.applicationinsights.io`) or loopback addresses (`localhost`, `127.0.0.1`, `::1`, for local
+  testing) are allowed, with any port and path. Other hosts, including Azure Government and Azure
+  China endpoints, are rejected.
+- **HTTP proxy:** Connections without `ssh` honor `HTTPS_PROXY` (for `http://` proxies, including
+  `user:password@`) and `NO_PROXY` (`*`, hostnames/subdomains, IP addresses, CIDR ranges like
+  `10.0.0.0/8`, with optional `:port`), following `curl` rules. Both variables are read at startup.
+- **Connection form:** Shows a "Target" selector and ID field instead of host/port, plus time range
+  and timeout fields. Account and tenant are under "Advanced"; `endpoint` and `tls_ca` only appear
+  there if already set in the profile. Certificate verification is always enabled.
+- **Testing:** **Test** acquires the token, connects (directly or over SSH), runs `print 1`, and
+  reports the signed-in account, tenant, and target.
+- **Schema tree:** For workspaces, tables that ingested data in the last 30 days are listed first
+  under "Tables with data", ordered by size in MB (fetched from the `Usage` table; refresh with
+  `F5`), with the full list under "All tables". Application Insights targets list their tables
+  directly without querying `Usage`.
+- **MCP:** Clients write KQL; see [`mcp.md`](mcp.md) for restrictions and timespan handling.
+
+## `settings.toml`
+
+Every option has a default; the file can be omitted. Out-of-range or invalid values fall back to
+their defaults with a warning.
+
+```toml
+[font]
+ui = "Liberation Sans"          # defaults to system sans/monospace fonts when omitted
+mono = "JetBrains Mono"
+ui_size = 9.75                  # points (6 to 72; 9.75 pt = 13 px body text; UI scales from ui_size)
+editor_size = 9.75              # points (6 to 72)
+grid_size = 9.75                # points (6 to 72)
+
+[results]
+row_page = 1000                 # rows loaded before pausing (10 to 1,000,000)
+memory_budget_mb = 256          # max memory per result set in MB (16 to 65,536)
+cell_viewer_mb = 32             # max value size shown in full in the cell viewer in MB (1 to 1,024)
+paused_timeout_minutes = 10     # cancel paused results after N minutes (0 to 1,440; 0 = never)
+
+[ssh]
+keepalive_seconds = 30          # keepalive interval in seconds (0 to 3,600; 0 disables keepalives)
+
+[debug]
+crash_dumps = false             # set true to allow core dumps (note: memory holds rows and passwords)
+
+[azure]
+cli = "~/.local/bin/az"         # path to Azure CLI for entra-cli logins (defaults to `az` on PATH)
+```
+
+## Colors (`colors.toml`)
+
+Colors are loaded from `colors.toml` in the config directory if present, otherwise from the active
+Omarchy theme (`~/.local/state/omarchy/current/theme/colors.toml`), falling back to built-in
+defaults (Omarchy's Catppuccin palette). Theme changes reload live while Kvero is running.
+
+A theme provides a base palette in 6-digit hex; all other UI surfaces, borders, and text colors are
+derived automatically (`crates/ui/src/theme.rs`) to preserve contrast in both light and dark themes:
+
+```toml
+background = "#1e1e2e"
+foreground = "#cdd6f4"
+accent     = "#89b4fa"
+red        = "#f38ba8"          # color1..color6 aliases are also accepted
+green      = "#a6e3a1"
+yellow     = "#f9e2af"
+blue       = "#89b4fa"
+magenta    = "#cba6f7"
+cyan       = "#94e2d5"
+```
+
+## File locations
+
+On Linux, Kvero uses XDG directories with `0600` file permissions (`0700` for directories). On
+Windows, it uses AppData directories with protected user-only DACLs. Setting `XDG_CONFIG_HOME`,
+`XDG_STATE_HOME`, `XDG_CACHE_HOME`, or `XDG_RUNTIME_DIR` to an absolute path overrides these on both
+platforms.
+
+| Purpose | Linux | Windows |
+| --- | --- | --- |
+| Config (`connections.toml`, `settings.toml`, `colors.toml`) | `~/.config/kvero/` | `%APPDATA%\kvero\` |
+| State (`history.db`, `session`, `trusted-host-keys`, `trusted-scripts`) | `~/.local/state/kvero/` | `%LOCALAPPDATA%\kvero\state\` |
+| Cache | `~/.cache/kvero/` | `%LOCALAPPDATA%\kvero\cache\` |
+| Runtime (Local scratch DB, MCP control socket) | `$XDG_RUNTIME_DIR/kvero/` (fallback `~/.cache/kvero/run/`) | `%LOCALAPPDATA%\kvero\run\` |
+
+State files:
+- `history.db`: query history (retained for 180 days, up to 64 MB)
+- `session`: open tabs (SQL text, connection, cursor position, file path) and last export settings
+- `trusted-host-keys`: hostnames, fingerprints, and trust dates for SSH host keys saved via Kvero
+  (if missing or corrupted, only the dates are lost)
+- `trusted-scripts`: approved pre-connect scripts per connection or SSH profile (see
+  [`scripts.md`](scripts.md))
+- Runtime files (including the **Local** scratch database) are removed on exit.

@@ -1,0 +1,1 @@
+{"error":{"message":"The request had some invalid properties","code":"BadArgumentError","correlationId":"2f5860c5-5dff-4445-a0cb-50fcd75684b8","innererror":{"code":"SyntaxError","message":"A recognition error occurred in the query.","innererror":{"code":"SYN0002","message":"Query could not be parsed at 'int('******')' on line [1,37]","line":1,"pos":37,"token":"int('******')"}}}}

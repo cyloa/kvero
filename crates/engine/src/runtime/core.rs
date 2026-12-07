@@ -1,0 +1,351 @@
+//! The engine's state on the core thread and the dispatch of the application's commands: each
+//! goes to the tab, the schema session or the pin it is for, or starts a task of its own.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kvero_core::assist::refusal;
+use kvero_core::config::{self, Connection, Settings};
+use kvero_core::driver::{DbError, Stage};
+use kvero_core::secrets::{Secret, Secrets};
+use kvero_ssh::{SshManager, SshOptions};
+use tokio::sync::mpsc;
+
+use super::export::ExportJob;
+use super::job::{Registry, Ticket};
+use super::pins::PinRegistry;
+use super::protocol::{Command, Event};
+use super::run::{McpRun, UserRun};
+use super::schema::SchemaJob;
+use super::tab::{Tab, TabCmd, TabKind};
+use super::upload::{TempJob, UploadJob};
+use super::{EngineOptions, EventTx};
+use crate::history::Recorder;
+use crate::local::{Local, is_local, local_connection};
+use crate::prompt::{HubPrompter, PromptHub};
+use crate::script::ScriptEvent;
+use crate::secret_queue::SecretQueue;
+use crate::session::{self, ConnectCtx, ConnectFor, DriverSession};
+
+/// How long the engine waits at its end for the secrets' changes still to be made.
+const SECRET_WRITES_AT_EXIT: Duration = Duration::from_secs(5);
+
+pub(super) struct Core {
+    pub(super) ev: EventTx,
+    prompts: Arc<PromptHub>,
+    ssh: SshManager,
+    secrets: Arc<Secrets>,
+    /// The Entra ID tokens of the connections that log in with one, shared by their sessions.
+    entra: Arc<crate::entra::Tokens>,
+    /// The proxy for HTTPS ([`EngineOptions::proxy`]), one copy for every session, as its
+    /// URL may hold a password.
+    proxy: Arc<crate::http::ProxyEnv>,
+    connections: RefCell<Vec<Connection>>,
+    ssh_profiles: RefCell<Vec<config::SshProfile>>,
+    scripts: RefCell<Vec<config::Script>>,
+    /// The runs of the scripts before connecting, shared by every connect.
+    script_runs: Arc<crate::script::ScriptRuns>,
+    pub(super) settings: RefCell<Settings>,
+    /// Overrides [`Settings::paused_timeout`], for tests.
+    pub(super) paused_timeout: Option<Duration>,
+    pub(super) tabs: RefCell<HashMap<super::TabId, Rc<Tab>>>,
+    /// The schema session's task of each connection that has one, by the connection's id.
+    pub(super) schema: RefCell<HashMap<String, mpsc::UnboundedSender<SchemaJob>>>,
+    local: Result<Local, DbError>,
+    pub(super) history: RefCell<Recorder>,
+    pub(super) pins: PinRegistry,
+    /// The exports under way, by the application's number.
+    pub(super) exports: Registry<ExportJob>,
+    /// The uploads from their preparing to their end, by the application's number.
+    pub(super) uploads: Registry<UploadJob>,
+    /// The changes of the kept secrets, the window's and the answers to the logins' questions,
+    /// in the order they were asked ([`Command::Secret`], [`crate::secret_queue`]).
+    kept: Arc<SecretQueue>,
+    /// The task that makes the keyring's part of those changes one by one, until the engine
+    /// stops.
+    secret_writes: RefCell<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Core {
+    pub(super) fn new(opts: EngineOptions, ev: EventTx) -> Rc<Core> {
+        let (kept, writer) = SecretQueue::new(opts.secrets.clone(), ev.clone());
+        let secret_writes = tokio::task::spawn_local(writer);
+        let prompts = Arc::new(PromptHub::new(ev.clone(), kept.clone()));
+        let ssh_opts = SshOptions { keepalive: opts.settings.keepalive().unwrap_or(Duration::from_secs(3600)), ..SshOptions::default() };
+        let prompter = HubPrompter::new(prompts.clone(), kept.clone());
+        let ssh = SshManager::new(opts.ssh_env, ssh_opts, Arc::new(prompter));
+        let (history, error) = Recorder::open(opts.history, opts.history_limits);
+        // Told once; the next run tries again.
+        if let Some(e) = error {
+            ev.send(Event::Error(DbError::new(Stage::File, e)));
+        }
+        let script_runs = Arc::new(crate::script::ScriptRuns::new(Some(ev.clone()), opts.script_env, opts.trusted_scripts));
+        let local = Local::create(&opts.scratch_dir);
+        if let Err(e) = &local {
+            ev.send(Event::Error(e.clone()));
+        }
+        Rc::new(Core {
+            ev,
+            prompts,
+            ssh,
+            secrets: opts.secrets,
+            entra: Arc::default(),
+            proxy: Arc::new(opts.proxy),
+            connections: RefCell::new(opts.connections),
+            ssh_profiles: RefCell::new(opts.ssh),
+            scripts: RefCell::new(opts.scripts),
+            script_runs,
+            settings: RefCell::new(opts.settings),
+            paused_timeout: opts.paused_timeout,
+            tabs: RefCell::new(HashMap::new()),
+            schema: RefCell::new(HashMap::new()),
+            local,
+            history: RefCell::new(history),
+            pins: PinRegistry::default(),
+            exports: Registry::default(),
+            uploads: Registry::default(),
+            kept,
+            secret_writes: RefCell::new(Some(secret_writes)),
+        })
+    }
+
+    fn ctx(&self) -> ConnectCtx {
+        ConnectCtx {
+            ssh: self.ssh.clone(),
+            ssh_profiles: self.ssh_profiles.borrow().clone(),
+            secrets: self.secrets.clone(),
+            prompts: self.prompts.clone(),
+            purpose: ConnectFor::Tab,
+            paused_timeout: self.paused_timeout.or(self.settings.borrow().paused_timeout()),
+            memory_budget: self.settings.borrow().memory_budget_bytes(),
+            entra: crate::entra::Entra { tokens: self.entra.clone(), cli: crate::entra::AzCli::new(self.settings.borrow().azure_cli.as_deref()) },
+            proxy: self.proxy.clone(),
+            scripts: self.scripts.borrow().clone(),
+            script_runs: self.script_runs.clone(),
+        }
+    }
+
+    pub(super) fn connection(&self, id: &str) -> Result<Connection, DbError> {
+        if is_local(id) {
+            return Ok(local_connection());
+        }
+        self.connections.borrow().iter().find(|c| c.id == id).cloned().ok_or_else(|| DbError::new(Stage::Driver, format!("no connection with id \"{id}\"")))
+    }
+
+    pub(super) fn local(&self) -> Result<&Local, DbError> {
+        self.local.as_ref().map_err(Clone::clone)
+    }
+
+    pub(super) async fn open_session(&self, conn: &Connection, progress: &mut (dyn FnMut(Stage) + Send)) -> Result<DriverSession, DbError> {
+        if is_local(&conn.id) {
+            let path = self.local()?.path().to_path_buf();
+            let s = session::open_local(path).await?;
+            progress(Stage::File);
+            return Ok(s);
+        }
+        session::connect(&self.ctx(), conn, progress).await
+    }
+
+    /// A session for an MCP tab: read-only on the server. Local is the app's own scratch
+    /// database and never the client's.
+    pub(super) async fn open_mcp_session(&self, conn: &Connection) -> Result<DriverSession, DbError> {
+        if is_local(&conn.id) {
+            return Err(DbError::new(Stage::Driver, refusal::NOT_RUNNABLE));
+        }
+        let ctx = ConnectCtx { purpose: ConnectFor::Mcp, ..self.ctx() };
+        session::connect_read_only(&ctx, conn, &mut |_| {}).await
+    }
+
+    pub(super) fn tab(&self, id: super::TabId) -> Option<Rc<Tab>> {
+        self.tabs.borrow().get(&id).cloned()
+    }
+
+    pub(super) async fn serve(self: Rc<Self>, mut rx: mpsc::UnboundedReceiver<Command>) {
+        while let Some(cmd) = rx.recv().await {
+            if let Command::Shutdown = cmd {
+                break;
+            }
+            self.handle(cmd);
+        }
+        // Closing: stop what runs, end the tabs, close SSH, delete Local (on drop). An export's
+        // task is dropped with the others; it waits for its writer, which removes the file.
+        let tabs: Vec<Rc<Tab>> = self.tabs.borrow_mut().drain().map(|(_, t)| t).collect();
+        for t in &tabs {
+            t.stop();
+        }
+        drop(tabs);
+        for job in self.exports.all() {
+            job.stop();
+        }
+        self.schema.borrow_mut().clear();
+        self.prompts.cancel_all();
+        // The secrets' changes asked before the window closed are made, unless the keyring
+        // keeps waiting for the desktop.
+        self.kept.close();
+        let writes = self.secret_writes.borrow_mut().take();
+        if let Some(task) = writes {
+            let _ = tokio::time::timeout(SECRET_WRITES_AT_EXIT, task).await;
+        }
+        self.ssh.close_all().await;
+        self.ev.send(Event::Stopped);
+    }
+
+    pub(super) fn handle(self: &Rc<Self>, cmd: Command) {
+        match cmd {
+            Command::Shutdown => {}
+            Command::SetConfig { connections, ssh, scripts, settings } => self.set_config(connections, ssh, scripts, settings),
+            Command::Test { test, connection, ssh, scripts, password } => {
+                let core = self.clone();
+                tokio::task::spawn_local(async move { core.test(test, *connection, ssh, scripts, password).await });
+            }
+            Command::RunScript { connection, script } => {
+                let core = self.clone();
+                tokio::task::spawn_local(async move { core.run_script(&connection, &script).await });
+            }
+            Command::Open { tab, session, connection, connect } => {
+                if let Some(t) = self.open_tab(tab, session, &connection, TabKind::User)
+                    && connect
+                {
+                    t.send(Ticket::new(), TabCmd::Connect);
+                }
+            }
+            Command::OpenMcp { tab, session, connection } => {
+                self.open_tab(tab, session, &connection, TabKind::Mcp);
+            }
+            Command::Close { tab } => {
+                let t = self.tabs.borrow_mut().remove(&tab);
+                if let Some(t) = t {
+                    t.close();
+                }
+            }
+            Command::Run { tab, run, sql, delivery, split, range } => {
+                self.queue_run(tab, run, TabCmd::Run(UserRun { run, sql, delivery, split, range }));
+            }
+            Command::McpRun { tab, run, sql, purpose, source, range } => {
+                self.queue_run(tab, run, TabCmd::McpRun(McpRun { run, sql, purpose, source, range }));
+            }
+            Command::Cancel { tab } => {
+                if let Some(t) = self.tab(tab) {
+                    // The user's runs sent before the cancel, which the user cannot tell from the
+                    // one under way. The client's runs and the pins that wait have cancels of
+                    // their own.
+                    t.cancel_waiting(|cmd| matches!(cmd, TabCmd::Run(_)));
+                    t.stop();
+                }
+            }
+            Command::CancelMcp { tab, run } => {
+                let Some(t) = self.tab(tab) else { return };
+                if t.kind == TabKind::Mcp && t.doing_run() == Some(run) {
+                    t.stop();
+                } else {
+                    t.cancel_waiting(|cmd| matches!(cmd, TabCmd::McpRun(r) if r.run == run));
+                }
+            }
+            Command::FetchMore { tab } => {
+                if let Some(t) = self.tab(tab) {
+                    t.fetch_more();
+                }
+            }
+            Command::LoadSchema { connection, request } => self.schema_job(connection, SchemaJob::Load(request)),
+            Command::Check { job, connection, sql } => self.schema_job(connection, SchemaJob::Check { job, sql }),
+            Command::Estimate { job, connection, sql } => self.schema_job(connection, SchemaJob::Estimate { job, sql }),
+            Command::Describe { job, connection, filter, page } => self.schema_job(connection, SchemaJob::Describe { job, filter, page }),
+            Command::RecordRejected { connection, engine, sql } => self.history.borrow_mut().rejected(connection, engine, &sql),
+            Command::Pin { pin, tab } => self.pin(pin, tab),
+            Command::CancelPin { name } => self.cancel_pin(&name),
+            Command::RefreshPins { refresh, names, then } => {
+                let core = self.clone();
+                tokio::task::spawn_local(async move { core.refresh(refresh, names, then).await });
+            }
+            Command::DropPin { name } => self.drop_pin(&name),
+            Command::Export { export, source, format, file } => self.export(export, source, format, file),
+            Command::CancelExport { export } => self.cancel_export(export),
+            Command::PrepareUpload { upload, source, target } => self.prepare_upload(upload, source, target),
+            Command::UploadTargetTable { upload, table } => self.upload_target_table(upload, table),
+            Command::Upload { upload, spec } => self.upload(upload, spec),
+            Command::CancelUpload { upload } => self.cancel_upload(upload),
+            Command::DropTemporary { tab, name } => self.temporary(tab, TempJob::Drop { name }),
+            Command::CheckTemporary { tab, names } => self.temporary(tab, TempJob::Check { names }),
+            // An answer's secret is kept as it arrives, in its place among the secrets' changes.
+            Command::Answer { prompt, answer } => self.prompts.answer(prompt, answer),
+            // What holds for the session holds now; the keyring's part waits behind the changes
+            // asked before it, the answers' included.
+            Command::Secret(op) => self.kept.change(op),
+        }
+    }
+
+    /// The profiles or settings changed. A schema session whose profile changed goes (all of
+    /// them when the SSH profiles changed); the tabs take their profile's new version, which
+    /// their next session connects with.
+    ///
+    /// The schema task of a connection that is still there goes on, so its answers keep the
+    /// order of the jobs: those already queued are answered from the old session, and the app
+    /// drops them as from before the change, then the session goes, and the jobs after open
+    /// one with the new profile. A new task beside the old one could answer a level asked for
+    /// again before the old one answered it from the old target. A connection that went ends
+    /// its task once its queue is done.
+    ///
+    /// A script whose `run` changed counts as one that never ran; a run going on finishes, and
+    /// the next connect reads the new list.
+    fn set_config(&self, connections: Vec<Connection>, ssh: Vec<config::SshProfile>, scripts: Vec<config::Script>, settings: Settings) {
+        let changed: Vec<String> = {
+            let old = self.connections.borrow();
+            old.iter().filter(|o| !connections.contains(o)).map(|o| o.id.clone()).collect()
+        };
+        {
+            let all = *self.ssh_profiles.borrow() != ssh;
+            self.schema.borrow_mut().retain(|id, tx| {
+                if !all && !changed.contains(id) {
+                    return true;
+                }
+                connections.iter().any(|c| c.id == *id) && tx.send(SchemaJob::Reset).is_ok()
+            });
+        }
+        for t in self.tabs.borrow().values() {
+            let id = t.connection.borrow().id.clone();
+            if let Some(c) = connections.iter().find(|c| c.id == id) {
+                *t.connection.borrow_mut() = c.clone();
+            }
+        }
+        *self.connections.borrow_mut() = connections;
+        *self.ssh_profiles.borrow_mut() = ssh;
+        *self.scripts.borrow_mut() = scripts;
+        *self.settings.borrow_mut() = settings;
+    }
+
+    /// A script run now, as the user asked ([`Command::RunScript`]). A run that ended is told by
+    /// its own event; what kept it from running, by [`ScriptEvent::Refused`].
+    async fn run_script(&self, connection: &str, script: &str) {
+        let conn = self.connections.borrow().iter().find(|c| c.id == connection).cloned();
+        let result = match conn {
+            Some(conn) => crate::script::now(&self.ctx(), &conn, script).await,
+            None => Err(DbError::new(Stage::Script, format!("script {script}: the connection is gone from connections.toml"))),
+        };
+        if let Err(error) = result {
+            self.ev.send(Event::Script(ScriptEvent::Refused { script: script.to_string(), error }));
+        }
+    }
+
+    /// The staged connection test of the connection form ([`Command::Test`]).
+    async fn test(&self, test: u64, conn: Connection, ssh: Vec<config::SshProfile>, scripts: Vec<config::Script>, password: Option<Secret>) {
+        let ev = self.ev.clone();
+        let mut progress = move |passed: Stage| ev.send(Event::TestStep { test, passed });
+        let result = if is_local(&conn.id) {
+            self.open_session(&conn, &mut progress).await
+        } else {
+            let mut ctx = self.ctx();
+            ctx.ssh_profiles = ssh;
+            ctx.scripts = scripts;
+            // A script's answer is kept for a connection that is saved; the form's id is known
+            // to be one only if the engine has it. A typed password is the test's alone: the
+            // drivers keep neither it nor one asked for when it is refused.
+            let saved = self.connections.borrow().iter().any(|c| c.id == conn.id && !conn.id.is_empty()).then(|| conn.id.clone());
+            ctx.purpose = ConnectFor::Test { saved, password };
+            session::connect(&ctx, &conn, &mut progress).await
+        };
+        self.ev.send(Event::TestDone { test, result: result.map(|s| s.info()) });
+    }
+}

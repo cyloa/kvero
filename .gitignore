@@ -1,0 +1,5 @@
+/target
+.claude/
+# The dev notes (plans, reviews, measurements) are a private repository of their own, checked
+# out here.
+/docs/dev/

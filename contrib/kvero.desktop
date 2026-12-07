@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Kvero
+GenericName=Database query tool
+Comment=Query MSSQL, MySQL, PostgreSQL and SQLite databases behind SSH hosts
+Exec=kvero
+Icon=kvero
+Terminal=false
+Categories=Development;Database;
+Keywords=sql;database;postgres;postgresql;mysql;mariadb;mssql;sqlserver;sqlite;ssh;query;
+StartupNotify=true
+StartupWMClass=kvero

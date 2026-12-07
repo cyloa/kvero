@@ -1,0 +1,42 @@
+[package]
+name = "kvero-ssh"
+description = "Kvero: SSH sessions and tunnels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# `kvero_ssh::testing`: a scripted prompter for tests. Only dev-dependencies turn it on, so the
+# app never carries it.
+testing = []
+
+# The stand-in program of the tests (`testing::fake_program`) on Windows, where they cannot run
+# a shell script. Only the `testing` feature, which the tests turn on, builds it, so nothing
+# that ships does.
+[[bin]]
+name = "kvero-ssh-stand-in"
+path = "src/bin/kvero-ssh-stand-in.rs"
+required-features = ["testing"]
+test = false
+doc = false
+
+[dependencies]
+kvero-platform.workspace = true
+russh.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt", "macros", "process"] }
+thiserror = "2"
+# Hashed known_hosts entries: HMAC-SHA1 over the host name, base64 salt and hash.
+hmac = "0.13"
+sha1 = "0.11"
+data-encoding = "2"
+log = "0.4"
+
+[dev-dependencies]
+# This crate's own integration tests get `testing` through here.
+kvero-ssh = { path = ".", features = ["testing"] }
+kvero-testkit.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt", "macros", "process"] }
+tempfile = "3"
+# Throwaway RSA keys for the tests of the RSA signing path; already in the tree through russh.
+rand = { version = "0.10", features = ["thread_rng"] }

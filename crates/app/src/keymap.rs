@@ -1,0 +1,258 @@
+//! The application's keys (PLAN section 5, "Keys"): what a key press means before any widget
+//! sees it. Keys that are not here go to the focused widget (the editor, the grid, the sidebar),
+//! which handles editing, undo and moving itself. Popups and dialogs take their keys before
+//! this map is asked.
+
+use kvero_ui::widgets::KeyInput;
+use kvero_ui::window::{Key, NamedKey};
+
+/// Where the keyboard focus is in the main window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Editor,
+    Results,
+    Sidebar,
+    /// The cell viewer beside the results (a click into it).
+    Viewer,
+    /// The find bar over the editor (Ctrl+F).
+    Find,
+}
+
+impl Focus {
+    /// F6 order: editor, results, sidebar. The viewer counts as the results, the find bar as
+    /// the editor.
+    pub fn next(self, back: bool) -> Focus {
+        let me = match self {
+            Focus::Viewer => Focus::Results,
+            Focus::Find => Focus::Editor,
+            f => f,
+        };
+        match (me, back) {
+            (Focus::Editor, false) | (Focus::Sidebar, true) => Focus::Results,
+            (Focus::Results, false) | (Focus::Editor, true) => Focus::Sidebar,
+            (Focus::Sidebar, false) | (Focus::Results, true) => Focus::Editor,
+            (Focus::Viewer | Focus::Find, _) => unreachable!("mapped above"),
+        }
+    }
+}
+
+/// What a key asks the application to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Ctrl+P / Ctrl+K: the connection switcher.
+    Switcher,
+    /// Ctrl+Enter: the selection, or the statement under the cursor.
+    RunCurrent,
+    /// Ctrl+Shift+Enter: the whole editor.
+    RunAll,
+    /// Esc: cancel the running query (popups closed themselves before).
+    Escape,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    /// Ctrl+1…8 the tab by number, Ctrl+9 the last one.
+    Tab(usize),
+    LastTab,
+    /// Ctrl+Space: completion.
+    Completion,
+    /// Ctrl+R / Ctrl+Shift+R: history search, this connection's or every one's.
+    History {
+        all: bool,
+    },
+    /// Ctrl+O: open a `.sql` or `.kql` file.
+    OpenFile,
+    /// Ctrl+S: save the tab to its file; Ctrl+Shift+S (`as_new`) asks for a path first.
+    SaveFile {
+        as_new: bool,
+    },
+    /// F6 / Shift+F6.
+    Focus {
+        back: bool,
+    },
+    /// F3: the cell viewer, on or off.
+    CellViewer,
+    /// F4: the result that shows as a chart, or as its grid again.
+    Chart,
+    /// Shift+F4: the chart's kind menu (what fits, stacking, log y, More… for the rest).
+    ChartMenu,
+    /// Ctrl+F in the editor: find.
+    Find,
+    /// F5: refresh the schema.
+    RefreshSchema,
+    /// Ctrl+E: export the result.
+    Export,
+    /// Ctrl+Shift+P: pin the result into Local.
+    Pin,
+    /// Ctrl+Shift+L: upload (PLAN-UPLOAD): from a Local tab its result to a server, into a server
+    /// tab a pin or a Local tab's result. Not Ctrl+Shift+U, which IBus takes for Unicode input,
+    /// nor Ctrl+Shift+E, its emoji picker.
+    Upload,
+    /// Ctrl+N in the connection list.
+    NewConnection,
+    /// Ctrl+D in the connection list.
+    DuplicateConnection,
+    FontBigger,
+    FontSmaller,
+    FontReset,
+    /// Ctrl+C in the results: the selection as TSV (Ctrl+Shift+C with the column names).
+    Copy {
+        headers: bool,
+    },
+    /// Ctrl+Shift+A: the card of the first request an MCP client waits on (PLAN-MCP section 6).
+    McpRequests,
+    /// Ctrl+Shift+T: the list of time ranges of a tab on Azure Monitor Logs (PLAN-APPINSIGHTS
+    /// section 3).
+    TimeRange,
+}
+
+/// The action for `k` with the focus at `focus`, if the key is one of the application's.
+pub fn action(k: &KeyInput, focus: Focus) -> Option<Action> {
+    let m = k.mods;
+    let (ctrl, shift, alt) = (m.control_key(), m.shift_key(), m.alt_key());
+    if alt || m.super_key() {
+        return None;
+    }
+    match &k.key {
+        // In the connection list Ctrl+Enter opens the connection in a new tab: running the
+        // editor's statement from there would run what nobody looks at.
+        Key::Named(NamedKey::Enter) if ctrl && focus == Focus::Sidebar => None,
+        Key::Named(NamedKey::Enter) if ctrl && shift => Some(Action::RunAll),
+        Key::Named(NamedKey::Enter) if ctrl => Some(Action::RunCurrent),
+        Key::Named(NamedKey::Escape) if !ctrl && !shift => Some(Action::Escape),
+        Key::Named(NamedKey::Tab) if ctrl => Some(if shift { Action::PrevTab } else { Action::NextTab }),
+        Key::Named(NamedKey::Space) if ctrl && !shift && focus == Focus::Editor => Some(Action::Completion),
+        Key::Named(NamedKey::F6) if !ctrl => Some(Action::Focus { back: shift }),
+        Key::Named(NamedKey::F3) if !ctrl && !shift => Some(Action::CellViewer),
+        Key::Named(NamedKey::F4) if !ctrl => Some(if shift { Action::ChartMenu } else { Action::Chart }),
+        Key::Named(NamedKey::F5) if !ctrl && !shift => Some(Action::RefreshSchema),
+        Key::Character(s) if ctrl => {
+            let s = s.to_lowercase();
+            match s.as_str() {
+                "p" if shift => Some(Action::Pin),
+                "l" if shift => Some(Action::Upload),
+                "a" if shift => Some(Action::McpRequests),
+                "p" | "k" => Some(Action::Switcher),
+                "t" if shift => Some(Action::TimeRange),
+                "t" => Some(Action::NewTab),
+                "w" if !shift => Some(Action::CloseTab),
+                "r" => Some(Action::History { all: shift }),
+                "o" if !shift => Some(Action::OpenFile),
+                "s" => Some(Action::SaveFile { as_new: shift }),
+                "e" if !shift => Some(Action::Export),
+                "f" if !shift && matches!(focus, Focus::Editor | Focus::Find) => Some(Action::Find),
+                "n" if !shift && focus == Focus::Sidebar => Some(Action::NewConnection),
+                "d" if !shift && focus == Focus::Sidebar => Some(Action::DuplicateConnection),
+                "c" if focus == Focus::Results => Some(Action::Copy { headers: shift }),
+                "=" | "+" => Some(Action::FontBigger),
+                "-" | "_" => Some(Action::FontSmaller),
+                "0" if !shift => Some(Action::FontReset),
+                "9" if !shift => Some(Action::LastTab),
+                d if !shift && d.len() == 1 && ("1"..="8").contains(&d) => Some(Action::Tab(d.parse::<usize>().unwrap_or(1) - 1)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvero_ui::widgets::Input;
+    use kvero_ui::window::ModifiersState as M;
+
+    fn key(input: Input) -> KeyInput {
+        match input {
+            Input::Key(k) => k,
+            _ => unreachable!(),
+        }
+    }
+
+    /// The table of PLAN section 5, key by key.
+    #[test]
+    fn the_plan_table() {
+        let ctrl = M::CONTROL;
+        let cs = M::CONTROL | M::SHIFT;
+        let e = Focus::Editor;
+        let cases: Vec<(Input, Focus, Option<Action>)> = vec![
+            (Input::chord("p", ctrl), e, Some(Action::Switcher)),
+            (Input::chord("k", ctrl), e, Some(Action::Switcher)),
+            (Input::named(NamedKey::Enter, ctrl), e, Some(Action::RunCurrent)),
+            (Input::named(NamedKey::Enter, cs), e, Some(Action::RunAll)),
+            // The connection list has Ctrl+Enter for itself (open in a new tab).
+            (Input::named(NamedKey::Enter, ctrl), Focus::Sidebar, None),
+            (Input::named(NamedKey::Enter, cs), Focus::Sidebar, None),
+            (Input::named(NamedKey::Escape, M::empty()), e, Some(Action::Escape)),
+            (Input::chord("t", ctrl), e, Some(Action::NewTab)),
+            (Input::chord("w", ctrl), e, Some(Action::CloseTab)),
+            (Input::named(NamedKey::Tab, ctrl), e, Some(Action::NextTab)),
+            (Input::named(NamedKey::Tab, cs), e, Some(Action::PrevTab)),
+            (Input::chord("1", ctrl), e, Some(Action::Tab(0))),
+            (Input::chord("8", ctrl), e, Some(Action::Tab(7))),
+            (Input::chord("9", ctrl), e, Some(Action::LastTab)),
+            (Input::named(NamedKey::Space, ctrl), e, Some(Action::Completion)),
+            (Input::chord("r", ctrl), e, Some(Action::History { all: false })),
+            (Input::chord("R", cs), e, Some(Action::History { all: true })),
+            (Input::named(NamedKey::F6, M::empty()), e, Some(Action::Focus { back: false })),
+            (Input::named(NamedKey::F6, M::SHIFT), e, Some(Action::Focus { back: true })),
+            (Input::named(NamedKey::F3, M::empty()), Focus::Results, Some(Action::CellViewer)),
+            (Input::named(NamedKey::F4, M::empty()), Focus::Results, Some(Action::Chart)),
+            (Input::named(NamedKey::F4, M::empty()), e, Some(Action::Chart)),
+            (Input::named(NamedKey::F4, M::SHIFT), Focus::Results, Some(Action::ChartMenu)),
+            (Input::named(NamedKey::F4, M::CONTROL), Focus::Results, None),
+            (Input::named(NamedKey::F5, M::empty()), Focus::Sidebar, Some(Action::RefreshSchema)),
+            (Input::chord("e", ctrl), e, Some(Action::Export)),
+            (Input::chord("o", ctrl), e, Some(Action::OpenFile)),
+            (Input::chord("s", ctrl), e, Some(Action::SaveFile { as_new: false })),
+            (Input::chord("S", cs), e, Some(Action::SaveFile { as_new: true })),
+            (Input::chord("P", cs), e, Some(Action::Pin)),
+            (Input::chord("L", cs), e, Some(Action::Upload)),
+            (Input::chord("L", cs), Focus::Results, Some(Action::Upload)),
+            (Input::chord("l", ctrl), e, None),
+            (Input::chord("T", cs), e, Some(Action::TimeRange)),
+            (Input::chord("T", cs), Focus::Results, Some(Action::TimeRange)),
+            (Input::chord("n", ctrl), Focus::Sidebar, Some(Action::NewConnection)),
+            (Input::chord("d", ctrl), Focus::Sidebar, Some(Action::DuplicateConnection)),
+            // Ctrl+N and Ctrl+D belong to the connection list only.
+            (Input::chord("n", ctrl), e, None),
+            (Input::chord("d", ctrl), e, None),
+            // Undo is the focused field's.
+            (Input::chord("z", ctrl), e, None),
+            (Input::chord("Z", cs), e, None),
+            (Input::chord("=", ctrl), e, Some(Action::FontBigger)),
+            (Input::chord("+", cs), e, Some(Action::FontBigger)),
+            (Input::chord("-", ctrl), e, Some(Action::FontSmaller)),
+            (Input::chord("0", ctrl), e, Some(Action::FontReset)),
+            // Ctrl+C copies grid cells only in the results; in the editor the field copies text.
+            (Input::chord("c", ctrl), Focus::Results, Some(Action::Copy { headers: false })),
+            (Input::chord("C", cs), Focus::Results, Some(Action::Copy { headers: true })),
+            (Input::chord("c", ctrl), e, None),
+            (Input::chord("c", ctrl), Focus::Viewer, None),
+            (Input::chord("f", ctrl), e, Some(Action::Find)),
+            (Input::chord("f", ctrl), Focus::Find, Some(Action::Find)),
+            (Input::chord("f", ctrl), Focus::Results, None),
+            (Input::named(NamedKey::F3, M::empty()), Focus::Viewer, Some(Action::CellViewer)),
+            (Input::typed("a"), e, None),
+            (Input::named(NamedKey::Enter, M::empty()), e, None),
+        ];
+        for (input, focus, want) in cases {
+            let k = key(input.clone());
+            assert_eq!(action(&k, focus), want, "{input:?} in {focus:?}");
+        }
+    }
+
+    #[test]
+    fn f6_cycles() {
+        let mut f = Focus::Editor;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            f = f.next(false);
+            seen.push(f);
+        }
+        assert_eq!(seen, [Focus::Results, Focus::Sidebar, Focus::Editor]);
+        assert_eq!(Focus::Editor.next(true), Focus::Sidebar);
+        assert_eq!(Focus::Viewer.next(false), Focus::Sidebar);
+        assert_eq!(Focus::Find.next(false), Focus::Results);
+    }
+}

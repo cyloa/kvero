@@ -1,0 +1,53 @@
+# Running Kvero
+
+```sh
+cargo build --release -p kvero
+./target/release/kvero                              # launch GUI
+./target/release/kvero --exec <connection> '<sql>'  # run headless and print TSV
+./target/release/kvero --exec <connection> -        # read SQL from stdin
+./target/release/kvero mcp                          # start stdio MCP server (invoked by client)
+./target/release/kvero mcp --print-config           # print MCP client config
+./target/release/kvero mcp --check-sandbox          # check what a sandboxed shell can reach
+```
+
+## Headless mode (`--exec`)
+
+`<connection>` can be a connection's `name` or `id` from `connections.toml`, or `local`.
+
+`--exec` writes result sets as TSV to stdout (`NULL` for SQL NULLs, backslash-escaped special
+characters, and a blank line between result sets) and prints messages and errors to stderr.
+
+Exit codes:
+- `0`: query succeeded
+- `1`: connection or server error
+- `2`: usage or configuration error
+
+Interactive prompts (passwords, SSH passphrases, pasted Entra ID tokens, unknown SSH host keys,
+legacy TLS confirmation, and unapproved pre-connect scripts) are asked on the terminal. Without a
+terminal, prompts are declined and the run fails. Press `Ctrl+C` to cancel a prompt.
+
+`kvero --exec` refuses to run inside Claude Code (when `CLAUDECODE` is set, exiting with `2`) so
+query results cannot leak into the model's context; AI assistants should use the MCP server instead
+(see [`mcp.md`](mcp.md)).
+
+## Windows notes
+
+On Windows, `kvero.exe` is built as a GUI subsystem binary, so launching the app does not open a
+console window. `--exec` and `mcp --print-config` / `--check-sandbox` attach to and write to the
+terminal they were started from.
+
+Because `cmd` and PowerShell do not wait for GUI subsystem binaries by default, redirect or pipe
+the output, or run `start /wait /b kvero --exec ...` in `cmd` if you need the prompt to wait and
+`%ERRORLEVEL%` to reflect the exit code.
+
+## Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `KVERO_KEYRING=off` | Disable system keyring access in both GUI and `--exec` modes |
+| `KVERO_GLOBAL_KNOWN_HOSTS` | `PATH`-style list of system `known_hosts` files (empty disables them; see [`ssh.md`](ssh.md)) |
+| `HTTPS_PROXY`, `NO_PROXY` | HTTP proxy settings for direct Azure Monitor Logs connections (read at startup) |
+| `SSL_CERT_FILE` | Additional PEM CA bundle checked when verifying database TLS certificates |
+| `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR` | Override default config, state, cache, and runtime directories on both Linux and Windows (must be absolute paths) |
+
+For installation steps and Linux runtime dependencies, see [`install.md`](install.md).

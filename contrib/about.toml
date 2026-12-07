@@ -1,0 +1,32 @@
+# Settings for `cargo about`, which writes THIRD-PARTY-LICENSES.md: the licenses of every crate
+# built into the kvero binary. A release must ship that file next to the binary.
+#
+#   cargo about generate -c contrib/about.toml contrib/about.hbs -o THIRD-PARTY-LICENSES.md
+#
+# Every license a dependency uses must be listed here; a new dependency under another license
+# makes the command fail, so that someone decides whether it may be shipped.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "BSL-1.0",
+    "Unlicense",
+    "0BSD",
+]
+# The platforms a release is built for.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+# Test and build-script dependencies are not part of the binary.
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+# Our own crates are covered by LICENSE.
+private = { ignore = true }
+workarounds = ["rustls"]

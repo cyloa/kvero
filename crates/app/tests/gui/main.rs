@@ -1,0 +1,109 @@
+//! The application state driven like the window drives it: synthetic keys and clicks, a real
+//! engine against SQLite files and Local (no Docker), and the engine's part played by a script
+//! where a test needs the events in an order of its choosing. Frames are drawn offscreen after
+//! every step, as the window would, so the grid's geometry (which decides fetching more rows) is
+//! real.
+//!
+//! One module per feature: `forms` (the connection form, one taller than the window, the
+//! engine's questions and where typed secrets go), `azure_form` (the connection form for Azure Monitor Logs and its test's steps), `azure_logs`
+//! (a KQL run on the real engine against a fake query API: its time range, rows and cost, the
+//! tables with data first in the tree, and errors marked in place), `azure_mcp` (the MCP
+//! client's requests on Azure Monitor Logs: its checks, refusals, time range and errors), `results` (runs, the grid, the cell viewer and the messages, and runs paired with
+//! their start and the engine's refusals), `chart` (a result as a chart, F4, and the controls around it), `viewer` (the cell viewer with values of megabytes),
+//! `schema` (the tree and completion), `history`,
+//! `legacy_tls` (the question about outdated TLS and where its answer is saved), `windows_login`
+//! (SQL Server's Windows login in the connection form), `named_instance`
+//! (a SQL Server instance typed into the host), `files` (files and the session), `pins` (and their refreshes), `export`, `profiles` (config changes under open
+//! tabs, and a tab whose connection is replaced), `transactions` (and the wait for a COMMIT),
+//! `confirmations` (the questions asked before something is done), `menus` (a context menu
+//! chosen from after the tab or result it was for stopped showing), `editor` (tabs, keys, find,
+//! sizes and the status bar), `kql_tabs` (a tab on Azure Monitor Logs: its blocks),
+//! `kql_completion` (completion in a KQL tab, through the pipes), `ssh` (SSH logins and a jump chain), `ssh_prompts` (the way an
+//! SSH question shows, and when a changed key was trusted), `stale_result` (the result of the
+//! run before, kept dimmed while a run has none yet, and nothing acting on it or on the result
+//! that took the place of the one a dialog was opened on), `time_range` (the
+//! time range of a tab on Azure Monitor Logs: its bar, its list, custom times, the history and
+//! the session), `upload` (a Local result into a server tab's temporary table, and a pin into
+//! one), `mcp` (MCP runs
+//! paired with their requests) and `mcp_requests` (the MCP client's requests on a real engine).
+//! The rig, built with `Rig::builder()`, and the helpers the modules share are in `support`.
+//!
+//! No password is ever printed: secrets are compared, and the messages say which one differed.
+//!
+//! Six tests are ignored. `snapshots::snapshots`, `snapshots::chart_snapshots`,
+//! `snapshots::time_range_snapshots` and `forms::dialog_snapshots` write PPM images of the main
+//! states, of the chart view, of the time range and of the dialogs to `$KVERO_SNAPSHOT_DIR` (default
+//! `$TMPDIR/kvero-app-snapshots`). Two need Docker: `end_to_end::end_to_end_through_ssh`,
+//! with the rig of `docker`, and `ssh::a_jump_chain_asks_each_hop_once_and_remembers_it`, with
+//! two sshds of its own. All run with `cargo test -p kvero --test gui -- --ignored`.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use kvero::connections::{ConnForm, ScriptForm, SshForm};
+use kvero::control::ControlEvent;
+use kvero::export::ExportForm;
+use kvero::files::PathPrompt;
+use kvero::history::HistoryView;
+use kvero::keymap::Focus;
+use kvero::pins::PinForm;
+use kvero::prompts::PromptDialog;
+use kvero::results::View;
+use kvero::sidebar::Row;
+use kvero::state::mcp::RequestCard;
+use kvero::state::{AfterTx, Confirm};
+use kvero_core::assist::Request;
+use kvero_core::config::{DbAuth, Settings};
+use kvero_core::driver::{DbError, HostKeyFailure, SqlPosition, Stage, Summary};
+use kvero_core::result::ResultState;
+use kvero_core::secrets::{SecretKey, Secrets};
+use kvero_engine::{
+    Answer, Command, Event, History, HistoryLimits, HistorySource, HostKeyDecision, JobEnd, KeyboardInteractive, LoginTarget, NewHistoryEntry, PinInfo,
+    PinStage, PromptKind, Refusal, RunEvent, TabEvent, TabId, TabState, TxState, UnknownHostKey,
+};
+use kvero_ui::theme::{LATTE, Theme};
+use kvero_ui::widgets::Input;
+use kvero_ui::widgets::form_dialog::{FormDialog, StepState};
+use kvero_ui::widgets::palette::Palette;
+use kvero_ui::window::{ModifiersState as M, MouseButton, NamedKey};
+use serde_json::Value;
+
+mod docker;
+mod support;
+
+mod azure_form;
+mod azure_logs;
+mod azure_mcp;
+mod chart;
+mod confirmations;
+mod connect_script;
+mod editor;
+mod end_to_end;
+mod entra_login;
+mod export;
+mod files;
+mod forms;
+mod history;
+mod kql_completion;
+mod kql_tabs;
+mod legacy_tls;
+mod mcp;
+mod mcp_requests;
+mod menus;
+mod named_instance;
+mod pins;
+mod profiles;
+mod results;
+mod runs;
+mod schema;
+mod snapshots;
+mod ssh;
+mod ssh_prompts;
+mod stale_result;
+mod time_range;
+mod transactions;
+mod upload;
+mod viewer;
+mod windows_login;
+
+use support::*;

@@ -1,0 +1,485 @@
+//! The panels over the window (the switcher, the forms, the engine's questions, the
+//! dialogs): their stack, their focus, and what their answers do. Each form reacts to its own
+//! fields and hands on only its answer ([`ModalReply`]); what the answer does needs the window,
+//! and is done here.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use kvero_engine::{Answer, Command, PinRequest, PromptKind, TabId};
+use kvero_ui::widgets::card::{Card, CardAction};
+use kvero_ui::widgets::dialog::Body;
+use kvero_ui::widgets::form::{Form, FormAction};
+use kvero_ui::widgets::form_dialog::FormDialog;
+use kvero_ui::widgets::palette::{Palette, PaletteAction};
+use kvero_ui::widgets::{ButtonKind, Host, Input, Overlay, Reply, Ui};
+use kvero_ui::window::MouseButton;
+
+use crate::connections::{ConnForm, FormButton, ScriptForm, SshButton, SshForm};
+use crate::export::{ExportForm, Plan};
+use crate::files::PathPrompt;
+use crate::history::HistoryView;
+use crate::pins::PinForm;
+use crate::prompts::{ModalReply, PromptDialog};
+use crate::results::ResultKey;
+use crate::tab::{ResultAt, RunText};
+use crate::time_range::RangeForm;
+use crate::upload::{Decided, PickOption, UploadButton, UploadForm, UploadPick};
+
+use super::AppState;
+use super::mcp;
+use super::transactions::AfterTx;
+
+/// What a confirmation dialog confirms.
+#[derive(Clone, Debug)]
+pub enum Confirm {
+    /// A statement that is not a plain read, on a protected (prod) connection.
+    Run {
+        tab: TabId,
+        run: RunText,
+    },
+    DeleteConnection(String),
+    DropPin(String),
+    /// Closing a tab whose text differs from its file.
+    CloseTab(TabId),
+    /// Saving over a file that is there already.
+    Overwrite {
+        tab: TabId,
+        path: PathBuf,
+    },
+    /// Saving the picture of the chart of result `result` of tab `tab` over a file that is
+    /// there already.
+    PictureOverwrite {
+        tab: TabId,
+        result: ResultKey,
+        format: crate::files::PictureFormat,
+        path: PathBuf,
+    },
+    /// Sorting or filtering paused result `result` of tab `tab` (or showing its chart): load
+    /// the rest first.
+    LoadRest {
+        tab: TabId,
+        result: ResultKey,
+    },
+    /// Exporting into a file that is there already.
+    ExportOverwrite(Box<Plan>),
+    /// Ctrl+E while an export runs.
+    CancelExport,
+    /// An upload of a million rows or 100 MB, as its dialog decided.
+    LargeUpload {
+        upload: kvero_engine::UploadId,
+        decided: Box<Decided>,
+    },
+    /// Refreshing pins whose SQL does more than read: refreshing runs it again.
+    RefreshPins {
+        names: Vec<String>,
+        then: Option<(TabId, RunText)>,
+    },
+    /// A transaction is open where a session is about to end: rolled back (the session ends,
+    /// and the server rolls back), or committed first.
+    Transaction(AfterTx),
+    /// The value of y a chart's reference line is drawn at, for result `result` of tab `tab`:
+    /// `typed` is what the dialog's field held when it was answered.
+    ReferenceValue {
+        tab: TabId,
+        result: ResultKey,
+        typed: String,
+    },
+}
+
+/// What a confirmation's button answers. Each confirmation has Cancel and one button that goes
+/// ahead; the transaction question has two, Roll back and Commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Cancel,
+    Go,
+    RollBack,
+    Commit,
+}
+
+/// A confirmation: Cancel, and `go` (of the look `kind`), which goes ahead: the destructive
+/// button of a Delete, Drop or Replace, the primary one of a Load the rest. Cancel has the
+/// focus first, so a stray Enter does nothing; Tab goes to `go`.
+pub fn confirmation(title: &str, message: &str, go: &str, kind: ButtonKind) -> FormDialog<Choice> {
+    confirmation_of(title, message, &[("Cancel", ButtonKind::Normal, Choice::Cancel), (go, kind, Choice::Go)], 0)
+}
+
+/// A confirmation of `buttons`, each with what it answers, the focus first on button `focus`.
+pub fn confirmation_of(title: &str, message: &str, buttons: &[(&str, ButtonKind, Choice)], focus: usize) -> FormDialog<Choice> {
+    let mut form = Form::new();
+    for &(label, kind, choice) in buttons {
+        form.add_button(label, kind, choice);
+    }
+    form.focus_button(focus);
+    FormDialog::message(title, Body::text(message), form)
+}
+
+/// A panel over the window, taking all input while it shows. They stack: an engine question
+/// can come while the connection form tests.
+pub enum Modal {
+    Switcher {
+        palette: Box<Palette>,
+        ids: Vec<String>,
+    },
+    Conn(Box<ConnForm>),
+    Ssh(Box<SshForm>),
+    /// A script before connecting, opened from the connection or SSH profile form.
+    Script(Box<ScriptForm>),
+    Prompt(Box<PromptDialog>),
+    Pin(Box<PinForm>),
+    Confirm {
+        dialog: Box<FormDialog<Choice>>,
+        what: Confirm,
+    },
+    /// A write on production, asked as the request card asks.
+    Safety {
+        card: Box<Card<Choice>>,
+        what: Confirm,
+    },
+    /// A notice that only closes (a changed host key).
+    Info(Box<FormDialog<()>>),
+    History(Box<HistoryView>),
+    Path(Box<PathPrompt>),
+    Export(Box<ExportForm>),
+    /// A request of an MCP client's waiting for the user (PLAN-MCP section 6).
+    Card(Box<mcp::RequestCard>),
+    /// The two times of a custom time range (Azure Monitor Logs).
+    Range(Box<RangeForm>),
+    /// The other end of an upload, picked (PLAN-UPLOAD section 2).
+    UploadPick(Box<UploadPick>),
+    /// The upload dialog, open until the upload ended or was cancelled.
+    Upload(Box<UploadForm>),
+}
+
+impl Modal {
+    /// The modal as the window focuses, draws and animates it.
+    pub fn overlay(&mut self) -> &mut dyn Overlay {
+        match self {
+            Modal::Switcher { palette, .. } => palette.as_mut(),
+            Modal::Conn(f) => f.as_mut(),
+            Modal::Ssh(f) => f.as_mut(),
+            Modal::Script(f) => f.as_mut(),
+            Modal::Prompt(p) => p.as_mut(),
+            Modal::Pin(p) => p.as_mut(),
+            Modal::Confirm { dialog, .. } => dialog.as_mut(),
+            Modal::Safety { card, .. } => card.as_mut(),
+            Modal::Info(dialog) => dialog.as_mut(),
+            Modal::History(h) => &mut h.palette,
+            Modal::Path(p) => p.as_mut(),
+            Modal::Export(f) => f.as_mut(),
+            Modal::Card(c) => &mut c.card,
+            Modal::Range(f) => f.as_mut(),
+            Modal::UploadPick(p) => p.palette.as_mut(),
+            Modal::Upload(f) => f.as_mut(),
+        }
+    }
+
+    /// Whether it glides: only the palettes do.
+    pub fn animating(&self) -> bool {
+        match self {
+            Modal::Switcher { palette, .. } => palette.animating(),
+            Modal::History(h) => h.palette.animating(),
+            Modal::UploadPick(p) => p.palette.animating(),
+            _ => false,
+        }
+    }
+
+    /// A card (an MCP request, the safety question) waits again from now to `at`: the window
+    /// came back to the front, and a key meant for another window must not answer it.
+    fn arm(&mut self, at: Instant) {
+        match self {
+            Modal::Card(c) => c.card.arm(at),
+            Modal::Safety { card, .. } => card.arm(at),
+            _ => {}
+        }
+    }
+
+    /// When a card becomes armed, for a frame then; `None` for other modals and once it is.
+    fn arming_at(&self, now: Instant) -> Option<Instant> {
+        match self {
+            Modal::Card(c) => c.card.arming_at(now),
+            Modal::Safety { card, .. } => card.arming_at(now),
+            _ => None,
+        }
+    }
+
+    /// Whether a card was drawn waiting and is armed now, so it is to be drawn again.
+    fn armed_since_drawn(&self, now: Instant) -> bool {
+        match self {
+            Modal::Card(c) => c.card.armed_since_drawn(now),
+            Modal::Safety { card, .. } => card.armed_since_drawn(now),
+            _ => false,
+        }
+    }
+}
+
+/// What the window does once a modal answered.
+enum Then {
+    Redraw(bool),
+    Close,
+    Switch {
+        id: String,
+        alt: bool,
+    },
+    Conn(FormButton),
+    Ssh(SshButton),
+    /// The script form's Save: its only button besides Cancel.
+    ScriptSave,
+    Answer(Answer),
+    PinGo,
+    /// What was confirmed, and with which answer besides Cancel.
+    Confirmed(Confirm, Choice),
+    /// What a confirmation that was cancelled asked about.
+    NotConfirmed(Confirm),
+    History {
+        chosen: crate::history::Chosen,
+        new_tab: bool,
+    },
+    PathGo,
+    ExportGo,
+    RangeGo,
+    Card(kvero_ui::widgets::card::CardAction<mcp::CardCmd>),
+    UploadPicked(PickOption),
+    Upload(UploadButton),
+}
+
+impl<A> ModalReply<A> {
+    /// What the window does: closing and redrawing as said, an answer as `f` makes it.
+    fn then(self, f: impl FnOnce(A) -> Then) -> Then {
+        match self {
+            ModalReply::Redraw(r) => Then::Redraw(r),
+            ModalReply::Close => Then::Close,
+            ModalReply::Act(a) => f(a),
+        }
+    }
+}
+
+impl AppState {
+    /// Tells modal `m` whether it has the keyboard.
+    pub(super) fn modal_focus(m: &mut Modal, host: &mut dyn Host, on: bool) {
+        m.overlay().set_focused(host, on);
+    }
+
+    /// Shows `m` over the window and what was over it; it takes the keyboard.
+    pub(super) fn push_modal(&mut self, host: &mut dyn Host, m: Modal) {
+        self.menu = None;
+        self.modals.push(m);
+        self.focus_new_modal(host);
+    }
+
+    /// Puts `m` in place of the modal at depth `at` (the request card made again for the queue
+    /// as it is now). On top, it has the keyboard as the one it replaces had.
+    pub(super) fn replace_modal(&mut self, host: &mut dyn Host, at: usize, mut m: Modal) {
+        if at + 1 == self.modals.len() {
+            Self::modal_focus(&mut m, host, true);
+        }
+        self.modals[at] = m;
+    }
+
+    /// Takes the top modal off; the keyboard goes back to what is under it.
+    pub(super) fn pop_modal(&mut self, host: &mut dyn Host) -> Option<Modal> {
+        let mut m = self.modals.pop()?;
+        Self::modal_focus(&mut m, host, false);
+        self.reconcile_focus(host);
+        Some(m)
+    }
+
+    pub(super) fn modal_input(&mut self, host: &mut dyn Host, input: &Input, now: Instant) -> bool {
+        let mut ui = ui!(self, now);
+        let base = self.base_dir.clone();
+        let Some(top) = self.modals.last_mut() else { return false };
+        let then = match top {
+            Modal::Switcher { palette, ids } => match palette.handle(&mut ui, host, input) {
+                Reply::Action(PaletteAction::Chosen { index, alt }) => Then::Switch { id: ids[index].clone(), alt },
+                Reply::Action(PaletteAction::Closed) => Then::Close,
+                r => Then::Redraw(r.redraw()),
+            },
+            Modal::Conn(f) => f.handle(&mut ui, host, input).then(Then::Conn),
+            Modal::Ssh(f) => f.handle(&mut ui, host, input).then(Then::Ssh),
+            Modal::Script(f) => f.handle(&mut ui, host, input).then(|_| Then::ScriptSave),
+            Modal::Prompt(p) => p.handle(&mut ui, host, input).then(Then::Answer),
+            Modal::Pin(p) => p.handle(&mut ui, host, input).then(|_| Then::PinGo),
+            Modal::Confirm { dialog, what } => match dialog.handle(&mut ui, host, input) {
+                Reply::Action(FormAction::Pressed(Choice::Cancel) | FormAction::Cancel) => Then::NotConfirmed(what.clone()),
+                Reply::Action(FormAction::Pressed(c)) => {
+                    // A question that asks for a value takes what its field holds.
+                    let what = match what.clone() {
+                        Confirm::ReferenceValue { tab, result, .. } => Confirm::ReferenceValue { tab, result, typed: dialog.form.value(0) },
+                        other => other,
+                    };
+                    Then::Confirmed(what, c)
+                }
+                r => Then::Redraw(r.redraw()),
+            },
+            // A click outside cancels the question, as it cancels every confirmation.
+            Modal::Safety { card, what } => match input {
+                Input::Press { x, y, button: MouseButton::Left, .. } if !card.rect().contains(*x, *y) => Then::NotConfirmed(what.clone()),
+                _ => match card.handle(&mut ui, host, input) {
+                    Reply::Action(CardAction::Pressed(Choice::Cancel) | CardAction::Close) => Then::NotConfirmed(what.clone()),
+                    Reply::Action(CardAction::Pressed(c)) => Then::Confirmed(what.clone(), c),
+                    r => Then::Redraw(r.redraw()),
+                },
+            },
+            Modal::Info(dialog) => match dialog.handle(&mut ui, host, input) {
+                Reply::Action(_) => Then::Close,
+                r => Then::Redraw(r.redraw()),
+            },
+            Modal::History(h) => match h.palette.handle(&mut ui, host, input) {
+                // The statement is read whole from the file as it is chosen.
+                Reply::Action(PaletteAction::Chosen { index, alt }) => match h.chosen(index) {
+                    Some(chosen) => Then::History { chosen, new_tab: alt },
+                    None => Then::Close,
+                },
+                Reply::Action(PaletteAction::Closed) => Then::Close,
+                r => {
+                    // A changed query is looked for past the lines too.
+                    h.ask();
+                    Then::Redraw(r.redraw())
+                }
+            },
+            Modal::Export(f) => f.handle(&mut ui, host, input, &base).then(|_| Then::ExportGo),
+            Modal::Path(p) => p.handle(&mut ui, host, input, &base).then(|_| Then::PathGo),
+            Modal::Card(c) => match c.card.handle(&mut ui, host, input) {
+                Reply::Action(a) => Then::Card(a),
+                r => Then::Redraw(r.redraw()),
+            },
+            Modal::Range(f) => f.handle(&mut ui, host, input).then(|_| Then::RangeGo),
+            Modal::UploadPick(p) => match p.palette.handle(&mut ui, host, input) {
+                Reply::Action(PaletteAction::Chosen { index, .. }) => match p.options.get(index) {
+                    Some(o) => Then::UploadPicked(o.clone()),
+                    None => Then::Close,
+                },
+                Reply::Action(PaletteAction::Closed) => Then::Close,
+                r => Then::Redraw(r.redraw()),
+            },
+            // Esc and Cancel stop the upload, which the window tells the engine.
+            Modal::Upload(f) => f.handle(&mut ui, host, input).then(Then::Upload),
+        };
+        match then {
+            Then::Redraw(r) => return r,
+            Then::Close => {
+                self.pop_modal(host);
+            }
+            Then::Switch { id, alt } => {
+                self.pop_modal(host);
+                self.open_connection(host, &id, alt);
+            }
+            Then::Conn(b) => self.conn_button(host, b, now),
+            Then::Ssh(b) => self.ssh_button(host, b, now),
+            Then::ScriptSave => self.save_script(host, now),
+            Then::Answer(answer) => {
+                // The engine keeps what is answered with "Remember", database passwords and SSH
+                // secrets alike, under the connection or SSH profile its question names.
+                if let Some(Modal::Prompt(p)) = self.pop_modal(host) {
+                    // Outdated TLS allowed with "save" is the profile's to keep, which the UI
+                    // writes; the engine goes on either way.
+                    if let (PromptKind::LegacyTls { connection, .. }, Answer::Allow { remember: true }) = (&p.kind, &answer) {
+                        self.keep_legacy_tls(host, connection.as_deref(), now);
+                    }
+                    self.send(Command::Answer { prompt: p.prompt, answer });
+                }
+            }
+            Then::PinGo => self.pin_chosen(host),
+            Then::Confirmed(what, choice) => self.confirmed(host, what, choice, now),
+            Then::NotConfirmed(what) => {
+                self.pop_modal(host);
+                // Not loading the rest: the sort or filter that waited is given up, its own
+                // result's only. A result gone stale gave up what waited as it went.
+                if let Confirm::LoadRest { tab, result } = what
+                    && let Ok(ResultAt::Live(i)) = self.result_of(tab, result)
+                    && let Some(r) = self.tabs.get_mut(tab).and_then(|t| t.output.results.get_mut(i))
+                {
+                    r.give_up_waiting();
+                }
+            }
+            Then::History { chosen, new_tab } => {
+                self.pop_modal(host);
+                self.history_chosen(host, &chosen.sql, &chosen.connection, chosen.range, new_tab, now);
+            }
+            Then::PathGo => self.path_chosen(host, now),
+            Then::ExportGo => self.export_chosen(host, now),
+            Then::RangeGo => self.custom_range_chosen(host),
+            Then::Card(a) => self.card_action(host, a, now),
+            Then::UploadPicked(o) => {
+                self.pop_modal(host);
+                self.upload_picked(host, o, now);
+            }
+            Then::Upload(b) => self.upload_button(host, b, now),
+        }
+        true
+    }
+
+    /// The pin form's Pin button: the pin is asked of the engine, unless its name will not do.
+    fn pin_chosen(&mut self, host: &mut dyn Host) {
+        let Some(Modal::Pin(p)) = self.modals.last_mut() else { return };
+        if !p.check() {
+            return p.focus_problem(host);
+        }
+        // A pin of that name still under way (pinned or refreshed): the engine would refuse
+        // the second one under the same name. Names are the same table in any case, as in
+        // SQLite. Only what the engine reported as begun and not ended counts: a pin a refresh
+        // skipped or never reached, and a refused one, end without a PinDone.
+        let name = p.name();
+        if self.pinning.iter().any(|j| j.name.trim().eq_ignore_ascii_case(name.trim())) {
+            p.name_problem("a pin of this name is still being made: wait for it, or stop it in the list first");
+            return p.focus_problem(host);
+        }
+        let pin = PinRequest { name: p.name(), connection: p.connection.clone(), sql: p.sql.clone(), trim_trailing_spaces: p.trim(), range: p.range };
+        let tab = p.tab;
+        self.pop_modal(host);
+        self.send(Command::Pin { pin, tab: Some(tab) });
+    }
+
+    /// The window came back to the front: the open cards wait a moment again.
+    pub(super) fn arm_cards(&mut self, now: Instant) {
+        for m in &mut self.modals {
+            m.arm(now + mcp::ARM_DELAY);
+        }
+    }
+
+    /// When an open card becomes armed, for a frame then.
+    pub(super) fn card_deadline(&self, now: Instant) -> Option<Instant> {
+        self.modals.iter().filter_map(|m| m.arming_at(now)).min()
+    }
+
+    /// Whether an open card was drawn waiting and is armed now: its buttons are to be drawn
+    /// as acting.
+    pub(super) fn cards_armed_since_drawn(&self, now: Instant) -> bool {
+        self.modals.iter().any(|m| m.armed_since_drawn(now))
+    }
+
+    /// Asks `dialog` before doing `what`.
+    pub(super) fn ask(&mut self, host: &mut dyn Host, dialog: FormDialog<Choice>, what: Confirm) {
+        self.push_modal(host, Modal::Confirm { dialog: Box::new(dialog), what });
+    }
+
+    /// A confirmation's answer other than Cancel.
+    fn confirmed(&mut self, host: &mut dyn Host, what: Confirm, choice: Choice, now: Instant) {
+        self.pop_modal(host);
+        match what {
+            Confirm::Transaction(then) => self.transaction_chosen(host, then, choice == Choice::Commit, now),
+            Confirm::RefreshPins { names, then } => self.send_refresh(names, then),
+            Confirm::Run { tab, run } => {
+                self.send_run(tab, run);
+            }
+            Confirm::DeleteConnection(id) => self.delete_connection(host, &id, now),
+            Confirm::DropPin(name) => self.send(Command::DropPin { name }),
+            Confirm::CloseTab(tab) => self.close_tab(host, tab),
+            Confirm::Overwrite { tab, path } => {
+                if self.write_file(tab, &path, now).is_ok() && matches!(self.modals.last(), Some(Modal::Path(_))) {
+                    self.pop_modal(host);
+                }
+            }
+            Confirm::PictureOverwrite { tab, result, format, path } => {
+                if self.write_picture(tab, result, format, &path, now).is_ok() && matches!(self.modals.last(), Some(Modal::Path(_))) {
+                    self.pop_modal(host);
+                }
+            }
+            Confirm::LoadRest { tab, result } => self.load_rest_of(tab, result, now),
+            Confirm::ExportOverwrite(plan) => self.start_export(host, *plan, now),
+            Confirm::CancelExport => self.cancel_export(now),
+            Confirm::LargeUpload { upload, decided } => self.send_upload(upload, *decided),
+            Confirm::ReferenceValue { tab, result, typed } => self.reference_value_typed(tab, result, &typed, now),
+        }
+    }
+}

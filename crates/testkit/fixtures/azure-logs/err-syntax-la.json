@@ -1,0 +1,1 @@
+{"error":{"message":"The request had some invalid properties","code":"BadArgumentError","correlationId":"70c08eed-d945-411f-8b90-c709ea3708dd","innererror":{"code":"SyntaxError","message":"A recognition error occurred in the query.","innererror":{"code":"SYN0002","message":"Query could not be parsed at 'by' on line [3,22]","line":3,"pos":22,"token":"by"}}}}

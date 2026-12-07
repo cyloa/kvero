@@ -1,0 +1,44 @@
+[package]
+name = "kvero-core"
+description = "Kvero: configuration, result store, SQL lexer and the driver interface; no network, no UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# `Secrets::memory_keyring`, a keyring in memory, and `export::part_files`, an export's temporary
+# files: for the tests of the crates above, which turn it on through their dev-dependencies only,
+# so nothing that ships carries it.
+testing = []
+
+[dependencies]
+kvero-platform.workspace = true
+# Reads and writes the config files in place, so the user's comments and ordering survive a save.
+# The model is read field by field, which also gives errors that name the profile and the field;
+# serde is therefore not needed.
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
+# The protocol of the MCP integration (`assist`) goes over the control socket as JSON.
+serde_json.workspace = true
+# The keyring front end; the store behind it is chosen per system below.
+keyring-core = "1"
+# Unicode's canonical decomposition, so that Local's accent-insensitive collations drop the
+# accents of every script (`collate`), not only of the Latin letters. tokio-postgres has it
+# already, through stringprep.
+unicode-normalization = "0.1"
+# The hash the history file keeps of each text it holds (`sql::text_hash`): it must be the same
+# in every build, which std's `DefaultHasher` does not promise. Already in the tree.
+siphasher = "1"
+
+# Secret Service over libdbus, with the session encrypted in Rust (no OpenSSL).
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+
+# The Windows Credential Manager. Its search (and the regex crate it needs) is left out: secrets
+# are only ever looked up by name.
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = { version = "1", default-features = false }
+
+[dev-dependencies]
+# The SQL Server container of `tests/tsql_ranges.rs`.
+kvero-testkit.workspace = true

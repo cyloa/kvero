@@ -1,0 +1,62 @@
+[package]
+name = "kvero-platform"
+description = "Kvero: everything that differs between operating systems"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Wipes a `Secret`'s memory when it is dropped (`secret.rs`).
+zeroize = "1"
+# TCP keepalive and, on Linux, the limit for unacknowledged data on direct database connections
+# (`net.rs`). Already built for tokio; `all` has the user timeout.
+socket2 = { version = "0.6", features = ["all"] }
+
+# The Unix calls: every use of libc is behind `cfg(unix)` or a Unix system, so Windows builds
+# without it.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+# `skip_under_wine`, for the few tests of what Wine lacks.
+kvero-testkit.workspace = true
+tempfile = "3"
+
+# The Win32 calls of the Windows port, as the crates under winit and tokio already use them.
+# Each feature names the modules that call into it.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security", # DACLs and tokens (paths, control), the watcher's handles (themewatch)
+    "Win32_Security_Authorization", # SDDL and security info (paths, control)
+    "Win32_Security_Credentials", # whether the Credential Manager answers (sandbox)
+    "Win32_Security_Cryptography", # the ROOT certificate store (certs)
+    "Win32_Storage_FileSystem", # files, pipes and watching a folder (paths, control, themewatch)
+    "Win32_System_Com", # freeing a known folder's path (paths)
+    "Win32_System_Console", # hidden input and the parent's console (terminal)
+    "Win32_System_DataExchange", # the clipboard (clipboard, sandbox)
+    "Win32_System_Diagnostics_ToolHelp", # the thread of a child started suspended (process)
+    "Win32_System_ErrorReporting", # crash reports without the heap (process)
+    "Win32_System_IO", # overlapped calls (control, themewatch)
+    "Win32_System_JobObjects", # a child's group of processes (process)
+    "Win32_System_Memory", # the process heap (memory), the clipboard's memory (clipboard)
+    "Win32_System_Ole", # the clipboard's text format (clipboard)
+    "Win32_System_Pipes", # the control pipe (control)
+    "Win32_System_ProcessStatus", # the working set (memory)
+    "Win32_System_Threading", # processes, events and the token (process, paths, control, themewatch)
+    "Win32_System_Time", # the time zone (time)
+    "Win32_UI_Shell", # known folders (paths)
+    "Win32_UI_WindowsAndMessaging", # the clipboard's window (clipboard), Pageant's (sandbox)
+] }
+# DirectWrite, for the fonts (`fonts/windows.rs`): its COM interfaces, and implementing the
+# text source its font fallback reads, are in `windows` only. Already in the tree through
+# pageant.
+windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite"] }
+# What `windows`' `#[implement]` macro names by its own crate name; the same crate `windows`
+# builds on.
+windows-core = "0.62"
+
+[target.'cfg(windows)'.dev-dependencies]
+# A window station of its own for the clipboard test, so it leaves the user's clipboard alone.
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_System_StationsAndDesktops"] }

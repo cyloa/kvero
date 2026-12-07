@@ -1,0 +1,41 @@
+[package]
+name = "kvero-ui"
+description = "Kvero: CPU canvas, text and widgets; no database knowledge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["wayland", "x11"]
+wayland = ["winit/wayland", "winit/wayland-dlopen", "softbuffer/wayland", "softbuffer/wayland-dlopen"]
+x11 = ["winit/x11", "softbuffer/x11", "softbuffer/x11-dlopen"]
+# `Text::for_test`: the installed fonts for tests, which skip without any. For the tests of the
+# crates above this one; only their dev-dependencies turn it on.
+testing = []
+
+[dependencies]
+kvero-platform.workspace = true
+winit.workspace = true
+softbuffer.workspace = true
+# Shaping, bidi and fallback through harfrust, rasterizing through swash. No `fontconfig`
+# feature: the font database is filled from `kvero_platform::fonts`, never by a system scan.
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+# The same fontdb cosmic-text uses, to build its database by hand.
+fontdb = { version = "0.23", default-features = false, features = ["std"] }
+# Grapheme clusters for caret motion and deleting, as cosmic-text uses them.
+unicode-segmentation = "1"
+# Bidi levels of a whole long line, as cosmic-text resolves them, to cut it into pieces only
+# where cutting changes no character's level (see `text::long_line`).
+unicode-bidi = "0.3"
+# The script harfrust gives a word and where cosmic-text starts one, so that a long line is
+# cut only where a piece starts in the script its word has in the line (see
+# `text::long_line::words`).
+unicode-script = "0.5"
+unicode-linebreak = "0.1"
+# Byte searches for a query character and its capital, as the history search looks through
+# long statements.
+memchr = "2"
+# Deflate for the PNG a chart is copied as (`png.rs`); already in the tree through flate2, and
+# its inflater checks the encoder in the tests.
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }

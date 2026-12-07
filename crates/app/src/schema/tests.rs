@@ -1,0 +1,321 @@
+use super::*;
+use kvero_core::driver::{ColumnKind, Engine, Stage};
+
+fn conn(engine: Engine, db: Option<&str>) -> Connection {
+    let mut c = Connection::new(engine);
+    c.database = db.map(str::to_string);
+    c
+}
+
+/// A session that works in database `db` after `USE` (`None`: the profile's).
+fn in_db(db: Option<&str>) -> SchemaPath {
+    SchemaPath::new(db, None)
+}
+
+fn ready(s: &ConnSchema) -> bool {
+    matches!(s.tree.top(), Children::Loaded(_))
+}
+
+/// The top level loads once, a node's level comes from the cache when it is there, a
+/// failure shows on its node, and names are qualified only as far as needed.
+#[test]
+fn levels_fill_from_the_cache_and_requests() {
+    let mut s = ConnSchema::new(&conn(Engine::Mssql, Some("erp")));
+    assert_eq!(s.load_roots(), Some(SchemaRequest::Databases));
+    assert_eq!(s.load_roots(), None, "on its way");
+    s.apply(&SchemaRequest::Databases, &Ok(SchemaPart::Databases(vec!["erp".into(), "archive".into()])));
+    assert!(ready(&s));
+    assert_eq!(s.tree.shown(), [(0, "erp".into()), (0, "archive".into())]);
+    let erp = s.tree.roots()[0].id;
+    let archive = s.tree.roots()[1].id;
+    // The current database's schemas are the cache's `None`, shared with completion.
+    s.tree.expand(erp);
+    assert_eq!(s.expand(erp), [SchemaRequest::Schemas { database: None }]);
+    s.apply(&SchemaRequest::Schemas { database: None }, &Ok(SchemaPart::Schemas(vec!["dbo".into(), "sales".into()])));
+    s.tree.expand(archive);
+    assert_eq!(s.expand(archive), [SchemaRequest::Schemas { database: Some("archive".into()) }]);
+    let e = DbError::new(Stage::Schema, "permission denied");
+    s.apply(&SchemaRequest::Schemas { database: Some("archive".into()) }, &Err(e));
+    assert!(s.tree.shown().iter().any(|(_, l)| l == "permission denied"));
+
+    // Tables of dbo, then the same level for another node comes from the cache.
+    let dbo = s.items.iter().find(|(_, it)| matches!(it, Item::Schema { name, .. } if name == "dbo")).map(|(id, _)| *id).unwrap();
+    let path = SchemaPath::new(None, Some("dbo"));
+    s.tree.expand(dbo);
+    assert_eq!(s.expand(dbo), [SchemaRequest::Tables { path: path.clone() }, SchemaRequest::Routines { path: path.clone() }]);
+    let tables = vec![TableInfo::new("Order Lines", TableKind::Table), TableInfo::new("v", TableKind::View)];
+    s.apply(&SchemaRequest::Tables { path: path.clone() }, &Ok(SchemaPart::Tables(tables)));
+    assert!(s.items.values().all(|it| !matches!(it, Item::Table { .. })), "the schema waits for its routines too");
+    s.apply(&SchemaRequest::Routines { path: path.clone() }, &Ok(SchemaPart::Routines(vec![])));
+    let lines = s.items.iter().find(|(_, it)| matches!(it, Item::Table { info, .. } if info.name == "Order Lines")).map(|(id, _)| *id).unwrap();
+    assert_eq!(s.insert_text(lines, &in_db(None)).as_deref(), Some("[Order Lines]"));
+    assert_eq!(s.select_first_rows(lines).as_deref(), Some("SELECT TOP 100 *\nFROM [Order Lines];"));
+    // B33: completion in a tab after `USE archive` does not change how the tree names tables:
+    // a path's `None` is the profile's database, and each name goes by the session that runs
+    // it. The qualification rules themselves are core's (`kvero_core::schema::sql_name`).
+    s.cache.set_default_database(Some("archive".into()));
+    let archive_orders = SchemaPath::new(Some("archive"), Some("dbo"));
+    let erp_orders = SchemaPath::new(None, Some("dbo"));
+    assert_eq!(s.sql_name(&archive_orders, "orders", &in_db(None)), "archive.dbo.orders", "a new tab starts in erp");
+    assert_eq!(s.sql_name(&erp_orders, "orders", &in_db(Some("archive"))), "erp.dbo.orders", "inserted in the USE archive tab");
+    let mut my = ConnSchema::new(&conn(Engine::Mysql, Some("erp")));
+    my.cache.set_default_database(Some("archive".into()));
+    assert_eq!(my.sql_name(&SchemaPath::new(Some("archive"), None), "orders", &in_db(None)), "archive.orders");
+    assert_eq!(my.sql_name(&SchemaPath::new(None, None), "orders", &in_db(Some("archive"))), "erp.orders");
+
+    // Columns with their type and key marks.
+    s.tree.expand(lines);
+    let reqs = s.expand(lines);
+    assert_eq!(reqs.len(), 2, "columns, then indexes and triggers");
+    let col = |n: &str, key| ColumnInfo { name: n.into(), type_name: "int".into(), kind: ColumnKind::Integer, nullable: key == KeyKind::None, key };
+    s.apply(&reqs[0], &Ok(SchemaPart::Columns(vec![col("id", KeyKind::Primary), col("note", KeyKind::None)])));
+    // The table's second level failed (no permission, say): the columns show without headings.
+    s.apply(&reqs[1], &Err(DbError::new(Stage::Schema, "permission denied")));
+    let id_node = s.items.iter().find(|(_, it)| matches!(it, Item::Column { info, .. } if info.name == "id")).map(|(id, _)| *id).unwrap();
+    let id_col = s.tree.node(id_node).unwrap();
+    assert_eq!((id_col.detail.as_str(), id_col.icon), ("int", Some(Icon::Key)));
+
+    // Switching the session database only changes the root marks: expanded children,
+    // failed loads and the selected column all stay in place.
+    s.tree.select(id_node, std::time::Instant::now());
+    let shown = s.tree.shown();
+    s.set_session_database(Some("archive".into()));
+    assert_eq!(s.tree.node(erp).unwrap().detail, "database");
+    assert_eq!(s.tree.node(archive).unwrap().detail, "database · current");
+    assert_eq!(s.tree.shown(), shown);
+    assert_eq!(s.tree.selected(), Some(id_node));
+    s.set_session_database(Some("ERP".into()));
+    assert_eq!(s.tree.node(erp).unwrap().detail, "database · current");
+    assert_eq!(s.tree.node(archive).unwrap().detail, "database");
+    assert_eq!(s.tree.shown(), shown);
+    assert_eq!(s.tree.selected(), Some(id_node));
+
+    // F5 forgets it all and asks for the top again; an answer that was on its way from
+    // before is dropped, the one after F5 is taken.
+    let sales = s.items.iter().find(|(_, it)| matches!(it, Item::Schema { name, .. } if name == "sales")).map(|(id, _)| *id).unwrap();
+    let sales_path = SchemaPath::new(None, Some("sales"));
+    s.tree.expand(sales);
+    assert_eq!(s.expand(sales)[0], SchemaRequest::Tables { path: sales_path.clone() });
+    assert_eq!(s.refresh(), Some(SchemaRequest::Databases));
+    assert_eq!(s.tree.top(), &Children::Loading);
+    assert!(s.tree.is_empty());
+    let old = SchemaPart::Tables(vec![]);
+    s.apply(&SchemaRequest::Tables { path: sales_path.clone() }, &Ok(old));
+    assert_eq!(s.cache.tables(&sales_path), Lookup::Missing, "the answer from before F5 is dropped");
+    s.apply(&SchemaRequest::Databases, &Ok(SchemaPart::Databases(vec!["erp".into()])));
+    assert!(ready(&s));
+}
+
+/// F5 while the top level is on its way asks for it again: the answer from before comes
+/// first and is dropped, also when it failed, and the one after F5 fills the tree.
+#[test]
+fn f5_while_the_top_level_loads_takes_the_answer_after_it() {
+    let mut s = ConnSchema::new(&conn(Engine::Mysql, Some("erp")));
+    assert_eq!(s.load_roots(), Some(SchemaRequest::Databases));
+    assert_eq!(s.refresh(), Some(SchemaRequest::Databases));
+    assert_eq!(s.refresh(), Some(SchemaRequest::Databases));
+    s.apply(&SchemaRequest::Databases, &Err(DbError::new(Stage::Schema, "from before")));
+    assert_eq!(s.tree.top(), &Children::Loading, "a failure from before F5 is dropped");
+    s.apply(&SchemaRequest::Databases, &Ok(SchemaPart::Databases(vec!["old".into()])));
+    assert_eq!(s.tree.top(), &Children::Loading);
+    assert_eq!(s.cache.databases(), Lookup::Loading);
+    assert!(s.want_for_completion(vec![SchemaRequest::Databases]).is_empty(), "still on its way");
+    s.apply(&SchemaRequest::Databases, &Ok(SchemaPart::Databases(vec!["erp".into()])));
+    assert!(ready(&s));
+    assert_eq!(s.tree.shown(), [(0, "erp".into())]);
+}
+
+/// Completion may load the top level before the tree is used: the tree takes it then.
+#[test]
+fn completion_loads_fill_the_tree() {
+    let mut s = ConnSchema::new(&conn(Engine::Sqlite, Some("/x.sqlite")));
+    let req = s.root_request();
+    assert_eq!(s.want_for_completion(vec![req.clone()]), std::slice::from_ref(&req));
+    assert!(s.want_for_completion(vec![req.clone()]).is_empty(), "loading already");
+    let tables = vec![TableInfo::new("orders", TableKind::Table)];
+    s.apply(&req, &Ok(SchemaPart::Tables(tables)));
+    assert!(ready(&s));
+    assert_eq!(s.tree.shown(), [(0, "Tables".into()), (1, "orders".into())]);
+    assert_eq!(s.load_roots(), None);
+    let orders = s.items.iter().find(|(_, it)| matches!(it, Item::Table { info, .. } if info.name == "orders")).map(|(id, _)| *id).unwrap();
+    assert_eq!(s.select_first_rows(orders).as_deref(), Some("SELECT *\nFROM orders\nLIMIT 100;"));
+}
+
+fn routine(name: &str, kind: RoutineKind, arguments: Option<&str>) -> RoutineInfo {
+    RoutineInfo { name: name.into(), kind, arguments: arguments.map(str::to_string) }
+}
+
+/// A schema's objects by kind in the design's order (Tables, Views, Procedures, Functions),
+/// SQL Server's table-valued functions among the functions; under a table its columns, then
+/// Indexes and Triggers. Kinds with nothing have no heading, and overloads show their
+/// arguments.
+#[test]
+fn routines_indexes_and_triggers_get_headings() {
+    let mut s = ConnSchema::new(&conn(Engine::Mssql, Some("erp")));
+    assert_eq!(s.load_roots(), Some(SchemaRequest::Databases));
+    s.apply(&SchemaRequest::Databases, &Ok(SchemaPart::Databases(vec!["erp".into()])));
+    let erp = s.tree.roots()[0].id;
+    s.tree.expand(erp);
+    let _ = s.expand(erp);
+    s.apply(&SchemaRequest::Schemas { database: None }, &Ok(SchemaPart::Schemas(vec!["dbo".into()])));
+    let dbo = s.tree.node(erp).map(|n| match &n.children {
+        Children::Loaded(k) => k[0].id,
+        _ => panic!("no schemas"),
+    });
+    let dbo = dbo.unwrap();
+    s.tree.expand(dbo);
+    let reqs = s.expand(dbo);
+    // The routines first: the node waits for the tables still.
+    let routines = vec![routine("usp_close_month", RoutineKind::Procedure, None), routine("vat", RoutineKind::Function, None)];
+    s.apply(&reqs[1], &Ok(SchemaPart::Routines(routines)));
+    assert!(matches!(s.tree.node(dbo).unwrap().children, Children::Loading));
+    let tables = vec![TableInfo::new("orders", TableKind::Table), TableInfo::new("open_orders", TableKind::Function)];
+    s.apply(&reqs[0], &Ok(SchemaPart::Tables(tables)));
+    let shown: Vec<String> = s.tree.shown().into_iter().map(|(_, l)| l).collect();
+    assert_eq!(shown, ["erp", "dbo", "Tables", "orders", "Procedures", "usp_close_month", "Functions", "open_orders", "vat"]);
+    let open_orders = s.items.iter().find(|(_, it)| matches!(it, Item::Table { info, .. } if info.name == "open_orders")).map(|(id, _)| *id).unwrap();
+    assert_eq!(s.select_first_rows(open_orders), None, "a function takes arguments");
+    let close = s.items.iter().find(|(_, it)| matches!(it, Item::Routine { .. })).map(|(id, _)| *id).unwrap();
+    assert!(s.insert_text(close, &in_db(None)).is_some());
+
+    // Under a table: the columns, then the headings, once both levels are here.
+    let orders = s.items.iter().find(|(_, it)| matches!(it, Item::Table { info, .. } if info.name == "orders")).map(|(id, _)| *id).unwrap();
+    s.tree.expand(orders);
+    let reqs = s.expand(orders);
+    let col = ColumnInfo { name: "id".into(), type_name: "int".into(), kind: ColumnKind::Integer, nullable: false, key: KeyKind::Primary };
+    s.apply(&reqs[0], &Ok(SchemaPart::Columns(vec![col])));
+    let ix = |name: &str, cols: &[&str], clustered| IndexInfo {
+        name: name.into(),
+        parts: cols.iter().map(|c| IndexPart::Column(c.to_string())).collect(),
+        unique: false,
+        primary: clustered,
+        partial: false,
+        clustered,
+        predicate: None,
+    };
+    let objects = kvero_core::schema::TableObjects {
+        indexes: vec![ix("PK_orders", &["id"], true), ix("ix_orders_created_at", &["created_at", "id"], false)],
+        triggers: vec![TriggerInfo { name: "orders_audit".into(), fires: "after insert, update".into() }],
+    };
+    s.apply(&reqs[1], &Ok(SchemaPart::TableObjects(objects)));
+    let kids = match &s.tree.node(orders).unwrap().children {
+        Children::Loaded(k) => k.clone(),
+        other => panic!("{other:?}"),
+    };
+    let rows: Vec<(&str, &str)> = kids.iter().map(|n| (n.label.as_str(), n.detail.as_str())).collect();
+    assert_eq!(rows, [("id", "int"), ("Indexes", "2"), ("Triggers", "1")]);
+    let Children::Loaded(ixs) = &kids[1].children else { panic!() };
+    let rows: Vec<(&str, &str, Option<Icon>)> = ixs.iter().map(|n| (n.label.as_str(), n.detail.as_str(), n.icon)).collect();
+    assert_eq!(rows, [("PK_orders", "clustered", Some(Icon::Index)), ("ix_orders_created_at", "created_at, id", Some(Icon::Index))]);
+    let Children::Loaded(trs) = &kids[2].children else { panic!() };
+    assert_eq!((trs[0].label.as_str(), trs[0].detail.as_str(), trs[0].icon), ("orders_audit", "after insert, update", Some(Icon::Trigger)));
+
+    // PostgreSQL: overloads show their arguments; a function alone does not.
+    let mut pg = ConnSchema::new(&conn(Engine::Postgres, None));
+    let _ = pg.load_roots();
+    pg.apply(&SchemaRequest::Schemas { database: None }, &Ok(SchemaPart::Schemas(vec!["public".into()])));
+    let public = pg.tree.roots()[0].id;
+    pg.tree.expand(public);
+    let reqs = pg.expand(public);
+    pg.apply(&reqs[0], &Ok(SchemaPart::Tables(vec![])));
+    let routines = vec![
+        routine("touch", RoutineKind::Function, Some("")),
+        routine("vat", RoutineKind::Function, Some("x numeric")),
+        routine("vat", RoutineKind::Function, Some("x numeric, rate numeric")),
+    ];
+    pg.apply(&reqs[1], &Ok(SchemaPart::Routines(routines)));
+    let Children::Loaded(heads) = &pg.tree.node(public).unwrap().children else { panic!() };
+    assert_eq!(heads.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(), ["Functions"]);
+    let Children::Loaded(fns) = &heads[0].children else { panic!() };
+    let rows: Vec<(&str, &str)> = fns.iter().map(|n| (n.label.as_str(), n.detail.as_str())).collect();
+    assert_eq!(rows, [("touch", ""), ("vat", "x numeric"), ("vat", "x numeric, rate numeric")]);
+
+    // SQLite has no routines: a table list is the whole level.
+    let mut lite = ConnSchema::new(&conn(Engine::Sqlite, Some("/x.sqlite")));
+    let main = lite.node(Item::Schema { database: None, name: "main".into() }).id;
+    assert_eq!(lite.expand(main), [SchemaRequest::Tables { path: SchemaPath::new(None, Some("main")) }]);
+}
+
+/// The level a node's children come from failed: the node says why at once, also while the
+/// other level is still on its way, and that one's answer later changes nothing in the tree.
+#[test]
+fn a_failed_first_level_fails_the_node() {
+    let mut s = ConnSchema::new(&conn(Engine::Mysql, Some("erp")));
+    let _ = s.load_roots();
+    s.apply(&SchemaRequest::Databases, &Ok(SchemaPart::Databases(vec!["erp".into()])));
+    let erp = s.tree.roots()[0].id;
+    s.tree.expand(erp);
+    let reqs = s.expand(erp);
+    assert_eq!(reqs.len(), 2);
+    s.apply(&reqs[0], &Err(DbError::new(Stage::Schema, "no access")));
+    assert!(s.tree.shown().iter().any(|(_, l)| l == "no access"));
+    s.apply(&reqs[1], &Ok(SchemaPart::Routines(vec![routine("p", RoutineKind::Procedure, None)])));
+    assert!(s.tree.shown().iter().any(|(_, l)| l == "no access"));
+    assert!(!s.tree.shown().iter().any(|(_, l)| l == "p"));
+}
+
+/// An Azure Monitor Logs workspace's group (PLAN-APPINSIGHTS section 6, "Tables with data"):
+/// the tables with data first, the most first, each with its volume, then all tables folded
+/// away; the group says "group". Where `Usage` failed the tables come as on other engines,
+/// after a note; an App Insights resource's tables, which have no volume, as on other engines.
+#[test]
+fn a_workspace_group_puts_the_tables_with_data_first() {
+    let group = |tables: Vec<TableInfo>| {
+        let mut s = ConnSchema::new(&conn(Engine::AzureLogs, None));
+        assert_eq!(s.load_roots(), Some(SchemaRequest::Schemas { database: None }));
+        s.apply(&SchemaRequest::Schemas { database: None }, &Ok(SchemaPart::Schemas(vec!["kvero-logs".into()])));
+        let g = s.tree.roots()[0].id;
+        assert_eq!(s.tree.node(g).unwrap().detail, "group");
+        s.tree.expand(g);
+        let reqs = s.expand(g);
+        assert_eq!(reqs, [SchemaRequest::Tables { path: SchemaPath::new(None, Some("kvero-logs")) }], "no routines level");
+        s.apply(&reqs[0], &Ok(SchemaPart::Tables(tables)));
+        s
+    };
+    let t = |name: &str, recent: Recent| TableInfo { recent, ..TableInfo::new(name, TableKind::Table) };
+    let mb = |m: f64| Recent::Bytes((m * 1e6) as u64);
+    let s = group(vec![
+        t("AppDependencies", mb(1.428756)),
+        t("AppRequests", mb(1.436945)),
+        t("AppTraces", mb(0.359679)),
+        t("Heartbeat", Recent::Nothing),
+        TableInfo::new("my_function", TableKind::Function),
+    ]);
+    let rows: Vec<(usize, String)> = s.tree.shown();
+    let want: Vec<(usize, &str)> = vec![
+        (0, "kvero-logs"),
+        (1, "Tables with data"),
+        (2, "AppRequests"),
+        (2, "AppDependencies"),
+        (2, "AppTraces"),
+        (1, "All tables"),
+        (1, "Functions"),
+        (2, "my_function"),
+    ];
+    assert_eq!(rows.iter().map(|(d, l)| (*d, l.as_str())).collect::<Vec<_>>(), want, "All tables is folded");
+    let g = s.tree.roots()[0].id;
+    let Children::Loaded(heads) = &s.tree.node(g).unwrap().children else { panic!() };
+    let Children::Loaded(with) = &heads[0].children else { panic!() };
+    assert_eq!(with.iter().map(|n| n.detail.as_str()).collect::<Vec<_>>(), ["1.4 MB", "1.4 MB", "0.36 MB"]);
+    assert_eq!((heads[1].detail.as_str(), heads[1].expanded), ("4", false), "every table, folded");
+    let app_requests = with[0].id;
+    assert_eq!(s.insert_text(app_requests, &SchemaPath::default()).as_deref(), Some("AppRequests"));
+    assert_eq!(s.select_first_rows(app_requests).as_deref(), Some("AppRequests\n| take 100"));
+
+    // Usage answered, but none of the group's tables had data: all of them, open, after a note.
+    let s = group(vec![t("Heartbeat", Recent::Nothing), t("Usage", Recent::Nothing)]);
+    let rows: Vec<String> = s.tree.shown().into_iter().map(|(_, l)| l).collect();
+    assert_eq!(rows, ["kvero-logs", NO_DATA, "All tables", "Heartbeat", "Usage"]);
+
+    // Usage failed: the tables as before, after a note that says so, which inserts nothing.
+    let s = group(vec![t("AppRequests", Recent::Unread), t("Heartbeat", Recent::Unread)]);
+    let rows: Vec<String> = s.tree.shown().into_iter().map(|(_, l)| l).collect();
+    assert_eq!(rows, ["kvero-logs", USAGE_UNREAD, "Tables", "AppRequests", "Heartbeat"]);
+    let note = s.items.iter().find(|(_, it)| matches!(it, Item::Note { .. })).map(|(id, _)| *id).unwrap();
+    assert_eq!(s.insert_text(note, &SchemaPath::default()), None);
+
+    // App Insights: no volumes at all, so the usual Tables heading and no note.
+    let s = group(vec![TableInfo::new("requests", TableKind::Table), TableInfo::new("traces", TableKind::Table)]);
+    let rows: Vec<String> = s.tree.shown().into_iter().map(|(_, l)| l).collect();
+    assert_eq!(rows, ["kvero-logs", "Tables", "requests", "traces"]);
+}

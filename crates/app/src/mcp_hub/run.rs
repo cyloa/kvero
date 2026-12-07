@@ -1,0 +1,443 @@
+//! A run in an MCP tab on its way to the answer (PLAN-MCP section 3, "Result shape returned by
+//! `run`"): what the client sent and what runs, and the shape of the statements as their
+//! events come in. Rows are counted, never kept.
+
+use std::ops::Range;
+use std::time::Instant;
+
+use kvero_core::assist::shape::{self, LoadedTables, PlanStep, SchemaLimit};
+use kvero_core::assist::{ClientNames, ColumnShape, DurationStep, Ident, KqlNames, Outcome, RunShape, SafeError, SetShape, StatementShape, UserText};
+use kvero_core::config::Connection;
+use kvero_core::driver::{Column, DbError, Engine, Language, RunRange, Summary};
+use kvero_core::result::ResultState;
+use kvero_core::schema::SchemaCache;
+use kvero_engine::{HistorySource, RunId};
+
+use super::{Approved, Ask, CallRef};
+
+/// A result set of a run, as far as it came: its columns as the client may see them.
+#[derive(Clone, Debug, Default)]
+struct SetSoFar {
+    columns: Vec<ColumnShape>,
+    rows: u64,
+    more: bool,
+}
+
+/// A statement of a run, as far as it came.
+#[derive(Clone, Debug)]
+struct StatementSoFar {
+    started: Instant,
+    sets: Vec<SetSoFar>,
+    messages: u32,
+}
+
+/// What a run in an MCP tab answers, and with what.
+#[derive(Clone, Debug)]
+pub struct RunSpec {
+    pub call: CallRef,
+    /// The run's number (`Command::McpRun`'s): its events carry it, and the client's cancel
+    /// names it.
+    pub run: RunId,
+    pub ask: Ask,
+    /// The connection's id.
+    pub connection: String,
+    pub dialect: Engine,
+    /// The SQL the client sent.
+    pub asked: String,
+    /// The SQL as it runs: the same, or the user's edit of it. Error positions point into it.
+    pub sql: String,
+    /// Its statements (batches), from the statement check.
+    pub batches: Vec<Range<usize>>,
+    /// The user's edit goes back to the client with the answer.
+    pub send_back: bool,
+    pub source: HistorySource,
+    /// The profile's `mcp_counts`: row counts go into the answer.
+    pub counts: bool,
+    /// What the profile lets the client see of the schema.
+    pub limit: SchemaLimit,
+}
+
+/// Where a run that answers a request is, from the moment it is sent to its answer.
+#[derive(Clone, Debug)]
+pub enum Phase {
+    /// Sent to the engine and not started yet. It keeps the request as approved: refused
+    /// because the tab is still busy, the request waits for the tab again with it.
+    Sent(Box<Approved>),
+    /// Started, and not answered yet.
+    Running,
+    /// Answered before it started: stopped (the client cancelled, its bridge went, the profile
+    /// changed) while the engine had not started it. It keeps the tab and the call's number
+    /// until the engine starts it (to stop it) or refuses it.
+    StoppedUnstarted,
+    /// Answered (at the last statement's pause, at its end, or stopped): later events change
+    /// nothing.
+    Answered,
+}
+
+/// A run in an MCP tab, from the request it answers to its answer.
+#[derive(Clone, Debug)]
+pub struct Active {
+    pub spec: RunSpec,
+    pub phase: Phase,
+    done: Vec<StatementShape>,
+    current: Option<StatementSoFar>,
+    /// The statement under way.
+    index: usize,
+    plan: Option<Result<Vec<PlanStep>, DbError>>,
+    /// The fixed time range an Azure Monitor Logs query was sent with, as the engine told it.
+    pub range: Option<RunRange>,
+    /// The names a KQL result may give the client, read once, at the first result's columns:
+    /// following the shape through a large `union *` is slow.
+    kql_names: Option<KqlNames>,
+}
+
+/// What a run's events come to, for the answer to the client.
+#[derive(Debug, PartialEq)]
+pub enum Settled {
+    /// Not yet.
+    Waiting,
+    /// The run reached what the client gets: its shapes, or for `explain` the plan.
+    Ran(RunShape),
+    Plan(Result<Vec<PlanStep>, DbError>),
+    /// The run ended before any statement, with this error (the connection failed).
+    Failed(DbError),
+    /// The run was cancelled before any statement ended, or for `explain` before its plan came.
+    Cancelled,
+}
+
+impl Active {
+    /// The run that `spec` says, under way; [`super::McpLane::sent`] holds it as sent until it
+    /// starts.
+    pub fn new(spec: RunSpec) -> Active {
+        Active { spec, phase: Phase::Running, done: Vec::new(), current: None, index: 0, plan: None, range: None, kql_names: None }
+    }
+
+    /// The engine started the run.
+    pub fn started(&mut self) {
+        self.phase = match &self.phase {
+            Phase::Sent(_) | Phase::Running => Phase::Running,
+            Phase::StoppedUnstarted | Phase::Answered => Phase::Answered,
+        };
+    }
+
+    /// The request is answered, by the run or because the run is not wanted any more. A run
+    /// not started yet stays unstarted until the engine starts or refuses it.
+    pub fn set_answered(&mut self) {
+        self.phase = match &self.phase {
+            Phase::Sent(_) | Phase::StoppedUnstarted => Phase::StoppedUnstarted,
+            Phase::Running | Phase::Answered => Phase::Answered,
+        };
+    }
+
+    /// Whether the request is answered: later events of the run change nothing.
+    pub fn is_answered(&self) -> bool {
+        matches!(self.phase, Phase::StoppedUnstarted | Phase::Answered)
+    }
+
+    /// The request as approved, while the run is sent and not yet started or stopped.
+    pub fn unstarted(&self) -> Option<&Approved> {
+        match &self.phase {
+            Phase::Sent(a) => Some(a.as_ref()),
+            Phase::Running | Phase::StoppedUnstarted | Phase::Answered => None,
+        }
+    }
+
+    /// The user edited the SQL before running it.
+    pub fn edited(&self) -> bool {
+        self.spec.sql.trim() != self.spec.asked.trim()
+    }
+
+    /// The user edited the SQL and keeps the edit: then nothing that could carry a part of it
+    /// goes back, neither a column named after an expression's text, nor a name or a position
+    /// from an error, nor an alias in a plan (PLAN-MCP section 3; the edit often holds keys
+    /// pasted from the grid).
+    pub fn keeps_edit(&self) -> bool {
+        self.edited() && !self.spec.send_back
+    }
+
+    /// The SQL the client knows of this run: what ran, or what it sent when the edit is kept.
+    pub fn known_sql(&self) -> &str {
+        if self.keeps_edit() { &self.spec.asked } else { &self.spec.sql }
+    }
+
+    fn is_last(&self, index: usize) -> bool {
+        index + 1 >= self.spec.batches.len()
+    }
+
+    pub fn statement_started(&mut self, index: usize, now: Instant) {
+        self.index = index;
+        self.current = Some(StatementSoFar { started: now, sets: Vec::new(), messages: 0 });
+    }
+
+    /// A result set's columns came. `cache` is the connection's schema cache, which a KQL
+    /// result's names are told by.
+    pub fn columns(&mut self, columns: &[Column], cache: Option<&SchemaCache>) {
+        if self.spec.dialect.language() == Language::Kql && self.kql_names.is_none() {
+            self.kql_names = Some(KqlNames::of(self.known_sql(), &LoadedTables::new(cache)));
+        }
+        let shapes = self.columns_of(columns);
+        if let Some(c) = &mut self.current {
+            c.sets.push(SetSoFar { columns: shapes, ..SetSoFar::default() });
+        }
+    }
+
+    /// Rows arrived: only their number is kept.
+    pub fn rows(&mut self, n: usize) {
+        if let Some(s) = self.current.as_mut().and_then(|c| c.sets.last_mut()) {
+            s.rows += n as u64;
+        }
+    }
+
+    pub fn message(&mut self) {
+        if let Some(c) = &mut self.current {
+            c.messages += 1;
+        }
+    }
+
+    pub fn plan(&mut self, result: Result<Vec<PlanStep>, DbError>) {
+        self.plan = Some(result);
+    }
+
+    /// A result set's state changed. A pause of the last statement's result is where the answer
+    /// goes: the user reads on in the grid, the client has the shape.
+    pub fn result_state(&mut self, state: ResultState, now: Instant) -> Settled {
+        if let Some(s) = self.current.as_mut().and_then(|c| c.sets.last_mut())
+            && matches!(state, ResultState::Paused | ResultState::Truncated)
+        {
+            s.more = true;
+        }
+        if state == ResultState::Paused && self.spec.ask == Ask::Run && self.is_last(self.index) && !self.is_answered() {
+            let mut shape = self.shape();
+            if let Some(c) = &self.current {
+                shape.statements.push(self.statement(c, DurationStep::of(now.saturating_duration_since(c.started)), Outcome::Ok));
+            }
+            return Settled::Ran(shape);
+        }
+        Settled::Waiting
+    }
+
+    fn statement(&self, c: &StatementSoFar, duration: DurationStep, outcome: Outcome) -> StatementShape {
+        let sets = c
+            .sets
+            .iter()
+            .map(|s| SetShape { columns: s.columns.clone(), rows: self.spec.counts.then_some(s.rows), more: self.spec.counts.then_some(s.more) })
+            .collect();
+        StatementShape { sets, duration, outcome, messages: c.messages }
+    }
+
+    /// Result columns for the client. With the user's edit kept, a column's name goes only when
+    /// the client's own SQL has it as a name. A KQL result's names go only as [`KqlNames`] lets
+    /// them, told by the text the client knows and the connection's schema cache: a query can
+    /// name columns after values of the data (PLAN-APPINSIGHTS section 9).
+    fn columns_of(&self, columns: &[Column]) -> Vec<ColumnShape> {
+        if let Some(names) = &self.kql_names {
+            return shape::kql_columns(columns, names);
+        }
+        let mut out = shape::columns(columns, &self.spec.limit);
+        if self.keeps_edit() {
+            let names = ClientNames::of(self.spec.dialect, &self.spec.asked);
+            for (c, col) in out.iter_mut().zip(columns) {
+                c.name = names.name(&col.name).unwrap_or_else(Ident::withheld);
+            }
+        }
+        out
+    }
+
+    /// A statement ended.
+    pub fn statement_done(&mut self, summary: &Summary) {
+        let Some(mut c) = self.current.take() else { return };
+        if summary.incomplete.is_some() {
+            for s in &mut c.sets {
+                s.more = true;
+            }
+        }
+        // An earlier statement's result that the engine stopped at its first page is not
+        // cancelled: it ran, with more rows.
+        let outcome = match &summary.error {
+            Some(e) => Outcome::Error(self.safe(e)),
+            None if summary.cancelled => Outcome::Cancelled,
+            None if summary.incomplete.is_some() => {
+                Outcome::Error(SafeError { code: None, message: "the result is incomplete: the server returned only part of it", position: None, ident: None })
+            }
+            None => Outcome::Ok,
+        };
+        let s = self.statement(&c, DurationStep::of(summary.elapsed), outcome);
+        self.done.push(s);
+    }
+
+    /// An error of the run as the client gets it.
+    pub fn safe(&self, e: &DbError) -> SafeError {
+        if self.keeps_edit() {
+            // The position points into the edit, and a name would be one of its words.
+            let mut safe = kvero_core::assist::errors::safe_error(self.spec.dialect, e, "");
+            safe.position = None;
+            return safe;
+        }
+        kvero_core::assist::errors::safe_error(self.spec.dialect, e, &self.spec.sql)
+    }
+
+    /// The shape of the statements that ended.
+    fn shape(&self) -> RunShape {
+        RunShape {
+            statements: self.done.clone(),
+            sql_ran: (self.edited() && self.spec.send_back).then(|| UserText::typed_for_client(&self.spec.sql)),
+            edited: self.edited(),
+            range: self.range,
+        }
+    }
+
+    /// The run ended.
+    pub fn run_done(&mut self, summary: &Summary) -> Settled {
+        if self.is_answered() {
+            return Settled::Waiting;
+        }
+        if self.spec.ask == Ask::Explain {
+            return match (self.plan.take(), &summary.error) {
+                (Some(p), _) => Settled::Plan(p),
+                (None, Some(e)) => Settled::Failed(e.clone()),
+                (None, None) if summary.cancelled => Settled::Cancelled,
+                (None, None) => Settled::Plan(Ok(Vec::new())),
+            };
+        }
+        if self.done.is_empty() {
+            if let Some(e) = &summary.error {
+                return Settled::Failed(e.clone());
+            }
+            if summary.cancelled {
+                return Settled::Cancelled;
+            }
+        }
+        Settled::Ran(self.shape())
+    }
+}
+
+impl RunSpec {
+    /// The run `run` that answers approved request `a` in an MCP tab on `conn` (the tab's
+    /// profile), with `batches` from the statement check of the SQL as it runs.
+    pub fn new(a: &Approved, run: RunId, conn: &Connection, batches: Vec<Range<usize>>) -> RunSpec {
+        RunSpec {
+            call: a.pending.call,
+            run,
+            ask: a.pending.ask,
+            connection: conn.id.clone(),
+            dialect: conn.engine,
+            asked: a.pending.sql.clone(),
+            sql: a.sql.clone(),
+            batches,
+            send_back: a.send_back,
+            source: a.source,
+            counts: conn.mcp_counts,
+            limit: SchemaLimit::of(conn),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp_hub::tests::{col, spec};
+    use kvero_core::driver::{SqlPosition, Stage};
+    use std::time::Duration;
+
+    /// The answer is the shape: column names and types, row counts, more-rows flags, coarse
+    /// durations, outcomes; at the last statement's pause, or at the run's end.
+    #[test]
+    fn runs_come_to_their_shape() {
+        let t0 = Instant::now();
+        let sql = "select 1; select x from t";
+        let mut a = Active::new(spec(sql, sql, vec![0..8, 10..25], true, true));
+        a.statement_started(0, t0);
+        a.columns(&[col("one")], None);
+        a.rows(1);
+        a.result_state(ResultState::Complete, t0);
+        a.statement_done(&Summary { elapsed: Duration::from_millis(5), result_sets: 1, rows: 1, ..Summary::default() });
+        a.statement_started(1, t0);
+        a.columns(&[col("x")], None);
+        a.rows(512);
+        a.rows(512);
+        let Settled::Ran(shape) = a.result_state(ResultState::Paused, t0 + Duration::from_secs(2)) else { panic!() };
+        assert_eq!(shape.statements.len(), 2);
+        assert_eq!(shape.statements[1].sets[0].rows, Some(1024));
+        assert_eq!(shape.statements[1].sets[0].more, Some(true));
+        assert_eq!(shape.statements[1].duration, DurationStep::OneToTen);
+        assert_eq!(shape.statements[0].sets[0].columns[0].name.as_str(), "one");
+        assert!(!shape.edited && shape.sql_ran.is_none());
+
+        // Without counts, no numbers; an error of preparing is mapped with its name; the edit
+        // goes back when the user lets it.
+        let mut a = Active::new(spec(sql, "select 1", vec![0..8, 10..25], true, false));
+        a.statement_started(0, t0);
+        a.columns(&[col("one")], None);
+        a.rows(3);
+        a.statement_done(&Summary::default());
+        a.statement_started(1, t0);
+        let e = DbError::new(Stage::Query, "column \"x\" does not exist").with_sqlstate("42703").at_prepare();
+        a.statement_done(&Summary { error: Some(e.clone()), ..Summary::default() });
+        let Settled::Ran(shape) = a.run_done(&Summary { error: Some(e), ..Summary::default() }) else { panic!() };
+        assert_eq!(shape.statements[0].sets[0].rows, None);
+        let Outcome::Error(se) = &shape.statements[1].outcome else { panic!() };
+        assert_eq!((se.message, se.ident.as_ref().map(|i| i.as_str())), ("column does not exist", Some("x")));
+        assert_eq!(shape.sql_ran.as_ref().map(|s| s.as_str()), Some(sql));
+
+        // A connection that never opened is the run's error.
+        let mut a = Active::new(spec(sql, sql, std::iter::once(0..8).collect(), true, true));
+        let e = DbError::new(Stage::SshAuth, "SSH authentication as me@h failed");
+        assert_eq!(a.run_done(&Summary { error: Some(e.clone()), ..Summary::default() }), Settled::Failed(e));
+
+        // An earlier statement stopped at its first page ran; the user's cancel is a cancel.
+        let mut a = Active::new(spec(sql, sql, vec![0..8, 10..25], true, true));
+        a.statement_started(0, t0);
+        a.columns(&[col("one")], None);
+        a.result_state(ResultState::Truncated, t0);
+        a.statement_done(&Summary::default());
+        a.statement_started(1, t0);
+        a.columns(&[col("x")], None);
+        a.statement_done(&Summary { cancelled: true, ..Summary::default() });
+        let Settled::Ran(shape) = a.run_done(&Summary::default()) else { panic!() };
+        assert_eq!((&shape.statements[0].outcome, shape.statements[0].sets[0].more), (&Outcome::Ok, Some(true)));
+        assert_eq!(shape.statements[1].outcome, Outcome::Cancelled);
+
+        // The user cancels the first of two statements while its rows come: a cancel, not ok.
+        let mut a = Active::new(spec(sql, sql, vec![0..8, 10..25], true, true));
+        a.statement_started(0, t0);
+        a.columns(&[col("one")], None);
+        a.rows(40);
+        a.result_state(ResultState::Truncated, t0);
+        a.statement_done(&Summary { cancelled: true, ..Summary::default() });
+        let Settled::Ran(shape) = a.run_done(&Summary { cancelled: true, ..Summary::default() }) else { panic!() };
+        assert_eq!(shape.statements.len(), 1);
+        assert_eq!(shape.statements[0].outcome, Outcome::Cancelled);
+
+        // Cancelled before any statement: a cancel, for `run` and for `explain` (not an empty plan).
+        let cancelled = Summary { cancelled: true, ..Summary::default() };
+        let mut a = Active::new(spec(sql, sql, vec![0..8, 10..25], true, true));
+        assert_eq!(a.run_done(&cancelled), Settled::Cancelled);
+        let mut explain = spec("select 1", "select 1", std::iter::once(0..8).collect(), true, true);
+        explain.ask = Ask::Explain;
+        assert_eq!(Active::new(explain.clone()).run_done(&cancelled), Settled::Cancelled);
+        let mut a = Active::new(explain);
+        a.plan(Ok(Vec::new()));
+        assert_eq!(a.run_done(&cancelled), Settled::Plan(Ok(Vec::new())), "a plan that came is the answer");
+    }
+
+    /// The user edited the SQL and keeps the edit: no column named after its text, no name and
+    /// no position from an error, and not the SQL itself.
+    #[test]
+    fn a_kept_edit_stays_home() {
+        let t0 = Instant::now();
+        let asked = "select id from customers";
+        let edited = "select id, 'jane@acme.example' = email from customers where nme = 1";
+        let mut a = Active::new(spec(edited, asked, std::iter::once(0..edited.len()).collect(), false, true));
+        assert_eq!(a.known_sql(), asked);
+        a.statement_started(0, t0);
+        a.columns(&[col("id"), col("'jane@acme.example' = email")], None);
+        let e = DbError::new(Stage::Query, "column \"nme\" does not exist").with_sqlstate("42703").with_position(SqlPosition::Offset(61)).at_prepare();
+        a.statement_done(&Summary { error: Some(e.clone()), ..Summary::default() });
+        let Settled::Ran(shape) = a.run_done(&Summary { error: Some(e), ..Summary::default() }) else { panic!() };
+        let cols: Vec<&str> = shape.statements[0].sets[0].columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(cols, ["id", "(withheld)"]);
+        let Outcome::Error(se) = &shape.statements[0].outcome else { panic!() };
+        assert_eq!((se.message, se.ident.as_ref(), se.position), ("column does not exist", None, None));
+        assert!(shape.edited && shape.sql_ran.is_none());
+    }
+}

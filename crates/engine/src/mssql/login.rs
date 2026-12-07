@@ -1,0 +1,490 @@
+//! Connecting to SQL Server and logging in ([`connect`]): who logs in (a SQL login, the Windows
+//! user, an Entra ID account by its token), the TLS the login goes over, and what the server's
+//! refusals mean for the user.
+
+use std::sync::Arc;
+
+use kvero_core::config::{Connection, DbAuth, Port, TlsMode};
+use kvero_core::driver::{Blocked, DbError, Stage};
+use kvero_core::secrets::Secret;
+use openssl::ssl::SslConnector;
+use rustls::ClientConfig;
+use tiberius::{AuthMethod, Client, EncryptionLevel};
+use tokio_util::compat::TokioAsyncReadCompatExt;
+
+use super::response::tds_error;
+use super::{MssqlSession, TdsClient, browser};
+use crate::entra::Entra;
+use crate::login::{self, Login, Refusal};
+use crate::prompt::{Answer, PromptKind};
+use crate::session::{ConnectCtx, Route, Transport, open_transport, route};
+use crate::tls;
+use crate::watch::{Watch, watch};
+
+/// SQL Server's "Login failed for user".
+const LOGIN_FAILED: u32 = 18456;
+
+/// Azure SQL: the server's firewall does not let the client's address in.
+const FIREWALL: u32 = 40615;
+
+/// Azure SQL: the database is not available right now. A paused serverless database answers it
+/// after holding the login about 15 s, while it wakes (E1).
+const NOT_AVAILABLE: u32 = 40613;
+
+/// One login attempt over the stream, watched for its end.
+struct MsLogin<'a> {
+    conn: &'a Connection,
+    /// The connection id what the user answers is kept under (see [`ConnectCtx::kept_id`]).
+    kept: Option<&'a str>,
+    route: &'a Route,
+    host: &'a str,
+    port: u16,
+    /// The named instance, which the server is asked to confirm.
+    instance: Option<&'a str>,
+    /// Who logs in: a SQL login by its name, the Windows user this process runs as, or an
+    /// Entra ID account by its token.
+    login: Who<'a>,
+    /// For an Entra login: whom its token is for, and how to get a fresh one.
+    entra: Option<EntraLogin<'a>>,
+    tls_config: Arc<ClientConfig>,
+    /// The encryption asked for; `prefer` turns it off for a server that cannot encrypt.
+    level: EncryptionLevel,
+    /// The handshake goes through OpenSSL with outdated TLS allowed: the profile says so, or the
+    /// user allowed it for this login after the server refused the `rustls` one.
+    legacy: bool,
+    /// The OpenSSL connector, made for the first attempt that needs it.
+    connector: Option<SslConnector>,
+}
+
+/// Who a SQL Server login is.
+#[derive(Clone, Copy)]
+enum Who<'a> {
+    /// A SQL login: this user, with the password of the attempt.
+    Sql(&'a str),
+    /// The Windows user this process runs as, signed in by Windows (no password).
+    Windows(Sspi),
+    /// A Microsoft Entra ID account: the token goes where the password would.
+    Entra,
+}
+
+/// That this build can log in as the Windows user: `tiberius`'s `winauth` (NTLM through SSPI),
+/// which only its Windows build has. Elsewhere the type has no value, so a [`Who::Windows`]
+/// cannot be made there. The one place a target decides SQL Server's Windows login, kept out of
+/// `kvero_platform` as that would make it depend on `tiberius`.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct Sspi;
+
+#[cfg(not(windows))]
+#[derive(Clone, Copy)]
+enum Sspi {}
+
+impl Sspi {
+    /// `Some` where this build can log in as the Windows user.
+    fn here() -> Option<Sspi> {
+        #[cfg(windows)]
+        {
+            Some(Sspi)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// How `tiberius` logs in as the Windows user.
+    fn method(self) -> AuthMethod {
+        #[cfg(windows)]
+        {
+            AuthMethod::Integrated
+        }
+        #[cfg(not(windows))]
+        {
+            match self {}
+        }
+    }
+}
+
+/// What an Entra login knows besides its token.
+struct EntraLogin<'a> {
+    /// Whom the token is for, for the message when the server refuses it.
+    who: crate::SignedIn,
+    /// Where a fresh token comes from after a refusal ([`Entra::renew`]).
+    entra: &'a Entra,
+}
+
+impl Who<'_> {
+    /// How `tiberius` logs in as this, with `password` for a SQL login.
+    fn method(self, password: Option<&Secret>) -> AuthMethod {
+        match self {
+            Who::Sql(user) => AuthMethod::sql_server(user, password.map(|p| p.expose()).unwrap_or("")),
+            Who::Windows(sspi) => sspi.method(),
+            // `aad_token` keeps its own copy, which wipes itself.
+            Who::Entra => AuthMethod::aad_token(password.map(|p| p.expose()).unwrap_or("")),
+        }
+    }
+}
+
+/// Who logs in to `conn`: its Windows login, or its SQL login, which needs a user. A Windows
+/// login fails here on a system without SSPI.
+fn who(conn: &Connection) -> Result<Who<'_>, DbError> {
+    match conn.auth() {
+        DbAuth::Windows => Sspi::here()
+            .map(Who::Windows)
+            .ok_or_else(|| DbError::new(Stage::Login, "a Windows login (auth = \"windows\") is made only where Kvero runs on Windows; use a SQL login here")),
+        DbAuth::EntraCli | DbAuth::EntraToken => Ok(Who::Entra),
+        DbAuth::Sql => conn
+            .user
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .map(Who::Sql)
+            .ok_or_else(|| DbError::new(Stage::Login, "no user given (a SQL login needs one; or choose the Windows login)")),
+    }
+}
+
+impl MsLogin<'_> {
+    /// The OpenSSL connector, checking the certificate as the profile's mode says.
+    fn connector(&mut self) -> Result<SslConnector, DbError> {
+        if let Some(c) = &self.connector {
+            return Ok(c.clone());
+        }
+        let c = tls::legacy_connector(self.conn.tls() == TlsMode::Verify, self.conn.tls_ca.as_deref())?;
+        self.connector = Some(c.clone());
+        Ok(c)
+    }
+}
+
+impl Login for MsLogin<'_> {
+    type Way = (Transport, Watch);
+    type Client = (TdsClient, Watch);
+
+    async fn open(&mut self, progress: &mut (dyn FnMut(Stage) + Send)) -> Result<(Transport, Watch), DbError> {
+        let (watched, link) = watch(open_transport(self.route, self.host, self.port, progress).await?);
+        Ok((Box::new(watched), link))
+    }
+
+    async fn attempt(&mut self, way: (Transport, Watch), password: Option<&Secret>) -> Result<(TdsClient, Watch), Refusal> {
+        let (transport, link) = way;
+        let mut cfg = tiberius::Config::new();
+        cfg.host(self.host);
+        cfg.port(self.port);
+        if let Some(i) = self.instance {
+            cfg.instance_name(i);
+        }
+        if let Some(db) = self.conn.database.as_deref().filter(|d| !d.is_empty()) {
+            cfg.database(db);
+        }
+        cfg.application_name("Kvero");
+        cfg.encryption(self.level);
+        if self.legacy {
+            cfg.openssl_connector(self.connector().map_err(Refusal::Failed)?);
+        } else {
+            cfg.rustls_client_config(self.tls_config.clone());
+        }
+        // A query tool waits as long as the query runs; cancel is the user's.
+        cfg.command_timeout(None);
+        // The login's own limit bounds the handshake, with its own message. tiberius's 15 s cut
+        // a paused Azure SQL database off just before it answers 40613, at 15.5 s (E1).
+        cfg.handshake_timeout(None);
+        cfg.authentication(self.login.method(password));
+        match Client::connect(cfg, transport.compat()).await {
+            Ok(client) => Ok((client, link)),
+            Err(e) => {
+                // `prefer` takes a plain session from a server that cannot encrypt it.
+                if self.conn.tls() == TlsMode::Prefer
+                    && self.level == EncryptionLevel::On
+                    && matches!(&e, tiberius::error::Error::Protocol(m) if m.contains("encryption level"))
+                {
+                    self.level = EncryptionLevel::Off;
+                    return Err(Refusal::Again);
+                }
+                if let (Some(i), tiberius::error::Error::Protocol(m)) = (self.instance, &e)
+                    && m.contains("requested instance")
+                {
+                    let mut msg = format!("the server at {}:{} is not instance {i}", self.host, self.port);
+                    if self.conn.port.is_some() {
+                        msg.push_str(": the port belongs to another instance; leave it empty to ask the SQL Server Browser for it");
+                    }
+                    return Err(Refusal::Failed(DbError::new(Stage::Login, msg)));
+                }
+                // A server that refused the handshake may know only outdated TLS: the user is
+                // asked whether to allow it.
+                // Not for a token: Azure never needs outdated TLS, and a token must not go
+                // over a handshake that weak.
+                if !self.legacy && self.entra.is_none() && matches!(&e, tiberius::error::Error::TlsRefused(_)) {
+                    let error = tds_error(&e, Stage::Login);
+                    let kind = PromptKind::LegacyTls {
+                        connection: self.kept.map(str::to_string),
+                        name: self.conn.name.clone(),
+                        host: self.host.to_string(),
+                        reason: error.message.clone(),
+                    };
+                    return Err(Refusal::Ask { kind: Box::new(kind), error });
+                }
+                if let tiberius::error::Error::Server(t) = &e
+                    && let Some(err) = azure_error(self.conn, t.code(), t.message())
+                {
+                    return Err(Refusal::Failed(err));
+                }
+                // The server refuses a login without a password as one with a wrong one. A
+                // Windows login has no password to ask for: its refusal is the answer.
+                let rejected = matches!(&e, tiberius::error::Error::Server(t) if t.code() == LOGIN_FAILED);
+                let mut err = tds_error(&e, Stage::Login);
+                if self.legacy && err.stage == Stage::Tls {
+                    err.message = format!("{} (with outdated TLS allowed)", err.message);
+                }
+                if rejected && let Some(entra) = &self.entra {
+                    let server = if let tiberius::error::Error::Server(t) = &e { t.message() } else { "" };
+                    err.message = entra_refused(self.conn, &entra.who.to_string(), server);
+                    return Err(Refusal::Token(err));
+                }
+                if rejected && matches!(self.login, Who::Windows(_)) {
+                    err.message = format!("{} (Windows login: the server has no login for this Windows user, or takes only Kerberos)", err.message);
+                    return Err(Refusal::Failed(err));
+                }
+                Err(if rejected { Refusal::Password(err) } else { Refusal::Failed(err) })
+            }
+        }
+    }
+
+    fn tls(&self, _: &(TdsClient, Watch)) -> bool {
+        self.level != EncryptionLevel::Off
+    }
+
+    fn answered(&mut self, answer: &Answer) -> bool {
+        self.legacy = matches!(answer, Answer::Allow { .. });
+        self.legacy
+    }
+
+    async fn renew(&mut self) -> Result<Option<Secret>, DbError> {
+        let Some(EntraLogin { who, entra }) = &mut self.entra else { return Ok(None) };
+        let Some(token) = entra.renew(self.conn, self.kept).await? else { return Ok(None) };
+        *who = token.signed_in();
+        Ok(Some(token.secret))
+    }
+}
+
+/// What the server's refusal of a token (18456) most likely means. Azure says when the token
+/// has run out ("Token is expired.", checked in E1); an open session outlives its token, a new
+/// login does not. Otherwise: Entra accounts are mostly contained users of one database, so
+/// without a database the login went to `master`, where such an account has no login.
+fn entra_refused(conn: &Connection, who: &str, server: &str) -> String {
+    if server.contains("Token is expired") {
+        return match conn.auth() {
+            DbAuth::EntraToken => format!("the token of {who} has run out: paste a new one"),
+            _ => format!("the token of {who} has run out, and so had the one the Azure CLI gave next: check the computer's clock"),
+        };
+    }
+    match conn.database.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        Some(db) => format!("the server refused the token of {who}: the account may have no user in database {db}"),
+        None => format!("the server refused the token of {who}: the account may have no login in master; give the database it has a user in"),
+    }
+}
+
+/// Ours for Azure SQL's two usual first refusals, for any login: a firewall that does not let
+/// the client's address in (which behind SSH is the SSH host's), and a database that is not
+/// available, which for a paused serverless database means it is waking up. No retry of our own:
+/// waking takes about a minute, and the user decides when to try again. The firewall's refusal
+/// runs the connection's script before connecting again (PLAN-CONNECT-SCRIPT section 4): for a
+/// connection with a script, the script is what allows the address, not the portal, and the
+/// connect's error says that it ran ([`crate::script::Retry::told`]).
+fn azure_refused(conn: &Connection, code: u32, server: &str) -> Option<String> {
+    match code {
+        FIREWALL => {
+            let address = quoted_after(server, "IP address").map_or_else(|| "this client's address".to_string(), |a| format!("address {a}"));
+            let whose = if conn.ssh.is_some() { " (behind SSH: the SSH host's address)" } else { "" };
+            Some(match &conn.before {
+                Some(_) => format!("the server's firewall does not let {address} in{whose}; a new rule can take a few minutes"),
+                None => format!(
+                    "the server's firewall does not let {address} in{whose}: allow it in the server's networking settings (Azure portal: the SQL server, Networking); a new rule can take a few minutes"
+                ),
+            })
+        }
+        NOT_AVAILABLE => {
+            let database = conn.database.as_deref().map(str::trim).filter(|d| !d.is_empty()).map_or_else(String::new, |d| format!(" {d}"));
+            Some(format!("the database{database} is not available right now; a paused serverless database is waking up: try again in a minute"))
+        }
+        _ => None,
+    }
+}
+
+/// The login error for Azure SQL's refusal `code` with the server's text `server`, when it is
+/// one of ours ([`azure_refused`]). The firewall's names the address it refused for the scripts
+/// before connecting, which run again for it.
+fn azure_error(conn: &Connection, code: u32, server: &str) -> Option<DbError> {
+    let err = DbError::new(Stage::Login, azure_refused(conn, code, server)?).with_number(i64::from(code));
+    Some(match code {
+        FIREWALL => err.with_blocked(Blocked::Login { seen: quoted_after(server, "IP address").map(str::to_string) }),
+        _ => err,
+    })
+}
+
+/// The first `'…'` after `label` in `message`.
+fn quoted_after<'m>(message: &'m str, label: &str) -> Option<&'m str> {
+    let rest = &message[message.find(label)? + label.len()..];
+    let start = rest.find('\'')? + 1;
+    let len = rest[start..].find('\'')?;
+    Some(&rest[start..start + len]).filter(|a| !a.is_empty() && a.len() <= 45)
+}
+
+/// Connects and logs in (see [`crate::login`]). For a SQL login, a password the keyring does
+/// not have is asked through the prompt bridge after the server rejected the login, and a
+/// rejected stored password is asked again; a Windows login asks nothing.
+pub(crate) async fn connect(ctx: &ConnectCtx, conn: &Connection, progress: &mut (dyn FnMut(Stage) + Send)) -> Result<MssqlSession, DbError> {
+    let host = login::host(conn)?;
+    let instance = conn.instance();
+    let who = who(conn)?;
+    // What the questions for a password name; the other logins are asked none.
+    let user = match who {
+        Who::Sql(u) => u,
+        Who::Windows(_) | Who::Entra => "",
+    };
+    // An Entra ID login's token goes only to a server whose certificate is checked against its
+    // name: refused before the Azure CLI runs.
+    kvero_core::config::connect_check(conn)?;
+    // The login is always encrypted; `off` leaves the rest of the session plain. Only `verify`
+    // checks the certificate (`TrustServerCertificate=false`), against the name in the profile.
+    let tls_config = if conn.tls() == TlsMode::Verify {
+        let config = tls::verifying(conn.tls_ca.as_deref())?;
+        tls::server_name(&host)?;
+        config
+    } else {
+        tls::unchecked()?
+    };
+    let level = match conn.tls() {
+        TlsMode::Off => EncryptionLevel::Off,
+        TlsMode::Prefer => EncryptionLevel::On,
+        TlsMode::Require | TlsMode::Verify => EncryptionLevel::Required,
+    };
+    // The token comes first, before SSH and the network: a missing or signed-out Azure CLI
+    // fails at once.
+    let token = match who {
+        Who::Entra => {
+            let t = Entra::login_token(ctx, conn).await?;
+            progress(Stage::Token);
+            Some(t)
+        }
+        _ => None,
+    };
+    let route = route(ctx, conn).await?;
+    let port = match conn.effective_port() {
+        Some(Port::FromBrowser(i)) => {
+            // The Browser answers over UDP, which an SSH tunnel does not carry.
+            if !matches!(route, Route::Direct) {
+                return Err(DbError::new(
+                    Stage::Channel,
+                    format!("behind SSH the SQL Server Browser cannot be asked for the port of instance {i}: give the port"),
+                ));
+            }
+            browser::instance_port(&host, browser::BROWSER_PORT, i).await?
+        }
+        _ => login::port(conn)?,
+    };
+    // Never for a token (see `MsLogin::attempt`), whatever the profile says.
+    let legacy = conn.tls_legacy && !matches!(who, Who::Entra);
+    let entra = token.as_ref().map(|t| EntraLogin { who: t.signed_in(), entra: &ctx.entra });
+    let kept = ctx.kept_id(conn);
+    let mut login = MsLogin { conn, kept, route: &route, host: &host, port, instance, login: who, entra, tls_config, level, legacy, connector: None };
+    let (client, link) = match token {
+        Some(t) => login::log_in_with_token(ctx, conn, t.secret, &mut login, &mut *progress).await?,
+        None => login::log_in(ctx, conn, user, &mut login, &mut *progress).await?.0,
+    };
+    let tls = login.level != EncryptionLevel::Off;
+    let mut s = MssqlSession::start(client, link, tls, login.legacy);
+    // The token that logged in, which a renewal after a refusal may have replaced.
+    s.signed_in = login.entra.map(|e| e.who);
+    s.load_info().await;
+    progress(Stage::Login);
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvero_core::driver::{Engine, ErrorCode};
+
+    /// A SQL login needs its user; a Windows login needs none and keeps no password, and is
+    /// made only on Windows, which a profile elsewhere is told at the login.
+    #[test]
+    fn who_logs_in() {
+        let mut c = Connection::new(Engine::Mssql);
+        let missing = who(&c).err().unwrap();
+        assert_eq!(missing.stage, Stage::Login);
+        assert!(missing.message.contains("no user given"), "{}", missing.message);
+        c.user = Some("report".into());
+        assert!(matches!(who(&c), Ok(Who::Sql("report"))));
+        assert!(c.uses_password());
+
+        c.auth = DbAuth::Windows;
+        assert!(!c.uses_password());
+        #[cfg(windows)]
+        assert_eq!(who(&c).ok().map(|w| w.method(None)), Some(AuthMethod::Integrated));
+        #[cfg(not(windows))]
+        {
+            let e = who(&c).err().unwrap();
+            assert_eq!(e.stage, Stage::Login);
+            assert!(e.message.contains("only where Kvero runs on Windows"), "{}", e.message);
+        }
+        // Another engine's profile that names it logs in with its own login.
+        c.engine = Engine::Postgres;
+        assert!(c.uses_password());
+    }
+
+    /// Azure's firewall refusal names the address (behind SSH, the SSH host's, which ours says);
+    /// a database that is not available is said to be waking up. Other numbers are not ours.
+    #[test]
+    fn azure_refusals_say_what_to_do() {
+        let firewall = "Cannot open server 'kvero' requested by the login. Client with IP address '203.0.113.7' is not allowed to access the server.  To enable access, use the Azure Management Portal or run sp_set_firewall_rule on the master database to create a firewall rule for this IP address or address range.  It may take up to five minutes for this change to take effect.";
+        let mut c = Connection::new(Engine::Mssql);
+        assert_eq!(
+            azure_refused(&c, FIREWALL, firewall).as_deref(),
+            Some(
+                "the server's firewall does not let address 203.0.113.7 in: allow it in the server's networking settings (Azure portal: the SQL server, Networking); a new rule can take a few minutes"
+            )
+        );
+        c.ssh = Some("jump".into());
+        let behind = azure_refused(&c, FIREWALL, "no address here").unwrap();
+        assert!(behind.starts_with("the server's firewall does not let this client's address in (behind SSH: the SSH host's address): "), "{behind}");
+        c.database = Some("erp".into());
+        assert_eq!(
+            azure_refused(&c, NOT_AVAILABLE, "Database 'erp' on server 'kvero' is not currently available.").as_deref(),
+            Some("the database erp is not available right now; a paused serverless database is waking up: try again in a minute")
+        );
+        assert_eq!(azure_refused(&c, LOGIN_FAILED, firewall), None);
+    }
+
+    /// PLAN-CONNECT-SCRIPT section 4: the firewall's refusal runs the connection's script again,
+    /// which is told the address the server saw; for a connection with a script, the error does
+    /// not send the user to the portal, as the script is what allows the address. A database
+    /// that is not available is no firewall's doing.
+    #[test]
+    fn the_firewall_refusal_runs_the_script_again() {
+        let firewall = "Cannot open server 'kvero' requested by the login. Client with IP address '203.0.113.7' is not allowed to access the server.";
+        let mut c = Connection::new(Engine::Mssql);
+        let e = azure_error(&c, FIREWALL, firewall).unwrap();
+        assert_eq!((e.stage, e.code), (Stage::Login, Some(ErrorCode::Number(40615))));
+        assert_eq!(e.blocked.as_deref(), Some(&Blocked::Login { seen: Some("203.0.113.7".into()) }));
+        assert_eq!(azure_error(&c, FIREWALL, "no address here").unwrap().blocked.as_deref(), Some(&Blocked::Login { seen: None }));
+        c.before = Some("acme-fw".into());
+        assert_eq!(
+            azure_error(&c, FIREWALL, firewall).unwrap().message,
+            "the server's firewall does not let address 203.0.113.7 in; a new rule can take a few minutes"
+        );
+        assert_eq!(azure_error(&c, NOT_AVAILABLE, "Database 'erp' on server 'kvero' is not currently available.").unwrap().blocked, None);
+    }
+
+    /// A refused token: run out (Azure says so), else no user in the database, or none given.
+    #[test]
+    fn a_refused_token_says_why() {
+        let expired = "Login failed for user '<token-identified principal>'. Token is expired.";
+        let other = "Login failed for user '<token-identified principal>'.";
+        let mut c = Connection::new(Engine::Mssql);
+        c.auth = DbAuth::EntraToken;
+        assert_eq!(entra_refused(&c, "ann", expired), "the token of ann has run out: paste a new one");
+        c.auth = DbAuth::EntraCli;
+        assert!(entra_refused(&c, "ann", expired).ends_with("check the computer's clock"));
+        assert!(entra_refused(&c, "ann", other).ends_with("give the database it has a user in"));
+        c.database = Some("erp".into());
+        assert_eq!(entra_refused(&c, "ann", other), "the server refused the token of ann: the account may have no user in database erp");
+    }
+}

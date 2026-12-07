@@ -1,0 +1,63 @@
+# Known limits
+
+- **No inline grid editing:** `INSERT`, `UPDATE`, `DELETE`, and DDL statements are run from the
+  editor. On `prod` connections, anything other than a plain `SELECT`, `WITH`, `SHOW`, or `EXPLAIN`
+  prompts for confirmation (including when pinning or refreshing a pinned result). Full-result
+  export is only available for read-only queries.
+- **SQL Server:**
+  - Supports SQL logins and, on Windows, the signed-in Windows user (`auth = "windows"`, using
+    NTLM; servers that require Kerberos only will reject it). Logging in as a different Windows
+    account is not supported.
+  - Entra ID auth uses the Azure CLI (`az`) or a pasted token only. Interactive browser login,
+    device code flow, and built-in service principal auth are not supported (a service principal
+    already signed into `az` works).
+  - Azure Government and Azure China endpoints are detected by hostname
+    (`*.database.usgovcloudapi.net`, `*.database.chinacloudapi.cn`) and require `az cloud set` to
+    match; only the public cloud has been tested.
+  - Azure SQL's `Redirect` connection policy is not followed; if connecting through a jump host
+    inside Azure, set the server's connection policy to `Proxy`.
+  - Named instances behind SSH require an explicit port because SSH does not forward UDP for the
+    SQL Server Browser service.
+- **Azure Monitor Logs (Application Insights and Log Analytics):**
+  - Azure truncates results at 500,000 rows or 64 MB of data, whichever comes first. Kvero displays
+    the returned rows and logs a warning suggesting `project`, `summarize`, or a shorter time
+    range. Truncated results cannot be pinned or exported in full; existing target files or pinned
+    tables are left unchanged and an error explains why.
+  - Azure enforces a limit of 5 concurrent queries per user (additional queries queue for up to 3
+    minutes) and 200 requests per 30 seconds.
+  - Canceling stops the client download immediately, but Azure provides no server-side cancellation
+    API, so the query may keep running on the backend.
+  - Queries against Basic and Auxiliary tables may incur per-GB scan charges; Kvero does not warn
+    before running them.
+  - All time ranges are in UTC.
+  - Responses larger than `memory_budget_mb` are rejected rather than partially read.
+  - Authentication uses the Azure CLI only (no API keys or browser sign-in) and only supports the
+    public cloud (`endpoint` does not support other sovereign cloud APIs).
+  - MCP clients are restricted to one validated query at a time, with no saved functions, a fixed
+    allowlist of `evaluate` plugins, and no cross-resource queries (see [`mcp.md`](mcp.md)).
+- **Temporary table uploads behind connection poolers:** Uploaded tables are created as temporary
+  tables in the tab's session. Behind a transaction-mode pooler like PgBouncer, subsequent
+  statements may land on a different backend connection where the table does not exist ("relation
+  does not exist"), leaving the temporary table behind on a connection reused by other clients.
+  Kvero cannot detect transaction pooling; use **Copy as VALUES table** instead.
+- **Pre-connect scripts:** Scripts run directly without a shell (invoke `sh -c` or similar if you
+  need shell features), and MCP tabs refuse unapproved scripts rather than prompting (see
+  [`scripts.md`](scripts.md)).
+- **Sorting and filtering:** Only apply to rows already loaded in the grid. Paused results must be
+  loaded first (up to `memory_budget_mb`). Filtering matches text anywhere in a row; per-column
+  filters are not supported.
+- **Editor find:** Supports find only (no find-and-replace) and selects the current match without
+  highlighting other matches.
+- **Cell viewer wrapping and large values:**
+  - Wrapping is calculated using monospace character widths, so glyphs from fallback fonts with
+    different widths can cause slightly uneven line lengths. Lines longer than 4 KB are split
+    across multiple display lines.
+  - Values larger than 1 MB are formatted on a background thread while the pane shows a loading
+    message (roughly 0.2 s for 32 MB of JSON and 0.3 s for 32 MB of XML, using around 190 MB of
+    memory while displayed). The rest of the UI stays responsive.
+- **Clipboard and large pastes:** Pasting ignores clipboard payloads larger than 16 MiB or
+  containing invalid UTF-8. Pasting or undoing very large blocks of text in the editor is slow
+  (roughly 0.2 s for 10,000 lines).
+- **Windows Credential Manager secret size:** Saved passwords and passphrases on Windows are
+  limited to 1,280 UTF-16 characters by Credential Manager; longer secrets stay in memory for the
+  session only.

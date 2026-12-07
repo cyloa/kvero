@@ -1,0 +1,410 @@
+//! The pointer: presses, drags, the wheel and the cursor's shape over each part of the
+//! window. What is under the pointer is worked out in one place ([`AppState::region_at`]). A
+//! drag goes on where it started: the state keeps which widget took the press ([`Capture`]),
+//! apart from the grid, which holds a press it took itself ([`Grid::held`]).
+//!
+//! [`Grid::held`]: kvero_ui::widgets::grid::Grid::held
+
+use std::time::Instant;
+
+use kvero_ui::widgets::statusbar::StatusAction;
+use kvero_ui::widgets::tabs::TabsAction;
+use kvero_ui::widgets::{Host, Input, Reply, Ui};
+use kvero_ui::window::{CursorIcon, MouseButton};
+
+use crate::find::FindHit;
+use crate::keymap::Focus;
+use crate::results::View;
+
+use super::AppState;
+use super::schema::pane_of;
+
+/// What a click on a segment of the status bar does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StatusCmd {
+    /// The connection's environment and name: the switcher.
+    Switcher,
+    /// The badge of the MCP requests that wait: the request card.
+    McpCard,
+    /// The time range (Azure Monitor Logs): the list of ranges.
+    TimeRange,
+}
+
+/// What the pointer is dragging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Capture {
+    SideSplit,
+    EditSplit,
+    /// The divider between the chart and the grid in the split view.
+    ChartSplit,
+    Editor,
+    Sidebar,
+    Viewer,
+    Messages,
+}
+
+/// The part of the window at a point, as the last frame laid it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Region {
+    Status,
+    /// The switch over an MCP tab's editor: whether the edited SQL goes back.
+    McpSwitch,
+    /// The box in the bar of the time range over the editor: its list.
+    RangeBox,
+    Tabs,
+    Sidebar,
+    /// The find bar, over the top right of the editor.
+    Find(FindHit),
+    Editor,
+    /// The strip of the results' sub-tabs.
+    ResultTabs,
+    /// The cell viewer, beside the grid.
+    Viewer,
+    /// The filter strip over the grid; `close`: its ✕.
+    Filter {
+        close: bool,
+    },
+    /// The result body showing the messages.
+    Messages,
+    /// The result body showing a result's grid (or nothing yet).
+    Grid,
+    Nothing,
+}
+
+impl Region {
+    /// Whether the region is part of the result body.
+    fn in_result_body(self) -> bool {
+        matches!(self, Region::Viewer | Region::Filter { .. } | Region::Messages | Region::Grid)
+    }
+}
+
+impl AppState {
+    /// What is at (x, y). The find bar lies over the editor, and the viewer and the filter
+    /// strip within the result body: those are taken first.
+    pub(super) fn region_at(&self, x: f64, y: f64) -> Region {
+        let l = &self.layout;
+        if l.status.contains(x, y) {
+            Region::Status
+        } else if l.mcp_switch.contains(x, y) {
+            Region::McpSwitch
+        } else if l.range_box.contains(x, y) {
+            Region::RangeBox
+        } else if l.tabs.contains(x, y) {
+            Region::Tabs
+        } else if l.sidebar.contains(x, y) {
+            Region::Sidebar
+        } else if let Some(hit) = self.find.as_ref().and_then(|f| f.hit(x, y)) {
+            Region::Find(hit)
+        } else if l.editor.contains(x, y) {
+            Region::Editor
+        } else if l.result_tabs.contains(x, y) {
+            Region::ResultTabs
+        } else if l.viewer.contains(x, y) {
+            Region::Viewer
+        } else if l.filter.contains(x, y) {
+            Region::Filter { close: l.filter_close.contains(x, y) }
+        } else if l.result_body.contains(x, y) {
+            if self.tabs.active().output.view == View::Messages { Region::Messages } else { Region::Grid }
+        } else {
+            Region::Nothing
+        }
+    }
+
+    pub fn cursor(&self) -> CursorIcon {
+        if let Some(c) = self.side_split.cursor_icon().or(self.edit_split.cursor_icon()).or(self.chart_split.cursor_icon()) {
+            return c;
+        }
+        if !self.modals.is_empty() {
+            return CursorIcon::Default;
+        }
+        let (x, y) = self.pointer;
+        let region = self.region_at(x, y);
+        let t = self.tabs.active();
+        if region == Region::ResultTabs && self.menu.is_none() && t.output.result_tabs.controls.hit(x, y).is_some() {
+            return CursorIcon::Pointer;
+        }
+        if matches!(region, Region::Editor | Region::Find(_)) || self.capture == Some(Capture::Editor) {
+            return t.editor.cursor_icon();
+        }
+        if let Some(r) = t.current_result()
+            && (region.in_result_body() || r.body_held())
+        {
+            return r.body_cursor_icon(x, y);
+        }
+        // The messages' text can be selected.
+        if t.output.view == View::Messages && !t.output.messages.lines.is_empty() && (region.in_result_body() || self.capture == Some(Capture::Messages)) {
+            return CursorIcon::Text;
+        }
+        CursorIcon::Default
+    }
+
+    pub(super) fn pointer_input(&mut self, host: &mut dyn Host, input: &Input, now: Instant) -> bool {
+        let (x, y) = self.pointer;
+        // A drag goes on where it started.
+        if let Some(cap) = self.capture {
+            let release = matches!(input, Input::Release { .. });
+            let redraw = self.captured(host, cap, input, now);
+            if release {
+                self.capture = None;
+                if matches!(cap, Capture::SideSplit | Capture::EditSplit) {
+                    self.touched();
+                }
+            }
+            return redraw || release;
+        }
+        // The grid holds a press it took, or the chart a zoom's drag: it follows the pointer,
+        // and the release ends it. The pointer leaving the window goes on below, where the
+        // chart takes it as the end of its drag (the grid keeps its own: on X11 the pointer
+        // comes back with the button held). A press while it holds is one whose release went
+        // elsewhere: the hold ends, and the press goes where it lands.
+        if self.tabs.active().current_result().is_some_and(|r| r.body_held()) {
+            match input {
+                Input::PointerMove { .. } => return self.grid_input(host, input, now),
+                Input::Release { .. } => {
+                    self.grid_input(host, input, now);
+                    return true;
+                }
+                Input::Press { .. } => {
+                    let mut ui = ui!(self, now);
+                    if let Some(r) = self.tabs.active_mut().current_result_mut() {
+                        r.end_hold(&mut ui, host);
+                    }
+                }
+                Input::PointerLeft => {}
+                _ => return false,
+            }
+        }
+        let region = self.region_at(x, y);
+        let mut ui = ui!(self, now);
+        // The dividers first: they take presses a few pixels either side of the line.
+        let a = self.side_split.handle(&mut ui, host, input);
+        if matches!(input, Input::Press { .. }) && a.handled() {
+            self.capture = Some(Capture::SideSplit);
+            return true;
+        }
+        let b = self.edit_split.handle(&mut ui, host, input);
+        if matches!(input, Input::Press { .. }) && b.handled() {
+            self.capture = Some(Capture::EditSplit);
+            return true;
+        }
+        let d = self.chart_split.handle(&mut ui, host, input);
+        if matches!(input, Input::Press { .. }) && d.handled() {
+            self.capture = Some(Capture::ChartSplit);
+            return true;
+        }
+        let mut redraw = a.redraw() || b.redraw() || d.redraw();
+        match input {
+            Input::PointerMove { .. } | Input::PointerLeft => {
+                let (px, py) = if matches!(input, Input::PointerLeft) { (-1.0, -1.0) } else { (x, y) };
+                redraw |= self.range_hover_at(px, py);
+                // The result strip's controls light under the pointer, and say what they do
+                // once it rests on one.
+                let controls = &mut self.tabs.active_mut().output.result_tabs.controls;
+                redraw |= controls.pointer_move(px, py);
+                redraw |= if controls.tip(px, py).is_some() { self.tip.pointer_moved(px, py, now) } else { self.tip.hide() };
+                let mut ui = ui!(self, now);
+                redraw |= self.strip.handle(&mut ui, host, input).redraw();
+                redraw |= self.sidebar.handle(&mut ui, host, input, pane_of(&mut self.schemas, self.tabs.active())).redraw();
+                // The result body's panes: what lights under the pointer, and where the wheel
+                // goes.
+                redraw |= self.grid_input(host, input, now);
+                if self.tabs.active().output.view == View::Messages {
+                    redraw |= self.messages_input(host, input, now);
+                }
+                if self.viewer_open {
+                    redraw |= self.viewer_input(host, input, now);
+                }
+                redraw
+            }
+            Input::Press { button, .. } => self.press(host, input, *button, now),
+            Input::Release { .. } => redraw,
+            Input::WheelLines { .. } | Input::WheelPixels { .. } => {
+                let lines = matches!(input, Input::WheelLines { .. });
+                let t = self.tabs.active_mut();
+                match region {
+                    Region::Tabs if lines => self.strip.handle(&mut ui, host, input).redraw(),
+                    Region::Sidebar => self.sidebar.handle(&mut ui, host, input, pane_of(&mut self.schemas, self.tabs.active())).redraw(),
+                    Region::Find(_) | Region::Editor => t.editor.handle(&mut ui, host, input).redraw(),
+                    Region::Viewer => self.viewer_input(host, input, now),
+                    Region::Filter { .. } | Region::Messages | Region::Grid => match t.output.view {
+                        View::Messages => self.messages_input(host, input, now),
+                        View::Result(_) => self.grid_input(host, input, now),
+                        // The result of the run before is only shown: it does not scroll.
+                        View::Stale => false,
+                    },
+                    Region::Status | Region::McpSwitch | Region::RangeBox | Region::Tabs | Region::ResultTabs | Region::Nothing => false,
+                }
+            }
+            _ => redraw,
+        }
+    }
+
+    fn press(&mut self, host: &mut dyn Host, input: &Input, button: MouseButton, now: Instant) -> bool {
+        let (x, y) = self.pointer;
+        match self.region_at(x, y) {
+            Region::Status => {
+                let mut ui = ui!(self, now);
+                match self.status.handle(&mut ui, host, input) {
+                    Reply::Action(StatusAction::Clicked(StatusCmd::Switcher)) => self.open_switcher(host, now),
+                    Reply::Action(StatusAction::Clicked(StatusCmd::McpCard)) => self.open_mcp_card(host, now),
+                    Reply::Action(StatusAction::Clicked(StatusCmd::TimeRange)) => self.range_list(super::range::ListFrom::Status, now),
+                    _ => {}
+                }
+                true
+            }
+            Region::McpSwitch if button == MouseButton::Left => {
+                self.mcp_toggle_send_back();
+                true
+            }
+            Region::McpSwitch => false,
+            Region::RangeBox if button == MouseButton::Left => {
+                self.range_list(super::range::ListFrom::Bar, now);
+                true
+            }
+            Region::RangeBox => false,
+            Region::Tabs => {
+                let mut ui = ui!(self, now);
+                match self.strip.handle(&mut ui, host, input) {
+                    Reply::Action(TabsAction::Select(i)) => {
+                        self.activate_at(host, i);
+                        true
+                    }
+                    Reply::Action(TabsAction::Close(i)) => {
+                        if let Some(tab) = self.tabs.id_at(i) {
+                            self.request_close(host, tab);
+                        }
+                        true
+                    }
+                    Reply::Action(TabsAction::New) => {
+                        self.new_tab(host);
+                        true
+                    }
+                    Reply::Action(TabsAction::More(at)) => {
+                        self.tab_menu(at);
+                        true
+                    }
+                    r => r.redraw(),
+                }
+            }
+            Region::Sidebar => {
+                if self.focus != Focus::Sidebar {
+                    self.set_focus(host, Focus::Sidebar);
+                }
+                let mut ui = ui!(self, now);
+                let r = self.sidebar.handle(&mut ui, host, input, pane_of(&mut self.schemas, self.tabs.active()));
+                if button == MouseButton::Left {
+                    self.capture = Some(Capture::Sidebar);
+                }
+                self.side_reply(host, r, now);
+                true
+            }
+            Region::Find(hit) if button == MouseButton::Left => {
+                match hit {
+                    FindHit::Previous => self.find_go(false, Some(true)),
+                    FindHit::Next => self.find_go(false, Some(false)),
+                    FindHit::Close => self.close_find(host),
+                    FindHit::Field => {
+                        if self.focus != Focus::Find {
+                            self.set_focus(host, Focus::Find);
+                        }
+                        let mut ui = ui!(self, now);
+                        if let Some(f) = &mut self.find {
+                            f.field.handle(&mut ui, host, input);
+                        }
+                    }
+                }
+                true
+            }
+            // Other buttons go through the find bar to the editor under it.
+            Region::Find(_) | Region::Editor => {
+                if self.focus != Focus::Editor {
+                    self.set_focus(host, Focus::Editor);
+                }
+                let mut ui = ui!(self, now);
+                self.tabs.active_mut().editor.handle(&mut ui, host, input);
+                if button == MouseButton::Left {
+                    self.capture = Some(Capture::Editor);
+                }
+                true
+            }
+            Region::ResultTabs if let Some(hit) = self.tabs.active().output.result_tabs.controls.hit(x, y) => {
+                if button == MouseButton::Left {
+                    self.strip_pressed(host, hit, now);
+                }
+                true
+            }
+            Region::ResultTabs => {
+                let t = self.tabs.active_mut();
+                // The strip's tabs are those of the last frame: the stale result's may have gone
+                // since (its run gave a result or ended), and a view on it would show nothing.
+                if let Some(v) = t.output.result_tabs.hit(x, y).filter(|v| *v != View::Stale || t.output.stale.is_some()) {
+                    t.output.view = v;
+                    let f = if matches!(v, View::Result(_)) { Focus::Results } else { self.focus };
+                    self.set_focus(host, f);
+                }
+                true
+            }
+            Region::Viewer => {
+                if self.focus != Focus::Viewer {
+                    self.set_focus(host, Focus::Viewer);
+                }
+                if button == MouseButton::Left {
+                    self.viewer_input(host, input, now);
+                    self.capture = Some(Capture::Viewer);
+                }
+                true
+            }
+            Region::Filter { close: true } => {
+                // The filter loses the keyboard with its text.
+                if let Some(r) = self.tabs.active_mut().current_result_mut() {
+                    r.clear_filter();
+                }
+                true
+            }
+            Region::Filter { close: false } => {
+                if self.focus != Focus::Results {
+                    self.set_focus(host, Focus::Results);
+                }
+                true
+            }
+            Region::Messages => {
+                // The messages take the keyboard too, for Ctrl+A and Ctrl+C.
+                if self.focus != Focus::Results {
+                    self.set_focus(host, Focus::Results);
+                }
+                if button == MouseButton::Left {
+                    self.messages_input(host, input, now);
+                    self.capture = Some(Capture::Messages);
+                } else if button == MouseButton::Right {
+                    // The selection stays, for the menu's Copy.
+                    self.messages_menu((x as i32, y as i32), x, y);
+                }
+                true
+            }
+            Region::Grid => {
+                if self.tabs.active().current_result().is_some() && self.focus != Focus::Results {
+                    self.set_focus(host, Focus::Results);
+                }
+                // The grid holds a press it takes until the release; a right click opens its menu.
+                self.grid_input(host, input, now);
+                true
+            }
+            Region::Nothing => false,
+        }
+    }
+
+    fn captured(&mut self, host: &mut dyn Host, cap: Capture, input: &Input, now: Instant) -> bool {
+        let mut ui = ui!(self, now);
+        match cap {
+            Capture::SideSplit => self.side_split.handle(&mut ui, host, input).redraw(),
+            Capture::EditSplit => self.edit_split.handle(&mut ui, host, input).redraw(),
+            Capture::ChartSplit => self.chart_split.handle(&mut ui, host, input).redraw(),
+            Capture::Sidebar => self.sidebar.handle(&mut ui, host, input, pane_of(&mut self.schemas, self.tabs.active())).redraw(),
+            Capture::Editor => self.tabs.active_mut().editor.handle(&mut ui, host, input).redraw(),
+            // A selection being dragged in a text pane takes the moves and the release only.
+            Capture::Viewer | Capture::Messages if !matches!(input, Input::PointerMove { .. } | Input::Release { .. }) => false,
+            Capture::Viewer => self.viewer_input(host, input, now),
+            Capture::Messages => self.messages_input(host, input, now),
+        }
+    }
+}

@@ -1,0 +1,861 @@
+//! The rig every test of the app shares: the app on a real engine (on SQLite files and Local, or
+//! the servers of a Docker rig) or on a script of the engine's part, driven by synthetic keys,
+//! clicks and control-socket requests, and drawn offscreen after every step as the window would,
+//! so the grid's geometry (which decides fetching more rows) is real.
+//!
+//! What a test reads of the app goes through the rig's readers, and what it does through input,
+//! engine events, MCP requests or the few writers of `kvero`'s `testing` feature. No test
+//! touches the state's fields, so a change to the state's shape changes this module, not the
+//! tests.
+//!
+//! - **One environment.** `Rig::builder()` makes a temporary folder with the config, the state,
+//!   the history and the engine's files in it ([`EngineOptions::isolated`]), with secrets in
+//!   memory only (or, with `.keyring()`, a keyring in memory) and no `ssh_config`: nothing of
+//!   the user's is read or written. File prompts start in that folder too.
+//! - **One clock.** Inputs, events and frames are given [`Rig::now`]: the time, plus what the
+//!   test let pass with [`Rig::pass`] (an MCP card is armed that way).
+//! - **One way to wait.** Every pump has a deadline ([`T`]) and says what it waited for.
+//! - **One way to answer.** The engine's questions are answered through their dialogs, and
+//!   buttons are found by their names ([`Rig::tab_to`]), never by counting Tabs.
+//! - **The modal on top is asked for by what it holds** (`r.modal::<PinForm>()`,
+//!   `r.top::<Confirm>()`): [`ModalKind`] says which variant holds which.
+//!
+//! Here are the rig, how it starts, its input and its readers. `pump` takes the engine's events
+//! in and answers its questions; `script` plays the engine's part against the commands the app
+//! sent, and makes every event a scripted test hands the app; `modals` finds the modal on top
+//! and its buttons; `mcp` is the control socket's side; `helpers` holds what the feature
+//! modules share besides the rig.
+
+mod helpers;
+mod mcp;
+mod modals;
+mod pump;
+mod script;
+
+pub use helpers::*;
+pub use mcp::*;
+pub use modals::*;
+pub use pump::*;
+pub use script::*;
+
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant, SystemTime};
+
+use kvero::connections::Connections;
+use kvero::export::Job;
+use kvero::find::FindBar;
+use kvero::keymap::Focus;
+use kvero::layout::Layout;
+use kvero::pins::Pinning;
+use kvero::schema::ConnSchema;
+use kvero::session::Session;
+use kvero::sidebar::{Row, Sidebar};
+use kvero::state::{AppState, EngineLink, Options, TabSet};
+use kvero::tab::QueryTab;
+use kvero::viewer::CellViewer;
+use kvero_core::config::{ConnectionsFile, Settings};
+use kvero_core::secrets::Secrets;
+use kvero_engine::{Command, Engine, EngineOptions, Event, PinInfo};
+use kvero_ui::canvas::{Canvas, Rect};
+use kvero_ui::text::Text;
+use kvero_ui::theme::Theme;
+use kvero_ui::widgets::editor::Editor;
+use kvero_ui::widgets::{Input, MemoryHost};
+use kvero_ui::window::{ModifiersState as M, MouseButton, NamedKey};
+
+/// How long a test waits for the engine before it fails.
+pub const T: Duration = Duration::from_secs(30);
+pub const NONE: M = M::empty();
+
+/// Records the commands instead of sending them: the script reads them, and so do the tests.
+#[derive(Clone, Default)]
+pub struct Recorder(pub Arc<Mutex<Vec<Command>>>);
+
+impl EngineLink for Recorder {
+    fn send(&self, cmd: Command) {
+        self.0.lock().unwrap().push(cmd);
+    }
+}
+
+/// A scripted rig's link: the recorder, and the engine's part in changing the kept secrets,
+/// which the script would otherwise have to play after every form that saves one.
+struct Scripted {
+    rec: Recorder,
+    secrets: Arc<Secrets>,
+}
+
+impl EngineLink for Scripted {
+    fn send(&self, cmd: Command) {
+        if let Command::Secret(op) = &cmd {
+            op.hold(&self.secrets);
+            let _ = op.clone().apply(&self.secrets);
+        }
+        self.rec.send(cmd);
+    }
+}
+
+/// The real engine, sharing the handle with the rig so it can be shut down at the end.
+struct Shared(Arc<Engine>);
+
+impl EngineLink for Shared {
+    fn send(&self, cmd: Command) {
+        self.0.send(cmd);
+    }
+}
+
+/// Sets up what the engine holds before the app starts: given the rig's folder, the engine and
+/// its events.
+type Prepare = Box<dyn FnOnce(&Path, &Engine, &Receiver<Event>)>;
+
+/// The app as the window drives it, the folder its files live in, and the last frame drawn.
+pub struct Rig {
+    /// First, so the engine stops (with the last handle to it) before the folder goes.
+    app: AppState,
+    events: Option<Receiver<Event>>,
+    engine: Option<Arc<Engine>>,
+    pub host: MemoryHost,
+    /// The app's secrets: in memory, shared with the engine as in the binary.
+    pub secrets: Arc<Secrets>,
+    /// The commands a scripted rig's app sent (none on a real engine).
+    pub rec: Recorder,
+    /// The engine's part, for a scripted rig.
+    pub script: Script,
+    /// What the MCP client was answered.
+    pub answers: Answers,
+    /// The call number of the next MCP request.
+    pub next_call: u64,
+    /// Every question a pump answered, by kind, in order.
+    pub asked: Vec<&'static str>,
+    /// What the test let pass on the rig's clock.
+    ahead: Duration,
+    pub w: u32,
+    pub h: u32,
+    pub buf: Vec<u32>,
+    /// The rig's folder; shared with the app's next run on it.
+    pub dir: Arc<tempfile::TempDir>,
+    /// Last, so the engine has stopped before a test that runs [`alone`] may start.
+    _share: Share,
+}
+
+/// Every rig holds this shared while it lives. A test whose timing the others would disturb
+/// takes it [`alone`]: it waits for the rigs under way to end, and no other starts meanwhile.
+static RIGS: RwLock<()> = RwLock::new(());
+
+thread_local! {
+    /// The shares this thread's test holds, its rigs' or its own [`alone`]: a second rig of the
+    /// same test takes none, so it never waits for a test queued behind its first.
+    static SHARES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// A rig's share of the process: a hold on [`RIGS`] for the test's first rig.
+struct Share {
+    _held: Option<RwLockReadGuard<'static, ()>>,
+}
+
+impl Share {
+    fn take() -> Share {
+        let first = SHARES.with(|s| s.replace(s.get() + 1)) == 0;
+        Share { _held: first.then(|| RIGS.read().unwrap_or_else(|p| p.into_inner())) }
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        SHARES.with(|s| s.set(s.get() - 1));
+    }
+}
+
+/// The process for the calling test alone until the guard goes; take it before the rig.
+pub struct Alone {
+    _held: RwLockWriteGuard<'static, ()>,
+}
+
+/// Makes the calling test the only one with a rig until the guard is dropped (see [`RIGS`]).
+pub fn alone() -> Alone {
+    let g = RIGS.write().unwrap_or_else(|p| p.into_inner());
+    SHARES.with(|s| s.set(s.get() + 1));
+    Alone { _held: g }
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        SHARES.with(|s| s.set(s.get() - 1));
+    }
+}
+
+/// How a [`Rig`] starts: its folder and config file, the settings, the theme and scale, the
+/// app's secrets and an MCP client. `start` puts the app on a real engine, `scripted` on a
+/// recorder with the script playing the engine.
+pub struct Builder {
+    connections: Option<String>,
+    settings: Settings,
+    theme: Theme,
+    scale: f32,
+    /// The window's size, logical pixels.
+    window: (u32, u32),
+    secrets: Option<Arc<Secrets>>,
+    folder: Option<Arc<tempfile::TempDir>>,
+    mcp: Option<String>,
+    mcp_client: Option<String>,
+    prepare: Option<Prepare>,
+}
+
+impl Builder {
+    /// `connections.toml` as written before the app starts; `$DIR` stands for the rig's folder.
+    /// Without it the file is empty, or as the earlier run on the same folder left it.
+    pub fn connections(mut self, text: &str) -> Builder {
+        self.connections = Some(text.to_string());
+        self
+    }
+
+    /// The settings of the app and of the engine `start` gives it.
+    pub fn settings(mut self, settings: Settings) -> Builder {
+        self.settings = settings;
+        self
+    }
+
+    /// The theme, and the scale of a window of 1280 by 800 logical pixels.
+    pub fn theme(mut self, theme: Theme, scale: f32) -> Builder {
+        self.theme = theme;
+        self.scale = scale;
+        self
+    }
+
+    /// A window of `w` by `h` logical pixels instead of 1280 by 800: a short one, for a panel
+    /// taller than it.
+    pub fn window(mut self, w: u32, h: u32) -> Builder {
+        self.window = (w, h);
+        self
+    }
+
+    /// The app's secrets, shared with the test so it can see what was kept: in memory, never
+    /// the desktop's keyring. Without it the rig makes a store that keeps secrets for the
+    /// session only, so no question offers "Remember".
+    pub fn secrets(mut self, secrets: Arc<Secrets>) -> Builder {
+        self.secrets = Some(secrets);
+        self
+    }
+
+    /// Secrets over a keyring in memory, so the questions offer "Remember" as with the system's
+    /// keyring.
+    pub fn keyring(self) -> Builder {
+        self.secrets(Arc::new(Secrets::memory_keyring()))
+    }
+
+    /// The rig on the folder of an earlier one, which goes on holding it: the app's next run.
+    pub fn folder(mut self, dir: Arc<tempfile::TempDir>) -> Builder {
+        self.folder = Some(dir);
+        self
+    }
+
+    /// An MCP client connected, which said hello from `project` (PLAN-MCP section 6).
+    pub fn mcp(mut self, project: &str) -> Builder {
+        self.mcp = Some(project.to_string());
+        self
+    }
+
+    /// The name the MCP client of `.mcp(project)` gave in `initialize`, sent with its hello as
+    /// the bridge sends it: not made fit to show.
+    pub fn mcp_client(mut self, name: &str) -> Builder {
+        self.mcp_client = Some(name.to_string());
+        self
+    }
+
+    /// Runs `f` on the rig's folder and the real engine before the app starts, to put data where
+    /// the test needs it.
+    pub fn prepare(mut self, f: impl FnOnce(&Path, &Engine, &Receiver<Event>) + 'static) -> Builder {
+        self.prepare = Some(Box::new(f));
+        self
+    }
+
+    /// The app on a real engine, on the same folder and secrets. `None` on a machine without
+    /// fonts, with a note: the test skips (`let Some(mut r) = ... else { return };`).
+    pub fn start(mut self) -> Option<Rig> {
+        let ui_text = Text::for_test(14.0)?;
+        let dir = self.make_folder();
+        // No test runs the user's own `az`: one without a fake CLI of its own gets one that is
+        // not there, which fails at once.
+        if self.settings.azure_cli.is_none() {
+            self.settings.azure_cli = Some(kvero_engine::testing::no_azure_cli(dir.path()));
+        }
+        let secrets = self.secrets.clone().unwrap_or_else(|| Arc::new(Secrets::session_only("tests")));
+        let mut eo = EngineOptions::isolated(dir.path());
+        eo.settings = self.settings.clone();
+        eo.secrets = secrets.clone();
+        let text = std::fs::read_to_string(connections_path(dir.path())).unwrap_or_default();
+        if let Ok(file) = ConnectionsFile::parse(&text) {
+            eo.connections = file.connections().to_vec();
+            eo.ssh = file.ssh_profiles().to_vec();
+        }
+        let (engine, events) = Engine::start(eo).expect("the engine starts");
+        if let Some(f) = self.prepare.take() {
+            f(dir.path(), &engine, &events);
+        }
+        let engine = Arc::new(engine);
+        let link = Box::new(Shared(engine.clone()));
+        Some(self.rig(dir, secrets, link, ui_text, Recorder::default(), Some((engine, events))))
+    }
+
+    /// The app on a recorder instead of an engine: the test plays the engine's events, with
+    /// the script or by hand. `None` without fonts, as with [`Builder::start`].
+    pub fn scripted(mut self) -> Option<Rig> {
+        let ui_text = Text::for_test(14.0)?;
+        let dir = self.make_folder();
+        let secrets = self.secrets.clone().unwrap_or_else(|| Arc::new(Secrets::session_only("tests")));
+        let rec = Recorder::default();
+        let link = Box::new(Scripted { rec: rec.clone(), secrets: secrets.clone() });
+        Some(self.rig(dir, secrets, link, ui_text, rec, None))
+    }
+
+    /// The rig's folder, with the config file written.
+    fn make_folder(&mut self) -> Arc<tempfile::TempDir> {
+        let dir = self.folder.take().unwrap_or_else(|| Arc::new(tempfile::tempdir().unwrap()));
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        let path = connections_path(dir.path());
+        match &self.connections {
+            Some(text) => std::fs::write(&path, with_dir(text, dir.path())).unwrap(),
+            None if !path.exists() => std::fs::write(&path, "").unwrap(),
+            None => {}
+        }
+        dir
+    }
+
+    fn rig(
+        self,
+        dir: Arc<tempfile::TempDir>,
+        secrets: Arc<Secrets>,
+        link: Box<dyn EngineLink>,
+        text: Text,
+        rec: Recorder,
+        real: Option<(Arc<Engine>, Receiver<Event>)>,
+    ) -> Rig {
+        // The real engine and its events, on a rig that has one.
+        let (engine, events) = real.map_or((None, None), |(e, ev)| (Some(e), Some(ev)));
+        let opts = options(dir.path(), self.settings, self.theme, secrets.clone());
+        let mut app = AppState::new(opts, text, link);
+        let answers = Answers::default();
+        app.set_control(Box::new(answers.clone()));
+        let mut r = Rig {
+            app,
+            events,
+            engine,
+            host: MemoryHost::default(),
+            secrets,
+            rec,
+            script: Script::default(),
+            answers,
+            next_call: 1,
+            asked: Vec::new(),
+            ahead: Duration::ZERO,
+            w: 0,
+            h: 0,
+            buf: Vec::new(),
+            dir,
+            _share: Share::take(),
+        };
+        r.size(self.window.0, self.window.1, self.scale);
+        if let Some(project) = self.mcp {
+            r.control(kvero::control::ControlEvent::Connected(BRIDGE));
+            r.request(kvero_core::assist::Request::Hello { project, client: self.mcp_client });
+        }
+        r
+    }
+}
+
+impl Rig {
+    /// The app on an empty config with the default settings, theme and scale, until the
+    /// builder says otherwise.
+    pub fn builder() -> Builder {
+        Builder {
+            connections: None,
+            settings: Settings::default(),
+            theme: Theme::default(),
+            scale: 1.0,
+            window: (1280, 800),
+            secrets: None,
+            folder: None,
+            mcp: None,
+            mcp_client: None,
+            prepare: None,
+        }
+    }
+
+    /// The app's next run on this rig's folder, on a recorder: the session it saved comes back.
+    pub fn next_run(&self) -> Rig {
+        Rig::builder().folder(self.dir.clone()).scripted().expect("the fonts this rig was drawn in")
+    }
+
+    fn size(&mut self, w: u32, h: u32, scale: f32) {
+        self.w = (w as f32 * scale) as u32;
+        self.h = (h as f32 * scale) as u32;
+        self.app.set_glide(false);
+        self.app.set_scale(scale);
+        self.app.resize(self.w, self.h);
+        let now = self.now();
+        self.app.window_focus(&mut self.host, true, now);
+        self.draw();
+    }
+
+    // The clock ---------------------------------------------------------------------------------
+
+    /// The time every input, event and frame is given: the clock, plus what [`Rig::pass`] let
+    /// pass.
+    pub fn now(&self) -> Instant {
+        Instant::now() + self.ahead
+    }
+
+    /// Lets `d` pass on the rig's clock, without waiting for it.
+    pub fn pass(&mut self, d: Duration) {
+        self.ahead += d;
+    }
+
+    // Input -------------------------------------------------------------------------------------
+
+    pub fn draw(&mut self) {
+        self.buf.resize((self.w * self.h) as usize, 0);
+        let now = self.now();
+        let mut c = Canvas::new(&mut self.buf, self.w as i32, self.h as i32);
+        self.app.draw(&mut c, now);
+    }
+
+    /// Hands the app UI input, takes the engine events that came meanwhile, and draws.
+    pub fn send(&mut self, input: Input) {
+        let now = self.now();
+        self.send_at(input, now);
+    }
+
+    /// As [`Rig::send`], at the time `at`.
+    pub fn send_at(&mut self, input: Input, at: Instant) {
+        self.app.input(&mut self.host, &input, at);
+        self.pump_now();
+        self.draw();
+    }
+
+    /// Hands the app UI input with no frame before or after it: for input that lands on what
+    /// the last frame showed, after the state under it changed.
+    pub fn input_undrawn(&mut self, input: Input) {
+        let now = self.now();
+        self.app.input(&mut self.host, &input, now);
+    }
+
+    pub fn key(&mut self, k: NamedKey, mods: M) {
+        self.send(Input::named(k, mods));
+    }
+
+    pub fn chord(&mut self, s: &str, mods: M) {
+        self.send(Input::chord(s, mods));
+    }
+
+    /// Types text; a line break is Enter.
+    pub fn type_text(&mut self, s: &str) {
+        for ch in s.chars() {
+            match ch {
+                '\n' => self.key(NamedKey::Enter, NONE),
+                c => self.send(Input::typed(&c.to_string())),
+            }
+        }
+    }
+
+    pub fn click(&mut self, x: i32, y: i32, button: MouseButton) {
+        let (x, y) = (x as f64, y as f64);
+        self.send(Input::PointerMove { x, y });
+        self.send(Input::Press { x, y, button, clicks: 1, mods: NONE });
+        self.send(Input::Release { x, y, button });
+    }
+
+    /// F6 until `f` has the keyboard.
+    pub fn focus(&mut self, f: Focus) {
+        for _ in 0..4 {
+            if self.app.focus() == f {
+                return;
+            }
+            self.key(NamedKey::F6, NONE);
+        }
+        assert_eq!(self.app.focus(), f);
+    }
+
+    /// The window loses the focus and gets it back, which reads the config file again.
+    pub fn refocus(&mut self) {
+        let now = self.now();
+        self.app.window_focus(&mut self.host, false, now);
+        self.app.window_focus(&mut self.host, true, now);
+    }
+
+    /// The window gains or loses the focus at the time `at`, and draws.
+    pub fn window_focus_at(&mut self, focused: bool, at: Instant) {
+        self.app.window_focus(&mut self.host, focused, at);
+        self.draw();
+    }
+
+    /// Writes the config file anew (`$DIR` replaced) and lets the app read it, as when the
+    /// window comes back to the front. No wait for a new modification time: the app tells a
+    /// change by the file's bytes, also one that keeps its size and stamp.
+    pub fn rewrite_config(&mut self, connections: &str) {
+        std::fs::write(connections_path(self.dir.path()), with_dir(connections, self.dir.path())).unwrap();
+        self.refocus();
+        self.pump_now();
+        self.draw();
+    }
+
+    /// Replaces the active editor's text, as a paste would.
+    pub fn set_sql(&mut self, sql: &str) {
+        self.active_editor_mut().set_text(sql);
+    }
+
+    /// The active tab sends its runs with `range` from now on, as the time range picker does.
+    pub fn set_time_range(&mut self, range: kvero_core::driver::TimeRange) {
+        let i = self.app.tabs().active_index();
+        self.app.set_time_range(i, range);
+    }
+
+    /// Whether the box in the bar of the time range is lit now: an entry of the history just
+    /// changed the active tab's range.
+    pub fn range_lit(&self) -> bool {
+        self.app.range_lit(self.now())
+    }
+
+    /// The items of the menu that shows.
+    pub fn menu_items(&self) -> Option<Vec<kvero::state::MenuLine>> {
+        self.app.menu_items()
+    }
+
+    /// Where the menu that shows was drawn last.
+    pub fn menu_rect(&self) -> Option<Rect> {
+        self.app.menu_rect()
+    }
+
+    /// Where the menu that shows drew its item `label`, greyed or not.
+    pub fn menu_item_rect(&self, label: &str) -> Option<Rect> {
+        self.app.menu_item_rect(label)
+    }
+
+    /// The editor of tab `i`, to put text and a caret into it as a paste and a click would.
+    pub fn editor_mut(&mut self, i: usize) -> &mut Editor {
+        self.app.editor_mut(i)
+    }
+
+    /// The active tab's editor, as [`Rig::editor_mut`].
+    pub fn active_editor_mut(&mut self) -> &mut Editor {
+        let i = self.app.tabs().active_index();
+        self.editor_mut(i)
+    }
+
+    /// Clicks the sub-tab of the active tab's result `n` (from 0).
+    pub fn show_result(&mut self, n: usize) {
+        let strip = self.app.layout().result_tabs;
+        let y = strip.y + strip.h / 2;
+        let x = (strip.x..strip.right())
+            .find(|&x| self.tab().result_tabs().hit(x as f64, y as f64) == Some(kvero::results::View::Result(n)))
+            .unwrap_or_else(|| panic!("no sub-tab for result {n}"));
+        self.click(x + 2, y, MouseButton::Left);
+    }
+
+    /// Selects `row` in the connection list, the part of the sidebar above the schema tree,
+    /// with the sidebar focused.
+    pub fn sidebar_select(&mut self, row: Row) {
+        self.focus(Focus::Sidebar);
+        self.app.focus_sidebar_list();
+        self.app.select_in_sidebar(&row);
+    }
+
+    /// Puts the cursor of the sidebar's connection list on `row`, leaving the focus as it is.
+    pub fn sidebar_cursor(&mut self, row: Row) {
+        self.app.select_in_sidebar(&row);
+    }
+
+    /// Gives the sidebar's keys to its connection list instead of the schema tree.
+    pub fn sidebar_list(&mut self) {
+        self.app.focus_sidebar_list();
+    }
+
+    /// Puts the cursor of `conn`'s tree on node `id`, as the arrow keys would.
+    pub fn select_in_tree(&mut self, conn: &str, id: u64) {
+        let now = self.now();
+        self.app.select_in_tree(conn, id, now);
+    }
+
+    /// Forgets the schemas loaded so far, as at the start.
+    pub fn forget_schemas(&mut self) {
+        self.app.forget_schemas();
+    }
+
+    /// Pin ages are measured from `at`, so images of them hold still.
+    pub fn fix_wall_clock(&mut self, at: SystemTime) {
+        self.app.fix_wall_clock(at);
+    }
+
+    /// The window asks to close; whether it may at once.
+    pub fn request_quit(&mut self) -> bool {
+        self.app.request_quit(&mut self.host)
+    }
+
+    /// The window closes.
+    pub fn quit(&mut self) {
+        self.app.quit();
+    }
+
+    /// Whether every open transaction was committed or given up, so the window may close.
+    pub fn quit_ready(&self) -> bool {
+        self.app.quit_ready()
+    }
+
+    /// The items of the menu that is open, separators left out, with their enabled and ticked
+    /// state; empty with none open. [`Rig::menu_items`] gives the lines as the list shows them.
+    pub fn menu_entries(&self) -> Vec<kvero_ui::widgets::menu::MenuItem> {
+        self.app.menu_entries().0
+    }
+
+    /// The label of the open menu's item that is lit, if one is.
+    pub fn menu_lit(&self) -> Option<String> {
+        self.app.menu_entries().1.map(|it| it.label)
+    }
+
+    /// Picks the item `label` of the menu that is open, with the keys: Down until it is lit,
+    /// then Enter. It has to be there, and enabled.
+    pub fn menu_pick(&mut self, label: &str) {
+        let item = self.menu_entries().into_iter().find(|it| it.label == label);
+        assert!(item.as_ref().is_some_and(|it| it.enabled), "{label:?} is not in the menu, or not enabled: {:?}", self.menu_entries());
+        for _ in 0..40 {
+            if self.app.menu_entries().1.is_some_and(|it| it.label == label) {
+                return self.key(NamedKey::Enter, NONE);
+            }
+            self.key(NamedKey::ArrowDown, NONE);
+        }
+        panic!("{label:?} was never lit");
+    }
+
+    /// The result that shows takes `render` as its render hint, as a KQL driver attaches the
+    /// chart its query's `render` asks for.
+    pub fn set_render(&mut self, render: Option<kvero_core::result::chart::Render>) {
+        self.app.set_render(render);
+        self.draw();
+    }
+
+    /// Saves the session now.
+    pub fn save_session(&mut self) {
+        self.app.save_session();
+    }
+
+    /// A deadline came at `at`, as the window's wake-up says; whether a frame is wanted.
+    pub fn wake(&mut self, at: Instant) -> bool {
+        self.app.wake(&mut self.host, at)
+    }
+
+    /// When the window would wake the app next.
+    pub fn wake_deadline(&self) -> Option<Instant> {
+        self.app.wake_deadline()
+    }
+
+    /// Whether the results pane takes the editor's room (the result strip's Maximize).
+    pub fn results_maximized(&self) -> bool {
+        self.app.results_maximized()
+    }
+
+    /// The tooltip that shows.
+    pub fn tooltip(&self) -> Option<&str> {
+        self.app.tooltip()
+    }
+
+    /// Whether the chart setup is open.
+    pub fn setup_open(&self) -> bool {
+        self.app.setup_open()
+    }
+
+    /// What the open chart setup shows.
+    pub fn setup_model(&self) -> Option<kvero::results::chart::setup::SetupModel> {
+        self.app.setup_model()
+    }
+
+    /// Where the open chart setup drew `hit`.
+    pub fn setup_rect(&self, hit: kvero::results::chart::setup::SetupHit) -> Option<Rect> {
+        self.app.setup_rect(hit)
+    }
+
+    /// The chip or button of the chart setup with the keyboard's focus ring.
+    pub fn setup_focus(&self) -> Option<kvero::results::chart::setup::SetupHit> {
+        self.app.setup_focus()
+    }
+
+    /// Presses `hit` of the open chart setup, as a click on it would, whether or not it shows.
+    pub fn setup_press(&mut self, hit: kvero::results::chart::setup::SetupHit) {
+        let now = self.now();
+        self.app.press_setup(hit, now);
+        self.draw();
+    }
+
+    // What the app shows -----------------------------------------------------------------------
+
+    pub fn tabs(&self) -> &TabSet {
+        self.app.tabs()
+    }
+
+    /// The active tab.
+    pub fn tab(&self) -> &QueryTab {
+        self.app.tabs().active()
+    }
+
+    /// The tab of id `tab`.
+    pub fn tab_of(&self, tab: kvero_engine::TabId) -> &QueryTab {
+        self.app.tabs().iter().find(|t| t.id() == tab).unwrap_or_else(|| panic!("tab {tab} is shown"))
+    }
+
+    /// The part of the window that has the keyboard.
+    pub fn focused(&self) -> Focus {
+        self.app.focus()
+    }
+
+    /// The status bar's notice.
+    pub fn notice(&self) -> Option<&str> {
+        self.app.notice()
+    }
+
+    /// Whether a chart's picture is being made for the clipboard (Ctrl+Alt+C).
+    pub fn picture_pending(&self) -> bool {
+        self.app.picture_pending()
+    }
+
+    /// The status bar's texts, left to right.
+    pub fn status(&self) -> Vec<String> {
+        self.app.status_texts(self.now())
+    }
+
+    /// The status bar's texts at the time `at`.
+    pub fn status_at(&self, at: Instant) -> Vec<String> {
+        self.app.status_texts(at)
+    }
+
+    /// Where the last frame drew the status bar's segment that says `text`.
+    pub fn status_rect(&self, text: &str) -> Option<Rect> {
+        self.app.status_rect(text)
+    }
+
+    /// Each tab as the strip drew it at the last frame: whether it shows the dot of a query
+    /// that keeps its session, and the time of one that runs.
+    pub fn tab_marks(&self) -> Vec<(bool, Option<String>)> {
+        self.app.strip().tabs().iter().map(|t| (t.running, t.elapsed.clone().filter(|_| t.running))).collect()
+    }
+
+    /// Each tab as the strip drew it at the last frame: its name and its connection.
+    pub fn tab_labels(&self) -> Vec<(String, String)> {
+        self.app.strip().tabs().iter().map(|t| (t.title.clone(), t.detail.clone())).collect()
+    }
+
+    pub fn sidebar(&self) -> &Sidebar {
+        self.app.sidebar()
+    }
+
+    /// The schema of connection `conn`, if it was used.
+    pub fn schema_of(&self, conn: &str) -> Option<&ConnSchema> {
+        self.app.schema(conn)
+    }
+
+    /// Where the last frame put each part of the window.
+    pub fn layout(&self) -> &Layout {
+        self.app.layout()
+    }
+
+    pub fn find_bar(&self) -> Option<&FindBar> {
+        self.app.find_bar()
+    }
+
+    pub fn viewer(&self) -> &CellViewer {
+        self.app.viewer()
+    }
+
+    pub fn viewer_open(&self) -> bool {
+        self.app.viewer_open()
+    }
+
+    /// The export under way.
+    pub fn export_job(&self) -> Option<&Job> {
+        self.app.export_job()
+    }
+
+    pub fn export_running(&self) -> bool {
+        self.app.export_running()
+    }
+
+    /// The pins in Local.
+    pub fn pins(&self) -> &[PinInfo] {
+        self.app.pins()
+    }
+
+    /// The pins and refreshes under way.
+    pub fn pinning(&self) -> &[Pinning] {
+        self.app.pinning()
+    }
+
+    pub fn conns(&self) -> &Connections {
+        self.app.conns()
+    }
+
+    pub fn theme(&self) -> &Theme {
+        self.app.theme()
+    }
+
+    /// The UI's text, to measure with.
+    pub fn text(&mut self) -> &mut Text {
+        self.app.text_mut()
+    }
+
+    /// The session the app would save now.
+    pub fn session(&self) -> Session {
+        self.app.session()
+    }
+
+    /// When the session will be saved.
+    pub fn session_due(&self) -> Option<Instant> {
+        self.app.session_due()
+    }
+
+    /// Writes the last frame as `<name>.ppm` into the snapshot folder.
+    pub fn snap(&mut self, name: &str) {
+        self.draw();
+        let dir = std::env::var_os("KVERO_SNAPSHOT_DIR").map_or_else(|| std::env::temp_dir().join("kvero-app-snapshots"), PathBuf::from);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.ppm")), kvero_ui::window::ppm(&self.buf, self.w, self.h)).unwrap();
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        // The state holds a handle to the engine too; the last one stops it.
+        self.engine.take();
+    }
+}
+
+/// What a pump types into one of the engine's questions.
+/// The config file in the rig's folder.
+pub fn connections_path(dir: &Path) -> PathBuf {
+    dir.join("config").join("connections.toml")
+}
+
+/// `text` with `$DIR` as the rig's folder, written as it goes into a TOML string: a Windows
+/// path's backslashes doubled, so `C:\users\…` is not read as escapes.
+fn with_dir(text: &str, dir: &Path) -> String {
+    text.replace("$DIR", &dir.display().to_string().replace('\\', "\\\\"))
+}
+
+/// The history database, which the app reads and the engine writes.
+pub fn history_path(dir: &Path) -> PathBuf {
+    dir.join("state").join("history.db")
+}
+
+/// The app's options on the rig's folder: the config, the state and the history are all there,
+/// no `ssh_config` is read, and file prompts start there.
+fn options(dir: &Path, settings: Settings, theme: Theme, secrets: Arc<Secrets>) -> Options {
+    Options {
+        connections: connections_path(dir),
+        recent: Some(dir.join("state").join("recent")),
+        ssh_config: None,
+        settings,
+        secrets,
+        theme,
+        history: Some(history_path(dir)),
+        session: Some(dir.join("state").join("session")),
+        base_dir: dir.to_path_buf(),
+    }
+}

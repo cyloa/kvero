@@ -1,0 +1,206 @@
+[workspace]
+resolver = "3"
+members = ["crates/platform", "crates/core", "crates/ssh", "crates/engine", "crates/ui", "crates/app", "crates/testkit"]
+# The patched copies of other people's crates are dependencies, not ours to test or lint:
+# without this a path dependency inside the workspace becomes a member, and
+# `cargo test --workspace` tries to build tiberius's own tests.
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+# Kvero ships as one binary; its crates are not published to crates.io, and cannot be while they
+# depend on the patched copies in vendor/.
+publish = false
+
+# Versions shared by more than one crate. A crate that is the only user of a dependency names it
+# in its own Cargo.toml.
+[workspace.dependencies]
+kvero-platform = { path = "crates/platform" }
+kvero-core = { path = "crates/core" }
+kvero-ssh = { path = "crates/ssh" }
+kvero-engine = { path = "crates/engine" }
+kvero-ui = { path = "crates/ui" }
+# The Docker and SSH rig the tests share: a dev-dependency only, never one of a crate that ships.
+kvero-testkit = { path = "crates/testkit" }
+tokio = { version = "1", default-features = false }
+# No client-side decoration theme (adwaita) and no GPU: just a window and a CPU framebuffer.
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+softbuffer = { version = "0.4.8", default-features = false }
+libc = "0.2"
+# The MCP bridge and the app's control socket speak newline-delimited JSON; already in the tree
+# through mysql_async, used without derive macros.
+serde_json = "1"
+# The SSH client; the engine's tests also run its server. `aws-lc-rs` as the only crypto provider,
+# as everywhere in the project. These are russh's default features today, named so that a later
+# russh cannot bring in another provider by default.
+russh = { version = "0.65.1", default-features = false, features = ["aws-lc-rs", "rsa", "flate2"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Size over speed for crates off the hot path (docs/dev/measurements.md, "Binary size"): together
+# 2.9 MB smaller, with no measurable change in a large PostgreSQL fetch and the same SSH channel
+# throughput (the client spends about 8 % more CPU on it). `opt-level = "z"` saved only 0.1 MB
+# more and cost 38 % more CPU on the SSH channel. The UI, cosmic-text with its shaping and
+# rasterizing crates, kvero-core (result store, lexer), kvero-engine and tokio stay at 3.
+[profile.release.package]
+# TLS and crypto
+aead = { opt-level = "s" }
+aes = { opt-level = "s" }
+aes-gcm = { opt-level = "s" }
+argon2 = { opt-level = "s" }
+aws-lc-rs = { opt-level = "s" }
+# At `s` AWS-LC builds itself small (OPENSSL_SMALL, no AVX-512 assembly): 1.5 MB less than at 3,
+# which would take the binary past its 20 MB budget. It costs about 0.4 ms more for a TLS
+# handshake with P-256 and 5 % of bulk TLS speed, still over 2 GiB/s (docs/dev/measurements.md,
+# "aws-lc-rs in place of ring").
+aws-lc-sys = { opt-level = "s" }
+bcrypt-pbkdf = { opt-level = "s" }
+blake2 = { opt-level = "s" }
+blowfish = { opt-level = "s" }
+cbc = { opt-level = "s" }
+chacha20 = { opt-level = "s" }
+cipher = { opt-level = "s" }
+crypto-bigint = { opt-level = "s" }
+crypto-primes = { opt-level = "s" }
+ctr = { opt-level = "s" }
+curve25519-dalek = { opt-level = "s" }
+ecdsa = { opt-level = "s" }
+ed25519 = { opt-level = "s" }
+ed25519-dalek = { opt-level = "s" }
+elliptic-curve = { opt-level = "s" }
+ff = { opt-level = "s" }
+ghash = { opt-level = "s" }
+group = { opt-level = "s" }
+hkdf = { opt-level = "s" }
+hmac = { opt-level = "s" }
+keccak = { opt-level = "s" }
+kem = { opt-level = "s" }
+md-5 = { opt-level = "s" }
+md5 = { opt-level = "s" }
+ml-kem = { opt-level = "s" }
+module-lattice = { opt-level = "s" }
+p256 = { opt-level = "s" }
+p384 = { opt-level = "s" }
+p521 = { opt-level = "s" }
+pbkdf2 = { opt-level = "s" }
+poly1305 = { opt-level = "s" }
+polyval = { opt-level = "s" }
+primefield = { opt-level = "s" }
+primeorder = { opt-level = "s" }
+rfc6979 = { opt-level = "s" }
+rsa = { opt-level = "s" }
+salsa20 = { opt-level = "s" }
+scrypt = { opt-level = "s" }
+sec1 = { opt-level = "s" }
+sha1 = { opt-level = "s" }
+sha2 = { opt-level = "s" }
+sha3 = { opt-level = "s" }
+shake = { opt-level = "s" }
+signature = { opt-level = "s" }
+universal-hash = { opt-level = "s" }
+pkcs1 = { opt-level = "s" }
+pkcs5 = { opt-level = "s" }
+pkcs8 = { opt-level = "s" }
+der = { opt-level = "s" }
+spki = { opt-level = "s" }
+rustls = { opt-level = "s" }
+rustls-webpki = { opt-level = "s" }
+rustls-pki-types = { opt-level = "s" }
+tokio-rustls = { opt-level = "s" }
+webpki-roots = { opt-level = "s" }
+
+# SSH
+russh = { opt-level = "s" }
+russh-cryptovec = { opt-level = "s" }
+russh-util = { opt-level = "s" }
+ssh-cipher = { opt-level = "s" }
+ssh-encoding = { opt-level = "s" }
+ssh-key = { opt-level = "s" }
+kvero-ssh = { opt-level = "s" }
+
+# Database client libraries (with regex, pulled in by mysql_common) and bundled SQLite
+mysql_async = { opt-level = "s" }
+mysql_common = { opt-level = "s" }
+regex = { opt-level = "s" }
+regex-automata = { opt-level = "s" }
+regex-syntax = { opt-level = "s" }
+aho-corasick = { opt-level = "s" }
+tiberius = { opt-level = "s" }
+encoding_rs = { opt-level = "s" }
+tokio-postgres = { opt-level = "s" }
+postgres-protocol = { opt-level = "s" }
+postgres-types = { opt-level = "s" }
+rusqlite = { opt-level = "s" }
+libsqlite3-sys = { opt-level = "s" }
+num-bigint = { opt-level = "s" }
+flate2 = { opt-level = "s" }
+miniz_oxide = { opt-level = "s" }
+serde_json = { opt-level = "s" }
+uuid = { opt-level = "s" }
+connection-string = { opt-level = "s" }
+
+# Config parsing and the keyring
+toml_edit = { opt-level = "s" }
+toml_parser = { opt-level = "s" }
+toml_writer = { opt-level = "s" }
+toml_datetime = { opt-level = "s" }
+winnow = { opt-level = "s" }
+dbus = { opt-level = "s" }
+dbus-secret-service = { opt-level = "s" }
+dbus-secret-service-keyring-store = { opt-level = "s" }
+keyring-core = { opt-level = "s" }
+libdbus-sys = { opt-level = "s" }
+
+# Window system connection: events, not drawing (softbuffer stays at 3)
+winit = { opt-level = "s" }
+wayland-backend = { opt-level = "s" }
+wayland-client = { opt-level = "s" }
+wayland-cursor = { opt-level = "s" }
+wayland-protocols = { opt-level = "s" }
+wayland-protocols-plasma = { opt-level = "s" }
+wayland-protocols-wlr = { opt-level = "s" }
+wayland-csd-frame = { opt-level = "s" }
+smithay-client-toolkit = { opt-level = "s" }
+calloop = { opt-level = "s" }
+calloop-wayland-source = { opt-level = "s" }
+x11rb = { opt-level = "s" }
+x11rb-protocol = { opt-level = "s" }
+x11-dl = { opt-level = "s" }
+xkbcommon-dl = { opt-level = "s" }
+xcursor = { opt-level = "s" }
+tiny-xlib = { opt-level = "s" }
+quick-xml = { opt-level = "s" }
+
+# URLs, Unicode tables for names, user lookup
+url = { opt-level = "s" }
+idna = { opt-level = "s" }
+idna_adapter = { opt-level = "s" }
+icu_collections = { opt-level = "s" }
+icu_locale_core = { opt-level = "s" }
+icu_normalizer = { opt-level = "s" }
+icu_properties = { opt-level = "s" }
+icu_provider = { opt-level = "s" }
+stringprep = { opt-level = "s" }
+unicode-normalization = { opt-level = "s" }
+whoami = { opt-level = "s" }
+
+# softbuffer with Wayland framebuffers sized to the window: page-rounded instead of a power of two,
+# and shrunk again when the window gets smaller (the "Kvero" notes in its wayland backend);
+# and on Windows the bitmap given back while the window is idle (the "Kvero" notes in win32.rs).
+# russh with flow control on read: a channel's window is credited when its data is taken out,
+# so an unread result pauses the server instead of filling memory (docs/dev/measurements.md). It
+# also carries the server's reason with a refused channel open, so opens can run at once. The
+# patched tiberius is a path dependency of kvero-engine instead (see its Cargo.toml).
+# cosmic-text with upstream's unreleased fix for a right-to-left line that starts with text of
+# the other direction ("26 שלום"), whose first run was dropped (see its Cargo.toml).
+[patch.crates-io]
+softbuffer = { path = "vendor/softbuffer" }
+russh = { path = "vendor/russh" }
+cosmic-text = { path = "vendor/cosmic-text" }
