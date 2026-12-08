@@ -182,11 +182,7 @@ quick-xml = { opt-level = "s" }
 url = { opt-level = "s" }
 idna = { opt-level = "s" }
 idna_adapter = { opt-level = "s" }
-icu_collections = { opt-level = "s" }
-icu_locale_core = { opt-level = "s" }
-icu_normalizer = { opt-level = "s" }
-icu_properties = { opt-level = "s" }
-icu_provider = { opt-level = "s" }
+idna_mapping = { opt-level = "s" }
 stringprep = { opt-level = "s" }
 unicode-normalization = { opt-level = "s" }
 whoami = { opt-level = "s" }

@@ -322,10 +322,6 @@ criteria = "safe-to-deploy"
 version = "0.3.1"
 criteria = "safe-to-deploy"
 
-[[exemptions.displaydoc]]
-version = "0.2.7"
-criteria = "safe-to-deploy"
-
 [[exemptions.dlib]]
 version = "0.5.3"
 criteria = "safe-to-deploy"
@@ -514,36 +510,12 @@ criteria = "safe-to-deploy"
 version = "0.1.65"
 criteria = "safe-to-deploy"
 
-[[exemptions.icu_collections]]
-version = "2.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.icu_locale_core]]
-version = "2.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.icu_normalizer]]
-version = "2.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.icu_normalizer_data]]
-version = "2.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.icu_properties]]
-version = "2.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.icu_properties_data]]
-version = "2.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.icu_provider]]
-version = "2.4.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.idna_adapter]]
-version = "1.2.2"
+version = "1.1.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.idna_mapping]]
+version = "1.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.indexmap]]
@@ -636,10 +608,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.linux-raw-sys]]
 version = "0.12.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.litemap]]
-version = "0.8.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.lock_api]]
@@ -922,10 +890,6 @@ criteria = "safe-to-deploy"
 version = "0.2.14"
 criteria = "safe-to-deploy"
 
-[[exemptions.potential_utf]]
-version = "0.1.6"
-criteria = "safe-to-deploy"
-
 [[exemptions.pretty-hex]]
 version = "0.4.2"
 criteria = "safe-to-deploy"
@@ -1202,10 +1166,6 @@ criteria = "safe-to-deploy"
 version = "0.7.0-rc.12"
 criteria = "safe-to-deploy"
 
-[[exemptions.stable_deref_trait]]
-version = "1.2.1"
-criteria = "safe-to-deploy"
-
 [[exemptions.stringprep]]
 version = "0.1.5"
 criteria = "safe-to-deploy"
@@ -1220,10 +1180,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.syn]]
 version = "3.0.10"
-criteria = "safe-to-deploy"
-
-[[exemptions.synstructure]]
-version = "0.14.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.sys-locale]]
@@ -1252,10 +1208,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.tiny-xlib]]
 version = "0.2.5"
-criteria = "safe-to-deploy"
-
-[[exemptions.tinystr]]
-version = "0.8.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.tokio]]
@@ -1320,6 +1272,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.unicode-ident]]
 version = "1.0.27"
+criteria = "safe-to-deploy"
+
+[[exemptions.unicode-joining-type]]
+version = "1.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.unicode-properties]]
@@ -1546,10 +1502,6 @@ criteria = "safe-to-deploy"
 version = "0.14.1"
 criteria = "safe-to-deploy"
 
-[[exemptions.writeable]]
-version = "0.6.4"
-criteria = "safe-to-deploy"
-
 [[exemptions.x11-dl]]
 version = "2.21.0"
 criteria = "safe-to-deploy"
@@ -1578,14 +1530,6 @@ criteria = "safe-to-deploy"
 version = "0.2.2"
 criteria = "safe-to-deploy"
 
-[[exemptions.yoke]]
-version = "0.8.4"
-criteria = "safe-to-deploy"
-
-[[exemptions.yoke-derive]]
-version = "0.8.4"
-criteria = "safe-to-deploy"
-
 [[exemptions.zeno]]
 version = "0.3.3"
 criteria = "safe-to-deploy"
@@ -1598,28 +1542,8 @@ criteria = "safe-to-deploy"
 version = "0.8.63"
 criteria = "safe-to-deploy"
 
-[[exemptions.zerofrom]]
-version = "0.1.8"
-criteria = "safe-to-deploy"
-
-[[exemptions.zerofrom-derive]]
-version = "0.1.8"
-criteria = "safe-to-deploy"
-
 [[exemptions.zeroize_derive]]
 version = "1.5.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.zerotrie]]
-version = "0.2.5"
-criteria = "safe-to-deploy"
-
-[[exemptions.zerovec]]
-version = "0.11.9"
-criteria = "safe-to-deploy"
-
-[[exemptions.zerovec-derive]]
-version = "0.11.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.zlib-rs]]

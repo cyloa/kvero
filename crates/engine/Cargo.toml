@@ -67,6 +67,11 @@ openssl-sys = { version = "0.9", optional = true }
 tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
 # MySQL and MariaDB: rustls with aws-lc-rs, the pure-Rust deflate backend, no derive macros.
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
+# Not used by us: chooses the Unicode tables behind `idna`, which mysql_async reaches through
+# `url` (for `Opts::from_url`, which we never call). 1.1 takes them from `unicode-bidi` and
+# `unicode-normalization`, already here through tokio-postgres; the newest version brings ICU4X,
+# about twenty crates more. The exact version is the choice, so it stays pinned.
+idna_adapter = "=1.1.0"
 # The HTTPS client (`http`, for Azure Monitor Logs): HTTP/1.1 only, over our own TLS and our own
 # streams (TCP, an SSH channel, a proxy's tunnel), so none of hyper's own connecting, pooling or
 # HTTP/2. +216 KiB in a release build (docs/dev/measurements.md, App Insights A1).
