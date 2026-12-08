@@ -10,6 +10,11 @@ publish.workspace = true
 # `kvero_engine::testing`: a driver session opened directly, for this crate's integration tests.
 # Only dev-dependencies turn it on, so the app never carries it.
 testing = []
+# Outdated TLS for SQL Servers that know nothing newer (`tls_legacy`), through OpenSSL: the
+# system's where it has one, on Windows one built from source (`openssl-src`, which needs Perl
+# and make to build). Off by default, so a build needs neither and carries no OpenSSL; a build
+# without it tells the user who meets such a server, and a profile's `tls_legacy` is kept.
+legacy-tls = ["dep:openssl", "dep:openssl-sys", "tiberius/kvero-openssl"]
 
 [dependencies]
 kvero-platform.workspace = true
@@ -51,13 +56,13 @@ webpki-roots = "1"
 rusqlite = { version = "0.42", default-features = false, features = ["bundled", "column_decltype", "collation", "functions", "column_metadata"] }
 # MSSQL: tiberius 0.13, patched (see vendor/tiberius/Cargo.toml). SQL login everywhere, Windows
 # login on Windows only (`winauth`, below); TLS through `rustls` with our own configuration
-# (`aws-lc-rs`), no native-tls. `kvero-openssl` adds the handshake through the system's OpenSSL
+# (`aws-lc-rs`), no native-tls. `legacy-tls` adds `kvero-openssl`, the handshake through OpenSSL
 # that a profile with `tls_legacy` uses, for servers that know only outdated TLS, which rustls
 # does not speak (PLAN section 6, "Per engine").
-tiberius = { path = "../../vendor/tiberius", default-features = false, features = ["tds73", "rustls", "kvero-openssl"] }
-openssl = "0.10.70"
+tiberius = { path = "../../vendor/tiberius", default-features = false, features = ["tds73", "rustls"] }
+openssl = { version = "0.10.70", optional = true }
 # For OpenSSL's `SSL_OP_LEGACY_SERVER_CONNECT`, which `openssl` has no name for.
-openssl-sys = "0.9"
+openssl-sys = { version = "0.9", optional = true }
 tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
 # MySQL and MariaDB: rustls with aws-lc-rs, the pure-Rust deflate backend, no derive macros.
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
@@ -74,10 +79,11 @@ bytes = "1"
 # mysql_async and russh.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
-# Windows has no system OpenSSL, so the one `tls_legacy` uses is built from source with the app
-# there (`openssl-src`: needs Perl and make at build time, nothing at run time).
+# Windows has no system OpenSSL, so with `legacy-tls` the one `tls_legacy` uses is built from
+# source with the app there (`openssl-src`: needs Perl and make at build time, nothing at run
+# time).
 [target.'cfg(windows)'.dependencies]
-openssl = { version = "0.10.70", features = ["vendored"] }
+openssl = { version = "0.10.70", features = ["vendored"], optional = true }
 # Windows login to SQL Server (`auth = "windows"`): the signed-in Windows user, NTLM through
 # SSPI. Nothing to configure and no password; other systems have no SSPI, so there the profile
 # fails at the login and says why.

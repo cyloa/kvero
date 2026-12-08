@@ -1,3 +1,37 @@
-// The icon of kvero.exe, as resource 1: the first icon is the one Explorer shows, and the
-// window loads it by this number (`WindowOptions::icon_resource`).
-1 ICON "kvero.ico"
+// The resources of kvero.exe. `build.rs` compiles a copy with the @NAME@ marks filled in.
+
+// The icon, as resource 1: the first icon is the one Explorer shows, and the window loads it by
+// this number (`WindowOptions::icon_resource`).
+1 ICON "@ICON@"
+
+// What Explorer's Details tab, Task Manager and virus scanners read of the file: its name,
+// version and copyright. The version is the workspace's, the copyright the LICENSE's.
+// FILEOS 0x40004 is VOS_NT_WINDOWS32, FILETYPE 0x1 VFT_APP.
+1 VERSIONINFO
+FILEVERSION @VERSION_NUMBERS@
+PRODUCTVERSION @VERSION_NUMBERS@
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 0x1
+FILESUBTYPE 0x0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        // US English, Unicode.
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Kvero"
+            VALUE "FileVersion", "@VERSION@"
+            VALUE "InternalName", "kvero"
+            VALUE "LegalCopyright", "@COPYRIGHT@"
+            VALUE "OriginalFilename", "kvero.exe"
+            VALUE "ProductName", "Kvero"
+            VALUE "ProductVersion", "@VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

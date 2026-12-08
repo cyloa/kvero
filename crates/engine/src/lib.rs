@@ -53,3 +53,9 @@ pub use runtime::{
 };
 pub use script::{ScriptEvent, ScriptReason};
 pub use session::{SessionInfo, SignedIn, TxState};
+
+/// That this build can connect to a SQL Server that knows only outdated TLS (the `legacy-tls`
+/// feature, OpenSSL): the connection form offers `tls_legacy` only then. Without it, a profile's
+/// `tls_legacy` is kept but not used, and a server that refuses the handshake is an error that
+/// says why.
+pub const LEGACY_TLS: bool = cfg!(feature = "legacy-tls");

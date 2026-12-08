@@ -49,7 +49,8 @@ user = "report"
 # tls = "prefer"                # off | prefer | require | verify (default: verify, or prefer behind SSH;
                                 # always verify for Entra ID logins)
 # tls_ca = "~/certs/acme-ca.pem"
-# tls_legacy = true             # SQL Server only: allow outdated TLS via OpenSSL
+# tls_legacy = true             # SQL Server only: allow outdated TLS via OpenSSL (only in a
+                                # build with the legacy-tls feature; see install.md)
 # instance = "SALES"            # SQL Server only: named instance (host\SALES); without a port,
                                 # resolved via SQL Server Browser (not supported behind SSH)
 # read_only = true              # open PostgreSQL and MySQL sessions read-only

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use kvero_core::config::{Connection, DbAuth, Port, TlsMode};
 use kvero_core::driver::{Blocked, DbError, Stage};
 use kvero_core::secrets::Secret;
+#[cfg(feature = "legacy-tls")]
 use openssl::ssl::SslConnector;
 use rustls::ClientConfig;
 use tiberius::{AuthMethod, Client, EncryptionLevel};
@@ -50,9 +51,11 @@ struct MsLogin<'a> {
     /// The encryption asked for; `prefer` turns it off for a server that cannot encrypt.
     level: EncryptionLevel,
     /// The handshake goes through OpenSSL with outdated TLS allowed: the profile says so, or the
-    /// user allowed it for this login after the server refused the `rustls` one.
+    /// user allowed it for this login after the server refused the `rustls` one. Never in a
+    /// build without `legacy-tls`.
     legacy: bool,
     /// The OpenSSL connector, made for the first attempt that needs it.
+    #[cfg(feature = "legacy-tls")]
     connector: Option<SslConnector>,
 }
 
@@ -143,7 +146,20 @@ fn who(conn: &Connection) -> Result<Who<'_>, DbError> {
 }
 
 impl MsLogin<'_> {
+    /// Sets the handshake of the next attempt: through OpenSSL with outdated TLS allowed, else
+    /// through `rustls`.
+    fn handshake(&mut self, cfg: &mut tiberius::Config) -> Result<(), DbError> {
+        #[cfg(feature = "legacy-tls")]
+        if self.legacy {
+            cfg.openssl_connector(self.connector()?);
+            return Ok(());
+        }
+        cfg.rustls_client_config(self.tls_config.clone());
+        Ok(())
+    }
+
     /// The OpenSSL connector, checking the certificate as the profile's mode says.
+    #[cfg(feature = "legacy-tls")]
     fn connector(&mut self) -> Result<SslConnector, DbError> {
         if let Some(c) = &self.connector {
             return Ok(c.clone());
@@ -152,6 +168,17 @@ impl MsLogin<'_> {
         self.connector = Some(c.clone());
         Ok(c)
     }
+}
+
+/// The error of a handshake the server refused, in a build without `legacy-tls`: the server may
+/// know only outdated TLS, which this build cannot speak. Nothing is asked, as allowing it would
+/// change nothing.
+fn without_legacy_tls(mut error: DbError) -> DbError {
+    error.message = format!(
+        "{}: the server may know only outdated TLS (TLS 1.0 or 1.1), which this build of Kvero leaves out; a build with the legacy-tls feature can connect to it",
+        error.message
+    );
+    error
 }
 
 impl Login for MsLogin<'_> {
@@ -176,11 +203,7 @@ impl Login for MsLogin<'_> {
         }
         cfg.application_name("Kvero");
         cfg.encryption(self.level);
-        if self.legacy {
-            cfg.openssl_connector(self.connector().map_err(Refusal::Failed)?);
-        } else {
-            cfg.rustls_client_config(self.tls_config.clone());
-        }
+        self.handshake(&mut cfg).map_err(Refusal::Failed)?;
         // A query tool waits as long as the query runs; cancel is the user's.
         cfg.command_timeout(None);
         // The login's own limit bounds the handshake, with its own message. tiberius's 15 s cut
@@ -208,11 +231,14 @@ impl Login for MsLogin<'_> {
                     return Err(Refusal::Failed(DbError::new(Stage::Login, msg)));
                 }
                 // A server that refused the handshake may know only outdated TLS: the user is
-                // asked whether to allow it.
+                // asked whether to allow it, where this build can.
                 // Not for a token: Azure never needs outdated TLS, and a token must not go
                 // over a handshake that weak.
                 if !self.legacy && self.entra.is_none() && matches!(&e, tiberius::error::Error::TlsRefused(_)) {
                     let error = tds_error(&e, Stage::Login);
+                    if !crate::LEGACY_TLS {
+                        return Err(Refusal::Failed(without_legacy_tls(error)));
+                    }
                     let kind = PromptKind::LegacyTls {
                         connection: self.kept.map(str::to_string),
                         name: self.conn.name.clone(),
@@ -252,7 +278,7 @@ impl Login for MsLogin<'_> {
     }
 
     fn answered(&mut self, answer: &Answer) -> bool {
-        self.legacy = matches!(answer, Answer::Allow { .. });
+        self.legacy = crate::LEGACY_TLS && matches!(answer, Answer::Allow { .. });
         self.legacy
     }
 
@@ -380,11 +406,27 @@ pub(crate) async fn connect(ctx: &ConnectCtx, conn: &Connection, progress: &mut 
         }
         _ => login::port(conn)?,
     };
-    // Never for a token (see `MsLogin::attempt`), whatever the profile says.
-    let legacy = conn.tls_legacy && !matches!(who, Who::Entra);
+    // Never for a token (see `MsLogin::attempt`), whatever the profile says, nor in a build
+    // without `legacy-tls`: there the profile's `tls_legacy` is kept for a build that has it, and
+    // the `rustls` handshake is tried, which a server upgraded since takes.
+    let legacy = crate::LEGACY_TLS && conn.tls_legacy && !matches!(who, Who::Entra);
     let entra = token.as_ref().map(|t| EntraLogin { who: t.signed_in(), entra: &ctx.entra });
     let kept = ctx.kept_id(conn);
-    let mut login = MsLogin { conn, kept, route: &route, host: &host, port, instance, login: who, entra, tls_config, level, legacy, connector: None };
+    let mut login = MsLogin {
+        conn,
+        kept,
+        route: &route,
+        host: &host,
+        port,
+        instance,
+        login: who,
+        entra,
+        tls_config,
+        level,
+        legacy,
+        #[cfg(feature = "legacy-tls")]
+        connector: None,
+    };
     let (client, link) = match token {
         Some(t) => login::log_in_with_token(ctx, conn, t.secret, &mut login, &mut *progress).await?,
         None => login::log_in(ctx, conn, user, &mut login, &mut *progress).await?.0,

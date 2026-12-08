@@ -10,6 +10,9 @@ publish.workspace = true
 # `state::testing`: what the app's own tests read and change of the state, so its fields stay
 # private. Only the dev-dependency below turns it on, so the binary never carries it.
 testing = []
+# Outdated TLS for old SQL Servers (`tls_legacy`), through OpenSSL: see the engine's feature of
+# that name. Off by default; on Windows it needs Perl and make to build.
+legacy-tls = ["kvero-engine/legacy-tls"]
 
 [dependencies]
 kvero-platform.workspace = true

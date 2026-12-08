@@ -1,7 +1,7 @@
 //! TLS client settings for database connections: one stack (`rustls`) with one crypto provider
 //! (`aws-lc-rs`), as everywhere in the project. The one exception is the OpenSSL connector of a
-//! SQL Server profile with `tls_legacy` ([`legacy_connector`]), for servers that know only TLS
-//! that `rustls` does not speak.
+//! SQL Server profile with `tls_legacy` (`legacy_connector`, only with the `legacy-tls` feature),
+//! for servers that know only TLS that `rustls` does not speak.
 //!
 //! A TLS 1.3 handshake offers the hybrid post-quantum key exchange `X25519MLKEM768` first
 //! (`rustls`'s `prefer-post-quantum`, PLAN-AWS-LC section 2), with an `X25519` key share beside
@@ -28,9 +28,13 @@ use std::sync::Arc;
 
 use kvero_core::config::TlsMode;
 use kvero_core::driver::{DbError, Stage};
+#[cfg(feature = "legacy-tls")]
 use openssl::error::ErrorStack;
+#[cfg(feature = "legacy-tls")]
 use openssl::ssl::{SslConnector, SslMethod, SslOptions, SslVerifyMode, SslVersion};
+#[cfg(feature = "legacy-tls")]
 use openssl::x509::X509;
+#[cfg(feature = "legacy-tls")]
 use openssl::x509::store::X509StoreBuilder;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -134,6 +138,7 @@ fn unreadable_ca(f: &str, e: impl Display) -> DbError {
 /// With `verify` the certificate and the host name are checked as for `rustls`: against
 /// `ca_file` alone when the profile names one, else the system's roots. Otherwise nothing of the
 /// certificate is checked, as `prefer` and `require` do.
+#[cfg(feature = "legacy-tls")]
 pub(crate) fn legacy_connector(verify: bool, ca_file: Option<&str>) -> Result<SslConnector, DbError> {
     let err = |e: ErrorStack| DbError::new(Stage::Tls, format!("cannot set up outdated TLS: {e}"));
     let mut b = SslConnector::builder(SslMethod::tls_client()).map_err(err)?;
@@ -464,15 +469,21 @@ jWy1MwcvKlUUbiGM9QIhAPuMuojdeQiJ1baiZFcYu60lof1wEEHldv911609stHW
             // OpenSSL reads the file there: what it says of a broken one comes after the same
             // words, and a certificate section it cannot read is an unreadable file to it, where
             // `rustls` passes the section over.
-            let legacy = super::legacy_connector(true, Some(f)).err().unwrap();
-            let unreadable = format!("cannot read the CA file {f}: ");
-            assert!(legacy.stage == Stage::Tls && (legacy.message.starts_with(&says) || legacy.message.starts_with(&unreadable)), "{f}: {legacy:?}");
+            #[cfg(feature = "legacy-tls")]
+            {
+                let legacy = super::legacy_connector(true, Some(f)).err().unwrap();
+                let unreadable = format!("cannot read the CA file {f}: ");
+                assert!(legacy.stage == Stage::Tls && (legacy.message.starts_with(&says) || legacy.message.starts_with(&unreadable)), "{f}: {legacy:?}");
+            }
         }
         assert!(super::for_mode(TlsMode::Require, Some(&missing)).unwrap().is_some());
         assert!(super::for_mode(TlsMode::Prefer, Some(&missing)).unwrap().is_some());
         assert!(super::for_mode(TlsMode::Off, Some(&missing)).unwrap().is_none());
-        assert!(super::legacy_connector(false, Some(&missing)).is_ok());
-        assert!(super::legacy_connector(true, Some(&ca_file(&dir, "ca.pem", V3_CERT))).is_ok());
+        #[cfg(feature = "legacy-tls")]
+        {
+            assert!(super::legacy_connector(false, Some(&missing)).is_ok());
+            assert!(super::legacy_connector(true, Some(&ca_file(&dir, "ca.pem", V3_CERT))).is_ok());
+        }
     }
 
     /// Outdated TLS is for old servers, whose CA file may be old too: OpenSSL reads it itself
@@ -480,6 +491,7 @@ jWy1MwcvKlUUbiGM9QIhAPuMuojdeQiJ1baiZFcYu60lof1wEEHldv911609stHW
     /// `X509 CERTIFICATE` heading, which `rustls`'s reader passes over, and the v1 certificate
     /// SQL Server makes for itself.
     #[test]
+    #[cfg(feature = "legacy-tls")]
     fn outdated_tls_trusts_a_ca_file_as_openssl_reads_it() {
         let dir = tempfile::tempdir().unwrap();
         let old_heading = V3_CERT.replace("BEGIN CERTIFICATE", "BEGIN X509 CERTIFICATE").replace("END CERTIFICATE", "END X509 CERTIFICATE");
