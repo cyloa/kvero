@@ -178,9 +178,9 @@ impl<B: Copy> ButtonRow<B> {
 
     /// Draws the row in a footer from `left` to `right` with its top at `y`: the left buttons
     /// from `left`, the others ending at `right`, in the order they were added. `focus` has the
-    /// ring. A button whose value `live` says no to is drawn inactive: plain, dimmed, and not
-    /// lit under the pointer.
-    pub fn draw(&mut self, c: &mut Canvas, ui: &mut Ui, (left, right, y): (i32, i32, i32), focus: Option<usize>, live: impl Fn(&B) -> bool) {
+    /// ring. A button that `live` says no to, by its position and value, is drawn inactive:
+    /// plain, dimmed, and not lit under the pointer.
+    pub fn draw(&mut self, c: &mut Canvas, ui: &mut Ui, (left, right, y): (i32, i32, i32), focus: Option<usize>, live: impl Fn(usize, &B) -> bool) {
         let t = ui.theme;
         let h = Self::height(ui);
         let gap = ui.px(GAP);
@@ -196,7 +196,7 @@ impl<B: Copy> ButtonRow<B> {
             }
             let r = Rect::new(x, y, widths[k], h);
             let focused = focus == Some(k);
-            if live(&b.value) {
+            if live(k, &b.value) {
                 draw_button(c, ui, r, &b.label, ButtonLook { kind: b.kind, fill: b.fill, hovered: self.hover == Some(k), focused, surface: t.raised });
             } else {
                 draw_button(c, ui, r, &b.label, ButtonLook { focused, ..ButtonLook::plain(t.raised) });
@@ -406,7 +406,7 @@ mod tests {
         row.push("Save", ButtonKind::Primary, 's');
         let mut buf = vec![0u32; 600 * 60];
         let mut c = Canvas::new(&mut buf, 600, 60);
-        row.draw(&mut c, &mut ui, (20, 580, 12), Some(0), |_| true);
+        row.draw(&mut c, &mut ui, (20, 580, 12), Some(0), |_, _| true);
         let (test, cancel, save) = (row.rect(0).unwrap(), row.rect(1).unwrap(), row.rect(2).unwrap());
         assert_eq!((test.x, save.right()), (20, 580));
         assert!(cancel.right() < save.x && test.right() < cancel.x);
@@ -433,7 +433,7 @@ mod tests {
             let (w, h) = (1600 * scale as usize, 60 * scale as usize);
             let mut buf = vec![0u32; w * h];
             let mut c = Canvas::new(&mut buf, w as i32, h as i32);
-            row.draw(&mut c, &mut ui, (10, w as i32 - 10, 10), None, |_| true);
+            row.draw(&mut c, &mut ui, (10, w as i32 - 10, 10), None, |_, _| true);
             for i in 0..row.len() {
                 let face = if i >= 2 { Face::Bold } else { Face::Sans };
                 let label = row.label(i).unwrap();

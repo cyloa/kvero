@@ -178,7 +178,7 @@ impl AppState {
 
     /// Where the last frame put each part of the window.
     pub fn layout(&self) -> &Layout {
-        &self.layout
+        &self.panes.layout
     }
 
     /// The find bar over the editor, while it shows.
@@ -202,12 +202,12 @@ impl AppState {
 
     /// The pins in Local, as the engine last reported them.
     pub fn pins(&self) -> &[PinInfo] {
-        &self.pins
+        self.pins.list()
     }
 
     /// The pins and refreshes under way.
     pub fn pinning(&self) -> &[Pinning] {
-        &self.pinning
+        self.pins.under_way()
     }
 
     /// The MCP bridges, their requests and the MCP tabs.

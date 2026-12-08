@@ -15,7 +15,9 @@ use kvero_core::driver::{DbError, RunRange, SchemaSource, Stage};
 
 use super::core::Core;
 use super::job::{Halt, Throttle, Ticket, end};
-use super::protocol::{Command, Delivery, Event, JobEnd, PinRequest, PinStage, RefreshId, RunId, Split, TabId};
+#[cfg(doc)]
+use super::protocol::Command;
+use super::protocol::{Event, JobEnd, PinRequest, PinStage, RefreshId, TabId};
 use super::run::rerun;
 use super::schema::{SchemaAsks, late_failed};
 use super::tab::{Seat, Tab, TabCmd, TabKind};
@@ -345,9 +347,9 @@ impl Core {
     }
 
     /// [`Command::RefreshPins`]: the pins named, one after the other on a session per source
-    /// connection; then the Local query, if every one refreshed. The refresh ends as the first
-    /// pin that did not refresh ended; a cancelled one ends it there.
-    pub(super) async fn refresh(self: &Rc<Self>, refresh: RefreshId, names: Vec<String>, then: Option<(TabId, RunId, String)>) {
+    /// connection. The refresh ends as the first pin that did not refresh ended; a cancelled one
+    /// ends it there.
+    pub(super) async fn refresh(self: &Rc<Self>, refresh: RefreshId, names: Vec<String>) {
         let mut sessions: HashMap<String, DriverSession> = HashMap::new();
         let mut first: Option<JobEnd<()>> = None;
         for p in self.pins.matching(&names) {
@@ -394,10 +396,6 @@ impl Core {
         }
         drop(sessions);
         let end = first.unwrap_or(JobEnd::Done(()));
-        let done = end.is_done();
         self.ev.send(Event::RefreshDone { refresh, end });
-        if done && let Some((tab, run, sql)) = then {
-            self.handle(Command::Run { tab, run, sql, delivery: Delivery::Grid, split: Split::Batches, range: None });
-        }
     }
 }

@@ -84,7 +84,6 @@ fn widget_snapshots() {
     palette_scene();
     form_scene();
     dialog_scene();
-    card_scene();
     statusbar_scene();
     splitter_scene();
     tooltip_scene();
@@ -449,56 +448,6 @@ fn dialog_scene() {
         let mut ui = s.ui();
         d.draw(c, &mut ui, win);
     });
-}
-
-fn card_scene() {
-    use super::card::{Card, Fact, code_lines};
-    use super::editor::{Class, Span};
-    let sql = "SELECT c.name, count(*) AS orders\n  FROM customers c\n  JOIN orders o ON o.cust = c.id AND o.state IN ('open', 'paid', 'shipped') AND o.created_at >= date '2026-01-01'\n GROUP BY c.name;\nSELECT 1";
-    let spans = |l: &str| -> Vec<Span> {
-        l.match_indices(|ch: char| ch.is_ascii_uppercase()).map(|(i, _)| Span { start: i, end: (i + 1).min(l.len()), class: Class::Keyword }).collect()
-    };
-    let make = |s: &Shot, armed: bool, plan: bool| {
-        let mut card = Card::<()>::new(if plan { "An MCP client asks for a plan on Shop prod" } else { "An MCP client asks to run on Shop dev" }, s.now);
-        if plan {
-            card.tag = Some("plan only".into());
-        }
-        card.facts.push(Fact { label: "From".into(), value: "~/work/shop-backend".into(), pill: None });
-        card.facts.push(Fact {
-            label: "On".into(),
-            value: if plan { "Shop prod · prod" } else { "Shop dev · dev" }.into(),
-            pill: Some(if plan { s.theme.red } else { s.theme.green }),
-        });
-        let second = sql.find("SELECT 1").unwrap_or(0);
-        card.code = code_lines(sql, &[0..second - 2, second..sql.len()], spans);
-        card.code_label = "SQL · 2 statements".into();
-        card.note = Some("Counts orders per customer, to check the dashboard's numbers.".into());
-        card.note_label = "The client's note".into();
-        card.set_field("Reason if you reject, sent to the client as typed", "optional");
-        if !plan {
-            card.add_toggle("Allow read-only runs on Shop dev for this MCP session", false);
-            card.add_toggle("Allow read-only runs on Shop dev for 15 minutes", false);
-        }
-        card.add_button("Reject", ButtonKind::Destructive, true, ());
-        card.add_button("Edit", ButtonKind::Normal, false, ());
-        card.add_button("Run", ButtonKind::Primary, true, ());
-        card.position = Some((0, 3));
-        card.hint = (!armed).then(|| "Run and Reject work in a moment.".to_string());
-        if !armed {
-            card.arm(s.now + std::time::Duration::from_secs(1));
-        }
-        card
-    };
-    for (name, armed, plan) in [("card", true, false), ("card-not-armed", false, false), ("card-plan-only", true, true)] {
-        snap(name, 760, 680, |s, c| {
-            clear(s, c);
-            let mut card = make(s, armed, plan);
-            card.set_focused(&mut s.host, true);
-            let win = Rect::new(0, 0, c.width(), c.height());
-            let mut ui = s.ui();
-            card.draw(c, &mut ui, win);
-        });
-    }
 }
 
 fn statusbar_scene() {

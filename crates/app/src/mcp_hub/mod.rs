@@ -26,7 +26,7 @@ use kvero_engine::{HistorySource, Refusal, RunEvent, RunId, TabId};
 
 use crate::connections::Connections;
 use crate::control::{BridgeId, ControlLink};
-use crate::schema::ConnSchema;
+use crate::schema::Schemas;
 use crate::tab::Activity;
 
 pub use grants::{Bridge, GRANT_MINUTES, GRANT_RATE, GrantFor, grants_allowed};
@@ -88,7 +88,7 @@ pub enum Job {
 /// columns of the names its text reads tables by ([`kql::Analysis::sources`]) are on their way,
 /// and until they come the check cannot tell a table from a saved function
 /// (`assist::check::kql_tables`, PLAN-APPINSIGHTS section 9). Taken up again as schema levels
-/// of its connection arrive (`AppState::mcp_event`), through the same entry it came by
+/// of its connection arrive (`AppState::mcp_tables_arrived`), through the same entry it came by
 /// (`AppState::mcp_take`).
 #[derive(Clone, Debug)]
 pub struct Parked {
@@ -495,11 +495,11 @@ impl Hub {
     /// error with the position in the text it sent. `schemas` holds the connections' schema
     /// caches: the names of a KQL query's columns go only as [`KqlNames`] lets them, as a query
     /// can name columns after values of the data (PLAN-APPINSIGHTS section 9).
-    pub fn checked(&mut self, job: u64, result: &Result<Vec<Column>, DbError>, schemas: &HashMap<String, ConnSchema>) {
+    pub fn checked(&mut self, job: u64, result: &Result<Vec<Column>, DbError>, schemas: &Schemas) {
         let Some(Job::Check { call, connection, dialect, asked, start, limit }) = self.jobs.remove(&job) else { return };
         let r = match result {
             Ok(cols) if dialect.language() == Language::Kql => {
-                let names = KqlNames::of(&asked, &LoadedTables::new(schemas.get(&connection).map(|s| &s.cache)));
+                let names = KqlNames::of(&asked, &LoadedTables::new(schemas.cache(&connection)));
                 Response::Checked(shape::kql_columns(cols, &names))
             }
             Ok(cols) => Response::Checked(shape::columns(cols, &limit)),
@@ -561,7 +561,7 @@ impl Hub {
     /// An event of run `run` of tab `tab`: the run that answers a request reports to it, and
     /// the client gets its answer when the run comes to one. `conns` holds the profile a plan
     /// is told by, `schemas` the schema caches a KQL result's names are told by.
-    pub fn run_event(&mut self, tab: TabId, run: RunId, ev: &RunEvent, now: Instant, conns: &Connections, schemas: &HashMap<String, ConnSchema>) {
+    pub fn run_event(&mut self, tab: TabId, run: RunId, ev: &RunEvent, now: Instant, conns: &Connections, schemas: &Schemas) {
         let Some(lane) = self.lanes.get_mut(&tab) else { return };
         let Some(a) = lane.active.as_mut().filter(|a| a.spec.run == run) else { return };
         match ev {
@@ -583,7 +583,7 @@ impl Hub {
                 self.refused.remove(&a.spec.connection);
                 a.statement_started(*index, now);
             }
-            RunEvent::Columns { columns, .. } => a.columns(columns, schemas.get(&a.spec.connection).map(|s| &s.cache)),
+            RunEvent::Columns { columns, .. } => a.columns(columns, schemas.cache(&a.spec.connection)),
             // The fixed range an Azure Monitor Logs query was sent with goes back with the
             // answer; its render and cost are for the user's grid only.
             RunEvent::Range(r) => a.range = Some(*r),
@@ -836,7 +836,7 @@ mod tests {
 
         let (mut hub, told) = hub();
         let conns = Connections::load(std::path::PathBuf::new(), None, None);
-        let schemas = HashMap::new();
+        let schemas = Schemas::default();
         let now = Instant::now();
 
         // Stopped before `Started`, then `Started`, `ResultState::Paused`, and `Done`.

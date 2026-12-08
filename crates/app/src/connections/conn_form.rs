@@ -14,7 +14,7 @@ use kvero_ui::widgets::{ButtonKind, Host, Input, Overlay, Reply, Ui};
 
 use super::{TestView, cap, show_problems};
 use crate::colors::env_colors;
-use crate::prompts::ModalReply;
+use crate::panel::ModalReply;
 
 /// The form's width, logical: wider than other panels, for its fields in two columns.
 const WIDTH: f32 = 640.0;

@@ -13,7 +13,7 @@ use kvero_ui::widgets::form_dialog::FormDialog;
 use kvero_ui::widgets::{Host, Input, Ui};
 
 use crate::fmt::{age, thousands};
-use crate::prompts::{ModalReply, form_overlay};
+use crate::panel::{ModalReply, form_overlay};
 
 /// A pin's rows and age, the time range it was sent with, and its columns of exact text; the
 /// sidebar shows where it came from on a line of its own.
@@ -135,7 +135,7 @@ impl PinForm {
             Block::Text(format!(
                 "This runs again on {connection_name} and its whole result goes into a Local table, where a Local tab can join it with others:"
             )),
-            Block::Listing(crate::prompts::sql_excerpt(&sql)),
+            Block::Listing(crate::safety::sql_excerpt(&sql)),
         ];
         if !read {
             let prod = if protected { format!("{connection_name} is a production connection, and this") } else { "This".to_string() };

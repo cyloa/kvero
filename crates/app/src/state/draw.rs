@@ -7,12 +7,12 @@ use kvero_core::driver::Engine as Kind;
 use kvero_core::result::ResultState;
 use kvero_engine::{TabState, TxState};
 use kvero_ui::canvas::{Canvas, Rect};
-use kvero_ui::metrics::{GAP, MARK_GAP, PANE_PAD, SMALL_DOT};
+use kvero_ui::metrics::{CHECKBOX_SIZE, GAP, MARK_GAP, PANE_PAD, SMALL_DOT};
 use kvero_ui::text::Face;
 use kvero_ui::theme::Theme;
+use kvero_ui::widgets::buttons::checkbox;
 use kvero_ui::widgets::statusbar::Segment;
 use kvero_ui::widgets::tabs::Tab as StripTab;
-use kvero_ui::widgets::tree::Tree;
 use kvero_ui::widgets::{Ui, dot, keycap, keycap_width};
 
 use crate::colors::{look, place};
@@ -24,9 +24,7 @@ use crate::sidebar::SideContent;
 use crate::tab::{Activity, QueryTab};
 use crate::time_range;
 
-use super::mcp;
 use super::pointer::StatusCmd;
-use super::schema::pane_of;
 use super::{AppState, Modal};
 
 impl AppState {
@@ -59,8 +57,7 @@ impl AppState {
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
-        self.w = w as i32;
-        self.h = h as i32;
+        self.panes.resize(w, h);
     }
 
     /// The colours changed (the theme file or Omarchy's theme).
@@ -68,31 +65,26 @@ impl AppState {
         self.theme = theme;
     }
 
-    /// The schema tree of the active tab's connection.
-    fn active_tree(&self) -> Option<&Tree> {
-        self.schemas.get(&self.tabs.active().connection().id).map(|s| &s.tree)
-    }
-
     pub fn animating(&self) -> bool {
         let t = self.tabs.active();
-        self.sidebar.animating(self.active_tree())
+        self.sidebar.animating(self.schemas.tree(t))
             || t.editor.animating()
             || t.current_result().is_some_and(|r| r.grid.animating())
-            || (t.output.view == View::Messages && t.output.messages.animating())
+            || (t.view() == View::Messages && t.messages().animating())
             || (self.viewer_open && self.viewer.animating())
             || self.modals.iter().any(Modal::animating)
     }
 
     pub fn animate(&mut self, now: Instant) -> bool {
-        let tree = self.schemas.get_mut(&self.tabs.active().connection().id).map(|s| &mut s.tree);
+        let tree = self.schemas.tree_mut(self.tabs.active());
         let mut more = self.sidebar.animate(now, tree);
         let t = self.tabs.active_mut();
         more |= t.editor.animate(now);
         if let Some(r) = t.current_result_mut() {
             more |= r.grid.animate(now);
         }
-        if t.output.view == View::Messages {
-            more |= t.output.messages.animate(now);
+        if t.view() == View::Messages {
+            more |= t.messages_mut().animate(now);
         }
         if self.viewer_open {
             more |= self.viewer.animate(now);
@@ -197,7 +189,7 @@ impl AppState {
         // A connection under the cursor in the sidebar: what Enter and Ctrl+Enter do with it.
         if self.focus == Focus::Sidebar && !self.sidebar.tree_focused {
             let name = match self.sidebar.selected() {
-                Some(crate::sidebar::Row::Conn(id, _)) => self.conns.get(id).map(|c| c.name.clone()),
+                Some(crate::sidebar::Row::Conn { id, .. }) => self.conns.get(id).map(|c| c.name.clone()),
                 Some(crate::sidebar::Row::Local) => Some("Local".to_string()),
                 _ => None,
             };
@@ -344,7 +336,7 @@ impl AppState {
             grid,
             mcp_bar: self.mcp_bar().is_some(),
             range_bar: t.time_range().is_some(),
-            maximized: self.maximized,
+            maximized: self.panes.maximized,
         }
     }
 
@@ -363,7 +355,7 @@ impl AppState {
         let range = active.time_range().map(|r| (time_range::title(&r), self.range_box_look(now)));
         let controls = self.strip_controls();
         let mut ui = ui!(self, now);
-        let mut l = layout::compute(self.w, self.h, &mut ui, &mut self.side_split, &mut self.edit_split, &mut self.chart_split, body);
+        let mut l = self.panes.lay_out(&mut ui, body);
         if let Some((label, _)) = &range {
             l.range_box = time_range::box_rect(&mut ui, l.range_bar, label);
         }
@@ -381,22 +373,22 @@ impl AppState {
         let tab_name = strip_tabs.get(active_index).map(|t| t.title.clone()).unwrap_or_default();
         let content = SideContent {
             conns: self.conns.file.connections(),
-            pins: &self.pins,
-            pinning: &self.pinning,
+            pins: self.pins.list(),
+            pinning: self.pins.under_way(),
             active: Some(self.tabs.active().connection()),
             tab_name: &tab_name,
             elsewhere: &elsewhere,
             live: &live,
-            history: &self.side_history.1,
+            history: self.side_history.lines(),
         };
-        let pane = pane_of(&mut self.schemas, self.tabs.active());
+        let pane = self.schemas.pane(self.tabs.active());
         self.sidebar.draw(c, &mut ui, l.sidebar, content, pane, wall);
-        self.side_split.draw(c, &mut ui, l.body);
+        self.panes.side_split.draw(c, &mut ui, l.body);
         self.strip.set_tabs(strip_tabs);
         c.fill(l.tabs, t.chrome);
         self.strip.draw(c, &mut ui, l.tabs);
         if let Some((project, send_back)) = &mcp_bar {
-            mcp::draw_bar(c, &mut ui, l.mcp_bar, l.mcp_switch, project, *send_back);
+            draw_mcp_bar(c, &mut ui, l.mcp_bar, l.mcp_switch, project, *send_back);
         }
         if let Some((label, look)) = &range {
             time_range::draw_bar(c, &mut ui, l.range_bar, l.range_box, label, *look);
@@ -412,26 +404,29 @@ impl AppState {
             draw_results(c, &mut ui, &l, focus, now, tab, self.viewer_open.then_some(&mut self.viewer), &controls);
             if l.chart != l.grid && !l.chart.is_empty() {
                 let both = Rect::new(l.chart.x, l.chart.y, l.chart.w, l.grid.bottom() - l.chart.y);
-                self.chart_split.draw(c, &mut ui, both);
+                self.panes.chart_split.draw(c, &mut ui, both);
             }
         }
         if let Some(f) = &mut self.find {
             f.draw(c, &mut ui, l.editor);
         }
         if body.results && !body.maximized {
-            self.edit_split.draw(c, &mut ui, l.content);
+            self.panes.edit_split.draw(c, &mut ui, l.content);
         }
         self.status.segments = segments;
         self.status.draw(c, &mut ui, l.status);
         for m in &mut self.modals {
             m.overlay().draw(c, &mut ui, l.window);
         }
-        Self::draw_setup(&mut self.setup, &self.tabs, c, &mut ui, l.window);
+        // The chart setup closes once its result is gone.
+        if self.setup.as_mut().is_some_and(|s| !s.draw(&self.tabs, c, &mut ui, l.window)) {
+            self.setup = None;
+        }
         if let Some(menu) = &mut self.menu {
             menu.draw(c, &mut ui, l.window);
         }
         self.tip.draw(c, &mut ui, l.window);
-        self.layout = l;
+        self.panes.layout = l;
     }
 }
 
@@ -452,9 +447,9 @@ fn draw_results(
     controls: &crate::results::strip::StripControls,
 ) {
     let activity = tab.activity();
-    let out = &mut tab.output;
+    let out = tab.output_parts();
     let focused = matches!(focus, Focus::Results | Focus::Viewer);
-    out.result_tabs.draw(c, ui, l.result_tabs, out.stale.as_ref(), &out.results, &out.messages, out.view, focused, controls);
+    out.result_tabs.draw(c, ui, l.result_tabs, out.stale.as_deref(), out.results, out.messages, out.view, focused, controls);
     if !l.band.is_empty() {
         let since = match activity {
             Activity::Running { since } => now.saturating_duration_since(since),
@@ -481,7 +476,7 @@ fn draw_results(
             if let Some(v) = viewer {
                 v.draw(c, ui, l.viewer);
             }
-            if let Some(s) = &mut out.stale {
+            if let Some(s) = out.stale {
                 s.draw(c, ui, l.filter, l.chart, l.grid);
             }
         }
@@ -580,4 +575,22 @@ fn draw_keymap(c: &mut Canvas, ui: &mut Ui, editor: Rect) {
         y += row_h;
     }
     c.set_clip(was);
+}
+
+/// The strip over an MCP tab's editor while it holds a request to answer, into `bar`: what
+/// Ctrl+Enter does there, and at `switch` the switch for sending the edit back with its label
+/// (both as [`crate::layout::compute`] placed them).
+fn draw_mcp_bar(c: &mut Canvas, ui: &mut Ui, bar: Rect, switch: Rect, project: &str, send_back: bool) {
+    let t = ui.theme;
+    c.fill(bar, t.accent_tint());
+    c.fill(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), t.line);
+    let pad = ui.px(PANE_PAD);
+    let y = ui.text_y(bar, Face::Sans);
+    let what = format!("Answering an MCP request ({project}): Ctrl+Enter runs the whole text for it");
+    let bx = ui.px(CHECKBOX_SIZE);
+    let check = Rect::new(switch.x, bar.y + (bar.h - bx) / 2, bx, bx);
+    ui.text.draw(c, (bar.x + pad, y), &what, Face::Sans, t.fg, check.x - bar.x - 2 * pad);
+    checkbox(c, ui, check, send_back, t.line);
+    let label_x = check.right() + ui.px(GAP);
+    ui.text.draw(c, (label_x, y), crate::layout::SEND_BACK, Face::Sans, t.fg_muted, switch.right() - pad - label_x + 1);
 }

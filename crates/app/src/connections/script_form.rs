@@ -10,7 +10,7 @@ use kvero_ui::widgets::form_dialog::FormDialog;
 use kvero_ui::widgets::{ButtonKind, Host, Input, Ui};
 
 use super::show_problems;
-use crate::prompts::{ModalReply, form_overlay};
+use crate::panel::{ModalReply, form_overlay};
 
 /// What the form says when nothing is wrong.
 const INTRO: &str = "A program Kvero runs on this computer before connecting, for instance to put this \

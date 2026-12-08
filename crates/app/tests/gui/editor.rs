@@ -112,7 +112,7 @@ fn keys_that_did_the_wrong_thing() {
     let Some(mut r) = Rig::builder().connections(&sqlite_conn("a", "A", "a.sqlite", "")).scripted() else { return };
     let rec = r.rec.clone();
     r.editor_mut(0).set_text("DELETE FROM t");
-    r.sidebar_select(kvero::sidebar::Row::Conn("a".into(), false));
+    r.sidebar_select(kvero::sidebar::Row::Conn { id: "a".into(), grouped: false });
     r.key(NamedKey::Enter, M::CONTROL);
     assert_eq!(r.tabs().len(), 2, "opened in a new tab");
     assert!(commands(&rec, "Run").is_empty(), "nothing ran");

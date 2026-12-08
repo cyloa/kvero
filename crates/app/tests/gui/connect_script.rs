@@ -59,7 +59,7 @@ fn ended(script: &str, reason: ScriptReason, took_ms: u64, result: Result<(), St
 
 /// The connection's menu in the sidebar, opened with the menu key.
 fn connection_menu(r: &mut Rig, id: &str) {
-    r.sidebar_select(Row::Conn(id.into(), false));
+    r.sidebar_select(Row::Conn { id: id.into(), grouped: false });
     r.key(NamedKey::ContextMenu, NONE);
 }
 
@@ -71,7 +71,7 @@ fn connection_menu(r: &mut Rig, id: &str) {
 fn a_new_script_is_made_from_the_connection_form() {
     let shop = "[[connection]]\nid = \"shop\"\nname = \"Shop\"\nengine = \"postgres\"\nhost = \"db.shop\"\n";
     let Some(mut r) = Rig::builder().connections(shop).scripted() else { return };
-    r.sidebar_select(Row::Conn("shop".into(), false));
+    r.sidebar_select(Row::Conn { id: "shop".into(), grouped: false });
     r.key(NamedKey::F2, NONE);
     assert_eq!(r.modal::<ConnForm>().script_choice(), None);
     r.tab_to::<ConnForm>("Script…");
@@ -127,7 +127,7 @@ fn an_ssh_profile_gets_a_script_too() {
 #[test]
 fn a_renamed_script_follows_into_every_form_open() {
     let Some(mut r) = Rig::builder().connections(ACME).scripted() else { return };
-    r.sidebar_select(Row::Conn("acme".into(), false));
+    r.sidebar_select(Row::Conn { id: "acme".into(), grouped: false });
     r.key(NamedKey::F2, NONE);
     r.tab_to::<ConnForm>("SSH profile…");
     r.key(NamedKey::Space, NONE);
@@ -218,7 +218,7 @@ fn a_script_runs_now_and_shows_its_last_output() {
 #[test]
 fn the_test_shows_the_script_first() {
     let Some(mut r) = Rig::builder().connections(ACME).scripted() else { return };
-    r.sidebar_select(Row::Conn("acme".into(), false));
+    r.sidebar_select(Row::Conn { id: "acme".into(), grouped: false });
     r.key(NamedKey::F2, NONE);
     r.tab_to::<ConnForm>("Test");
     r.key(NamedKey::Space, NONE);

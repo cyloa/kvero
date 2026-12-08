@@ -38,10 +38,10 @@ fn rows_by_group() {
         s.rows,
         [
             Row::Section(Section::Connections),
-            Row::Conn("b".into(), false),
+            Row::Conn { id: "b".into(), grouped: false },
             group("ACME"),
-            Row::Conn("a".into(), true),
-            Row::Conn("c".into(), true),
+            Row::Conn { id: "a".into(), grouped: true },
+            Row::Conn { id: "c".into(), grouped: true },
             Row::Group(Group::Local),
             Row::Local,
             Row::Note(Note::NoPins),
@@ -60,14 +60,14 @@ fn rows_by_group() {
     let mut key = |s: &mut Sidebar, k| s.handle(&mut ui, &mut host, &Input::named(k, ModifiersState::empty()), None);
     s.select(&Row::Section(Section::Connections));
     assert!(key(&mut s, NamedKey::ArrowDown).redraw());
-    assert_eq!(s.selected(), Some(&Row::Conn("b".into(), false)));
+    assert_eq!(s.selected(), Some(&Row::Conn { id: "b".into(), grouped: false }));
     assert!(key(&mut s, NamedKey::ArrowDown).redraw());
     assert_eq!(s.selected(), Some(&group("ACME")), "a header takes the cursor");
     assert!(key(&mut s, NamedKey::End).redraw());
     assert_eq!(s.selected(), Some(&Row::Local), "the note and the tab's header are skipped");
-    s.select(&Row::Conn("c".into(), true));
+    s.select(&Row::Conn { id: "c".into(), grouped: true });
     s.rebuild(&[conn("c", Some("ACME"))], &[], &[], None);
-    assert_eq!(s.selected(), Some(&Row::Conn("c".into(), true)), "kept across a rebuild");
+    assert_eq!(s.selected(), Some(&Row::Conn { id: "c".into(), grouped: true }), "kept across a rebuild");
     // A pin is one row, 38 high (or its line and 22 with a taller face), its source on a
     // second line.
     let pin = pin_info("orders");
@@ -187,16 +187,16 @@ fn headers_fold() {
     let conns = [conn("a", Some("ACME")), conn("b", None), conn("c", Some("ACME"))];
     let mut s = Sidebar::new();
     s.rebuild(&conns, &[], &[], None);
-    s.select(&Row::Conn("c".into(), true));
+    s.select(&Row::Conn { id: "c".into(), grouped: true });
     let acme = s.rows.iter().position(|r| *r == group("ACME")).unwrap();
     assert!(s.fold(acme, None));
-    assert!(!s.rows.contains(&Row::Conn("a".into(), true)) && !s.rows.contains(&Row::Conn("c".into(), true)));
-    assert!(s.rows.contains(&Row::Conn("b".into(), false)), "ungrouped rows stay");
+    assert!(!s.rows.contains(&Row::Conn { id: "a".into(), grouped: true }) && !s.rows.contains(&Row::Conn { id: "c".into(), grouped: true }));
+    assert!(s.rows.contains(&Row::Conn { id: "b".into(), grouped: false }), "ungrouped rows stay");
     assert_eq!(s.selected(), Some(&group("ACME")));
     assert!(!s.fold(acme, Some(true)), "already shut");
 
     // Local is a group of the section: folded with it.
-    s.select(&Row::Conn("b".into(), false));
+    s.select(&Row::Conn { id: "b".into(), grouped: false });
     assert!(s.fold(0, Some(true)));
     assert_eq!(s.rows, [Row::Section(Section::Connections), Row::ThisTab]);
     assert_eq!(s.selected(), Some(&Row::Section(Section::Connections)));
@@ -206,7 +206,7 @@ fn headers_fold() {
 
     // Opening the section shows the group still shut; Left from a row goes to its header.
     assert!(s.fold(0, Some(false)));
-    assert_eq!(s.rows[..4], [Row::Section(Section::Connections), Row::Conn("b".into(), false), group("ACME"), Row::Group(Group::Local)]);
+    assert_eq!(s.rows[..4], [Row::Section(Section::Connections), Row::Conn { id: "b".into(), grouped: false }, group("ACME"), Row::Group(Group::Local)]);
     assert_eq!(s.header_of(1), Some(0));
     assert_eq!(s.header_of(2), Some(0), "a group's header is its section");
     assert_eq!(s.header_of(4), Some(3));
@@ -279,7 +279,7 @@ fn the_wheel_scrolls_a_row_a_line_at_any_font() {
         let mut s = Sidebar::new();
         s.rebuild(&conns, &[], &[], None);
         frame(&mut s, &mut ui, &conns, 400);
-        let row = s.row_rect(&Row::Conn("c00".into(), false)).unwrap().h;
+        let row = s.row_rect(&Row::Conn { id: "c00".into(), grouped: false }).unwrap().h;
         assert_eq!(row, Tree::row_height(&ui), "a connection's row is a tree's at {px} px");
         s.handle(&mut ui, &mut host, &Input::PointerMove { x: 60.0, y: 100.0 }, None);
         s.handle(&mut ui, &mut host, &Input::WheelLines { x: 0.0, y: -1.0, mods: ModifiersState::empty() }, None);

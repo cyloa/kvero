@@ -40,7 +40,7 @@ fn new_form(r: &mut Rig) {
 
 /// Opens the form of profile `id`, as F2 in the sidebar does.
 fn edit(r: &mut Rig, id: &str) {
-    r.sidebar_select(Row::Conn(id.into(), false));
+    r.sidebar_select(Row::Conn { id: id.into(), grouped: false });
     r.key(NamedKey::F2, NONE);
     assert!(r.top::<ConnForm>().is_some(), "the form opens; notice {:?}", r.notice());
 }

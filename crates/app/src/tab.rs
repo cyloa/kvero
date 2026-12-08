@@ -1,36 +1,36 @@
 //! A query tab: one engine session (PLAN section 6, "Sessions"), the SQL editor highlighted in
 //! the tab's dialect, and the results of its last run. Engine events for the tab come in through
-//! [`QueryTab::apply`]; what to run is worked out by [`QueryTab::run_text`], and what the tab is
-//! doing is one answer, [`QueryTab::activity`]. How an error reads is in `errors`, and what a
-//! change of the connection's profile does to the tab in `profile`; what of the text the history
-//! holds is core's [`Kept`].
+//! [`QueryTab::apply`] (in `events`); what to run is worked out by [`QueryTab::run_text`], and
+//! what the tab is doing is one answer, [`QueryTab::activity`]. Which of its output shows is the
+//! tab's alone to change ([`QueryTab::show`]). How an error reads is in `errors`, what a change
+//! of the connection's profile does to the tab in `profile`, and where its text is kept besides
+//! the editor (its file, and what of it the history holds: core's [`Kept`]) in `file`.
 
 mod errors;
+mod events;
+mod file;
 mod profile;
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 use std::time::Instant;
 
 use kvero_core::config::Connection;
-use kvero_core::driver::{DbError, Engine, Language, MessageLevel, RunRange, Stage, Summary, TimeRange};
+use kvero_core::driver::{Engine, RunRange, Summary, TimeRange};
 use kvero_core::query::{self, Kept};
-use kvero_core::result::chart::{Hints, Render};
-use kvero_core::result::{ResultSet, ResultState};
-use kvero_core::sql::Dialect;
-use kvero_engine::{RunEvent, RunId, SessionId, SessionInfo, Split, TabEvent, TabId, TabState, TemporaryEvent, TxState};
+use kvero_core::result::ResultState;
+use kvero_engine::{RunId, SessionId, SessionInfo, Split, TabId, TabState, TxState};
 use kvero_ui::widgets::editor::Editor;
 
-use crate::files::{FileFormat, Seen};
-use crate::fmt::duration;
 use crate::highlight::highlighter;
 use crate::results::chart::Before;
-use crate::results::{Messages, ResultKey, ResultTabs, ResultView, StaleResult, View, result_name};
+use crate::results::{Messages, ResultKey, ResultTabs, ResultView, StaleResult, View, stale_note};
 use crate::upload::Temporary;
 
 pub use errors::{ErrorPlace, error_message, error_range, error_text, line_col, script_output};
+use events::RunHints;
+use file::TabFile;
 use profile::DeferredProfile;
 pub use profile::{NoRerun, ProfileMark};
 
@@ -101,8 +101,9 @@ pub struct QueryTab {
     kind: TabKind,
     connection: Connection,
     pub(crate) editor: Editor,
-    /// What the tab shows of its runs.
-    pub(crate) output: TabOutput,
+    /// What the tab shows of its runs. Only the tab changes which of it shows, or how many
+    /// results there are ([`TabOutput`]).
+    output: TabOutput,
     /// The tab's engine session, as the engine last told of it.
     session: TabSession,
     /// The run whose output shows.
@@ -147,31 +148,89 @@ pub enum ResultAt {
 
 /// What a tab shows of its runs: the results, the messages, which of them shows, and the totals
 /// of the last run that finished. A switch to another connection starts it afresh.
+///
+/// It is the tab's alone, which keeps two rules: `view` is [`View::Stale`] only while `stale`
+/// holds a result, and [`View::Result`] names one of `results`. Outside the tab a view is asked
+/// for with [`QueryTab::show`], and the results are reached by the tab's accessors, none of
+/// which adds or takes away a result.
 #[derive(Default)]
-pub struct TabOutput {
-    pub results: Vec<ResultView>,
+struct TabOutput {
+    results: Vec<ResultView>,
     /// The result that showed when the run under way started, kept dimmed until the run has
     /// one of its own or ends without one. Never one of `results`: nothing acts on it.
-    pub stale: Option<StaleResult>,
-    pub messages: Messages,
-    pub view: View,
-    pub result_tabs: ResultTabs,
-    pub summary: Option<Summary>,
+    stale: Option<StaleResult>,
+    messages: Messages,
+    view: View,
+    result_tabs: ResultTabs,
+    summary: Option<Summary>,
     /// The charts of the results of the run before, by their statement's text, while the run
     /// under way has not given its own: a result of the same statement takes its one to compare
     /// its chart with ("Compare with the run before"). Their points only, not the results.
     before: Vec<(String, Before)>,
 }
 
+/// What the tab shows of its runs, borrowed apart to be drawn ([`QueryTab::output_parts`]):
+/// each part can be drawn and scrolled, but which of them shows, and how many results there
+/// are, stay the tab's to change.
+pub struct OutputParts<'a> {
+    pub results: &'a mut [ResultView],
+    pub stale: Option<&'a mut StaleResult>,
+    pub messages: &'a mut Messages,
+    pub result_tabs: &'a mut ResultTabs,
+    pub view: View,
+}
+
+/// Why an action finds no result of the tab's to act on ([`QueryTab::subject`],
+/// [`QueryTab::current_index`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoResult {
+    /// The result it would be is the one kept, stale, while a run that replaces it has none
+    /// of its own yet ([`StaleResult`]): nothing acts on that one.
+    Stale,
+    /// There is none: nothing ran yet, the run gave none, or the messages show.
+    None,
+}
+
+impl NoResult {
+    /// What the status bar says when `what` (export, pin, copy, chart) finds no result: that a
+    /// run replaces the stale one ([`stale_note`]), or else `none`, which says what to do first.
+    pub fn note(self, what: &str, none: &str) -> String {
+        match self {
+            NoResult::Stale => stale_note(what),
+            NoResult::None => none.to_string(),
+        }
+    }
+}
+
 impl TabOutput {
+    /// Where among the results the one that shows is, or why none shows.
+    fn current_index(&self) -> Result<usize, NoResult> {
+        match self.view {
+            View::Result(i) if i < self.results.len() => Ok(i),
+            View::Stale => Err(NoResult::Stale),
+            View::Result(_) | View::Messages => Err(NoResult::None),
+        }
+    }
+
+    /// Shows `view`, if it is there to show: a result the tab has, the stale result while it is
+    /// kept, or the messages. Whether it shows now.
+    fn show(&mut self, view: View) -> bool {
+        let there = match view {
+            View::Result(i) => i < self.results.len(),
+            View::Stale => self.stale.is_some(),
+            View::Messages => true,
+        };
+        if there {
+            self.view = view;
+        }
+        there
+    }
+
     /// A run of a user's tab starts: the result that shows stays on screen, stale, until the run
     /// gives one of its own ([`StaleResult`]), and the others go. When none shows, one kept from
     /// a run before that has not given one yet stays; otherwise the messages show.
     fn run_started(&mut self) {
-        let shown = match self.view {
-            View::Result(i) if i < self.results.len() => Some(i),
-            _ => None,
-        };
+        let shown = self.current_index().ok();
         // The result that stays on screen keeps its chart; those that go leave theirs.
         self.before = self.results.iter_mut().enumerate().filter_map(|(i, r)| Some((r.sql.clone(), r.chart.for_next_run(Some(i) != shown)?))).collect();
         if let Some(i) = shown {
@@ -293,82 +352,7 @@ impl RunState {
         self.fetch_pending = false;
         self.hints = None;
     }
-
-    /// The chart hint of the statement at `range` of the run's text. A SQL statement asks for
-    /// its chart in a comment, as KQL's `render` does: in its text, or on the comment lines
-    /// right after it; those right after the statement before are that one's. At the first
-    /// result the hints of every statement the run can give a result for are read in one pass
-    /// ([`read_hints`]), and only they are kept; a range the run did not foresee is read on its
-    /// own. None for KQL, whose `render` the service reads.
-    fn hint(&mut self, engine: Engine, editor: &Editor, range: Range<usize>) -> Option<Arc<Render>> {
-        engine.sql_dialect()?;
-        let c = self.text.as_ref()?;
-        let kept = self.hints.get_or_insert_with(|| read_hints(engine, c, editor, foreseen(engine, c)));
-        match kept.get(&(range.start, range.end)) {
-            Some(hint) => hint.clone(),
-            None => read_hints(engine, c, editor, [range.clone()]).remove(&(range.start, range.end)).flatten(),
-        }
-    }
 }
-
-/// The chart hints of a run's statements, by where each is in the run's text (start, end).
-type RunHints = HashMap<(usize, usize), Option<Arc<Render>>>;
-
-/// Where in run text `c` the statements stand that the run's results can come from, as the
-/// engine runs it: each batch it sends (the statement Ctrl+Enter ran, or what "run all" or a
-/// selection splits into), and each statement of a T-SQL batch that holds several plain reads,
-/// which a result takes once the batch is done ([`QueryTab::narrow_batch_results`]). Elsewhere
-/// a batch is one statement.
-fn foreseen(engine: Engine, c: &RunText) -> Vec<Range<usize>> {
-    let batches = match &c.split {
-        Split::Single { batches } => batches.clone(),
-        Split::Batches => query::batches(engine, &c.sql),
-    };
-    let several = engine.sql_dialect() == Some(Dialect::Mssql);
-    let mut ranges = Vec::new();
-    for b in batches {
-        let text = c.sql.get(b.sql.clone()).filter(|_| several && b.command.is_none());
-        if let Some(parts) = text.and_then(|t| query::statements_if_all_read(engine, t)).filter(|p| p.len() > 1) {
-            ranges.extend(parts.into_iter().map(|p| b.sql.start + p.start..b.sql.start + p.end));
-        }
-        ranges.push(b.sql);
-    }
-    ranges
-}
-
-/// The chart hints of the statements at `ranges` of run text `c`, read where "Write the chart
-/// into the query" writes them for its results: for the statement Ctrl+Enter ran, in the
-/// editor's text around it while that is still the text the run was sent from (the comment
-/// lines after the statement, which the run's text leaves out, are the statement's); else in
-/// the run's own text, which "run all" and a selection send whole. The text is cut once for all
-/// of them ([`Hints`]), and the cut, many times the text's size, is dropped on return.
-fn read_hints(engine: Engine, c: &RunText, editor: &Editor, ranges: impl IntoIterator<Item = Range<usize>>) -> RunHints {
-    let around = matches!(c.split, Split::Single { .. }) && c.version == Some(editor.field().version());
-    let editor = around.then(|| editor.text()).filter(|t| t.get(c.offset..c.offset + c.sql.len()) == Some(c.sql.as_str()));
-    let (text, offset) = match &editor {
-        Some(t) => (t.as_str(), c.offset),
-        None => (c.sql.as_str(), 0),
-    };
-    let Some(hints) = Hints::new(engine, text) else { return RunHints::new() };
-    ranges.into_iter().map(|r| ((r.start, r.end), hints.read(offset + r.start..offset + r.end).map(Arc::new))).collect()
-}
-
-/// The `.sql` file a tab's text was opened from or saved to, as the tab last read or wrote it.
-/// It is set whole each time ([`QueryTab::set_file`], [`QueryTab::set_file_modified`]).
-struct TabFile {
-    path: PathBuf,
-    /// How the file holds its text (a byte order mark, CRLF): saving writes it so again.
-    format: FileFormat,
-    /// The version of the file the tab last read or wrote, to tell whether someone else changed
-    /// it since.
-    seen: Seen,
-    /// The editor's text version when the file was last read or written; `None` when the text
-    /// has not been in the file since (a restored session with unsaved changes).
-    saved_version: Option<u64>,
-}
-
-/// The results an MCP tab keeps: the last ten.
-const MCP_RESULTS: usize = 10;
 
 impl QueryTab {
     pub fn new(id: TabId, kind: TabKind, connection: Connection) -> QueryTab {
@@ -450,13 +434,49 @@ impl QueryTab {
         &self.output.results
     }
 
+    /// The results, each to act on (take in a view made on a thread, give up the keyboard):
+    /// none is added or taken away here.
+    pub fn results_mut(&mut self) -> std::slice::IterMut<'_, ResultView> {
+        self.output.results.iter_mut()
+    }
+
+    /// Result `i` of the tab's, to act on: an index that [`QueryTab::find_result`] or
+    /// [`QueryTab::current_index`] gave since the last event.
+    pub fn result_mut(&mut self, i: usize) -> Option<&mut ResultView> {
+        self.output.results.get_mut(i)
+    }
+
     pub fn messages(&self) -> &Messages {
         &self.output.messages
+    }
+
+    /// The messages, to scroll, select and copy them.
+    pub fn messages_mut(&mut self) -> &mut Messages {
+        &mut self.output.messages
     }
 
     /// Which of the results, or the messages, shows.
     pub fn view(&self) -> View {
         self.output.view
+    }
+
+    /// The user asks for `view` (a click on the result strip, which is as the last frame drew
+    /// it): it shows, unless it is a result the tab no longer has, or the stale result once it
+    /// went. Whether it shows now. The one way to choose what shows from outside the tab.
+    pub fn show(&mut self, view: View) -> bool {
+        self.output.show(view)
+    }
+
+    /// Where among [`QueryTab::results`] the result that shows is; why none does otherwise:
+    /// the stale result shows, or the messages.
+    pub fn current_index(&self) -> Result<usize, NoResult> {
+        self.output.current_index()
+    }
+
+    /// What the tab shows of its runs, borrowed apart to be drawn ([`OutputParts`]).
+    pub fn output_parts(&mut self) -> OutputParts<'_> {
+        let out = &mut self.output;
+        OutputParts { results: &mut out.results, stale: out.stale.as_mut(), messages: &mut out.messages, result_tabs: &mut out.result_tabs, view: out.view }
     }
 
     /// Whether the tab's results open as charts, and the kind last picked for them.
@@ -497,6 +517,11 @@ impl QueryTab {
         self.output.stale.as_ref()
     }
 
+    /// The stale result, to take back the keyboard its filter had when the run started.
+    pub fn stale_mut(&mut self) -> Option<&mut StaleResult> {
+        self.output.stale.as_mut()
+    }
+
     /// Whether the results can take the keyboard: the tab has a result to move through, or a
     /// message to select and copy, or a run is under way whose results come there. The one rule
     /// for it, which F6, a tab switch and the end of a run all go by. Counting the run keeps
@@ -508,6 +533,11 @@ impl QueryTab {
 
     pub fn result_tabs(&self) -> &ResultTabs {
         &self.output.result_tabs
+    }
+
+    /// The result strip, whose controls light under the pointer.
+    pub fn result_tabs_mut(&mut self) -> &mut ResultTabs {
+        &mut self.output.result_tabs
     }
 
     /// The totals of the last run that finished.
@@ -580,6 +610,11 @@ impl QueryTab {
         self.run.id
     }
 
+    /// Whether a run was sent to the session and has neither started nor been refused yet.
+    pub fn run_waits(&self) -> bool {
+        !self.session.sent.is_empty()
+    }
+
     /// A page of the paused result was asked for and has not come yet.
     pub fn fetch_pending(&self) -> bool {
         self.run.fetch_pending
@@ -607,83 +642,6 @@ impl QueryTab {
             return true;
         }
         false
-    }
-
-    /// Whether closing the tab could lose text: it differs from its file, or it has no file and
-    /// holds more than white space. Whether the history holds an untitled tab's text only the
-    /// history file can say ([`QueryTab::history_holds_text`]): what the tab ran may have been
-    /// pruned from it since, the text may have changed, or a run may have been only a part of
-    /// it.
-    pub fn would_lose_text(&self) -> bool {
-        self.modified() || (self.file.is_none() && !self.editor.text().trim().is_empty())
-    }
-
-    /// What an untitled tab knows of its text from its own runs: the hashes the history file
-    /// holds them by when they cover all of the text as it is now, else `None`. Only a hint: the
-    /// file may have pruned them since.
-    pub fn held_by_own_runs(&self) -> Option<Vec<u64>> {
-        let held = self.file.is_none() && self.kept.holds(self.engine(), &self.editor.text(), self.editor.field().version());
-        held.then(|| self.kept.runs())
-    }
-
-    /// The hashes the history file is asked about when an untitled tab closes
-    /// ([`QueryTab::history_holds_text`]): of the editor's texts, and of the tab's own runs.
-    pub fn wanted_hashes(&self) -> Vec<u64> {
-        self.kept.wanted(&self.editor.text())
-    }
-
-    /// Whether an untitled tab's text is all in the history as it is now, counting `found`,
-    /// the hashes of [`QueryTab::wanted_hashes`] the history file holds texts by, and
-    /// `recorded`, the SQL of entries the file holds without such hashes. Of the tab's own runs
-    /// only those count that the file still holds by `found`. The tab knows nothing of runs
-    /// before the app was started again, or of text that came from the history itself.
-    pub fn history_holds_text<'a>(&self, found: impl IntoIterator<Item = u64>, recorded: impl IntoIterator<Item = &'a str>) -> bool {
-        if self.file.is_some() {
-            return false;
-        }
-        let mut kept = self.kept.with_found(found);
-        for sql in recorded {
-            kept.add_text(self.engine(), sql);
-        }
-        kept.holds(self.engine(), &self.editor.text(), self.editor.field().version())
-    }
-
-    /// The text has changed since it was read from or written to its file.
-    pub fn modified(&self) -> bool {
-        self.file.as_ref().is_some_and(|f| f.saved_version != Some(self.editor.field().version()))
-    }
-
-    /// The `.sql` file the text was opened from or saved to.
-    pub fn file(&self) -> Option<&Path> {
-        self.file.as_ref().map(|f| f.path.as_path())
-    }
-
-    /// How the tab's file holds its text, which a save writes again (also to another file).
-    pub fn file_format(&self) -> Option<&FileFormat> {
-        self.file.as_ref().map(|f| &f.format)
-    }
-
-    /// The version of the tab's file the tab last read or wrote.
-    pub fn file_seen(&self) -> Option<Seen> {
-        self.file.as_ref().map(|f| f.seen)
-    }
-
-    /// The text is now what `file` holds, in `format`: the tab just read or wrote `seen`.
-    pub fn set_file(&mut self, file: &Path, format: FileFormat, seen: Seen) {
-        let version = self.editor.field().version();
-        self.file = Some(TabFile { path: file.to_path_buf(), format, seen, saved_version: Some(version) });
-    }
-
-    /// The tab remembers `file`, which holds its text in `format`, but its text differs from it
-    /// (restored unsaved changes); `seen` is the file as the tab last knew it.
-    pub fn set_file_modified(&mut self, file: PathBuf, seen: Seen, format: FileFormat) {
-        self.file = Some(TabFile { path: file, format, seen, saved_version: None });
-    }
-
-    /// Whether the tab's file changed on disk since the tab read or wrote it (or is gone): its
-    /// stamp, or else its bytes ([`Seen::changed`]).
-    pub fn file_changed_on_disk(&self) -> bool {
-        self.file.as_ref().is_some_and(|f| f.seen.changed(&f.path))
     }
 
     /// The tab as a question names it: the connection, after the file's name when there is one.
@@ -781,7 +739,7 @@ impl QueryTab {
         (!sql.trim().is_empty()).then_some(RunText { sql, offset, version: Some(version), split })
     }
 
-    /// Run `run` was sent with `text` (or a refresh that worked runs this tab's query as it).
+    /// Run `run` was sent with `text`.
     pub fn sent(&mut self, run: RunId, text: RunText) {
         if query::changes_session(self.engine(), &text.sql) {
             self.session.changed = true;
@@ -796,10 +754,13 @@ impl QueryTab {
 
     /// The result that shows, to act on. A stale one ([`QueryTab::stale`]) is not.
     pub fn current_result(&self) -> Option<&ResultView> {
-        match self.output.view {
-            View::Result(i) => self.output.results.get(i),
-            View::Stale | View::Messages => None,
-        }
+        self.shown().ok()
+    }
+
+    /// [`QueryTab::current_result`], for an action that says why it does nothing: the stale
+    /// result shows, or the messages.
+    pub fn shown(&self) -> Result<&ResultView, NoResult> {
+        self.current_index().map(|i| &self.output.results[i])
     }
 
     /// Where the result named `key` is now, live or stale; none once it is gone (a run since
@@ -827,281 +788,24 @@ impl QueryTab {
         self.current_result().or(self.output.results.last())
     }
 
-    pub fn current_result_mut(&mut self) -> Option<&mut ResultView> {
-        match self.output.view {
-            View::Result(i) => self.output.results.get_mut(i),
-            View::Stale | View::Messages => None,
+    /// [`QueryTab::shown_or_last_result`], for an action that says why it does nothing: a run
+    /// replaces the result it would be about, kept stale meanwhile, or there is none.
+    pub fn subject(&self) -> Result<&ResultView, NoResult> {
+        match self.shown_or_last_result() {
+            Some(r) => Ok(r),
+            None if self.output.stale.is_some() => Err(NoResult::Stale),
+            None => Err(NoResult::None),
         }
+    }
+
+    pub fn current_result_mut(&mut self) -> Option<&mut ResultView> {
+        let i = self.current_index().ok()?;
+        self.output.results.get_mut(i)
     }
 
     /// The SQL of the current run.
     pub fn run_sql(&self) -> Option<&str> {
         self.run.text.as_ref().map(|r| r.sql.as_str())
-    }
-
-    /// Run `run` runs a zoomed chart's block again over the zoom (Alt+Enter): its result
-    /// `nth` is the one that was zoomed, and shows when it comes, as the chart `seed` came from.
-    pub fn show_when_run(&mut self, run: RunId, nth: usize, seed: crate::results::chart::ChartSeed) {
-        self.show_run = Some((run, nth, seed));
-    }
-
-    /// An engine event of this tab's session. Whether anything shows differently.
-    pub fn apply(&mut self, ev: &TabEvent, now: Instant) -> bool {
-        match ev {
-            TabEvent::State(state) => {
-                self.session.state = *state;
-                if self.run.since.is_some() {
-                    self.run.session_is(*state);
-                }
-                if *state == TabState::Disconnected {
-                    self.session.tx = TxState::Idle;
-                    // The next run opens a fresh session: what this one was given is gone.
-                    self.session.changed = false;
-                    self.session.tables_gone();
-                }
-            }
-            TabEvent::SessionReplaced => self.session.tables_gone(),
-            // Tables the user's own DROP or DISCARD took away go from the list; one dropped
-            // from the list goes too. An error changes nothing here: the caller says it.
-            TabEvent::Temporary(TemporaryEvent::Still { asked, there: Ok(there) }) => {
-                let before = self.session.temporary.len();
-                self.session.temporary.retain(|t| t.gone || !asked.contains(&t.name) || there.iter().any(|n| n.eq_ignore_ascii_case(&t.name)));
-                return self.session.temporary.len() != before;
-            }
-            TabEvent::Temporary(TemporaryEvent::Dropped { name, result: Ok(()) }) => self.forget_temporary(name),
-            // The session that held them is gone, and they with it.
-            TabEvent::Temporary(TemporaryEvent::Still { asked, there: Err(e) }) if e.stage == Stage::Disconnected => {
-                let mut changed = false;
-                for t in self.session.temporary.iter_mut().filter(|t| !t.gone && asked.contains(&t.name)) {
-                    t.gone = true;
-                    changed = true;
-                }
-                return changed;
-            }
-            TabEvent::Temporary(_) => return false,
-            TabEvent::Connected(info) => self.session.info = Some(info.clone()),
-            TabEvent::Transaction(state) => self.session.tx = *state,
-            TabEvent::OpenFailed(e) => self.command_failed(e),
-            TabEvent::Run { run, event } => return self.apply_run(*run, event, now),
-            // Also of an earlier run whose result an MCP tab still shows.
-            TabEvent::FromSchema { run, set, columns } => {
-                let Some(r) = self.output.results.iter_mut().find(|r| r.origin == Some((*run, *set))) else { return false };
-                return r.use_from_schema(columns);
-            }
-        }
-        true
-    }
-
-    /// An event of run `run` of this tab's session. Whether anything shows differently.
-    fn apply_run(&mut self, run: RunId, ev: &RunEvent, now: Instant) -> bool {
-        let engine = self.engine();
-        let out = &mut self.output;
-        match ev {
-            RunEvent::Started => {
-                let text = self.session.sent.remove(&run);
-                self.show_run = self.show_run.take().filter(|s| s.0 == run);
-                if self.kind == TabKind::Mcp {
-                    // The user may still be reading what the client got the shape of: the
-                    // results stay as they are, live, and none of them is stale.
-                    let over = out.results.len().saturating_sub(MCP_RESULTS - 1);
-                    out.results.drain(..over);
-                    out.view = View::Messages;
-                } else {
-                    out.run_started();
-                }
-                self.run = RunState::start(run, text, out.results.len(), now);
-                out.messages.clear();
-                self.editor.clear_error();
-            }
-            // An MCP tab's earlier result, stopped by the run after it, says so.
-            RunEvent::ResultState { set, state, note } if self.kind == TabKind::Mcp && self.run.id != Some(run) => {
-                let Some(r) = out.results.iter_mut().find(|r| r.origin == Some((run, *set))) else { return false };
-                r.set.set_state(*state);
-                if note.is_some() {
-                    r.note = note.clone();
-                }
-            }
-            // Otherwise only the run that shows changes the tab.
-            _ if self.run.id != Some(run) => return false,
-            RunEvent::StatementStarted { range, .. } => {
-                self.run.statement = Some(range.clone());
-                self.run.batch_first_set = out.results.len();
-            }
-            RunEvent::Range(range) => self.run.range = Some(*range),
-            RunEvent::Render { set, render } => {
-                let Some(r) = out.results.get_mut(self.run.set_base + *set as usize) else { return false };
-                r.set.set_render(Some(render.clone()));
-            }
-            RunEvent::Statistics { sets, stats } => {
-                for set in sets.clone() {
-                    if let Some(r) = out.results.get_mut(self.run.set_base + set as usize) {
-                        r.stats = Some(stats.clone());
-                    }
-                }
-            }
-            RunEvent::Columns { set, columns } => {
-                let new = self.run.set_base + *set as usize == out.results.len();
-                let statement = self.run.statement.clone().or_else(|| self.run.text.as_ref().map(|c| 0..c.sql.len()));
-                let render = statement.filter(|_| new).and_then(|r| self.run.hint(engine, &self.editor, r));
-                let run = &self.run;
-                let sql = match (&run.text, &run.statement) {
-                    (Some(c), Some(r)) => c.sql.get(r.clone()).unwrap_or(&c.sql).trim().to_string(),
-                    (Some(c), None) => c.sql.trim().to_string(),
-                    _ => String::new(),
-                };
-                if new {
-                    let name = result_name(engine, &sql, out.results.len(), &out.results);
-                    let source = run.text.as_ref().and_then(|c| {
-                        // The statement's lines in the editor, without the blank ones around it.
-                        let version = c.version?;
-                        let r = run.statement.clone().unwrap_or(0..c.sql.len());
-                        let text = c.sql.get(r.clone()).unwrap_or("");
-                        let start = r.start + (text.len() - text.trim_start().len());
-                        let end = (r.start + text.trim_end().len()).max(start);
-                        Some((c.offset + start..c.offset + end, version))
-                    });
-                    // Run again, the batch gives its first result set: a later one is not what a
-                    // re-run would give (unless StatementDone can tell which statement made it).
-                    let rerun = (out.results.len() == run.batch_first_set).then(|| sql.clone());
-                    let mut rs = ResultSet::new(columns.to_vec());
-                    rs.set_render(render);
-                    let mut view = ResultView::new(rs, sql);
-                    if let Some(i) = out.before.iter().position(|(s, _)| *s == view.sql) {
-                        view.chart.set_before(out.before.remove(i).1);
-                    }
-                    view.origin = run.id.map(|r| (r, *set));
-                    view.range = run.range;
-                    view.name = name;
-                    view.source = source;
-                    view.rerun = rerun;
-                    // The session still works where the profile pointed before it changed.
-                    if self.session.deferred.is_some() {
-                        view.profile = ProfileMark::Waiting;
-                    }
-                    out.results.push(view);
-                    // The run has a result of its own: the one from the run before goes.
-                    out.drop_stale();
-                }
-                if out.results.len() == run.set_base + 1 {
-                    out.view = View::Result(run.set_base);
-                }
-                // The result a zoomed chart's block was run again for shows, as that chart.
-                if let Some((id, nth, seed)) = self.show_run.clone()
-                    && run.id == Some(id)
-                    && out.results.len() == run.set_base + nth + 1
-                    && let Some(r) = out.results.last_mut()
-                {
-                    r.chart.show_as(seed);
-                    out.view = View::Result(run.set_base + nth);
-                    self.show_run = None;
-                }
-            }
-            RunEvent::Rows { set, chunk } => {
-                if let Some(r) = out.results.get_mut(self.run.set_base + *set as usize) {
-                    r.set.push_shared(chunk.clone());
-                }
-            }
-            RunEvent::ResultState { set, state, note } => {
-                if let Some(r) = out.results.get_mut(self.run.set_base + *set as usize) {
-                    r.set.set_state(*state);
-                    if note.is_some() {
-                        r.note = note.clone();
-                    }
-                }
-                if *state != ResultState::Loading {
-                    self.run.fetch_pending = false;
-                }
-            }
-            RunEvent::Message(message) => out.messages.push(message.level, message.text.clone()),
-            RunEvent::StatementDone { summary, .. } => self.narrow_batch_results(summary.result_sets),
-            RunEvent::Done { summary, recorded } => {
-                // Ended without a result set (an error, a cancel, a statement with no rows):
-                // the result from the run before goes, and the messages say how it ended.
-                out.drop_stale();
-                out.before.clear();
-                self.run.ended();
-                if *recorded && let Some(c) = &self.run.text {
-                    // Where the run was sent from in the text as it is now, if it is still the
-                    // text it was sent from.
-                    let version = self.editor.field().version();
-                    self.kept.add(engine, &c.sql, (c.version == Some(version)).then_some((c.offset, version)));
-                }
-                let sql = self.run.text.as_ref().map_or("", |c| c.sql.as_str()).to_string();
-                if let Some(e) = &summary.error {
-                    out.messages.push_line(error_message(e, &sql, engine));
-                    out.messages.extend(script_output(e));
-                    out.view = View::Messages;
-                    self.mark_error(e);
-                } else if summary.cancelled {
-                    out.messages.push(MessageLevel::Warning, "Cancelled.");
-                } else {
-                    let mut s = format!("Finished in {}", duration(summary.elapsed));
-                    if summary.result_sets > 0 {
-                        s.push_str(&format!(", {} result set{}", summary.result_sets, if summary.result_sets == 1 { "" } else { "s" }));
-                    }
-                    s.push('.');
-                    out.messages.push(MessageLevel::Info, s);
-                }
-                self.output.summary = Some(summary.clone());
-            }
-            // The client's answer is built from these; the grid shows the plan's rows.
-            RunEvent::Explained(_) | RunEvent::McpRefused(_) => return false,
-        }
-        true
-    }
-
-    /// An SQL Server batch holds several statements, and its result sets came from them. When
-    /// every statement is a plain read and there are as many result sets as statements, each
-    /// statement made one, so each result takes its own statement's SQL (what a pin or a full
-    /// export runs again), name and place in the editor, and the chart hint written for it there
-    /// ("Write the chart into the query" writes it for that statement). Otherwise the results
-    /// keep the batch, which a re-run repeats whole, and its hint; only the batch's first result
-    /// set is what a re-run gives. The statements are the script's, which in T-SQL need no `;`
-    /// between them; elsewhere a batch is one statement, so its results always keep it.
-    fn narrow_batch_results(&mut self, sets: u32) {
-        let first = self.run.batch_first_set;
-        let results = &mut self.output.results;
-        let made = results.len().saturating_sub(first);
-        if made < 2 || made != sets as usize {
-            return;
-        }
-        let (Some(cur), Some(range)) = (&self.run.text, &self.run.statement) else { return };
-        let Some(batch) = cur.sql.get(range.clone()).map(str::to_string) else { return };
-        let (offset, version, start) = (cur.offset, cur.version, range.start);
-        let dialect = self.connection.engine;
-        // A KQL block's results keep the block: its statements need the `let`s before them.
-        let Some(parts) = query::statements_if_all_read(dialect, &batch) else { return };
-        if parts.len() != made {
-            return;
-        }
-        for (k, p) in parts.into_iter().enumerate() {
-            let sql = batch[p.clone()].to_string();
-            let i = first + k;
-            results[i].name = result_name(dialect, &sql, i, &results[..i]);
-            results[i].source = version.map(|v| (offset + start + p.start..offset + start + p.end, v));
-            results[i].rerun = Some(sql.clone());
-            results[i].sql = sql;
-            let render = self.run.hint(dialect, &self.editor, start + p.start..start + p.end);
-            results[i].set_render(render);
-        }
-    }
-
-    /// Marks the error in the editor, unless the text changed since the run was sent. An error
-    /// of SQL without a place marks the statement it came from; one of KQL marks nothing, since
-    /// the server names no place for what it could not resolve (PLAN-APPINSIGHTS section 3)
-    /// and Messages says what it was.
-    fn mark_error(&mut self, e: &DbError) {
-        let Some(cur) = &self.run.text else { return };
-        if Some(self.editor.field().version()) != cur.version {
-            return;
-        }
-        if e.position.is_none() && self.engine().language() == Language::Kql {
-            return;
-        }
-        if let Some(r) = error_range(&cur.sql, e.position, self.run.statement.clone()) {
-            let (a, b) = (cur.offset + r.start, cur.offset + r.end);
-            self.editor.set_error(a..b, &e.message);
-        }
     }
 
     /// Marks in the editor the statement the result that shows came from, while the text is
@@ -1112,13 +816,10 @@ impl QueryTab {
         self.editor.set_source_mark(mark);
     }
 
-    /// A command for the tab failed (the session could not open, a run was refused).
-    pub fn command_failed(&mut self, e: &DbError) {
-        self.output.messages.push_line(error_message(e, "", self.engine()));
-        self.output.messages.extend(script_output(e));
-        if self.output.results.is_empty() {
-            self.output.view = View::Messages;
-        }
+    /// Run `run` runs a zoomed chart's block again over the zoom (Alt+Enter): its result
+    /// `nth` is the one that was zoomed, and shows when it comes, as the chart `seed` came from.
+    pub fn show_when_run(&mut self, run: RunId, nth: usize, seed: crate::results::chart::ChartSeed) {
+        self.show_run = Some((run, nth, seed));
     }
 }
 

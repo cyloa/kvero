@@ -83,7 +83,7 @@ impl Painter<'_> {
                 let x = rr.x + ui.px(indent);
                 ui.text.draw(c, (x, ui.text_y(rr, Face::Tiny)), text, Face::Tiny, t.fg_faint, rr.right() - ui.px(PANE_PAD) - x);
             }
-            row @ (Row::Conn(..) | Row::Local) => self.conn(c, ui, i, rr, lit, row),
+            row @ (Row::Conn { .. } | Row::Local) => self.conn(c, ui, i, rr, lit, row),
             Row::Pin(name) => self.pin(c, ui, rr, name, ink),
             Row::ThisTab => self.this_tab(c, ui, rr),
             Row::History(id) => {
@@ -107,7 +107,7 @@ impl Painter<'_> {
         let SideContent { conns, active, elsewhere, live, .. } = self.content;
         let local = local_connection();
         let (conn, live, indent) = match row {
-            Row::Conn(id, grouped) => {
+            Row::Conn { id, grouped } => {
                 let Some(conn) = conns.iter().find(|c| c.id == *id) else { return };
                 (conn, live.contains(&id.as_str()), if *grouped { PANE_PAD + INDENT } else { PANE_PAD })
             }

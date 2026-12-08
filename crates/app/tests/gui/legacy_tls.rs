@@ -58,7 +58,7 @@ fn allowing_outdated_tls_once_or_for_good() {
 #[test]
 fn allowing_outdated_tls_in_a_test_goes_into_the_form() {
     let Some(mut r) = Rig::builder().connections(ERP).scripted() else { return };
-    r.sidebar_select(Row::Conn("erp".into(), false));
+    r.sidebar_select(Row::Conn { id: "erp".into(), grouped: false });
     r.key(NamedKey::F2, NONE);
     r.tab_to::<ConnForm>("Test");
     r.key(NamedKey::Space, NONE);

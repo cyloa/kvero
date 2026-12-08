@@ -28,7 +28,7 @@ use kvero_ui::widgets::palette::Palette;
 use kvero_ui::widgets::{ButtonKind, Host, Input, Reply, Ui};
 
 use crate::fmt::{size, thousands};
-use crate::prompts::{ModalReply, form_overlay};
+use crate::panel::{ModalReply, form_overlay};
 use crate::schema::TemporaryShown;
 
 /// Where the rows go: an open tab, or a connection that opens in a new tab.

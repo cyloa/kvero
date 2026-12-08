@@ -11,7 +11,7 @@
 //! stored with its length in bytes, so any text comes back as it was.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use kvero_core::driver::TimeRange;
 use kvero_core::result::chart::{Choice, Combine, Kind};
@@ -21,6 +21,54 @@ use crate::export::ExportChoices;
 
 /// The first line, naming the format.
 const MAGIC: &str = "kvero session 1";
+
+/// The session is saved this long after the last edit.
+const SAVE_DELAY: Duration = Duration::from_secs(3);
+
+/// The session file as the state keeps it: where it is, if a session is kept, and when it is
+/// next to be saved. It stands apart from the state so that what the delay after an edit is,
+/// and that nothing is due once it was saved, is said once, whichever front end edits
+/// (PLAN-TUI section 3).
+pub struct SessionFile {
+    /// None when no session is kept.
+    path: Option<PathBuf>,
+    /// When the session is to be saved: a few seconds after the last edit.
+    due: Option<Instant>,
+}
+
+impl SessionFile {
+    /// The session kept at `path`; `None` keeps none.
+    pub fn new(path: Option<PathBuf>) -> SessionFile {
+        SessionFile { path, due: None }
+    }
+
+    /// The session as it was last saved; `None` when none is kept, there is none yet, or it
+    /// cannot be read.
+    pub fn load(&self) -> Option<Session> {
+        Session::load(self.path.as_deref()?)
+    }
+
+    /// Something the session keeps changed at `now`: it is saved a few seconds later, unless
+    /// another change comes first and puts it off again. Nothing is due when no session is
+    /// kept.
+    pub fn touched(&mut self, now: Instant) {
+        if self.path.is_some() {
+            self.due = Some(now + SAVE_DELAY);
+        }
+    }
+
+    /// When the session is to be saved, if a change waits for it.
+    pub fn due(&self) -> Option<Instant> {
+        self.due
+    }
+
+    /// The session is saved now (the delay is over, or the app quits): nothing is due after it.
+    /// Where to write it, if a session is kept.
+    pub fn saving(&mut self) -> Option<PathBuf> {
+        self.due = None;
+        self.path.clone()
+    }
+}
 
 /// One tab as it is saved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -257,6 +305,38 @@ fn decode_column(c: &mut Choice, key: &str, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change puts the save a few seconds off, and each further change puts it off again;
+    /// saving leaves nothing due. Without a session file nothing is ever due.
+    #[test]
+    fn a_save_is_due_a_few_seconds_after_the_last_change() {
+        let now = Instant::now();
+        let mut none = SessionFile::new(None);
+        none.touched(now);
+        assert_eq!(none.due(), None);
+        assert_eq!(none.saving(), None);
+        let path = PathBuf::from("/nowhere/session");
+        let mut file = SessionFile::new(Some(path.clone()));
+        assert_eq!(file.due(), None);
+        file.touched(now);
+        assert_eq!(file.due(), Some(now + SAVE_DELAY));
+        file.touched(now + Duration::from_secs(2));
+        assert_eq!(file.due(), Some(now + Duration::from_secs(2) + SAVE_DELAY));
+        assert_eq!(file.saving(), Some(path));
+        assert_eq!(file.due(), None);
+    }
+
+    /// What is saved where the session file says is what it loads.
+    #[test]
+    fn a_session_file_loads_what_was_saved_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = SessionFile::new(Some(dir.path().join("state").join("session")));
+        assert_eq!(file.load(), None, "none saved yet");
+        let s = Session { tabs: vec![SavedTab { connection: "a".into(), text: "select 1".into(), ..SavedTab::default() }], ..Session::default() };
+        s.save(&file.saving().unwrap()).unwrap();
+        assert_eq!(file.load(), Some(s));
+        assert_eq!(SessionFile::new(None).load(), None);
+    }
 
     #[test]
     fn round_trip() {

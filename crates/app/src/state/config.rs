@@ -10,12 +10,30 @@ use kvero_engine::{Command, LOCAL_CONNECTION_ID, SessionInfo, TabId};
 use kvero_ui::widgets::palette::Palette;
 use kvero_ui::widgets::{ButtonKind, Host};
 
-use crate::connections::{ConnForm, EditError, FormButton, ScriptForm, SshButton, SshChoice, SshForm, TestView};
+use crate::connections::{ConnForm, Connections, EditError, FormButton, ScriptForm, SshButton, SshChoice, SshForm, TestView};
 use crate::sidebar::Row;
 use crate::tab::QueryTab;
 
 use super::modal::confirmation;
 use super::{AppState, Confirm, Modal};
+
+/// The profiles as the tabs and schemas last followed them: a change is compared with them, to
+/// see where it moves each connection to.
+pub(super) struct SeenProfiles {
+    connections: Vec<Connection>,
+    ssh: Vec<SshProfile>,
+}
+
+impl SeenProfiles {
+    /// The profiles as `conns` has them now.
+    pub(super) fn of(conns: &Connections) -> SeenProfiles {
+        SeenProfiles { connections: conns.list().to_vec(), ssh: conns.file.ssh_profiles().to_vec() }
+    }
+
+    fn connection(&self, id: &str) -> Option<&Connection> {
+        self.connections.iter().find(|c| c.id == id)
+    }
+}
 
 impl AppState {
     pub(super) fn send_config(&self) {
@@ -93,20 +111,19 @@ impl AppState {
     /// loaded again. Names, groups and environments apply at once. Returns what to add to the
     /// notice about it.
     fn config_changed(&mut self, host: &mut dyn Host, now: Instant) -> Option<String> {
-        let now_seen = (self.conns.list().to_vec(), self.conns.file.ssh_profiles().to_vec());
-        let old = std::mem::replace(&mut self.seen, now_seen);
+        let old = std::mem::replace(&mut self.seen, SeenProfiles::of(&self.conns));
         self.send_config();
         self.rebuild_sidebar();
-        let ssh_new = self.seen.1.clone();
+        let ssh_new = self.seen.ssh.clone();
         // Whether connection `id` still connects where it did, as the same login.
-        let stays = |id: &str| match (old.0.iter().find(|c| c.id == id), self.seen.0.iter().find(|c| c.id == id)) {
-            (Some(a), Some(b)) => !target_changed(a, b, &old.1, &ssh_new),
+        let stays = |id: &str| match (old.connection(id), self.seen.connection(id)) {
+            (Some(a), Some(b)) => !target_changed(a, b, &old.ssh, &ssh_new),
             (None, Some(_)) => true,
             _ => false,
         };
         // Schemas of a connection that moved or went are of somewhere else now, and a login
         // the engine found can write may be another one.
-        Self::schemas_moved(&mut self.schemas, self.conns.list(), |id| id == LOCAL_CONNECTION_ID || stays(id));
+        self.schemas.moved(self.conns.list(), |id| id == LOCAL_CONNECTION_ID || stays(id));
         self.mcp.keep_refusals(stays);
         let (mut reopened, mut kept) = (0, 0);
         let tabs: Vec<TabId> = self.tabs.iter().map(QueryTab::id).collect();
@@ -116,7 +133,7 @@ impl AppState {
             // Compared with where the session connects: while a change waits, `connection`
             // still holds the session's place and `session_ssh` its SSH profiles, which the
             // changes since may have left behind.
-            let ssh_then = t.session_ssh().unwrap_or(&old.1).to_vec();
+            let ssh_then = t.session_ssh().unwrap_or(&old.ssh).to_vec();
             if !target_changed(t.connection(), &c, &ssh_then, &ssh_new) {
                 // The profile connects where the session does (again): a change that waited
                 // is taken back, and the rest applies as any change of a name or environment.
@@ -194,7 +211,7 @@ impl AppState {
             Err(EditError::Unsaved(e)) => return self.note(e, true, now),
         };
         self.config_changed(host, now);
-        self.sidebar.select(&Row::Conn(new_id.clone(), self.conns.file.connection(&new_id).is_some_and(|c| c.group.is_some())));
+        self.sidebar.select(&Row::Conn { id: new_id.clone(), grouped: self.conns.file.connection(&new_id).is_some_and(|c| c.group.is_some()) });
         // The copy opens with the cursor in its name: the usual change is the name and the
         // database or port.
         self.edit_connection(host, &new_id, true);
@@ -417,7 +434,7 @@ impl AppState {
         self.pop_modal(host);
         let reconnect = self.config_changed(host, now);
         let grouped = c.group.is_some();
-        self.sidebar.select(&Row::Conn(id, grouped));
+        self.sidebar.select(&Row::Conn { id, grouped });
         self.note(format!("Saved {}{}", c.name, reconnect.unwrap_or_default()), false, now);
     }
 

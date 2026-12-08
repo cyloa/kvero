@@ -70,7 +70,7 @@ impl LineLexer for SqlLexer {
 
 /// The lines of `sql` with their highlighting, for a request card: lexed line by line as the
 /// editor does, the statements starting at `statements` numbered.
-pub fn card_lines(dialect: Engine, sql: &str, statements: &[std::ops::Range<usize>]) -> Vec<kvero_ui::widgets::card::CodeLine> {
+pub fn card_lines(dialect: Engine, sql: &str, statements: &[std::ops::Range<usize>]) -> Vec<kvero_ui::widgets::code_box::CodeLine> {
     let mut lexer = SqlLexer::new(dialect);
     let mut state = 0;
     let mut spans_of = Vec::new();
@@ -80,7 +80,7 @@ pub fn card_lines(dialect: Engine, sql: &str, statements: &[std::ops::Range<usiz
         spans_of.push(out);
     }
     let mut lines = spans_of.into_iter();
-    kvero_ui::widgets::card::code_lines(sql, statements, |_| lines.next().unwrap_or_default())
+    kvero_ui::widgets::code_box::code_lines(sql, statements, |_| lines.next().unwrap_or_default())
 }
 
 /// The highlighting of line `line` (from 0) of `sql`, lexed from the start as the editor does,

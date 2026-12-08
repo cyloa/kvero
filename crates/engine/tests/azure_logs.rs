@@ -931,7 +931,7 @@ fn pins_and_full_exports_send_the_results_range() {
     assert!(matches!(done, Event::PinDone { end: JobEnd::Done(1), .. }), "{done:?}");
     assert_eq!(timespan(&a, 0), Some(range.sent.unwrap().iso()));
 
-    a.h.send(Command::RefreshPins { refresh: 0, names: vec!["p".into()], then: None });
+    a.h.send(Command::RefreshPins { refresh: 0, names: vec!["p".into()] });
     let done = a.h.wait_for(T, |e| matches!(e, Event::RefreshDone { .. }));
     assert!(matches!(done, Event::RefreshDone { end: JobEnd::Done(()), .. }), "{done:?}");
     let renewed = kvero_core::driver::AbsoluteRange::parse(&timespan(&a, 1).unwrap()).unwrap();
@@ -976,7 +976,7 @@ fn a_cut_result_replaces_no_pin_and_no_file() {
     assert!(o.sets[0].rows() > 1);
     assert!(o.summary.incomplete.as_deref().is_some_and(|w| w.contains("500,000 rows")), "{:?}", o.summary);
 
-    a.h.send(Command::RefreshPins { refresh: 0, names: vec!["p".into()], then: None });
+    a.h.send(Command::RefreshPins { refresh: 0, names: vec!["p".into()] });
     let JobEnd::Failed(e) = pinned(&mut a) else { panic!("the refresh did not fail") };
     let e = e.to_string();
     assert!(e.contains("incomplete") && e.contains("stays as it was") && e.contains("500,000 rows"), "{e}");

@@ -256,9 +256,9 @@ impl Core {
             Command::RecordRejected { connection, engine, sql } => self.history.borrow_mut().rejected(connection, engine, &sql),
             Command::Pin { pin, tab } => self.pin(pin, tab),
             Command::CancelPin { name } => self.cancel_pin(&name),
-            Command::RefreshPins { refresh, names, then } => {
+            Command::RefreshPins { refresh, names } => {
                 let core = self.clone();
-                tokio::task::spawn_local(async move { core.refresh(refresh, names, then).await });
+                tokio::task::spawn_local(async move { core.refresh(refresh, names).await });
             }
             Command::DropPin { name } => self.drop_pin(&name),
             Command::Export { export, source, format, file } => self.export(export, source, format, file),

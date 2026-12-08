@@ -1,8 +1,10 @@
-//! The right half of the result strip (charts plan 1.1): the switch between the grid, the chart
-//! and both, the chart's kind and stacking, its log scale for y, its zoom with Reset (and on a
-//! tab with a time range, running the query again for it), copying its picture, maximizing the
-//! results pane and the chart's menu. Every control does what a key or the chart's menu does
-//! too; the strip only makes them visible, so the chart can be found and its state read.
+//! The strip over a tab's results ([`ResultTabs`]): a sub-tab per result set, then Messages, and
+//! at its right the controls of the result that shows (charts plan 1.1): the switch between the
+//! grid, the chart and both, the chart's kind and stacking, its log scale for y, its zoom with
+//! Reset (and on a tab with a time range, running the query again for it), copying its picture,
+//! maximizing the results pane and the chart's menu. Every control does what a key or the
+//! chart's menu does too; the strip only makes them visible, so the chart can be found and its
+//! state read.
 //!
 //! The controls are pills of one look, which the selection strip under the chart and the empty
 //! chart's buttons use too ([`draw_pill`]): a box with an icon, a label, a key and a chevron
@@ -11,12 +13,153 @@
 use kvero_core::result::chart::{Kind, Stacking};
 use kvero_ui::canvas::{Canvas, Rect, blend};
 use kvero_ui::icons::{self, Dir, Icon};
-use kvero_ui::metrics::CONTROL_RADIUS;
+use kvero_ui::metrics::{ACCENT_LINE, CONTROL_RADIUS, PANE_PAD};
 use kvero_ui::text::Face;
-use kvero_ui::widgets::Ui;
+use kvero_ui::theme::Swatch;
 use kvero_ui::widgets::buttons::control_box;
+use kvero_ui::widgets::{Ui, chip, chip_width};
 
+use super::{Messages, ResultView, StaleResult, View};
 use crate::layout::ChartPane;
+
+/// The sub-tab strip over the results: one per result set, then "Messages"; at its right the
+/// controls of the result that shows ([`Controls`]).
+#[derive(Default)]
+pub struct ResultTabs {
+    /// Each label's rect and view, as of the last draw.
+    hits: Vec<(Rect, View)>,
+    /// The controls at the right, as of the last draw.
+    pub controls: Controls,
+}
+
+impl ResultTabs {
+    /// Draws the strip: a tab per result set and Messages, on the `alt` surface between two
+    /// lines. The active tab's name is bold over an underline, in the accent while the results
+    /// have the keyboard and quiet otherwise; counts are small monospace, and Messages with
+    /// errors counts them on a red chip.
+    /// A result kept from the run before (`stale`) comes first, dimmed: its tab is there to go
+    /// back to it from the messages while the run is under way. The `controls` take the right
+    /// of the strip, as much of it as the tabs leave them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        c: &mut Canvas,
+        ui: &mut Ui,
+        r: Rect,
+        stale: Option<&StaleResult>,
+        results: &[ResultView],
+        messages: &Messages,
+        view: View,
+        focused: bool,
+        controls: &StripControls,
+    ) {
+        let t = ui.theme;
+        let was = c.narrow_clip(r);
+        c.fill(r, t.alt);
+        c.fill(Rect::new(r.x, r.y, r.w, 1), t.line);
+        c.fill(Rect::new(r.x, r.bottom() - 1, r.w, 1), t.line);
+        self.hits.clear();
+        let mut x = r.x + ui.px(STRIP_PAD);
+        let pad = ui.px(PANE_PAD);
+        let gap = ui.px(COUNT_GAP);
+        // Name, the count after it, the view, whether the count is of errors, and whether the
+        // tab is of the stale result.
+        let shown = stale.map(|s| (s.name(), s.rows_label(), View::Stale, true));
+        let live = results.iter().enumerate().map(|(i, rv)| (rv.name.as_str(), rv.rows_label(), View::Result(i), false));
+        let mut labels: Vec<(String, String, View, bool, bool)> = Vec::new();
+        for (name, count, v, dim) in shown.into_iter().chain(live) {
+            labels.push((ui.text.fit_middle(name, Face::Small, ui.px(NAME_MAX)).into_owned(), count, v, false, dim));
+        }
+        let errors = messages.errors();
+        let count = if errors > 0 {
+            errors.to_string()
+        } else if messages.lines.is_empty() {
+            String::new()
+        } else {
+            messages.lines.len().to_string()
+        };
+        labels.push(("Messages".to_string(), count, View::Messages, errors > 0, false));
+        let inner = Rect::new(r.x, r.y + 1, r.w, r.h - 2);
+        // The tabs' widths first: the controls take what they leave.
+        let widths: Vec<(i32, i32)> = labels
+            .iter()
+            .map(|(name, count, v, bad, _)| {
+                let face = if *v == view { Face::SmallBold } else { Face::Small };
+                let nw = ui.text.measure(name, face).ceil() as i32;
+                let cw = match (count.is_empty(), *bad) {
+                    (true, _) => 0,
+                    (false, false) => gap + ui.text.measure(count, Face::MonoTiny).ceil() as i32,
+                    (false, true) => gap + chip_width(ui, count, Face::MonoTiny),
+                };
+                (nw, cw)
+            })
+            .collect();
+        let tabs_w: i32 = widths.iter().map(|(nw, cw)| nw + cw + 2 * pad).sum();
+        let edge = ui.px(STRIP_PAD);
+        let controls_r = Rect::new(r.x, inner.y, r.w - edge, inner.h);
+        // Many tabs leave the controls two fifths of the strip at least: the tabs scroll out of
+        // sight at their end before the switch does.
+        let room = (r.w - 2 * edge - tabs_w - ui.px(CONTROLS_GAP)).max(r.w * 2 / 5);
+        let used = self.controls.draw(c, ui, controls_r, room, controls, t.alt);
+        let tabs_end = if used > 0 { controls_r.right() - used - ui.px(CONTROLS_GAP) } else { r.right() };
+        c.narrow_clip(Rect::new(r.x, r.y, tabs_end - r.x, r.h));
+        for ((name, count, v, bad, dim), (nw, cw)) in labels.into_iter().zip(widths) {
+            let active = v == view;
+            let face = if active { Face::SmallBold } else { Face::Small };
+            let w = nw + cw + 2 * pad;
+            let tr = Rect::new(x, inner.y, w, inner.h);
+            if active {
+                let line = Rect::new(tr.x, tr.bottom() - ui.px(ACCENT_LINE), tr.w, ui.px(ACCENT_LINE));
+                c.fill(
+                    line,
+                    if dim {
+                        t.fg_faint
+                    } else if focused {
+                        t.accent
+                    } else {
+                        t.fg_muted
+                    },
+                );
+            }
+            let fg = if dim {
+                t.fg_faint
+            } else if active {
+                t.fg
+            } else {
+                t.fg_muted
+            };
+            ui.text.draw(c, (x + pad, ui.text_y(tr, face)), &name, face, fg, nw + 1);
+            let cx = x + pad + nw + gap;
+            if bad {
+                chip(c, ui, tr, cx, &count, Face::MonoTiny, Swatch { fill: t.error_chip, fg: t.error });
+            } else if !count.is_empty() {
+                ui.text.draw(c, (cx, ui.text_y(tr, Face::MonoTiny)), &count, Face::MonoTiny, t.fg_faint, cw);
+            }
+            self.hits.push((tr, v));
+            x += w;
+            if x > tabs_end {
+                break;
+            }
+        }
+        c.set_clip(was);
+    }
+
+    /// The view under (x, y).
+    pub fn hit(&self, x: f64, y: f64) -> Option<View> {
+        self.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, v)| *v)
+    }
+}
+
+/// The longest a result's name gets on its sub-tab, in logical pixels; longer ones are cut in
+/// the middle.
+const NAME_MAX: f32 = 180.0;
+
+/// Where the strip's first sub-tab starts, and the room between a sub-tab's name and its
+/// count, logical.
+const STRIP_PAD: f32 = 4.0;
+const COUNT_GAP: f32 = 6.0;
+/// The least room between the last sub-tab and the controls, logical.
+const CONTROLS_GAP: f32 = 12.0;
 
 /// What the strip's controls show for the result that shows: built by the app's state for each
 /// frame, as it knows the tab and the window around the result.

@@ -39,7 +39,7 @@ use kvero_ui::widgets::{ButtonKind, Host, Input, Reply, Ui};
 
 use crate::files::PathField;
 use crate::fmt::thousands;
-use crate::prompts::{ModalReply, form_overlay};
+use crate::panel::{ModalReply, form_overlay};
 
 /// An export about to start (kept while "Replace?" is asked).
 #[derive(Clone, Debug)]
@@ -197,9 +197,9 @@ pub struct Exported {
     pub full: FullResult,
     /// The database the tab's session works in after `USE`, when it is not the profile's.
     pub database: Option<String>,
-    /// The run and result set the rows came from ([`crate::results::ResultView::origin`]): the
-    /// export writes that result or none, whatever the tab shows when the dialog is confirmed.
-    pub origin: Option<(kvero_engine::RunId, u32)>,
+    /// The result the rows came from ([`crate::results::ResultKey`]): the export writes that
+    /// result or none, whatever the tab shows when the dialog is confirmed.
+    pub result: crate::results::ResultKey,
 }
 
 /// What a button of the export dialog asks for.
@@ -229,8 +229,8 @@ pub struct ExportForm {
     pub(crate) dialect: Engine,
     /// Where the full re-run goes first (`USE`), as the tab's session did.
     pub(crate) database: Option<String>,
-    /// The result the dialog was opened on ([`Exported::origin`]).
-    pub(crate) origin: Option<(kvero_engine::RunId, u32)>,
+    /// The result the dialog was opened on ([`Exported::result`]).
+    pub(crate) result: crate::results::ResultKey,
     /// The result's time range (Azure Monitor Logs): the full re-run sends the same fixed one,
     /// so the file has the rows the grid shows.
     pub(crate) range: Option<kvero_core::driver::RunRange>,
@@ -242,7 +242,7 @@ pub struct ExportForm {
 impl ExportForm {
     /// The dialog for the result `of`, to `path` at first, with the choices of the `last` export chosen.
     pub fn new(of: Exported, path: &str, last: &ExportChoices) -> ExportForm {
-        let Exported { tab, name, connection, dialect, sql, rows, columns, complete, viewed, full, database, origin } = of;
+        let Exported { tab, name, connection, dialect, sql, rows, columns, complete, viewed, full, database, result } = of;
         // Grouped as the connection form is: what goes out, where it goes (the path on a row
         // of its own), and how the text is written.
         let mut f = Form::new();
@@ -292,7 +292,7 @@ impl ExportForm {
             _ => intro.push_str(" The full result runs this again on a session of its own and streams every row into the file without keeping it:"),
         }
         blocks.push(Block::Text(intro));
-        blocks.push(Block::Listing(crate::prompts::sql_excerpt(&sql)));
+        blocks.push(Block::Listing(crate::safety::sql_excerpt(&sql)));
         let mut after = Vec::new();
         if let (true, Some(db)) = (full_offered, &database) {
             after.push(format!("It runs in {db}, the database this tab works in."));
@@ -330,7 +330,7 @@ impl ExportForm {
             sql,
             dialect,
             database,
-            origin,
+            result,
             range: None,
             full_offered,
             loaded,
@@ -578,7 +578,7 @@ mod tests {
             viewed: false,
             full,
             database: None,
-            origin: None,
+            result: crate::results::ResultKey { run: 1, set: 0 },
         }
     }
 

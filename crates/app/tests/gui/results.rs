@@ -114,7 +114,7 @@ fn protect_counts_tsql_statements_without_semicolons() {
     let d = r.safety_card();
     assert_eq!(d.title, "Run 2 writes on ERP?");
     assert_eq!(d.verdict.as_ref().map(|v| v.detail.as_str()), Some("UPDATE, DELETE, 2 statements"));
-    assert_eq!(d.code.iter().map(|l| l.statement).collect::<Vec<_>>(), [Some(0), Some(1)], "each statement numbered");
+    assert_eq!(d.code.iter().map(|l| l.part).collect::<Vec<_>>(), [Some(0), Some(1)], "each statement numbered");
     r.key(NamedKey::Escape, NONE);
     // A read beside them is no write.
     r.editor_mut(0).set_text("SELECT * FROM a\nDELETE FROM b");
@@ -135,7 +135,7 @@ fn protect_looks_through_tsql_blocks() {
         r.editor_mut(0).set_text(sql);
         r.key(NamedKey::Enter, M::CONTROL | M::SHIFT);
         let d = r.safety_card();
-        let got = (d.title.clone(), d.verdict.as_ref().map(|v| v.detail.clone()).unwrap_or_default(), d.code.iter().map(|l| l.statement).collect::<Vec<_>>());
+        let got = (d.title.clone(), d.verdict.as_ref().map(|v| v.detail.clone()).unwrap_or_default(), d.code.iter().map(|l| l.part).collect::<Vec<_>>());
         r.key(NamedKey::Escape, NONE);
         got
     };

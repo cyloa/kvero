@@ -316,7 +316,7 @@ impl Frozen<'_> {
         assert!(matches!(e, Event::PinDone { end: JobEnd::Done(1), .. }), "{n}: {e:?}");
         // The pin's own progress is not the refresh's.
         self.h.seen.clear();
-        self.h.send(Command::RefreshPins { refresh: 7, names: vec!["kept".into()], then: None });
+        self.h.send(Command::RefreshPins { refresh: 7, names: vec!["kept".into()] });
         self.freeze_once_running("kept");
         self.h.send(Command::CancelPin { name: "kept".into() });
         let e = self.after_giving_up("refresh", |e| matches!(e, Event::RefreshDone { refresh: 7, .. }));

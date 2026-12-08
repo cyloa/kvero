@@ -18,7 +18,7 @@ use kvero_ui::widgets::form_dialog::FormDialog;
 use kvero_ui::widgets::{ButtonKind, Host, Input, Ui, keycap, keycap_width};
 
 use crate::connections::cap;
-use crate::prompts::{ModalReply, form_overlay};
+use crate::panel::{ModalReply, form_overlay};
 
 /// The key that opens the list, as the bar names it.
 pub const KEY: &str = "Ctrl+Shift+T";

@@ -16,8 +16,8 @@ use kvero_ui::widgets::menu::Entry;
 use kvero_ui::widgets::{Input, Ui};
 use kvero_ui::window::{Key, MouseButton, NamedKey};
 
+use crate::results::ResultKey;
 use crate::results::chart::setup::{Setup, SetupHit, SetupModel, Step};
-use crate::results::{ResultKey, View};
 use crate::tab::ResultAt;
 
 use super::AppState;
@@ -30,6 +30,16 @@ pub(super) struct SetupState {
     result: ResultKey,
     panel: Setup,
     roles: RolesCache,
+}
+
+impl SetupState {
+    /// Draws the panel over everything but menus, as its result is now. False once that result
+    /// is gone or no longer shows: the setup is to close.
+    pub(super) fn draw(&mut self, tabs: &TabSet, c: &mut Canvas, ui: &mut Ui, window: Rect) -> bool {
+        let Some(m) = model(tabs, self.tab, self.result, &mut self.roles) else { return false };
+        self.panel.draw(c, ui, window, &m);
+        true
+    }
 }
 
 /// What the columns of the result can be, worked out once per result and kind: core's
@@ -67,7 +77,7 @@ fn shown(tabs: &TabSet, tab: TabId, key: ResultKey) -> Option<usize> {
         return None;
     }
     match t.find_result(key)? {
-        ResultAt::Live(i) if t.output.view == View::Result(i) => Some(i),
+        ResultAt::Live(i) if t.current_index() == Ok(i) => Some(i),
         _ => None,
     }
 }
@@ -77,7 +87,7 @@ fn shown(tabs: &TabSet, tab: TabId, key: ResultKey) -> Option<usize> {
 /// result is gone or no longer shows.
 fn model(tabs: &TabSet, tab: TabId, key: ResultKey, cache: &mut RolesCache) -> Option<SetupModel> {
     let t = tabs.active();
-    let r = t.output.results.get(shown(tabs, tab, key)?)?;
+    let r = t.results().get(shown(tabs, tab, key)?)?;
     let columns: Vec<String> = r.set.columns().iter().map(|c| c.name.clone()).collect();
     let kind = r.chart.drawn().map(|d| d.0).or(r.chart.choice().kind).unwrap_or(Kind::Column);
     let key = RolesKey { kind, rows: r.set.rows(), state: r.set.state(), columns: r.set.columns().to_vec() };
@@ -132,15 +142,16 @@ impl AppState {
     /// pill, else at the top left of the chart or the grid). The chart shows, if it did not.
     pub(super) fn open_setup(&mut self, at: Option<(i32, i32)>, now: Instant) {
         let t = self.tabs.active();
-        let (View::Result(set), Some(r)) = (t.output.view, t.current_result()) else {
+        let Ok(set) = t.current_index() else {
             return self.note("No result to set a chart up for", false, now);
         };
-        let g = if self.layout.chart.is_empty() { self.layout.grid } else { self.layout.chart };
+        let r = &t.results()[set];
+        let g = if self.panes.layout.chart.is_empty() { self.panes.layout.grid } else { self.panes.layout.chart };
         let at = at.unwrap_or((g.x, g.y));
         self.setup = Some(SetupState { tab: t.id(), result: r.key(), panel: Setup::new(at), roles: RolesCache::default() });
         self.menu = None;
         let t = self.tabs.active_mut();
-        if let Some(r) = t.output.results.get_mut(set)
+        if let Some(r) = t.result_mut(set)
             && !r.chart.shown()
         {
             r.chart.show(true);
@@ -167,15 +178,6 @@ impl AppState {
     /// The chip or button of the chart setup with the keyboard's focus ring, for tests.
     pub fn setup_focus(&self) -> Option<SetupHit> {
         self.setup.as_ref()?.panel.focus()
-    }
-
-    /// Draws the chart setup over everything but menus; closed once its result is gone.
-    pub(super) fn draw_setup(setup: &mut Option<SetupState>, tabs: &TabSet, c: &mut Canvas, ui: &mut Ui, window: Rect) {
-        let Some(s) = setup else { return };
-        match model(tabs, s.tab, s.result, &mut s.roles) {
-            Some(m) => s.panel.draw(c, ui, window, &m),
-            None => *setup = None,
-        }
     }
 
     /// Input while the setup is open: it takes it all. A chip picks; Done, Esc or a press
@@ -258,7 +260,7 @@ impl AppState {
             if v.contains(&i) { v.iter().copied().filter(|c| *c != i).collect() } else { v.iter().copied().chain([i]).collect() }
         };
         let Some(t) = self.tabs.get_mut(tab) else { return };
-        let Some(r) = t.output.results.get_mut(set) else { return };
+        let Some(r) = t.result_mut(set) else { return };
         r.chart.edit_choice(|c| match hit {
             SetupHit::X(i) => {
                 c.x_column = m.columns.get(i).cloned();
@@ -343,7 +345,7 @@ impl AppState {
         if let Some(s) = &self.setup {
             return s.panel.tip(x, y);
         }
-        self.tabs.active().output.result_tabs.controls.tip(x, y)
+        self.tabs.active().result_tabs().controls.tip(x, y)
     }
 
     /// The pointer moved while a menu is open: a greyed item says why once it rests there.

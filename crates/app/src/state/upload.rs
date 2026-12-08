@@ -14,12 +14,21 @@ use kvero_ui::widgets::palette::{Palette, PaletteItem};
 use kvero_ui::widgets::{ButtonKind, Host};
 
 use crate::fmt::thousands;
-use crate::results::stale_note;
 use crate::tab::{Activity, QueryTab};
 use crate::upload::{Again, Decided, Phase, PickOption, Target, Temporary, UploadButton, UploadForm, UploadPick, pin_label, pin_sql, uploaded_note};
 
 use super::modal::confirmation;
 use super::{AppState, Confirm, Modal};
+
+/// An upload cancelled while it ran. One that had finished before the cancel came still made
+/// its table, which is dropped when its end arrives.
+pub(super) struct CancelledUpload {
+    upload: UploadId,
+    /// The tab whose session the table was made in.
+    tab: TabId,
+    /// The temporary table's name in that session.
+    table: String,
+}
 
 /// Whether tab `t` can take an upload, or why not: a tab of the user's on a server connection
 /// that can make tables.
@@ -48,13 +57,11 @@ impl AppState {
     /// picked.
     pub(super) fn upload_to(&mut self, host: &mut dyn Host, now: Instant) {
         let t = self.tabs.active();
-        let Some(r) = t.shown_or_last_result() else {
-            if t.stale().is_some() {
-                return self.note(stale_note("upload"), false, now);
-            }
-            return self.note("Run a Local query first: its rows are what is uploaded", false, now);
+        let r = match t.subject() {
+            Ok(r) => r,
+            Err(n) => return self.note(n.note("upload", "Run a Local query first: its rows are what is uploaded"), false, now),
         };
-        let sql = r.rerun.clone().unwrap_or_else(|| r.sql.clone());
+        let sql = r.rerun_sql().to_string();
         if let Err(why) = source_statement(&sql) {
             return self.note(why, true, now);
         }
@@ -95,13 +102,13 @@ impl AppState {
         let target = Target::Tab(t.id());
         let mut items = Vec::new();
         let mut options = Vec::new();
-        for p in &self.pins {
+        for p in self.pins.list() {
             items.push(PaletteItem::new(&p.name, &format!("pin · {} rows from {}", thousands(p.rows), p.connection_name)));
             options.push(PickOption { source: UploadSource { tab: None, sql: pin_sql(&p.name) }, source_label: pin_label(&p.name), target: target.clone() });
         }
         for l in self.tabs.iter().filter(|l| l.connection().id == LOCAL_CONNECTION_ID && !l.is_mcp()) {
             let Some(r) = l.shown_or_last_result() else { continue };
-            let sql = r.rerun.clone().unwrap_or_else(|| r.sql.clone());
+            let sql = r.rerun_sql().to_string();
             if source_statement(&sql).is_err() {
                 continue;
             }
@@ -167,7 +174,7 @@ impl AppState {
         f.set_paused(t.activity() == Activity::Paused);
         // A pin goes back to a server of its source's engine with its source's types.
         if source.tab.is_none()
-            && let Some(p) = self.pins.iter().find(|p| pin_sql(&p.name) == source.sql)
+            && let Some(p) = self.pins.list().iter().find(|p| pin_sql(&p.name) == source.sql)
             && self.conns.get(&p.connection).is_some_and(|c| c.engine == f.target.engine)
         {
             f.source_types = p.columns.iter().map(|c| (c.name.clone(), c.type_name.clone())).collect();
@@ -186,8 +193,7 @@ impl AppState {
 
     /// Takes the upload dialog at place `at` among the modals away.
     fn close_upload(&mut self, host: &mut dyn Host, at: usize) -> Option<Box<UploadForm>> {
-        let m = if at + 1 == self.modals.len() { self.pop_modal(host) } else { Some(self.modals.remove(at)) };
-        match m {
+        match self.remove_modal(host, at) {
             Some(Modal::Upload(f)) => Some(f),
             _ => None,
         }
@@ -238,10 +244,10 @@ impl AppState {
     /// said it would be.
     fn upload_after_cancel(&mut self, upload: UploadId, ev: &UploadEvent) -> bool {
         let UploadEvent::Done(end) = ev else { return false };
-        let Some(i) = self.cancelled_uploads.iter().position(|(u, ..)| *u == upload) else { return false };
-        let (_, tab, name) = self.cancelled_uploads.remove(i);
+        let Some(i) = self.cancelled_uploads.iter().position(|c| c.upload == upload) else { return false };
+        let CancelledUpload { tab, table, .. } = self.cancelled_uploads.remove(i);
         if end.is_done() && self.tabs.get(tab).is_some() {
-            self.send(Command::DropTemporary { tab, name });
+            self.send(Command::DropTemporary { tab, name: table });
         }
         false
     }
@@ -256,9 +262,8 @@ impl AppState {
                 // The engine drops what it made, the copy in Local and a partial table; its end
                 // comes to no dialog.
                 if running && let Some(d) = &f.sent {
-                    let tab = f.tab;
-                    let name = d.spec.name.clone();
-                    self.cancelled_uploads.push((upload, tab, name));
+                    let (tab, table) = (f.tab, d.spec.name.clone());
+                    self.cancelled_uploads.push(CancelledUpload { upload, tab, table });
                 }
                 self.send(Command::CancelUpload { upload });
                 self.pop_modal(host);

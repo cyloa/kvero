@@ -5,20 +5,20 @@
 use std::time::Instant;
 
 use kvero_core::config::Env;
-use kvero_core::driver::DbError;
+use kvero_core::driver::{DbError, Summary};
 use kvero_core::export::RowFormat;
 use kvero_core::query::{changes_schema, is_plain_read, outline};
 use kvero_core::result::ResultState;
 use kvero_engine::{Command, Delivery, Refusal, RunEvent, RunId, SessionId, TabEvent, TabId, TabState, TxState};
-use kvero_ui::widgets::card::Card;
 use kvero_ui::widgets::grid::GridAction;
 use kvero_ui::widgets::textview::{TextAction, is_copy};
 use kvero_ui::widgets::{ButtonKind, Host, Input, Reply, Ui};
 
+use crate::card::Card;
 use crate::fmt::thousands;
 use crate::keymap::Focus;
-use crate::prompts::{env_strip, verdict};
-use crate::results::{Asked, ResultKey, View, stale_note};
+use crate::results::{Asked, ResultKey};
+use crate::safety::{env_strip, verdict};
 use crate::tab::{Activity, QueryTab, ResultAt, RunText};
 use crate::viewer::{ViewerAction, ViewerKey};
 
@@ -95,31 +95,26 @@ impl AppState {
         }
     }
 
-    /// An event of session `session` of tab `tab`. Whether a new frame is wanted.
+    /// An event of session `session` of tab `tab`: what it says first (a note, a schema to
+    /// load), then the tab takes it in, then what follows from it once it has. Whether a new
+    /// frame is wanted.
     pub(super) fn tab_event(&mut self, host: &mut dyn Host, tab: TabId, session: SessionId, ev: &TabEvent, now: Instant) -> bool {
         // A session the tab no longer has (the tab switched, or a profile change gave it a new
         // one) still reports its end. That is not about the tab now, as nothing of a closed tab
         // is: both find no tab here.
         let Some(t) = self.tabs.get(tab).filter(|t| t.session() == session) else { return false };
-        let (started, ended) = match ev {
-            TabEvent::Run { event: RunEvent::Started, .. } => (true, None),
-            TabEvent::Run { run, event: RunEvent::Done { summary, .. } } => (false, Some((*run, summary))),
-            _ => (false, None),
-        };
         match ev {
             TabEvent::Connected(_) => {
                 // The tab is in use: its connection's schema tree loads its top level, and a
                 // schema that could not connect before tries again now.
                 let conn = t.connection();
-                let cs = Self::schema_of(&mut self.schemas, conn);
+                let cs = self.schemas.of(conn);
                 cs.connected();
                 let req = cs.load_roots();
                 self.send_schema(&conn.id, req);
             }
             TabEvent::State(TabState::Disconnected) => {
-                for w in self.commits.iter_mut().filter(|w| w.tab == tab) {
-                    w.lost = true;
-                }
+                self.commits.session_lost(tab);
             }
             TabEvent::OpenFailed(e) => {
                 let text = e.describe(t.engine());
@@ -136,74 +131,91 @@ impl AppState {
         }
         let Some(t) = self.tabs.get_mut(tab) else { return false };
         let changed = t.apply(ev, now);
-        if started {
-            self.clear_loading_note(tab);
-        }
-        if let Some((run, summary)) = ended {
-            self.commit_run_ended(host, tab, run, summary.error.as_ref(), now);
-        }
-        // A COMMIT that ended its transaction may have closed the tab.
-        if self.tabs.get(tab).is_none() {
-            return true;
-        }
-        // Once the run or transaction ended, a change of the profile that waited for it applies.
-        if (ended.is_some() || matches!(ev, TabEvent::Transaction(TxState::Idle) | TabEvent::State(TabState::Disconnected)))
-            && self.apply_pending_profile(tab)
-            && self.tabs.get(tab).is_some_and(QueryTab::is_mcp)
-        {
-            // A new session as the profile is now: one opened on prod no longer keeps the
-            // grants away, so an open card is made again.
-            self.refresh_card(host, now);
-        }
-        if ended.is_some() || matches!(ev, TabEvent::Run { event: RunEvent::ResultState { .. }, .. }) {
-            self.settle_pending(tab, now);
-        }
+        let (started, ended) = match ev {
+            TabEvent::Run { event: RunEvent::Started, .. } => {
+                self.clear_loading_note(tab);
+                (true, false)
+            }
+            TabEvent::Run { run, event: RunEvent::Done { summary, .. } } => {
+                if !self.run_ended(host, tab, *run, summary, now) {
+                    return true;
+                }
+                (false, true)
+            }
+            TabEvent::Run { event: RunEvent::ResultState { .. }, .. } => {
+                self.settle_pending(tab, now);
+                (false, false)
+            }
+            TabEvent::Transaction(TxState::Idle) | TabEvent::State(TabState::Disconnected) => {
+                self.session_freed(host, tab, now);
+                (false, false)
+            }
+            _ => (false, false),
+        };
         let shows = self.tabs.active().id() == tab;
-        if ended.is_some() {
-            // A DROP or DISCARD may have taken a temporary table of the tab's: the session is
-            // asked which are still there.
-            self.temporary_after_run(tab);
-        }
-        if let Some((run, summary)) = ended {
-            // A run that may have changed what tables there are: its connection's schema loads
-            // again, now that it ran.
-            if let Some(t) = self.tabs.get(tab)
-                && t.run_id() == Some(run)
-                && t.run_sql().is_some_and(|sql| changes_schema(t.engine(), sql))
-            {
-                let connection = t.connection().id.clone();
-                self.schema_changed(&connection);
-            }
-            if let Some(e) = &summary.error {
-                self.hard_error(host, e);
-            }
-        }
-        matches!(ev, TabEvent::OpenFailed(_)) || (changed && (shows || started || ended.is_some()))
+        matches!(ev, TabEvent::OpenFailed(_)) || (changed && (shows || started || ended))
     }
 
-    /// The engine did not start run `run` of tab `tab`. Whether a new frame is wanted.
-    pub(super) fn run_refused(&mut self, host: &mut dyn Host, tab: TabId, run: RunId, why: Refusal, now: Instant) -> bool {
-        // On an MCP tab the hub hears it first, also of a session the tab no longer has: a run
-        // refused as busy goes again once the tab is free, and only the hub knows of it.
-        let the_hubs = self.mcp.run_refused(tab, run, why);
+    /// Run `run` of tab `tab` ended with `summary`, and the tab has taken that in. What waited
+    /// for the end follows, in this order: the COMMITs waiting for the tab's transaction see
+    /// whether it ended, the session is free for a change of the profile that waited, a sort,
+    /// a filter or the status bar's "Loading the rest" that waited for the last rows is done,
+    /// the session is asked which temporary tables are left, the connection's schema loads
+    /// again after a run that may have changed it, and a host key failure shows. Whether the
+    /// tab is still there: a COMMIT that ended its transaction may have closed it, and then
+    /// nothing else follows.
+    fn run_ended(&mut self, host: &mut dyn Host, tab: TabId, run: RunId, summary: &Summary, now: Instant) -> bool {
+        self.commit_run_ended(host, tab, run, summary.error.as_ref(), now);
+        if self.tabs.get(tab).is_none() {
+            return false;
+        }
+        self.session_freed(host, tab, now);
+        self.settle_pending(tab, now);
+        // A DROP or DISCARD may have taken a temporary table of the tab's.
+        self.temporary_after_run(tab);
+        // A run that may have changed what tables there are.
+        if let Some(t) = self.tabs.get(tab)
+            && t.run_id() == Some(run)
+            && t.run_sql().is_some_and(|sql| changes_schema(t.engine(), sql))
+        {
+            let connection = t.connection().id.clone();
+            self.schema_changed(&connection);
+        }
+        if let Some(e) = &summary.error {
+            self.hard_error(host, e);
+        }
+        true
+    }
+
+    /// Tab `tab`'s session is free again: its run ended or never started, its transaction
+    /// ended, or the session was lost. A change of the profile that waited for it applies now,
+    /// with a new session as the profile is now. On an MCP tab an open card is made again: a
+    /// session opened on prod kept the grants away, and the new one may not.
+    fn session_freed(&mut self, host: &mut dyn Host, tab: TabId, now: Instant) {
+        if self.apply_pending_profile(tab) && self.tabs.get(tab).is_some_and(QueryTab::is_mcp) {
+            self.refresh_card(host, now);
+        }
+    }
+
+    /// The engine did not start run `run` of tab `tab`, for `why`. `retried` when the MCP hub
+    /// sends it again once the tab is free (an MCP run refused as busy), which the user is not
+    /// told of ([`AppState::event`] has the hub hear it first). Whether a new frame is wanted.
+    pub(super) fn run_refused(&mut self, host: &mut dyn Host, tab: TabId, run: RunId, why: Refusal, retried: bool, now: Instant) -> bool {
         // Its text goes, or the next run's results would carry it. A run sent to a session the
         // tab no longer has is nothing of the tab's now.
         let Some(t) = self.tabs.get_mut(tab) else { return false };
-        if !t.refused(run) || the_hubs {
+        if !t.refused(run) || retried {
             return false;
         }
         let error = why.error();
         let text = error.describe(t.engine());
-        if let Some(at) = self.commits.iter().position(|w| w.run == run) {
-            self.commit_ended(host, at, Some(text.clone()), now);
+        if let Some(wait) = self.commits.refused(run) {
+            self.commit_ended(host, wait, Some(text.clone()), now);
         }
         if let Some(t) = self.tabs.get_mut(tab) {
             t.command_failed(&error);
-            // The run never starts, so it keeps the session no longer: a change of the profile
-            // that waited for it applies now, as once a run ends.
-            if self.apply_pending_profile(tab) && self.tabs.get(tab).is_some_and(QueryTab::is_mcp) {
-                self.refresh_card(host, now);
-            }
+            // The run never starts, so it keeps the session no longer, as once a run ends.
+            self.session_freed(host, tab, now);
         }
         self.note(text, true, now);
         true
@@ -225,12 +237,9 @@ impl AppState {
         {
             return self.copy_chart(host, header, now);
         }
-        let t = self.tabs.active();
-        let Some(r) = t.current_result() else {
-            if t.view() == View::Stale {
-                return self.note(stale_note("copy"), false, now);
-            }
-            return self.note("Nothing selected to copy", false, now);
+        let r = match self.tabs.active().shown() {
+            Ok(r) => r,
+            Err(n) => return self.note(n.note("copy", "Nothing selected to copy"), false, now),
         };
         let Some((rows, _)) = r.selected_rows() else { return self.note("Nothing selected to copy", false, now) };
         let n = rows.len() as u64;
@@ -292,7 +301,7 @@ impl AppState {
     /// messages, and the status bar says what was copied. Whether a new frame is wanted.
     pub(super) fn messages_input(&mut self, host: &mut dyn Host, input: &Input, now: Instant) -> bool {
         let mut ui = ui!(self, now);
-        let m = &mut self.tabs.active_mut().output.messages;
+        let m = self.tabs.active_mut().messages_mut();
         let selected = m.selected_text().is_some();
         let reply = m.handle(&mut ui, host, input);
         let copy = matches!(input, Input::Key(k) if k.mods.control_key() && is_copy(&k.key));
@@ -344,13 +353,13 @@ impl AppState {
     /// where a chart shows, the cell of the point under its crosshair.
     pub(super) fn follow_cell(&mut self) {
         let t = self.tabs.active();
-        let View::Result(set) = t.output.view else {
+        let Ok(set) = t.current_index() else {
             if self.viewer.cell_key().is_some() || self.viewer.shown().is_none() {
                 self.viewer.show(None, None);
             }
             return;
         };
-        let Some(r) = t.output.results.get(set) else { return };
+        let r = &t.results()[set];
         let cell = if r.chart.has_keys() {
             r.chart.selected_cell()
         } else {
@@ -378,9 +387,8 @@ impl AppState {
     /// is not all here, the rest can load first.
     pub(super) fn sort_by(&mut self, host: &mut dyn Host, col: usize, now: Instant) {
         let t = self.tabs.active_mut();
-        let View::Result(set) = t.output.view else { return };
         let tab = t.id();
-        let Some(r) = t.output.results.get_mut(set) else { return };
+        let Some(r) = t.current_result_mut() else { return };
         let key = r.key();
         match r.cycle_sort(col) {
             Asked::Now => {
@@ -441,7 +449,7 @@ impl AppState {
         };
         let Some(t) = self.tabs.get(tab) else { return };
         let r = &t.results()[i];
-        if t.run_id().is_none_or(|run| r.origin.is_none_or(|(of, _)| of != run)) {
+        if t.run_id() != Some(r.key().run) {
             return self.note(ENDED, false, now);
         }
         if !matches!(r.set.state(), ResultState::Paused | ResultState::Loading) {
@@ -470,14 +478,14 @@ impl AppState {
         let loading_said = run.is_some_and(|r| self.noted(About::LoadingRest(tab, r)));
         let Some(t) = self.tabs.get_mut(tab) else { return };
         let mut done = None;
-        for r in &mut t.output.results {
+        for r in t.results_mut() {
             if r.settle() {
                 done = Some(r.set.rows());
             }
         }
         if done.is_none()
             && loading_said
-            && t.output.results.iter().all(|r| r.set.is_settled())
+            && t.results().iter().all(|r| r.set.is_settled())
             && let Some(r) = t.shown_or_last_result()
         {
             done = Some(r.set.rows());
@@ -512,8 +520,7 @@ impl AppState {
         let mut ui = ui!(self, now);
         let t = self.tabs.active_mut();
         let tab = t.id();
-        let View::Result(set) = t.output.view else { return None };
-        let r = t.output.results.get_mut(set)?;
+        let r = t.current_result_mut()?;
         let key = r.key();
         if !r.filter.focused() {
             r.filter.set_focused(host, true);

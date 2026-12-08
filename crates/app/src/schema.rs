@@ -29,6 +29,9 @@ use kvero_core::schema::{
 use kvero_ui::icons::Icon;
 use kvero_ui::widgets::tree::{Children, Node, Tree};
 
+mod schemas;
+pub use schemas::{Arrived, CompletionWait, Schemas};
+
 /// What a node of the tree stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -52,15 +55,20 @@ pub enum Item {
         path: SchemaPath,
         info: RoutineInfo,
     },
+    /// A column of `table` in `path`; a temporary table's has no path, as it is the session's
+    /// own.
     Column {
+        path: Option<SchemaPath>,
         table: String,
         info: ColumnInfo,
     },
     Index {
+        path: SchemaPath,
         table: String,
         info: IndexInfo,
     },
     Trigger {
+        path: SchemaPath,
         table: String,
         info: TriggerInfo,
     },
@@ -91,9 +99,77 @@ pub struct TemporaryShown {
     pub columns: Vec<ColumnInfo>,
 }
 
+/// What a node of the tree stands for, without what is read of it (a table's comment, a
+/// column's type): a node made again for the same thing after F5 has the same key, so what was
+/// expanded opens again and the cursor goes back to it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ItemKey {
+    Database(String),
+    Schema {
+        database: Option<String>,
+        name: String,
+    },
+    Kind {
+        path: SchemaPath,
+        table: Option<String>,
+        kind: Kind,
+    },
+    Table {
+        path: SchemaPath,
+        name: String,
+    },
+    /// A routine by its name and its arguments: SQL Server and PostgreSQL overload names.
+    Routine {
+        path: SchemaPath,
+        name: String,
+        arguments: Option<String>,
+    },
+    /// A column, index or trigger by its table's path as well as its name: tables of the same
+    /// name in two schemas each have their own.
+    Column {
+        path: Option<SchemaPath>,
+        table: String,
+        name: String,
+    },
+    Index {
+        path: SchemaPath,
+        table: String,
+        name: String,
+    },
+    Trigger {
+        path: SchemaPath,
+        table: String,
+        name: String,
+    },
+    Note {
+        schema: Option<String>,
+        text: &'static str,
+    },
+    TemporaryHeading,
+    Temporary(String),
+}
+
+impl ItemKey {
+    fn of(item: &Item) -> ItemKey {
+        match item {
+            Item::Database(d) => ItemKey::Database(d.clone()),
+            Item::Schema { database, name } => ItemKey::Schema { database: database.clone(), name: name.clone() },
+            Item::Kind { path, table, kind } => ItemKey::Kind { path: path.clone(), table: table.clone(), kind: *kind },
+            Item::Table { path, info } => ItemKey::Table { path: path.clone(), name: info.name.clone() },
+            Item::Routine { path, info } => ItemKey::Routine { path: path.clone(), name: info.name.clone(), arguments: info.arguments.clone() },
+            Item::Column { path, table, info } => ItemKey::Column { path: path.clone(), table: table.clone(), name: info.name.clone() },
+            Item::Index { path, table, info } => ItemKey::Index { path: path.clone(), table: table.clone(), name: info.name.clone() },
+            Item::Trigger { path, table, info } => ItemKey::Trigger { path: path.clone(), table: table.clone(), name: info.name.clone() },
+            Item::Note { path, text } => ItemKey::Note { schema: path.schema.clone(), text },
+            Item::TemporaryHeading => ItemKey::TemporaryHeading,
+            Item::Temporary { table, .. } => ItemKey::Temporary(table.clone()),
+        }
+    }
+}
+
 /// The kinds of object the tree groups objects by, in the order it shows them: a schema's, then
 /// a table's. A kind there is none of has no heading.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Tables,
     /// Views and materialized views.
@@ -188,8 +264,8 @@ pub struct ConnSchema {
     session_database: Option<String>,
     /// After F5: the nodes that were expanded, and the one under the cursor, by what they stand
     /// for. They open again (and the cursor goes back) as their levels arrive.
-    reopen: Vec<String>,
-    reselect: Option<String>,
+    reopen: Vec<ItemKey>,
+    reselect: Option<ItemKey>,
     /// Requests the reopening asked for, for the caller to send.
     outbox: Vec<SchemaRequest>,
     /// The schema session could not connect: until then nothing is asked by itself (completion
@@ -328,7 +404,7 @@ impl ConnSchema {
         let kids: Vec<Node> = tables
             .into_iter()
             .map(|t| {
-                let columns: Vec<Node> = t.columns.iter().map(|c| self.node(Item::Column { table: t.table.clone(), info: c.clone() })).collect();
+                let columns: Vec<Node> = t.columns.iter().map(|c| self.node(Item::Column { path: None, table: t.table.clone(), info: c.clone() })).collect();
                 let mut n = self.node(Item::Temporary { table: t.table.clone(), gone: t.gone });
                 n.detail = t.detail;
                 n.children = Children::Loaded(columns);
@@ -394,37 +470,6 @@ impl ConnSchema {
     /// Whether requests nobody asked for in so many words wait after a failure to connect.
     pub fn held_back(&self, now: std::time::Instant) -> bool {
         self.held_until.is_some_and(|t| now < t)
-    }
-
-    /// What a node stands for, as a key that a node made again for the same thing has too.
-    fn item_key(item: &Item) -> String {
-        match item {
-            Item::Database(d) => format!("d\u{1}{d}"),
-            Item::Schema { database, name } => format!("s\u{1}{}\u{1}{name}", database.as_deref().unwrap_or("")),
-            Item::Kind { path, table, kind } => format!(
-                "k\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
-                path.database.as_deref().unwrap_or(""),
-                path.schema.as_deref().unwrap_or(""),
-                table.as_deref().unwrap_or(""),
-                kind.label()
-            ),
-            Item::Table { path, info } => {
-                format!("t\u{1}{}\u{1}{}\u{1}{}", path.database.as_deref().unwrap_or(""), path.schema.as_deref().unwrap_or(""), info.name)
-            }
-            Item::Routine { path, info } => format!(
-                "r\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
-                path.database.as_deref().unwrap_or(""),
-                path.schema.as_deref().unwrap_or(""),
-                info.name,
-                info.arguments.as_deref().unwrap_or("")
-            ),
-            Item::Column { table, info } => format!("c\u{1}{table}\u{1}{}", info.name),
-            Item::Index { table, info } => format!("i\u{1}{table}\u{1}{}", info.name),
-            Item::Trigger { table, info } => format!("g\u{1}{table}\u{1}{}", info.name),
-            Item::Note { path, text } => format!("n\u{1}{}\u{1}{text}", path.schema.as_deref().unwrap_or("")),
-            Item::TemporaryHeading => "T".to_string(),
-            Item::Temporary { table, .. } => format!("T\u{1}{table}"),
-        }
     }
 
     /// The database marked "current": the session's after `USE`, else the profile's.
@@ -560,13 +605,13 @@ impl ConnSchema {
         }
     }
 
-    /// The keys of the expanded nodes under `nodes`, and of the one with `selected`.
-    fn expanded_keys(&self, nodes: &[Node], out: &mut Vec<String>) {
+    /// The keys of the expanded nodes under `nodes`.
+    fn expanded_keys(&self, nodes: &[Node], out: &mut Vec<ItemKey>) {
         for n in nodes {
             if n.expanded
                 && let Some(it) = self.items.get(&n.id)
             {
-                out.push(Self::item_key(it));
+                out.push(ItemKey::of(it));
             }
             if let Children::Loaded(kids) = &n.children {
                 self.expanded_keys(kids, out);
@@ -582,7 +627,7 @@ impl ConnSchema {
         let mut open = Vec::new();
         self.expanded_keys(self.tree.roots(), &mut open);
         self.reopen = open;
-        self.reselect = self.tree.selected().and_then(|id| self.items.get(&id)).map(Self::item_key);
+        self.reselect = self.tree.selected().and_then(|id| self.items.get(&id)).map(ItemKey::of);
         self.cache.clear();
         self.items.clear();
         self.waiting.clear();
@@ -645,10 +690,11 @@ impl ConnSchema {
                     Lookup::Ready(o) => o.clone(),
                     _ => Default::default(),
                 };
-                let mut out: Vec<Node> = columns.into_iter().map(|c| self.node(Item::Column { table: table.clone(), info: c })).collect();
-                let indexes = objects.indexes.into_iter().map(|i| Item::Index { table: table.clone(), info: i }).collect();
+                let mut out: Vec<Node> =
+                    columns.into_iter().map(|c| self.node(Item::Column { path: Some(path.clone()), table: table.clone(), info: c })).collect();
+                let indexes = objects.indexes.into_iter().map(|i| Item::Index { path: path.clone(), table: table.clone(), info: i }).collect();
                 out.extend(heading(self, &path, Some(&table), Kind::Indexes, indexes));
-                let triggers = objects.triggers.into_iter().map(|t| Item::Trigger { table: table.clone(), info: t }).collect();
+                let triggers = objects.triggers.into_iter().map(|t| Item::Trigger { path: path.clone(), table: table.clone(), info: t }).collect();
                 out.extend(heading(self, &path, Some(&table), Kind::Triggers, triggers));
                 return Some(out);
             }
@@ -756,8 +802,8 @@ impl ConnSchema {
             return;
         }
         for id in ids {
-            let Some(key) = self.items.get(&id).map(Self::item_key) else { continue };
-            if self.reselect.as_deref() == Some(key.as_str()) {
+            let Some(key) = self.items.get(&id).map(ItemKey::of) else { continue };
+            if self.reselect.as_ref() == Some(&key) {
                 self.reselect = None;
                 self.tree.select(id, std::time::Instant::now());
             }

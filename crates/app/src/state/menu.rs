@@ -12,8 +12,9 @@ use kvero_engine::TabId;
 use kvero_ui::widgets::menu::{Entry, Menu, MenuAction, MenuItem};
 use kvero_ui::widgets::{Host, Input, Reply, Ui};
 
-use crate::results::{Messages, ResultKey, ResultView, View, stale_note};
+use crate::results::{Messages, ResultKey, stale_note};
 use crate::sidebar::{Group, Row};
+use crate::tab::NoResult;
 
 use super::AppState;
 use super::chart::ChartCmd;
@@ -194,8 +195,8 @@ impl AppState {
         let tab = self.tabs.active().id();
         let takes_upload = self.takes_upload();
         let entries = match row {
-            Row::Pin(name) if self.is_pinning(&name) => vec![item("Cancel", "Delete", MenuCmd::CancelPin(name))],
-            Row::Conn(id, _) => {
+            Row::Pin(name) if self.pins.is_pinning(&name) => vec![item("Cancel", "Delete", MenuCmd::CancelPin(name))],
+            Row::Conn { id, .. } => {
                 let mut v = vec![
                     item("Open", "Enter", MenuCmd::OpenConnection { id: id.clone(), new_tab: false }),
                     item("Open in a new tab", "Ctrl+Enter", MenuCmd::OpenConnection { id: id.clone(), new_tab: true }),
@@ -371,7 +372,7 @@ impl AppState {
     /// The messages' menu at `at`, for the message under the pointer at (x, y).
     pub(super) fn messages_menu(&mut self, at: (i32, i32), x: f64, y: f64) {
         let t = self.tabs.active();
-        let (tab, m) = (t.id(), &t.output.messages);
+        let (tab, m) = (t.id(), t.messages());
         let message = m.message_at(x, y);
         let on = |item: MenuItem, yes: bool, cmd| Entry::Item(if yes { item } else { item.disabled() }, cmd);
         let entries = vec![
@@ -416,7 +417,7 @@ impl AppState {
             MenuCmd::CopySelectedText => self.copy_from_messages(host, Messages::selected_text, "Copied the selected text", now),
             MenuCmd::CopyMessage(k) => self.copy_from_messages(host, |m| Some(m.lines.get(k?)?.text.clone()), "Copied the message", now),
             MenuCmd::CopyMessages => self.copy_from_messages(host, Messages::copy_all, "Copied the messages", now),
-            MenuCmd::SelectAllMessages => self.tabs.active_mut().output.messages.select_all(),
+            MenuCmd::SelectAllMessages => self.tabs.active_mut().messages_mut().select_all(),
             MenuCmd::ActivateTab(to) => self.activate(host, to),
             MenuCmd::Chart(cmd) => self.chart_command(host, cmd, now),
             MenuCmd::TimeRange(range) => self.pick_range(tab, range),
@@ -439,11 +440,12 @@ impl AppState {
 
     /// "Copy column name": copies the names of the selected columns of the result that shows.
     fn copy_column_name(&mut self, host: &mut dyn Host, now: Instant) {
-        let t = self.tabs.active();
-        if t.view() == View::Stale {
-            return self.note(stale_note("copy"), false, now);
-        }
-        if let Some(n) = t.current_result().and_then(ResultView::column_names) {
+        let names = match self.tabs.active().shown() {
+            Ok(r) => r.column_names(),
+            Err(NoResult::Stale) => return self.note(stale_note("copy"), false, now),
+            Err(NoResult::None) => None,
+        };
+        if let Some(n) = names {
             self.copy_and_note(host, &n, &format!("Copied {n}"), now);
         }
     }
@@ -451,7 +453,7 @@ impl AppState {
     /// Copies what `text` takes from the messages of the tab that shows, and says `what` was
     /// copied; nothing when there is nothing to copy.
     fn copy_from_messages(&mut self, host: &mut dyn Host, text: impl FnOnce(&Messages) -> Option<String>, what: &str, now: Instant) {
-        if let Some(text) = text(&self.tabs.active().output.messages) {
+        if let Some(text) = text(self.tabs.active().messages()) {
             self.copy_and_note(host, &text, what, now);
         }
     }
