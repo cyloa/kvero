@@ -155,7 +155,7 @@ pub enum ReceivedToken {
     // Consumed by `flush_sspi`, which is only compiled with an integrated-auth
     // backend; without one the payload is decoded but never read.
     #[cfg_attr(
-        not(any(all(windows, feature = "winauth"), feature = "integrated-auth-gssapi", feature = "sspi-rs")),
+        not(any(feature = "kvero-sspi", feature = "integrated-auth-gssapi", feature = "sspi-rs")),
         allow(dead_code)
     )]
     Sspi(TokenSspi),
@@ -240,8 +240,7 @@ where
         }
     }
 
-    // Kvero: Windows means `winauth` here too, which is off (SQL login only).
-    #[cfg(any(all(windows, feature = "winauth"), feature = "integrated-auth-gssapi", feature = "sspi-rs"))]
+    #[cfg(any(feature = "integrated-auth-gssapi", feature = "sspi-rs"))]
     pub(crate) async fn flush_sspi(self) -> crate::Result<TokenSspi> {
         let mut stream = self.try_unfold();
         let mut last_error = None;
@@ -258,6 +257,47 @@ where
                 None => match last_error {
                     Some(err) => return Err(crate::Error::Server(err)),
                     None => return Err(crate::Error::Protocol("Never got SSPI token.".into())),
+                },
+            }
+        }
+    }
+
+    /// Kvero: reads the server's answer to a login message of the SSPI login: the next SSPI
+    /// token, for the context to answer, or `None` once the server acknowledges the login
+    /// (LOGINACK), whose remaining tokens up to DONE are left for `flush_done`. A login the
+    /// server refuses is its error.
+    #[cfg(feature = "kvero-sspi")]
+    pub(crate) async fn next_sspi(self) -> crate::Result<Option<TokenSspi>> {
+        let mut stream = self.try_unfold();
+        let mut last_error = None;
+
+        loop {
+            match stream.try_next().await? {
+                Some(ReceivedToken::Error(error)) => {
+                    if last_error.is_none() {
+                        last_error = Some(error);
+                    }
+                }
+                Some(ReceivedToken::Sspi(token)) => {
+                    return match last_error {
+                        Some(err) => Err(crate::Error::Server(err)),
+                        None => Ok(Some(token)),
+                    }
+                }
+                Some(ReceivedToken::LoginAck(_)) => {
+                    return match last_error {
+                        Some(err) => Err(crate::Error::Server(err)),
+                        None => Ok(None),
+                    }
+                }
+                Some(_) => (),
+                None => match last_error {
+                    Some(err) => return Err(crate::Error::Server(err)),
+                    None => {
+                        return Err(crate::Error::Protocol(
+                            "the server ended the login without acknowledging it".into(),
+                        ))
+                    }
                 },
             }
         }

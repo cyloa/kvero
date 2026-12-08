@@ -100,10 +100,10 @@ impl PacketHeader {
         }
     }
 
-    // Only the Windows integrated-auth (winauth) login path sends a standalone
-    // SSPI packet; every other auth path (including unix GSSAPI) wraps the token
+    // Kvero: only the SSPI login (`AuthMethod::Sspi`) sends a standalone SSPI
+    // packet, as MS-TDS has it; the unix GSSAPI and sspi-rs paths wrap the token
     // in a login packet. Gate the constructor so it compiles only there.
-    #[cfg(all(windows, feature = "winauth"))]
+    #[cfg(feature = "kvero-sspi")]
     pub fn sspi(id: u8) -> Self {
         Self {
             ty: PacketType::Sspi,
@@ -300,9 +300,9 @@ mod tests {
         assert_eq!(header.id, 5);
     }
 
-    // The `sspi` constructor only exists on the Windows integrated-auth path, so
-    // its test must be gated identically to the constructor itself.
-    #[cfg(all(windows, feature = "winauth"))]
+    // The `sspi` constructor only exists for the SSPI login, so its test must be
+    // gated identically to the constructor itself.
+    #[cfg(feature = "kvero-sspi")]
     #[test]
     fn sspi_constructor() {
         let header = PacketHeader::sspi(9);
@@ -543,8 +543,8 @@ mod tests {
         assert_eq!(header.status(), PacketStatus::EndOfMessage);
     }
 
-    // `PacketHeader::sspi` only exists on the Windows integrated-auth path.
-    #[cfg(all(windows, feature = "winauth"))]
+    // `PacketHeader::sspi` only exists for the SSPI login.
+    #[cfg(feature = "kvero-sspi")]
     #[test]
     fn sspi_header_type_and_status() {
         let header = PacketHeader::sspi(7);

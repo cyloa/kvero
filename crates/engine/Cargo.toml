@@ -55,11 +55,12 @@ webpki-roots = "1"
 # SQLite file keeps (`sqlite::result_columns`).
 rusqlite = { version = "0.42", default-features = false, features = ["bundled", "column_decltype", "collation", "functions", "column_metadata"] }
 # MSSQL: tiberius 0.13, patched (see vendor/tiberius/Cargo.toml). SQL login everywhere, Windows
-# login on Windows only (`winauth`, below); TLS through `rustls` with our own configuration
+# login through a security context of ours (`kvero-sspi`: `kvero_platform::sspi`, SSPI's
+# Negotiate, which only Windows has); TLS through `rustls` with our own configuration
 # (`aws-lc-rs`), no native-tls. `legacy-tls` adds `kvero-openssl`, the handshake through OpenSSL
 # that a profile with `tls_legacy` uses, for servers that know only outdated TLS, which rustls
 # does not speak (PLAN section 6, "Per engine").
-tiberius = { path = "../../vendor/tiberius", default-features = false, features = ["tds73", "rustls"] }
+tiberius = { path = "../../vendor/tiberius", default-features = false, features = ["tds73", "rustls", "kvero-sspi"] }
 openssl = { version = "0.10.70", optional = true }
 # For OpenSSL's `SSL_OP_LEGACY_SERVER_CONNECT`, which `openssl` has no name for.
 openssl-sys = { version = "0.9", optional = true }
@@ -84,10 +85,6 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # time).
 [target.'cfg(windows)'.dependencies]
 openssl = { version = "0.10.70", features = ["vendored"], optional = true }
-# Windows login to SQL Server (`auth = "windows"`): the signed-in Windows user, NTLM through
-# SSPI. Nothing to configure and no password; other systems have no SSPI, so there the profile
-# fails at the login and says why.
-tiberius = { path = "../../vendor/tiberius", default-features = false, features = ["winauth"] }
 
 [dev-dependencies]
 # This crate's own integration tests get `testing` through here.

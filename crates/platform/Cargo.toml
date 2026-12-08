@@ -29,8 +29,9 @@ tempfile = "3"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security", # DACLs and tokens (paths, control), the watcher's handles (themewatch)
+    "Win32_Security_Authentication_Identity", # SSPI's Negotiate, the Windows login (sspi)
     "Win32_Security_Authorization", # SDDL and security info (paths, control)
-    "Win32_Security_Credentials", # whether the Credential Manager answers (sandbox)
+    "Win32_Security_Credentials", # whether the Credential Manager answers (sandbox), SSPI's handles (sspi)
     "Win32_Security_Cryptography", # the ROOT certificate store (certs)
     "Win32_Storage_FileSystem", # files, pipes and watching a folder (paths, control, themewatch)
     "Win32_System_Com", # freeing a known folder's path (paths)

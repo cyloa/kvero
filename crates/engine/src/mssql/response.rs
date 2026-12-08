@@ -28,6 +28,9 @@ pub(super) fn tds_error(e: &tiberius::error::Error, stage: Stage) -> DbError {
         E::Server(t) => DbError::new(if t.class() >= 20 { Stage::Disconnected } else { stage }, t.message()).with_number(i64::from(t.code())),
         E::Io { message, .. } => DbError::new(Stage::Disconnected, message.clone()),
         E::Tls(m) | E::TlsRefused(m) => DbError::new(Stage::Tls, m.clone()),
+        // The Windows login's security context failed on this side: its words say what Windows
+        // could not do.
+        E::Sspi(m) => DbError::new(Stage::Login, m.clone()),
         E::Protocol(m) if m.contains("encryption level") => DbError::new(Stage::Tls, format!("the server does not support the TLS mode of the profile: {m}")),
         E::Routing { host, port } => {
             DbError::new(Stage::Login, format!("the server redirects to {host}:{port}, which Kvero does not follow; connect there directly"))

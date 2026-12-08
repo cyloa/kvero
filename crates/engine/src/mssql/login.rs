@@ -7,10 +7,11 @@ use std::sync::Arc;
 use kvero_core::config::{Connection, DbAuth, Port, TlsMode};
 use kvero_core::driver::{Blocked, DbError, Stage};
 use kvero_core::secrets::Secret;
+use kvero_platform::sspi::{self, Negotiate};
 #[cfg(feature = "legacy-tls")]
 use openssl::ssl::SslConnector;
 use rustls::ClientConfig;
-use tiberius::{AuthMethod, Client, EncryptionLevel};
+use tiberius::{AuthMethod, Client, EncryptionLevel, SspiContext, SspiFuture, SspiStep};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 use super::response::tds_error;
@@ -64,47 +65,36 @@ struct MsLogin<'a> {
 enum Who<'a> {
     /// A SQL login: this user, with the password of the attempt.
     Sql(&'a str),
-    /// The Windows user this process runs as, signed in by Windows (no password).
-    Windows(Sspi),
+    /// The Windows user this process runs as, signed in by Windows (no password), where the
+    /// system has such a login ([`sspi::AVAILABLE`]).
+    Windows,
     /// A Microsoft Entra ID account: the token goes where the password would.
     Entra,
 }
 
-/// That this build can log in as the Windows user: `tiberius`'s `winauth` (NTLM through SSPI),
-/// which only its Windows build has. Elsewhere the type has no value, so a [`Who::Windows`]
-/// cannot be made there. The one place a target decides SQL Server's Windows login, kept out of
-/// `kvero_platform` as that would make it depend on `tiberius`.
-#[cfg(windows)]
-#[derive(Clone, Copy)]
-struct Sspi;
+/// The Windows user's security context, as `tiberius` asks for it: Negotiate, so Kerberos where
+/// the server's SPN gets a ticket, NTLM otherwise. Each step runs on the blocking pool, as
+/// Kerberos may wait on a domain controller it cannot reach (off the VPN, for many seconds),
+/// and the core thread runs every session. Making the context (`Negotiate::new`) does not leave
+/// the machine, so it runs where it is asked for.
+struct WindowsLogin(Option<Negotiate>);
 
-#[cfg(not(windows))]
-#[derive(Clone, Copy)]
-enum Sspi {}
-
-impl Sspi {
-    /// `Some` where this build can log in as the Windows user.
-    fn here() -> Option<Sspi> {
-        #[cfg(windows)]
-        {
-            Some(Sspi)
-        }
-        #[cfg(not(windows))]
-        {
-            None
-        }
-    }
-
-    /// How `tiberius` logs in as the Windows user.
-    fn method(self) -> AuthMethod {
-        #[cfg(windows)]
-        {
-            AuthMethod::Integrated
-        }
-        #[cfg(not(windows))]
-        {
-            match self {}
-        }
+impl SspiContext for WindowsLogin {
+    fn step(&mut self, input: Option<Vec<u8>>) -> SspiFuture<'_> {
+        Box::pin(async move {
+            // Out while it is on the blocking pool; a step whose login was given up (its time
+            // limit) never puts it back, and the login has ended with it.
+            let mut negotiate = self.0.take().ok_or_else(|| std::io::Error::other("the Windows login's security context is gone"))?;
+            let (negotiate, step) = tokio::task::spawn_blocking(move || {
+                let step = negotiate.step(input.as_deref());
+                (negotiate, step)
+            })
+            .await
+            .map_err(std::io::Error::other)?;
+            self.0 = Some(negotiate);
+            let step = step?;
+            Ok(SspiStep { token: step.token, awaits_proof: step.awaits_proof })
+        })
     }
 }
 
@@ -121,7 +111,7 @@ impl Who<'_> {
     fn method(self, password: Option<&Secret>) -> AuthMethod {
         match self {
             Who::Sql(user) => AuthMethod::sql_server(user, password.map(|p| p.expose()).unwrap_or("")),
-            Who::Windows(sspi) => sspi.method(),
+            Who::Windows => AuthMethod::sspi(|spn| Ok(Box::new(WindowsLogin(Some(Negotiate::new(spn)?))) as Box<dyn SspiContext>)),
             // `aad_token` keeps its own copy, which wipes itself.
             Who::Entra => AuthMethod::aad_token(password.map(|p| p.expose()).unwrap_or("")),
         }
@@ -132,9 +122,10 @@ impl Who<'_> {
 /// login fails here on a system without SSPI.
 fn who(conn: &Connection) -> Result<Who<'_>, DbError> {
     match conn.auth() {
-        DbAuth::Windows => Sspi::here()
-            .map(Who::Windows)
-            .ok_or_else(|| DbError::new(Stage::Login, "a Windows login (auth = \"windows\") is made only where Kvero runs on Windows; use a SQL login here")),
+        DbAuth::Windows if sspi::AVAILABLE => Ok(Who::Windows),
+        DbAuth::Windows => {
+            Err(DbError::new(Stage::Login, "a Windows login (auth = \"windows\") is made only where Kvero runs on Windows; use a SQL login here"))
+        }
         DbAuth::EntraCli | DbAuth::EntraToken => Ok(Who::Entra),
         DbAuth::Sql => conn
             .user
@@ -264,8 +255,8 @@ impl Login for MsLogin<'_> {
                     err.message = entra_refused(self.conn, &entra.who.to_string(), server);
                     return Err(Refusal::Token(err));
                 }
-                if rejected && matches!(self.login, Who::Windows(_)) {
-                    err.message = format!("{} (Windows login: the server has no login for this Windows user, or takes only Kerberos)", err.message);
+                if rejected && matches!(self.login, Who::Windows) {
+                    err.message = windows_refused(&err.message, self.host, self.port);
                     return Err(Refusal::Failed(err));
                 }
                 Err(if rejected { Refusal::Password(err) } else { Refusal::Failed(err) })
@@ -353,6 +344,16 @@ fn quoted_after<'m>(message: &'m str, label: &str) -> Option<&'m str> {
     Some(&rest[start..start + len]).filter(|a| !a.is_empty() && a.len() <= 45)
 }
 
+/// What a refused Windows login says: the server's words, and the two reasons it has. Windows
+/// takes Kerberos only where the SPN `tiberius` asks a ticket for, built from the profile's host
+/// as written (no DNS lookup of its full name), is registered; otherwise it logs in with NTLM,
+/// which a server that takes only Kerberos refuses.
+fn windows_refused(server: &str, host: &str, port: u16) -> String {
+    format!(
+        "{server} (Windows login: the server has no login for this Windows user, or it takes only Kerberos, which needs the SPN MSSQLSvc/{host}:{port} registered for it; a short name or an address in the profile gets no ticket)"
+    )
+}
+
 /// Connects and logs in (see [`crate::login`]). For a SQL login, a password the keyring does
 /// not have is asked through the prompt bridge after the server rejected the login, and a
 /// rejected stored password is asked again; a Windows login asks nothing.
@@ -363,7 +364,7 @@ pub(crate) async fn connect(ctx: &ConnectCtx, conn: &Connection, progress: &mut 
     // What the questions for a password name; the other logins are asked none.
     let user = match who {
         Who::Sql(u) => u,
-        Who::Windows(_) | Who::Entra => "",
+        Who::Windows | Who::Entra => "",
     };
     // An Entra ID login's token goes only to a server whose certificate is checked against its
     // name: refused before the Azure CLI runs.
@@ -459,10 +460,9 @@ mod tests {
 
         c.auth = DbAuth::Windows;
         assert!(!c.uses_password());
-        #[cfg(windows)]
-        assert_eq!(who(&c).ok().map(|w| w.method(None)), Some(AuthMethod::Integrated));
-        #[cfg(not(windows))]
-        {
+        if sspi::AVAILABLE {
+            assert!(matches!(who(&c).map(|w| w.method(None)), Ok(AuthMethod::Sspi(_))));
+        } else {
             let e = who(&c).err().unwrap();
             assert_eq!(e.stage, Stage::Login);
             assert!(e.message.contains("only where Kvero runs on Windows"), "{}", e.message);
@@ -528,5 +528,271 @@ mod tests {
         assert!(entra_refused(&c, "ann", other).ends_with("give the database it has a user in"));
         c.database = Some("erp".into());
         assert_eq!(entra_refused(&c, "ann", other), "the server refused the token of ann: the account may have no user in database erp");
+    }
+}
+
+/// The Windows login's rounds, against a server played from a script over an in-memory stream:
+/// what the login sends, what each token of the server's is answered with, and how a refusal
+/// and a failing context end it. The security context is a stand-in, so this runs everywhere;
+/// SSPI itself is `kvero_platform::sspi`'s.
+#[cfg(test)]
+mod windows_login {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use tiberius::{AuthMethod, Client, Config, EncryptionLevel, SspiContext, SspiFuture, SspiStep};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    use super::tds_error;
+    use kvero_core::driver::Stage;
+
+    const PRELOGIN: u8 = 0x12;
+    const LOGIN7: u8 = 0x10;
+    const SSPI: u8 = 0x11;
+    const REPLY: u8 = 0x04;
+
+    /// What a context was given, call by call (`None` for the first).
+    type Seen = Arc<Mutex<Vec<Option<Vec<u8>>>>>;
+
+    /// A context that gives its steps in turn and keeps what it was given.
+    struct Scripted {
+        steps: VecDeque<SspiStep>,
+        seen: Seen,
+    }
+
+    impl SspiContext for Scripted {
+        fn step(&mut self, input: Option<Vec<u8>>) -> SspiFuture<'_> {
+            self.seen.lock().unwrap().push(input);
+            let step = self.steps.pop_front().expect("a step more than the script has");
+            Box::pin(async move { Ok(step) })
+        }
+    }
+
+    /// A step that is done with the server.
+    fn done(token: &[u8]) -> SspiStep {
+        SspiStep { token: token.to_vec(), awaits_proof: false }
+    }
+
+    /// A step after which the context waits for the server's proof of who it is.
+    fn awaiting(token: &[u8]) -> SspiStep {
+        SspiStep { token: token.to_vec(), awaits_proof: true }
+    }
+
+    /// A login through `Scripted` with these steps, and what it is given; the SPN it is made
+    /// for is checked.
+    fn login(steps: &[SspiStep]) -> (Config, Seen) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tokens, kept) = (steps.iter().cloned().collect::<VecDeque<_>>(), seen.clone());
+        let mut config = Config::new();
+        config.host("db.example");
+        config.port(1433);
+        config.encryption(EncryptionLevel::NotSupported);
+        config.authentication(AuthMethod::sspi(move |spn| {
+            assert_eq!(spn, "MSSQLSvc/db.example:1433");
+            Ok(Box::new(Scripted { steps: tokens.clone(), seen: kept.clone() }) as Box<dyn SspiContext>)
+        }));
+        (config, seen)
+    }
+
+    async fn send(s: &mut DuplexStream, ty: u8, payload: &[u8]) {
+        let mut packet = vec![ty, 0x01];
+        packet.extend_from_slice(&(8 + payload.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 1, 0]);
+        packet.extend_from_slice(payload);
+        s.write_all(&packet).await.unwrap();
+    }
+
+    /// The next message's type and payload, from as many packets as it takes; `None` once the
+    /// client has gone.
+    async fn receive(s: &mut DuplexStream) -> Option<(u8, Vec<u8>)> {
+        let mut message = Vec::new();
+        loop {
+            let mut header = [0u8; 8];
+            s.read_exact(&mut header).await.ok()?;
+            let at = message.len();
+            message.resize(at + usize::from(u16::from_be_bytes([header[2], header[3]])) - 8, 0);
+            s.read_exact(&mut message[at..]).await.unwrap();
+            if header[1] & 0x01 != 0 {
+                return Some((header[0], message));
+            }
+        }
+    }
+
+    /// Answers the prelogin, with no encryption, and returns the LOGIN7's SSPI data, checking
+    /// that the login asks for integrated security.
+    async fn prelogin_and_login(s: &mut DuplexStream) -> Vec<u8> {
+        assert_eq!(receive(s).await.unwrap().0, PRELOGIN);
+        // ENCRYPTION at offset 6, one byte: not supported; then the terminator.
+        send(s, REPLY, &[0x01, 0x00, 0x06, 0x00, 0x01, 0xFF, 0x02]).await;
+        let (ty, login) = receive(s).await.unwrap();
+        assert_eq!(ty, LOGIN7);
+        assert_ne!(login[25] & 0x80, 0, "fIntSecurity");
+        let at = usize::from(u16::from_le_bytes([login[78], login[79]]));
+        let short = u16::from_le_bytes([login[80], login[81]]);
+        let long = u32::from_le_bytes([login[90], login[91], login[92], login[93]]);
+        // cbSSPILong holds the length of a token that does not fit cbSSPI, and only then.
+        let len = if short == 0xFFFF { long as usize } else { usize::from(short) };
+        assert!(short == 0xFFFF || long == 0, "cbSSPILong {long} beside cbSSPI {short}");
+        login[at..at + len].to_vec()
+    }
+
+    fn sspi_token(bytes: &[u8]) -> Vec<u8> {
+        let mut t = vec![0xED];
+        t.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        t.extend_from_slice(bytes);
+        t
+    }
+
+    fn login_ack_and_done() -> Vec<u8> {
+        let mut body = vec![1];
+        body.extend_from_slice(&0x7400_0004u32.to_be_bytes());
+        body.push(3);
+        for unit in "SQL".encode_utf16() {
+            body.extend_from_slice(&unit.to_le_bytes());
+        }
+        body.extend_from_slice(&[16, 0, 0, 0]);
+        let mut t = vec![0xAD];
+        t.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        t.extend_from_slice(&body);
+        t.extend_from_slice(&[0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        t
+    }
+
+    fn login_failed() -> Vec<u8> {
+        let mut body = 18456u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&[1, 14]);
+        let message = "Login failed for user 'DOMAIN\\ann'.";
+        body.extend_from_slice(&(message.encode_utf16().count() as u16).to_le_bytes());
+        for unit in message.encode_utf16() {
+            body.extend_from_slice(&unit.to_le_bytes());
+        }
+        body.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        let mut t = vec![0xAA];
+        t.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        t.extend_from_slice(&body);
+        t.extend_from_slice(&[0xFD, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        t
+    }
+
+    /// NTLM's rounds: the first token with the login, the answer to the server's challenge in
+    /// an SSPI message, then the server's acknowledgement.
+    #[tokio::test(flavor = "current_thread")]
+    async fn answers_the_challenge_in_an_sspi_message() {
+        let (config, seen) = login(&[done(b"negotiate"), done(b"authenticate")]);
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let script = tokio::spawn(async move {
+            assert_eq!(prelogin_and_login(&mut server).await, b"negotiate");
+            send(&mut server, REPLY, &sspi_token(b"challenge")).await;
+            assert_eq!(receive(&mut server).await, Some((SSPI, b"authenticate".to_vec())));
+            send(&mut server, REPLY, &login_ack_and_done()).await;
+            assert_eq!(receive(&mut server).await, None, "nothing more after the acknowledgement");
+        });
+        drop(Client::connect(config, client.compat()).await.unwrap());
+        script.await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [None, Some(b"challenge".to_vec())]);
+    }
+
+    /// Kerberos with mutual authentication: the server's one token, its proof, comes with its
+    /// acknowledgement, and a complete context sends nothing more.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_last_token_with_the_acknowledgement_needs_no_answer() {
+        let (config, seen) = login(&[awaiting(b"ap-req"), done(b"")]);
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let script = tokio::spawn(async move {
+            assert_eq!(prelogin_and_login(&mut server).await, b"ap-req");
+            let mut reply = sspi_token(b"ap-rep");
+            reply.extend_from_slice(&login_ack_and_done());
+            send(&mut server, REPLY, &reply).await;
+            assert_eq!(receive(&mut server).await, None, "no SSPI message after a complete context");
+        });
+        drop(Client::connect(config, client.compat()).await.unwrap());
+        script.await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [None, Some(b"ap-rep".to_vec())]);
+    }
+
+    /// A server that refuses the login says so with its error, which the login reports.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refusal_is_the_servers_error() {
+        let (config, seen) = login(&[awaiting(b"ap-req")]);
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let script = tokio::spawn(async move {
+            prelogin_and_login(&mut server).await;
+            send(&mut server, REPLY, &login_failed()).await;
+        });
+        let e = Client::connect(config, client.compat()).await.err().unwrap();
+        script.await.unwrap();
+        assert!(matches!(&e, tiberius::error::Error::Server(t) if t.code() == 18456), "{e}");
+        assert_eq!(*seen.lock().unwrap(), [None]);
+    }
+
+    /// A server that acknowledges a Kerberos login without its proof of who it is is not the
+    /// one the ticket was for: the login is refused on this side, in plain words.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_acknowledgement_without_the_servers_proof_is_refused() {
+        let (config, seen) = login(&[awaiting(b"ap-req")]);
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let script = tokio::spawn(async move {
+            prelogin_and_login(&mut server).await;
+            send(&mut server, REPLY, &login_ack_and_done()).await;
+        });
+        let e = Client::connect(config, client.compat()).await.err().unwrap();
+        script.await.unwrap();
+        let err = tds_error(&e, Stage::Login);
+        assert_eq!(err.stage, Stage::Login);
+        assert!(err.message.contains("without proving who it is"), "{}", err.message);
+        assert_eq!(*seen.lock().unwrap(), [None]);
+    }
+
+    /// A Kerberos ticket with a large PAC (a user in many groups) does not fit cbSSPI: its length
+    /// goes in cbSSPILong, and the token arrives whole over several packets.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_token_over_64_kb_has_its_length_in_cbsspilong() {
+        let big: Vec<u8> = (0..70_000u32).map(|i| i as u8).collect();
+        let (config, _) = login(&[done(&big)]);
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let expected = big.clone();
+        let script = tokio::spawn(async move {
+            assert_eq!(prelogin_and_login(&mut server).await, expected);
+            send(&mut server, REPLY, &login_ack_and_done()).await;
+        });
+        drop(Client::connect(config, client.compat()).await.unwrap());
+        script.await.unwrap();
+    }
+
+    /// A connection string cannot name the security context, so integrated security there is
+    /// refused rather than taken as a SQL login with no user.
+    #[test]
+    fn integrated_security_in_a_connection_string_is_refused() {
+        let e = Config::from_ado_string("Server=tcp:db.example,1433;Integrated Security=SSPI").err().unwrap();
+        assert!(e.to_string().contains("AuthMethod::sspi"), "{e}");
+    }
+
+    /// A refused Windows login names the SPN Kerberos needs, built from the profile's host.
+    #[test]
+    fn a_refusal_names_the_spn() {
+        let m = super::windows_refused("Login failed for user 'DOMAIN\\ann'.", "sql01", 1433);
+        assert!(m.starts_with("Login failed for user 'DOMAIN\\ann'. (Windows login: the server has no login"), "{m}");
+        assert!(m.contains("MSSQLSvc/sql01:1433"), "{m}");
+    }
+
+    /// A context that cannot be made (no credentials, no SSPI) fails the login on this side,
+    /// before the login message, in Windows' words.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failing_context_fails_the_login() {
+        let mut config = Config::new();
+        config.encryption(EncryptionLevel::NotSupported);
+        config.authentication(AuthMethod::sspi(|_| Err(std::io::Error::other("Windows has no credentials of the signed-in user"))));
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let script = tokio::spawn(async move {
+            assert_eq!(receive(&mut server).await.unwrap().0, PRELOGIN);
+            send(&mut server, REPLY, &[0x01, 0x00, 0x06, 0x00, 0x01, 0xFF, 0x02]).await;
+            assert_eq!(receive(&mut server).await, None, "no login message");
+        });
+        let e = Client::connect(config, client.compat()).await.err().unwrap();
+        script.await.unwrap();
+        let err = tds_error(&e, Stage::Login);
+        assert_eq!(err.stage, Stage::Login);
+        assert_eq!(err.message, "Windows has no credentials of the signed-in user");
     }
 }

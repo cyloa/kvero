@@ -207,38 +207,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
-    fn parsing_sspi_authentication() -> crate::Result<()> {
-        let test_str = "jdbc:sqlserver://my-server.com:4200;IntegratedSecurity=SSPI;";
-        let jdbc: JdbcConfig = test_str.parse()?;
-
-        assert_eq!(AuthMethod::Integrated, jdbc.authentication()?);
-
-        Ok(())
-    }
-
-    #[test]
     #[cfg(all(feature = "integrated-auth-gssapi", unix))]
     fn parsing_sspi_authentication() -> crate::Result<()> {
         let test_str = "jdbc:sqlserver://my-server.com:4200;IntegratedSecurity=true;";
         let jdbc: JdbcConfig = test_str.parse()?;
 
         assert_eq!(AuthMethod::Integrated, jdbc.authentication()?);
-
-        Ok(())
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn parsing_windows_authentication() -> crate::Result<()> {
-        let test_str =
-            "jdbc:sqlserver://my-server.com:4200;uid=Musti;pwd=Naukio;IntegratedSecurity=SSPI;";
-        let jdbc: JdbcConfig = test_str.parse()?;
-
-        assert_eq!(
-            AuthMethod::windows("Musti", "Naukio"),
-            jdbc.authentication()?
-        );
 
         Ok(())
     }

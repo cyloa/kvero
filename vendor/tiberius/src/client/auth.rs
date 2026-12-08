@@ -1,5 +1,64 @@
 use secrecy::{ExposeSecret, SecretString};
+#[cfg(feature = "kvero-sspi")]
+use std::{fmt, future::Future, io, pin::Pin, sync::Arc};
 use zeroize::Zeroize;
+
+/// Kvero: one login's security context, which the application makes ([`AuthMethod::sspi`]):
+/// on Windows, SSPI's Negotiate package, which picks Kerberos where it can and NTLM otherwise.
+/// The login sends its first token with the login packet and gives it each SSPI token the
+/// server answers with, as many rounds as the context needs, until the server acknowledges the
+/// login.
+///
+/// A step is a future because the system may wait on the network for it (Kerberos asks the
+/// domain controller for a ticket): the application runs it where waiting does no harm.
+#[cfg(feature = "kvero-sspi")]
+pub trait SspiContext: Send {
+    /// The next token to send: the first with no `input`, then one for each token of the
+    /// server's.
+    fn step(&mut self, input: Option<Vec<u8>>) -> SspiFuture<'_>;
+}
+
+/// Kvero: what a step of an [`SspiContext`] gives.
+#[cfg(feature = "kvero-sspi")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SspiStep {
+    /// The token for the server; empty when there is nothing to send.
+    pub token: Vec<u8>,
+    /// The context waits for the server to prove who it is (Kerberos' mutual authentication):
+    /// a server that acknowledges the login before sending that proof is refused.
+    pub awaits_proof: bool,
+}
+
+/// Kvero: a step of an [`SspiContext`], under way.
+#[cfg(feature = "kvero-sspi")]
+pub type SspiFuture<'a> = Pin<Box<dyn Future<Output = io::Result<SspiStep>> + Send + 'a>>;
+
+/// Kvero: makes the [`SspiContext`] of a login, for the server's SPN.
+#[cfg(feature = "kvero-sspi")]
+#[derive(Clone)]
+pub struct SspiLogin(Arc<dyn Fn(&str) -> io::Result<Box<dyn SspiContext>> + Send + Sync>);
+
+#[cfg(feature = "kvero-sspi")]
+impl SspiLogin {
+    pub(crate) fn start(&self, spn: &str) -> io::Result<Box<dyn SspiContext>> {
+        (self.0)(spn)
+    }
+}
+
+#[cfg(feature = "kvero-sspi")]
+impl fmt::Debug for SspiLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SspiLogin")
+    }
+}
+
+/// Two are equal when they are the same maker (a clone of one), as a closure has no equality.
+#[cfg(feature = "kvero-sspi")]
+impl PartialEq for SspiLogin {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 /// Build a `SecretString` from owned bytes without leaving an un-zeroized copy
 /// in freed heap. `SecretString::from(String)` routes through
@@ -39,10 +98,10 @@ impl PartialEq for SqlServerAuth {
 impl Eq for SqlServerAuth {}
 
 #[derive(Clone, Debug)]
-#[cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs"), doc))]
+#[cfg(any(all(unix, feature = "sspi-rs"), doc))]
 #[cfg_attr(
     docsrs,
-    doc(cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs"))))
+    doc(cfg(all(unix, feature = "sspi-rs")))
 )]
 pub struct WindowsAuth {
     pub(crate) user: String,
@@ -50,7 +109,7 @@ pub struct WindowsAuth {
     pub(crate) domain: Option<String>,
 }
 
-#[cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs"), doc))]
+#[cfg(any(all(unix, feature = "sspi-rs"), doc))]
 impl PartialEq for WindowsAuth {
     fn eq(&self, other: &Self) -> bool {
         self.user == other.user
@@ -59,7 +118,7 @@ impl PartialEq for WindowsAuth {
     }
 }
 
-#[cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs"), doc))]
+#[cfg(any(all(unix, feature = "sspi-rs"), doc))]
 impl Eq for WindowsAuth {}
 
 /// Defines the method of authentication to the server.
@@ -67,27 +126,20 @@ impl Eq for WindowsAuth {}
 pub enum AuthMethod {
     /// Authenticate directly with SQL Server.
     SqlServer(SqlServerAuth),
-    /// Authenticate with Windows credentials. On Windows this uses SSPI via the
-    /// `winauth` feature; on Unix it uses NTLM (no Kerberos) via the `sspi-rs`
-    /// feature.
-    #[cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs"), doc))]
-    #[cfg_attr(
-        docsrs,
-        doc(cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs"))))
-    )]
+    /// Authenticate with Windows credentials, on Unix through NTLM (no
+    /// Kerberos) via the `sspi-rs` feature.
+    #[cfg(any(all(unix, feature = "sspi-rs"), doc))]
+    #[cfg_attr(docsrs, doc(cfg(all(unix, feature = "sspi-rs"))))]
     Windows(WindowsAuth),
-    /// Authenticate as the currently logged in user. On Windows uses SSPI and
-    /// Kerberos on Unix platforms.
-    #[cfg(any(
-        all(windows, feature = "winauth"),
-        all(unix, feature = "integrated-auth-gssapi"),
-        doc
-    ))]
-    #[cfg_attr(
-        docsrs,
-        doc(cfg(any(windows, all(unix, feature = "integrated-auth-gssapi"))))
-    )]
+    /// Authenticate as the currently logged in user, through Kerberos on Unix
+    /// platforms.
+    #[cfg(any(all(unix, feature = "integrated-auth-gssapi"), doc))]
+    #[cfg_attr(docsrs, doc(cfg(all(unix, feature = "integrated-auth-gssapi"))))]
     Integrated,
+    /// Kvero: log in through a security context the application makes for the server's SPN
+    /// ([`SspiLogin`]); on Windows that is SSPI's Negotiate package, as the signed-in user.
+    #[cfg(feature = "kvero-sspi")]
+    Sspi(SspiLogin),
     /// Authenticate with an AAD token. The token should encode an AAD user/service principal
     /// which has access to SQL Server.
     AADToken(SecretString),
@@ -102,14 +154,12 @@ impl PartialEq for AuthMethod {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::SqlServer(a), Self::SqlServer(b)) => a == b,
-            #[cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs"), doc))]
+            #[cfg(any(all(unix, feature = "sspi-rs"), doc))]
             (Self::Windows(a), Self::Windows(b)) => a == b,
-            #[cfg(any(
-                all(windows, feature = "winauth"),
-                all(unix, feature = "integrated-auth-gssapi"),
-                doc
-            ))]
+            #[cfg(any(all(unix, feature = "integrated-auth-gssapi"), doc))]
             (Self::Integrated, Self::Integrated) => true,
+            #[cfg(feature = "kvero-sspi")]
+            (Self::Sspi(a), Self::Sspi(b)) => a == b,
             (Self::AADToken(a), Self::AADToken(b)) => a.expose_secret() == b.expose_secret(),
             (Self::None, Self::None) => true,
             _ => false,
@@ -129,10 +179,10 @@ impl AuthMethod {
     }
 
     /// Construct a new Windows authentication configuration.
-    #[cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs"), doc))]
+    #[cfg(any(all(unix, feature = "sspi-rs"), doc))]
     #[cfg_attr(
         docsrs,
-        doc(cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs"))))
+        doc(cfg(all(unix, feature = "sspi-rs")))
     )]
     pub fn windows(user: impl AsRef<str>, password: impl ToString) -> Self {
         let (domain, user) = match user.as_ref().find('\\') {
@@ -145,6 +195,16 @@ impl AuthMethod {
             password: secret_from_string(password.to_string()),
             domain: domain.map(|s| s.to_string()),
         })
+    }
+
+    /// Kvero: a login through the security context `start` makes for the server's SPN
+    /// (`MSSQLSvc/<host>:<port>`), once for each login.
+    #[cfg(feature = "kvero-sspi")]
+    pub fn sspi<F>(start: F) -> Self
+    where
+        F: Fn(&str) -> std::io::Result<Box<dyn SspiContext>> + Send + Sync + 'static,
+    {
+        Self::Sspi(SspiLogin(Arc::new(start)))
     }
 
     /// Construct a new configuration with AAD auth token.
@@ -219,7 +279,7 @@ mod tests {
         assert_eq!(format!("{:?}", AuthMethod::None), "None");
     }
 
-    #[cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs")))]
+    #[cfg(all(unix, feature = "sspi-rs"))]
     #[test]
     fn windows_auth_parses_domain_and_debug_redacts() {
         // `DOMAIN\user` form exercises the domain-splitting branch of `windows()`.
@@ -238,10 +298,7 @@ mod tests {
         assert!(dbg.contains("None"), "domain should be None: {dbg}");
     }
 
-    #[cfg(any(
-        all(windows, feature = "winauth"),
-        all(unix, feature = "integrated-auth-gssapi")
-    ))]
+    #[cfg(all(unix, feature = "integrated-auth-gssapi"))]
     #[test]
     fn integrated_debug() {
         assert_eq!(format!("{:?}", AuthMethod::Integrated), "Integrated");

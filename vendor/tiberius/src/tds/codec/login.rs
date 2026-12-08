@@ -325,10 +325,9 @@ impl<'a> LoginMessage<'a> {
         get_computer_name().map(Cow::Owned).unwrap_or_default()
     }
 
-    // Kvero: Windows means `winauth` here too, which is off (SQL login only).
     #[cfg(any(
         all(unix, any(feature = "integrated-auth-gssapi", feature = "sspi-rs")),
-        all(windows, feature = "winauth")
+        feature = "kvero-sspi"
     ))]
     pub fn integrated_security(&mut self, bytes: Option<Vec<u8>>) {
         if bytes.is_some() {
@@ -502,6 +501,8 @@ impl<'a> LoginMessage<'a> {
 
         let mut data_offset = cursor.position() as usize + var_data.len() * 2 * 2 + 6;
         let mut fea_ext_offset = 0;
+        // Kvero: the SSPI token's length when it does not fit cbSSPI (below).
+        let mut sspi_long = 0u32;
 
         for (i, value) in var_data.iter().enumerate() {
             if i == 5 {
@@ -535,7 +536,16 @@ impl<'a> LoginMessage<'a> {
                     0
                 };
 
-                cursor.write_u16::<LittleEndian>(length as u16)?;
+                // Kvero: a token of 0xFFFF bytes or more (a Kerberos ticket with a large
+                // PAC) has 0xFFFF here and its length in cbSSPILong, as MS-TDS has it.
+                if length >= 0xFFFF {
+                    sspi_long = u32::try_from(length).map_err(|_| {
+                        crate::Error::Protocol("the login's SSPI token is too long".into())
+                    })?;
+                    cursor.write_u16::<LittleEndian>(0xFFFF)?;
+                } else {
+                    cursor.write_u16::<LittleEndian>(length as u16)?;
+                }
 
                 continue;
             }
@@ -568,7 +578,7 @@ impl<'a> LoginMessage<'a> {
         }
 
         // cbSSPILong
-        cursor.write_u32::<LittleEndian>(0)?;
+        cursor.write_u32::<LittleEndian>(sspi_long)?;
 
         // FeatureExt
         if let Some(fed_auth_ext) = self.fed_auth_ext {
@@ -1042,7 +1052,7 @@ mod tests {
 
     #[cfg(any(
         all(unix, any(feature = "integrated-auth-gssapi", feature = "sspi-rs")),
-        all(windows, feature = "winauth")
+        feature = "kvero-sspi"
     ))]
     #[test]
     fn integrated_security_setter_toggles_flag() {
