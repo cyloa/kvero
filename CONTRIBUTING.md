@@ -42,6 +42,7 @@ Two tools check the crates the build pulls in. Run both after every change to `C
 cargo install --locked cargo-deny cargo-vet
 cargo deny check     # advisories, licenses, banned crates, where crates come from (deny.toml)
 cargo vet            # whether every crate version has been reviewed (supply-chain/)
+sh contrib/vendor-advisories.sh   # advisories against the crates in vendor/
 ```
 
 `cargo deny check` fails on any RustSec advisory: a vulnerability, an unmaintained crate, a
@@ -57,6 +58,11 @@ version of one fails the check until someone reviews it (`cargo vet inspect`, or
 `cargo vet diff` from the version before) and records the result with `cargo vet certify`, or
 decides to exempt it. `cargo vet prune` drops exemptions that imported audits have come to cover.
 The patched copies in `vendor/` are checked as the crates.io versions they come from.
+
+`cargo deny check` does not see advisories against the crates in `vendor/`: a crate built from a
+path is not matched to its crates.io release. `contrib/vendor-advisories.sh` checks the
+crates.io versions the copies were taken from. When one has an advisory, the fix is merged
+into the copy by hand, and its version in the copy's `Cargo.toml` raised to match.
 
 Update dependencies on purpose and on their own (`cargo update -p <crate>` rather than a plain
 `cargo update`), look at what changed, and build with `--locked` so that nothing else moves.
