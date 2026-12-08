@@ -49,6 +49,9 @@ pub(super) struct Core {
     /// The runs of the scripts before connecting, shared by every connect.
     script_runs: Arc<crate::script::ScriptRuns>,
     pub(super) settings: RefCell<Settings>,
+    /// Where the Azure CLI keeps its sign-ins to clouds other than global Azure
+    /// ([`EngineOptions::azure_cli_dir`]).
+    azure_cli_dir: std::path::PathBuf,
     /// Overrides [`Settings::paused_timeout`], for tests.
     pub(super) paused_timeout: Option<Duration>,
     pub(super) tabs: RefCell<HashMap<super::TabId, Rc<Tab>>>,
@@ -99,6 +102,7 @@ impl Core {
             scripts: RefCell::new(opts.scripts),
             script_runs,
             settings: RefCell::new(opts.settings),
+            azure_cli_dir: opts.azure_cli_dir,
             paused_timeout: opts.paused_timeout,
             tabs: RefCell::new(HashMap::new()),
             schema: RefCell::new(HashMap::new()),
@@ -121,7 +125,10 @@ impl Core {
             purpose: ConnectFor::Tab,
             paused_timeout: self.paused_timeout.or(self.settings.borrow().paused_timeout()),
             memory_budget: self.settings.borrow().memory_budget_bytes(),
-            entra: crate::entra::Entra { tokens: self.entra.clone(), cli: crate::entra::AzCli::new(self.settings.borrow().azure_cli.as_deref()) },
+            entra: crate::entra::Entra {
+                tokens: self.entra.clone(),
+                cli: crate::entra::AzCli::new(self.settings.borrow().azure_cli.as_deref(), self.azure_cli_dir.clone()),
+            },
             proxy: self.proxy.clone(),
             scripts: self.scripts.borrow().clone(),
             script_runs: self.script_runs.clone(),

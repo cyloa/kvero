@@ -371,7 +371,10 @@ fn asking(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> (ConnectCtx
         purpose: ConnectFor::Tab,
         paused_timeout: None,
         memory_budget: 1 << 20,
-        entra: crate::entra::Entra { tokens: Arc::default(), cli: crate::entra::AzCli::new(Some(&crate::runtime::no_azure_cli(dir))) },
+        entra: crate::entra::Entra {
+            tokens: Arc::default(),
+            cli: crate::entra::AzCli::new(Some(&crate::runtime::no_azure_cli(dir)), dir.join("state").join("azure-cli")),
+        },
         proxy: Arc::new(crate::http::ProxyEnv::none()),
         scripts,
         script_runs: Arc::new(ScriptRuns::new(None, crate::runtime::script_env(dir), Some(dir.join("state").join("trusted-scripts")))),

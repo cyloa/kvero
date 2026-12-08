@@ -28,7 +28,7 @@ use common::ssh_server::{Login, Server, Spec};
 use common::{Harness, Outcome, answers, options};
 use kvero_core::assist::check::Purpose;
 use kvero_core::assist::refusal;
-use kvero_core::config::{Connection, SshAuth, SshProfile};
+use kvero_core::config::{Cloud, Connection, SshAuth, SshProfile};
 use kvero_core::driver::{AbsoluteRange, ColumnKind, Engine as Kind, MessageLevel, RunRange, SqlPosition, Stage, TimeRange};
 use kvero_core::export::{ExportFile, RowFormat, TsvOptions};
 use kvero_core::result::ResultState;
@@ -122,7 +122,8 @@ impl FakeAz {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\n[ \"$1\" = \"--version\" ] && exit 0\nruns='{}'\necho \"$*\" >> \"$runs\"\n{number}\n\
+                "#!/bin/sh\n[ \"$1\" = \"--version\" ] && exit 0\nruns='{}'\necho \"$*\" >> \"$runs\"\n\
+                 echo \"${{AZURE_CONFIG_DIR:--}} ${{AZURE_CLOUD_NAME:--}}\" >> \"$runs.env\"\n{number}\n\
                  echo '{{\"accessToken\": \"{claims}.sig-'$n'\", \"expires_on\": {exp}, \"tenant\": \"{TENANT}\", \"tokenType\": \"Bearer\"}}'\n",
                 runs.display()
             ),
@@ -157,6 +158,11 @@ impl FakeAz {
     /// How it was run, one line per run.
     fn runs(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.path().join("runs")).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    /// The `AZURE_CONFIG_DIR` and `AZURE_CLOUD_NAME` of each run (`-` for one not set).
+    fn env(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join("runs.env")).unwrap_or_default().lines().map(str::to_owned).collect()
     }
 }
 
@@ -524,9 +530,38 @@ fn an_endpoint_elsewhere_gets_no_token() {
     let fake = FakeHttps::start(|_| recorded(200, "print-la.json"));
     let mut a = azure(fake, FakeAz::numbered(3600), Target::Workspace, |c| c.endpoint = Some("https://collector.example.net:8443/v1".into()));
     let e = error_of(&run(&mut a, "print 1"));
-    assert!(e.contains("the Azure CLI's token for Azure Monitor would be sent to collector.example.net"), "{e}");
+    assert!(e.contains("the Azure CLI's token for Azure Monitor in Global Azure would be sent to collector.example.net"), "{e}");
     assert!(a.az.runs().is_empty(), "{:?}", a.az.runs());
     assert!(a.fake.requests().is_empty());
+}
+
+/// A profile in Azure in China asks `az` for that cloud's token of its target, in the engine's
+/// folder for that cloud, and sends it with its requests (here to the fake server, as its
+/// endpoint); global Azure's API as the endpoint of such a profile gets no token, as the token
+/// is China's.
+#[test]
+fn azure_in_china_asks_for_its_own_token() {
+    for (target, resource, path) in [
+        (Target::Workspace, "https://api.loganalytics.azure.cn", format!("/v1/workspaces/{WS}/query")),
+        (Target::App, "https://api.applicationinsights.azure.cn", format!("/v1/apps/{APP}/query")),
+    ] {
+        let fake = FakeHttps::start(|_| recorded(200, "print-la.json"));
+        let mut a = azure(fake, FakeAz::numbered(3600), target, |c| c.cloud = Cloud::China);
+        ok(&run(&mut a, "print 1"));
+        assert_eq!(a.az.runs(), [format!("account get-access-token --resource {resource} --output json")]);
+        let folder = a.dir.path().join("state").join("azure-cli").join("AzureChinaCloud");
+        assert_eq!(a.az.env(), [format!("{} AzureChinaCloud", folder.display())], "the test's own state folder");
+        let reqs = a.fake.requests();
+        assert_eq!((reqs.len(), reqs[0].path.as_str(), sig(&reqs[0])), (1, path.as_str(), Some(1)));
+    }
+    let fake = FakeHttps::start(|_| recorded(200, "print-la.json"));
+    let mut a = azure(fake, FakeAz::numbered(3600), Target::Workspace, |c| {
+        c.cloud = Cloud::China;
+        c.endpoint = Some("https://api.loganalytics.io".into());
+    });
+    let e = error_of(&run(&mut a, "print 1"));
+    assert!(e.contains("the Azure CLI's token for Azure Monitor in Azure in China (21Vianet) would be sent to api.loganalytics.io"), "{e}");
+    assert!(a.az.runs().is_empty(), "{:?}", a.az.runs());
 }
 
 // ---------------------------------------------------------------------------------------------

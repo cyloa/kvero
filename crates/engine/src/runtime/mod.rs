@@ -78,6 +78,11 @@ pub struct EngineOptions {
     /// The record of the scripts the user let run (`trusted-scripts` in the state folder);
     /// `None` keeps none, and asks about every script every time.
     pub trusted_scripts: Option<PathBuf>,
+    /// Where the Azure CLI keeps its configuration and sign-in for each cloud other than
+    /// global Azure, a folder per cloud (`azure-cli` in the state folder), so that a sign-in to
+    /// Azure in China and the user's own to global Azure hold side by side. The state folder is
+    /// one an MCP client's sandbox hides already (PLAN-MCP section 8).
+    pub azure_cli_dir: PathBuf,
     pub settings: Settings,
     pub secrets: Arc<Secrets>,
     pub ssh_env: SshEnv,
@@ -104,6 +109,7 @@ impl EngineOptions {
             scripts: Vec::new(),
             script_env: Vec::new(),
             trusted_scripts: Some(kvero_platform::paths::state_dir().join("trusted-scripts")),
+            azure_cli_dir: kvero_platform::paths::state_dir().join("azure-cli"),
             settings: Settings::default(),
             secrets: Arc::new(Secrets::new()),
             ssh_env: SshEnv::from_system(),
@@ -118,8 +124,8 @@ impl EngineOptions {
 
     /// Everything in `dir`, for a test: secrets in memory only, the SSH environment of
     /// [`SshEnv::isolated`] (no agent, no `ssh_config`, `known_hosts` in `dir`), the history in
-    /// `dir/state/history.db`, the trusted scripts in `dir/state/trusted-scripts` and Local in
-    /// `dir/run`; default settings, no connections, no
+    /// `dir/state/history.db`, the trusted scripts in `dir/state/trusted-scripts`, the Azure
+    /// CLI's folders for other clouds in `dir/state/azure-cli` and Local in `dir/run`; default settings, no connections, no
     /// proxy whatever `HTTPS_PROXY` says, and a wake that does nothing. A test changes what it
     /// needs from here, so none of them starts from the system's paths, keyring or proxy.
     ///
@@ -135,6 +141,7 @@ impl EngineOptions {
             scripts: Vec::new(),
             script_env: script_env(dir),
             trusted_scripts: Some(dir.join("state").join("trusted-scripts")),
+            azure_cli_dir: dir.join("state").join("azure-cli"),
             settings: Settings { azure_cli: Some(no_azure_cli(dir)), ..Settings::default() },
             secrets: Arc::new(Secrets::session_only("tests")),
             ssh_env: SshEnv::isolated(dir),

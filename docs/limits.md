@@ -17,8 +17,9 @@
     device code flow, and built-in service principal auth are not supported (a service principal
     already signed into `az` works).
   - Azure Government and Azure China endpoints are detected by hostname
-    (`*.database.usgovcloudapi.net`, `*.database.chinacloudapi.cn`) and require `az cloud set` to
-    match; only the public cloud has been tested.
+    (`*.database.usgovcloudapi.net`, `*.database.chinacloudapi.cn`); `az` is signed in to them in a
+    folder of Kvero's own ([configuration](configuration.md#azure-clouds-other-than-global-azure)).
+    Only the public cloud has been tested.
   - Azure SQL's `Redirect` connection policy is not followed; if connecting through a jump host
     inside Azure, set the server's connection policy to `Proxy`.
   - Named instances behind SSH require an explicit port because SSH does not forward UDP for the

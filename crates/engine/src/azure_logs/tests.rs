@@ -293,7 +293,7 @@ fn positions_into_offsets() {
 }
 
 fn about(target: &AzureTarget) -> About<'_> {
-    About { target, account: Some("ann@contoso.com"), wait: 180 }
+    About { target, account: Some("ann@contoso.com"), wait: 180, sign_in: "`az login`".into() }
 }
 
 /// Each error answer of A1 gets its own message, the server's words after it, with what the

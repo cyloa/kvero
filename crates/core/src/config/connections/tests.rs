@@ -1,7 +1,7 @@
 use super::*;
 use crate::assist::shape::SchemaLimit;
 use crate::config::{
-    AzureTarget, AzureTargetKind, DbAuth, Env, Keyword, McpAccess, Port, Script, ScriptField, ScriptWhen, SshAuth, SshVia, TlsMode, endpoint_problem,
+    AzureTarget, AzureTargetKind, Cloud, DbAuth, Env, Keyword, McpAccess, Port, Script, ScriptField, ScriptWhen, SshAuth, SshVia, TlsMode, endpoint_problem,
     parse_command_line, valid_endpoint, valid_guid,
 };
 use crate::driver::{Engine, TimeRange};
@@ -917,18 +917,25 @@ fn azure_logs_profiles_read_and_write_back() {
     assert_eq!(ConnectionsFile::parse(&written).unwrap().connection("k3m9tq"), Some(&edited), "read back as written");
 }
 
-/// The API's URL and token resource per target, and an endpoint in place of the API's host.
+/// The API's URL and token resource per target and cloud, and an endpoint in place of the API's
+/// host.
 #[test]
 fn azure_targets_give_url_and_resource() {
     let app = AzureTarget::App("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa".into());
-    assert_eq!(app.base_url(None), "https://api.applicationinsights.io/v1/apps/aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa");
-    assert_eq!(app.resource(), "https://api.applicationinsights.io");
+    assert_eq!(app.base_url(Cloud::Global, None), "https://api.applicationinsights.io/v1/apps/aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa");
+    assert_eq!(app.resource(Cloud::Global), "https://api.applicationinsights.io");
+    assert_eq!(app.base_url(Cloud::China, None), "https://api.applicationinsights.azure.cn/v1/apps/aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa");
+    assert_eq!(app.resource(Cloud::China), "https://api.applicationinsights.azure.cn");
     assert_eq!(app.label(), "App Insights");
     let ws = AzureTarget::Workspace("bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb".into());
-    assert_eq!(ws.base_url(None), "https://api.loganalytics.azure.com/v1/workspaces/bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb");
-    assert_eq!(ws.resource(), "https://api.loganalytics.io");
-    assert_eq!(ws.base_url(Some("https://127.0.0.1:8443/")), "https://127.0.0.1:8443/v1/workspaces/bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb");
-    assert_eq!(ws.base_url(Some("https://fake.test/azure")), "https://fake.test/azure/v1/workspaces/bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb");
+    assert_eq!(ws.base_url(Cloud::Global, None), "https://api.loganalytics.azure.com/v1/workspaces/bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb");
+    assert_eq!(ws.resource(Cloud::Global), "https://api.loganalytics.io");
+    assert_eq!(ws.base_url(Cloud::China, None), "https://api.loganalytics.azure.cn/v1/workspaces/bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb");
+    assert_eq!(ws.resource(Cloud::China), "https://api.loganalytics.azure.cn");
+    for cloud in Cloud::ALL {
+        assert_eq!(ws.base_url(cloud, Some("https://127.0.0.1:8443/")), "https://127.0.0.1:8443/v1/workspaces/bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb");
+        assert_eq!(ws.base_url(cloud, Some("https://fake.test/azure")), "https://fake.test/azure/v1/workspaces/bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb");
+    }
     assert_eq!(ws.id(), "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb");
     let mut c = Connection::new(Engine::Postgres);
     c.app_id = Some("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa".into());
@@ -937,15 +944,15 @@ fn azure_targets_give_url_and_resource() {
     for bad in ["", "aaaaaaaa", "aaaaaaaa111141118111aaaaaaaaaaaa", "aaaaaaaa-1111-4111-8111-aaaaaaaaaaag", "{aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa}"] {
         assert!(!valid_guid(bad), "{bad}");
     }
-    assert!(valid_endpoint("https://127.0.0.1:8443") && valid_endpoint("https://api.loganalytics.io/"));
+    assert!(valid_endpoint("https://127.0.0.1:8443", Cloud::Global) && valid_endpoint("https://api.loganalytics.io/", Cloud::Global));
     for bad in ["http://localhost", "https://", "https://:1", "https://u:p@localhost", "https://localhost/?a", "https://local host", "ftp://localhost"] {
-        assert!(!valid_endpoint(bad), "{bad}");
+        assert!(!valid_endpoint(bad, Cloud::Global) && !valid_endpoint(bad, Cloud::China), "{bad}");
     }
 }
 
-/// Every request sends the Azure CLI's token for the public cloud's Azure Monitor API, so an
-/// endpoint names only that API's hosts, or this computer for the tests' fake server; its port
-/// and path are free. Any other host, a look-alike name or another cloud's API (which wants
+/// Every request sends the Azure CLI's token for the Azure Monitor API of the profile's cloud,
+/// so an endpoint names only that API's hosts, or this computer for the tests' fake server; its
+/// port and path are free. Any other host, a look-alike name or another cloud's API (which wants
 /// another token) is refused, and the message says why.
 #[test]
 fn an_endpoint_names_only_azure_monitor_or_this_computer() {
@@ -958,7 +965,7 @@ fn an_endpoint_names_only_azure_monitor_or_this_computer() {
         "https://127.7.8.9",
         "https://[::1]:8443",
     ] {
-        assert_eq!(endpoint_problem(good), None, "{good}");
+        assert_eq!(endpoint_problem(good, Cloud::Global), None, "{good}");
     }
     for bad in [
         "https://collector.example.net",
@@ -970,12 +977,100 @@ fn an_endpoint_names_only_azure_monitor_or_this_computer() {
         "https://[::ffff:127.0.0.1]",
         "https://0.0.0.0:8443",
     ] {
-        let why = endpoint_problem(bad).unwrap_or_else(|| panic!("{bad} passes: the token for https://api.loganalytics.io would be sent there"));
-        assert!(why.starts_with("the Azure CLI's token for Azure Monitor would be sent to ") && why.contains("api.loganalytics.azure.com"), "{bad}: {why}");
+        let why = endpoint_problem(bad, Cloud::Global).unwrap_or_else(|| panic!("{bad} passes: the token for https://api.loganalytics.io would be sent there"));
+        assert!(
+            why.starts_with("the Azure CLI's token for Azure Monitor in Global Azure would be sent to ") && why.contains("api.loganalytics.azure.com"),
+            "{bad}: {why}"
+        );
     }
     for bad in ["https://localhost:port", "https://[::1]x", "https://[::1", "https://api.loganalytics.io:99999"] {
-        assert_eq!(endpoint_problem(bad).as_deref(), Some("not an https:// URL of a host (and a path), without a user, query or fragment"), "{bad}");
+        assert_eq!(
+            endpoint_problem(bad, Cloud::Global).as_deref(),
+            Some("not an https:// URL of a host (and a path), without a user, query or fragment"),
+            "{bad}"
+        );
     }
+}
+
+/// A profile in Azure in China names that cloud's two API hosts or this computer; global Azure's
+/// hosts are refused there, as its token is China's. A host of the other cloud's API is refused
+/// with the `cloud` that reaches it.
+#[test]
+fn an_endpoint_follows_the_profiles_cloud() {
+    for good in ["https://api.loganalytics.azure.cn", "https://API.ApplicationInsights.azure.cn/v1", "https://localhost:8443", "https://[::1]:8443"] {
+        assert_eq!(endpoint_problem(good, Cloud::China), None, "{good}");
+    }
+    for bad in [
+        "https://api.loganalytics.io",
+        "https://api.applicationinsights.io",
+        "https://api.loganalytics.azure.com",
+        "https://api.loganalytics.azure.cn.example.net",
+    ] {
+        let why = endpoint_problem(bad, Cloud::China).unwrap_or_else(|| panic!("{bad} passes in China"));
+        assert!(
+            why.starts_with("the Azure CLI's token for Azure Monitor in Azure in China (21Vianet) would be sent to ")
+                && why.contains("only api.loganalytics.azure.cn, api.applicationinsights.azure.cn may be named"),
+            "{bad}: {why}"
+        );
+    }
+    assert!(
+        endpoint_problem("https://api.loganalytics.io", Cloud::China)
+            .unwrap()
+            .ends_with("; api.loganalytics.io is the API of Global Azure, which cloud = \"global\" chooses")
+    );
+    assert!(
+        endpoint_problem("https://api.applicationinsights.azure.cn", Cloud::Global)
+            .unwrap()
+            .ends_with("; api.applicationinsights.azure.cn is the API of Azure in China (21Vianet), which cloud = \"china\" chooses")
+    );
+    assert!(!endpoint_problem("https://collector.example.net", Cloud::China).unwrap().contains("cloud ="), "no cloud reaches it");
+}
+
+/// `cloud` is read in Azure's words and the Azure CLI's, written only when it is not global
+/// Azure, and used by Azure Monitor Logs alone.
+#[test]
+fn the_cloud_is_read_written_and_azure_monitors_alone() {
+    let entry = |id: &str, engine: &str, body: &str| format!("[[connection]]\nid = \"{id}\"\nname = \"{id}\"\nengine = \"{engine}\"\n{body}\n");
+    let guid = "app_id = \"aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa\"";
+    let text = [
+        entry("cn", "azure-logs", &format!("{guid}\ncloud = \"china\"")),
+        entry("cn2", "azure-logs", &format!("{guid}\ncloud = \"AzureChinaCloud\"")),
+        entry("gl", "azure-logs", &format!("{guid}\ncloud = \"public\"")),
+        entry("none", "azure-logs", guid),
+        entry("gov", "azure-logs", &format!("{guid}\ncloud = \"usgov\"")),
+        entry("pg", "postgres", "host = \"h\"\ncloud = \"china\""),
+    ]
+    .concat();
+    let f = ConnectionsFile::parse(&text).unwrap();
+    let cloud = |id: &str| f.connection(id).unwrap().cloud;
+    assert_eq!([cloud("cn"), cloud("cn2"), cloud("gl"), cloud("none")], [Cloud::China, Cloud::China, Cloud::Global, Cloud::Global]);
+    assert!(f.connection("gov").is_none(), "a cloud Kvero does not know is not taken for another");
+    let problems: Vec<String> = f.problems().iter().map(ToString::to_string).collect();
+    assert_eq!(
+        problems,
+        ["connection \"gov\", field \"cloud\": \"usgov\" is not one of global, china", "connection \"pg\", field \"cloud\": not used by PostgreSQL",]
+    );
+
+    let mut f = ConnectionsFile::parse("").unwrap();
+    let mut c = Connection::new(Engine::AzureLogs);
+    c.name = "telemetry".into();
+    c.workspace = Some("bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb".into());
+    f.add_connection(c.clone()).unwrap();
+    assert!(!f.to_toml().contains("cloud"), "global Azure is not written: {}", f.to_toml());
+    let id = f.connections()[0].id.clone();
+    c.id = id.clone();
+    c.cloud = Cloud::China;
+    f.update_connection(c.clone()).unwrap();
+    assert!(f.to_toml().contains("cloud = \"china\""), "{}", f.to_toml());
+    assert_eq!(ConnectionsFile::parse(&f.to_toml()).unwrap().connection(&id), Some(&c), "read back as written");
+    assert!(
+        c.place() != {
+            let mut g = c.clone();
+            g.cloud = Cloud::Global;
+            g.place()
+        },
+        "another cloud needs a new session"
+    );
 }
 
 /// What is wrong with an Azure Monitor Logs profile is named at its field: no target, both,
@@ -1012,9 +1107,9 @@ fn azure_logs_problems_name_the_field() {
             "connection \"sql\", field \"auth\": Azure Monitor Logs signs in through the Azure CLI only: auth = \"entra-cli\"",
             "connection \"token\", field \"auth\": Azure Monitor Logs signs in through the Azure CLI only: auth = \"entra-cli\"",
             "connection \"http\", field \"endpoint\": not an https:// URL of a host (and a path), without a user, query or fragment",
-            "connection \"away\", field \"endpoint\": the Azure CLI's token for Azure Monitor would be sent to collector.example.net: only \
-             api.loganalytics.azure.com, api.loganalytics.io, api.applicationinsights.io may be named, or this computer (localhost, 127.0.0.1, ::1) for \
-             tests; Azure Government and Azure China are not supported yet",
+            "connection \"away\", field \"endpoint\": the Azure CLI's token for Azure Monitor in Global Azure would be sent to collector.example.net: \
+             only api.loganalytics.azure.com, api.loganalytics.io, api.applicationinsights.io may be named, or this computer (localhost, 127.0.0.1, ::1) \
+             for tests",
             "connection \"slow\", field \"wait\": 601 is outside 1 to 600 seconds",
             "connection \"span\", field \"timespan\": \"P1M\" is not a time range: a duration such as P1D, PT30M or PT1H30M, or \"query\"",
             "connection \"db\", field \"host\": not used by Azure Monitor Logs",
@@ -1058,9 +1153,9 @@ fn validate_connection_matches_read_connection_and_endpoint_syntax() {
     pg_zero_port.port = Some(0);
     assert!(f.add_connection(pg_zero_port).is_err());
     for bad in ["https://localhost:0", "https://localhost:+443", "https://[127.0.0.1]:8443", "https://[localhost]"] {
-        assert!(crate::config::endpoint_problem(bad).is_some(), "{bad}");
+        assert!(crate::config::endpoint_problem(bad, Cloud::Global).is_some(), "{bad}");
     }
-    assert!(crate::config::endpoint_problem("https://[::1]:8443").is_none());
+    assert!(crate::config::endpoint_problem("https://[::1]:8443", Cloud::Global).is_none());
 }
 
 const SCRIPT_EXAMPLE: &str = r#"[script.acme-firewall]
@@ -1453,6 +1548,7 @@ fn every_field_round_trips() {
         account: Some("ann@contoso.com".into()),
         app_id: Some("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa".into()),
         workspace: Some("bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb".into()),
+        cloud: Cloud::China,
         timespan: TimeRange::parse("P7D"),
         wait: Some(60),
         endpoint: Some("https://127.0.0.1:8443".into()),
@@ -1491,6 +1587,7 @@ tenant = "contoso.com"
 account = "ann@contoso.com"
 app_id = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
 workspace = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"
+cloud = "china"
 timespan = "P7D"
 wait = 60
 endpoint = "https://127.0.0.1:8443"
@@ -1519,6 +1616,7 @@ name = "Every field"
 engine = "mssql"
 host = "db.acme.example"
 auth = "sql"
+cloud = "global"
 read_only = false
 tls_legacy = false
 mcp = "off"

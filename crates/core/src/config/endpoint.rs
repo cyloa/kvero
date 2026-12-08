@@ -7,6 +7,8 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 
+use super::Cloud;
+
 /// A host and port as a URL writes them after its scheme: `host`, `host:port`, `[v6]` or
 /// `[v6]:port`. Of the host only its brackets are checked; it may be empty, and the caller says
 /// what that means.
@@ -132,43 +134,56 @@ impl HttpsEndpoint {
     }
 }
 
-/// The hosts an Azure Monitor Logs `endpoint` may name besides this computer: the public cloud's
-/// query APIs. Every request takes the token `az` gives for `https://api.loganalytics.io` or
-/// `https://api.applicationinsights.io` (the two APIs take each other's, A1), so an endpoint
-/// that named any other host would hand that token to it. Microsoft documents
-/// `api.loganalytics.azure.com` for workspaces, and `api.loganalytics.io` as the name it
-/// replaces, which "will continue to be supported for the foreseeable future"
-/// (<https://learn.microsoft.com/en-us/azure/azure-monitor/logs/api/access-api>), and
-/// `api.applicationinsights.io` for App Insights resources
+/// The hosts an Azure Monitor Logs `endpoint` may name besides this computer, in `cloud`: that
+/// cloud's query APIs. Every request takes the token `az` gives for the cloud's resource
+/// ([`AzureTargetKind::resource`](super::AzureTargetKind::resource)), so an endpoint that named
+/// any other host would hand that token to it.
+///
+/// Global Azure: Microsoft documents `api.loganalytics.azure.com` for workspaces, and
+/// `api.loganalytics.io` as the name it replaces, which "will continue to be supported for the
+/// foreseeable future" (<https://learn.microsoft.com/en-us/azure/azure-monitor/logs/api/access-api>),
+/// and `api.applicationinsights.io` for App Insights resources
 /// (<https://learn.microsoft.com/en-us/azure/azure-monitor/app/azure-ad-authentication>,
 /// "Query Application Insights by using Microsoft Entra authentication"); A1 queried
-/// `api.loganalytics.azure.com` and `api.applicationinsights.io`. Azure Government and Azure China
-/// have hosts of their own, which want their own cloud's token: they come with those tokens
-/// (PLAN-APPINSIGHTS section 11, "Later").
-pub const AZURE_MONITOR_HOSTS: [&str; 3] = ["api.loganalytics.azure.com", "api.loganalytics.io", "api.applicationinsights.io"];
-
-/// Whether `url` can be an `endpoint` ([`endpoint_problem`]).
-pub fn valid_endpoint(url: &str) -> bool {
-    endpoint_problem(url).is_none()
+/// `api.loganalytics.azure.com` and `api.applicationinsights.io`, and the two APIs take each
+/// other's tokens. Azure in China: the two hosts of
+/// [`AzureTargetKind::api_host`](super::AzureTargetKind::api_host).
+pub fn azure_monitor_hosts(cloud: Cloud) -> &'static [&'static str] {
+    match cloud {
+        Cloud::Global => &["api.loganalytics.azure.com", "api.loganalytics.io", "api.applicationinsights.io"],
+        Cloud::China => &["api.loganalytics.azure.cn", "api.applicationinsights.azure.cn"],
+    }
 }
 
-/// What is wrong with `url` as an `endpoint`, `None` when nothing is. It is an [`HttpsEndpoint`]
-/// whose host is one of [`AZURE_MONITOR_HOSTS`] or this computer (`localhost`, `127.0.0.0/8`,
-/// `::1`, for the tests' fake server), with a port and a path of its own if it likes. So all it
-/// can do is name where the query API is, never send the token anywhere else.
-pub fn endpoint_problem(url: &str) -> Option<String> {
+/// Whether `url` can be the `endpoint` of a profile in `cloud` ([`endpoint_problem`]).
+pub fn valid_endpoint(url: &str, cloud: Cloud) -> bool {
+    endpoint_problem(url, cloud).is_none()
+}
+
+/// What is wrong with `url` as the `endpoint` of a profile in `cloud`, `None` when nothing is.
+/// It is an [`HttpsEndpoint`] whose host is one of `cloud`'s [`azure_monitor_hosts`] or this
+/// computer (`localhost`, `127.0.0.0/8`, `::1`, for the tests' fake server), with a port and a
+/// path of its own if it likes. So all it can do is name where the query API is, never send the
+/// token anywhere else. Another cloud's API is refused too, as its token is another; the message
+/// names the `cloud` that would reach it.
+pub fn endpoint_problem(url: &str, cloud: Cloud) -> Option<String> {
     let Ok(endpoint) = HttpsEndpoint::parse(url) else {
         return Some("not an https:// URL of a host (and a path), without a user, query or fragment".to_string());
     };
     let host = endpoint.host.as_str();
     let loopback = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if loopback || AZURE_MONITOR_HOSTS.contains(&host) {
+    if loopback || azure_monitor_hosts(cloud).contains(&host) {
         return None;
     }
+    let other = Cloud::ALL.into_iter().find(|&c| c != cloud && azure_monitor_hosts(c).contains(&host));
+    let hint = match other {
+        Some(c) => format!("; {host} is the API of {}, which cloud = \"{}\" chooses", c.label(), c.key()),
+        None => String::new(),
+    };
     Some(format!(
-        "the Azure CLI's token for Azure Monitor would be sent to {host}: only {} may be named, or this computer (localhost, 127.0.0.1, ::1) for tests; \
-         Azure Government and Azure China are not supported yet",
-        AZURE_MONITOR_HOSTS.join(", ")
+        "the Azure CLI's token for Azure Monitor in {} would be sent to {host}: only {} may be named, or this computer (localhost, 127.0.0.1, ::1) for tests{hint}",
+        cloud.label(),
+        azure_monitor_hosts(cloud).join(", ")
     ))
 }
 
@@ -258,10 +273,10 @@ mod tests {
     #[test]
     fn the_check_and_the_client_agree_at_the_edges() {
         for url in ["https://localhost:0", "https://localhost:+443", "https://local host:8443", "https://localhost/a\u{0}b"] {
-            assert!(HttpsEndpoint::parse(url).is_err() && endpoint_problem(url).is_some(), "{url}");
+            assert!(HttpsEndpoint::parse(url).is_err() && endpoint_problem(url, Cloud::Global).is_some(), "{url}");
         }
         for url in [" https://localhost:8443 ", "https://localhost:8443\n", "HTTPS://127.0.0.1:8443/azure"] {
-            assert!(HttpsEndpoint::parse(url).is_ok() && endpoint_problem(url).is_none(), "{url}");
+            assert!(HttpsEndpoint::parse(url).is_ok() && endpoint_problem(url, Cloud::Global).is_none(), "{url}");
         }
     }
 }

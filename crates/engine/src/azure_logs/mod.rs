@@ -164,14 +164,6 @@ enum UsageCache {
     Read(HashMap<String, u64>),
 }
 
-/// The resource a token for `target` is asked for.
-fn resource(target: &AzureTarget) -> Resource {
-    match target {
-        AzureTarget::App(_) => Resource::APP_INSIGHTS,
-        AzureTarget::Workspace(_) => Resource::LOG_ANALYTICS,
-    }
-}
-
 /// Connects: the token, then the HTTPS connection (reporting each stage to `progress`), and for
 /// a connection test a query that proves the target.
 pub(crate) async fn connect(ctx: &ConnectCtx, conn: &Connection, progress: &mut (dyn FnMut(Stage) + Send)) -> Result<AzureLogsSession, DbError> {
@@ -179,11 +171,11 @@ pub(crate) async fn connect(ctx: &ConnectCtx, conn: &Connection, progress: &mut 
     // engine without the profile's check does not get a token either.
     kvero_core::config::connect_check(conn)?;
     let target = conn.azure_target().expect("the check names a target");
-    let want = TokenFor::of(conn, resource(&target));
+    let want = TokenFor::of(conn, Resource::azure_monitor(target.kind(), conn.cloud));
     let token = ctx.entra.token(&want, ctx.purpose.fresh_token()).await?;
     progress(Stage::Token);
     let route = session::route(ctx, conn).await?;
-    let mut client = Client::new(&target.base_url(conn.endpoint.as_deref()), route, conn.tls_ca.as_deref(), &ctx.proxy)?;
+    let mut client = Client::new(&target.base_url(conn.cloud, conn.endpoint.as_deref()), route, conn.tls_ca.as_deref(), &ctx.proxy)?;
     client.connect(progress).await?;
     let cancel = Arc::new(Flag::default());
     let shell = Shell::local(cancel.handle(|| {}));
@@ -278,7 +270,12 @@ fn read_metadata(body: &Body, limit: u64) -> Result<Metadata, DbError> {
 
 impl AzureLogsSession {
     fn about(&self) -> About<'_> {
-        About { target: &self.target, account: self.token.account().or(self.want.account.as_deref()), wait: self.wait }
+        About {
+            target: &self.target,
+            account: self.token.account().or(self.want.account.as_deref()),
+            wait: self.wait,
+            sign_in: self.entra.cli.sign_in(self.want.resource, self.want.tenant.as_deref()),
+        }
     }
 
     /// The request for `ask` with `token`.
