@@ -2,9 +2,11 @@
 //! messages of the run ([`messages`]), and the strip of sub-tabs that switches between them
 //! ([`strip`]). A result's tab is named after the table its statement reads first ("orders",
 //! "orders (2)" for a second one in the same run, "Result 3" when there is none), its row count
-//! after it, dimmed. F4 shows a result as a chart in the place of its grid ([`chart`]).
+//! after it, dimmed. F4 shows a result as a chart in the place of its grid ([`chart`]). A row
+//! opens under itself to show its columns, and inside a JSON column its members ([`details`]).
 
 pub mod chart;
+pub mod details;
 pub mod messages;
 pub mod strip;
 mod view;
@@ -25,7 +27,7 @@ use kvero_ui::canvas::{Canvas, Rect};
 use kvero_ui::icons::{self, Icon};
 use kvero_ui::metrics::{BAR_FIELD_INSET, BAR_FIELD_MIN_WIDTH, BAR_PAD, Bar, CLOSE_SIZE, PANE_PAD};
 use kvero_ui::text::Face;
-use kvero_ui::widgets::grid::{Align, CELL_BYTES, CellKind, Grid, GridSource};
+use kvero_ui::widgets::grid::{Align, CELL_BYTES, CellKind, DetailLine, Grid, GridSource};
 use kvero_ui::widgets::textfield::TextField;
 use kvero_ui::widgets::{Host, Ui};
 
@@ -84,24 +86,40 @@ impl GridSource for SetSource<'_> {
         self.sort.filter(|(c, _)| *c == col).map(|(_, desc)| desc)
     }
 
-    /// A cell's text and kind: a number is what core's [`number`] says is one, which sorts and
-    /// exports as a number too. A column of numbers aligns right as a whole
+    /// A cell's text and kind ([`cell_text`]). A column of numbers aligns right as a whole
     /// ([`Self::column_align`]), also where a cell of it is no number (`$5.00`).
     fn cell(&self, row: u64, col: usize, out: &mut String) -> CellKind {
-        let Some(cell) = self.row(row).and_then(|row| self.set.cell(row, col)) else { return CellKind::Null };
-        match cell {
-            Cell::Null => CellKind::Null,
-            Cell::Bytes(b) => {
-                // Hex, cut to what a cell shows, and the length, which the cut hides: after a
-                // space, which the grid draws it from in a small, faint face of its own.
-                write_display(cell, out, 2 + 2 * 32);
-                let _ = write!(out, " {} byte{}", b.len(), if b.len() == 1 { "" } else { "s" });
-                CellKind::Binary
-            }
-            _ => {
-                write_display(cell, out, CELL_BYTES);
-                if number(self.set.columns()[col].kind, cell).is_some() { CellKind::Number } else { CellKind::Text }
-            }
+        match self.row(row) {
+            Some(row) => cell_text(self.set, row, col, out),
+            None => CellKind::Null,
+        }
+    }
+
+    /// The row's columns, and the members of the JSON one holds ([`details::nodes`]).
+    fn details(&self, row: u64, out: &mut Vec<DetailLine>) {
+        if let Some(row) = self.row(row) {
+            out.extend(details::nodes(self.set, row).into_iter().map(|n| n.line));
+        }
+    }
+}
+
+/// The text of cell (`row`, `col`) of `set` (a row of its own order) as the grid shows it, into
+/// `out`, and its kind: a number is what core's [`number`] says is one, which sorts and exports
+/// as a number too; binary is hex, cut, with its length after it.
+pub fn cell_text(set: &ResultSet, row: u64, col: usize, out: &mut String) -> CellKind {
+    let Some(cell) = set.cell(row, col) else { return CellKind::Null };
+    match cell {
+        Cell::Null => CellKind::Null,
+        Cell::Bytes(b) => {
+            // Hex, cut to what a cell shows, and the length, which the cut hides: after a
+            // space, which the grid draws it from in a small, faint face of its own.
+            write_display(cell, out, 2 + 2 * 32);
+            let _ = write!(out, " {} byte{}", b.len(), if b.len() == 1 { "" } else { "s" });
+            CellKind::Binary
+        }
+        _ => {
+            write_display(cell, out, CELL_BYTES);
+            if number(set.columns()[col].kind, cell).is_some() { CellKind::Number } else { CellKind::Text }
         }
     }
 }
@@ -408,10 +426,12 @@ impl ResultView {
         self.view.order()
     }
 
-    /// The rows the grid shows, as of its last draw: first and one past the last.
+    /// The rows the grid shows, as of its last draw: first (the open rows' lines above it
+    /// counted) and one past the last, a screen of rows on; with an open row's lines in view
+    /// fewer show, which only fetches a page a little early.
     pub fn visible_rows(&self) -> (u64, u64) {
         let rh = self.grid.row_height().max(1) as i64;
-        let first = (self.grid.scroll().1 / rh).max(0) as u64;
+        let first = self.grid.first_row();
         let shown = (self.grid.body().h as i64 / rh + 1) as u64;
         (first, first + shown)
     }

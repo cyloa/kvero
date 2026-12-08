@@ -7,7 +7,7 @@ use std::time::Instant;
 use kvero_core::config::Env;
 use kvero_core::driver::{DbError, Summary};
 use kvero_core::export::RowFormat;
-use kvero_core::query::{changes_schema, is_plain_read, outline};
+use kvero_core::query::{self, changes_schema, is_plain_read, outline};
 use kvero_core::result::ResultState;
 use kvero_engine::{Command, Delivery, Refusal, RunEvent, RunId, SessionId, TabEvent, TabId, TabState, TxState};
 use kvero_ui::widgets::grid::GridAction;
@@ -40,6 +40,51 @@ impl AppState {
             return self.note("Nothing to run here", false, now);
         };
         self.run_now(host, run, now);
+    }
+
+    /// "Add | where …" and its kin, chosen on the result that shows: the statement it came from,
+    /// `from`, becomes `to` in the editor, as one edit that Ctrl+Z takes back, and runs as
+    /// Ctrl+Enter runs it (PLAN.md section 5, "Results grid"). The statement is where the
+    /// result came from, or, if the text moved since the run, where the text's own statements
+    /// have it now, never its text inside a string or a comment; one that changed is left
+    /// alone.
+    pub(super) fn refine_query(&mut self, host: &mut dyn Host, from: &str, to: &str, written: &str, now: Instant) {
+        let t = self.tabs.active_mut();
+        if t.is_mcp() {
+            return self.note("An MCP tab's query is the agent's: it was not changed", false, now);
+        }
+        if t.activity().running() {
+            return self.note("A query is running in this tab: Esc cancels it", true, now);
+        }
+        let engine = t.engine();
+        let Some(r) = t.current_result().filter(|r| r.sql == from) else {
+            return self.note("That result no longer shows: nothing was done", false, now);
+        };
+        let Some((at, version)) = r.source.clone() else {
+            return self.note("This result's statement is not in the editor", false, now);
+        };
+        let text = t.editor.text();
+        let found = if version == t.editor.field().version() { Some(at) } else { query::find_statement(engine, &text, from, Some(at)) };
+        let Some(at) = found.filter(|a| text.get(a.clone()) == Some(from)) else {
+            return self.note("The statement changed in the editor since it ran: run it again to filter it", false, now);
+        };
+        // Only what differs is replaced: what was added.
+        let (p, q) = common_ends(from, to);
+        let f = t.editor.field_mut();
+        let (a, b) = (f.pos_of(at.start + p), f.pos_of(at.end - q));
+        f.replace(a, b, &to[p..to.len() - q]);
+        let end = f.pos_of(at.start + to.len() - q);
+        f.set_cursor(end);
+        // It runs as Ctrl+Enter runs the statement there; a result of a selection inside one
+        // (part of a statement, a KQL block's first lines) has its new text selected to run
+        // alone, as it ran before.
+        let new = at.start..at.start + to.len();
+        if !query::run_at(engine, &f.text(), new.end - q).iter().any(|b| b.sql == new) {
+            let (a, b) = (f.pos_of(new.start), f.pos_of(new.end));
+            f.select(a, b);
+        }
+        self.run(host, false, now);
+        self.note(format!("Added {written}: Ctrl+Z takes it out"), false, now);
     }
 
     /// Runs `run` in the active tab, which runs nothing now; on a protected connection SQL that
@@ -292,6 +337,7 @@ impl AppState {
         match grid.handle(&mut ui, host, input, &src) {
             Reply::Action(GridAction::Sort(col)) => self.sort_by(host, col, now),
             Reply::Action(GridAction::Menu(at)) => self.grid_menu(at),
+            Reply::Action(GridAction::DetailMenu { row, line, at }) => self.detail_menu(row, line, at),
             r => return r.redraw(),
         }
         true
@@ -535,4 +581,19 @@ impl AppState {
         }
         Some(true)
     }
+}
+
+/// How many bytes `a` and `b` have in common at their start, and then at their end, at
+/// characters' boundaries: what lies between in `b` is what differs.
+fn common_ends(a: &str, b: &str) -> (usize, usize) {
+    let mut p = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    while !a.is_char_boundary(p) || !b.is_char_boundary(p) {
+        p -= 1;
+    }
+    let room = a.len().min(b.len()) - p;
+    let mut q = a.bytes().rev().zip(b.bytes().rev()).take(room).take_while(|(x, y)| x == y).count();
+    while !a.is_char_boundary(a.len() - q) || !b.is_char_boundary(b.len() - q) {
+        q -= 1;
+    }
+    (p, q)
 }

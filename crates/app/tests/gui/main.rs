@@ -9,7 +9,8 @@
 //! (a KQL run on the real engine against a fake query API: its time range, rows and cost, the
 //! tables with data first in the tree, and errors marked in place), `azure_mcp` (the MCP
 //! client's requests on Azure Monitor Logs: its checks, refusals, time range and errors), `results` (runs, the grid, the cell viewer and the messages, and runs paired with
-//! their start and the engine's refusals), `chart` (a result as a chart, F4, and the controls around it), `viewer` (the cell viewer with values of megabytes),
+//! their start and the engine's refusals), `row_details` (a row opened under itself, and the filters its
+//! lines' menus write into the query and run), `chart` (a result as a chart, F4, and the controls around it), `viewer` (the cell viewer with values of megabytes),
 //! `schema` (the tree and completion), `history`,
 //! `legacy_tls` (the question about outdated TLS and where its answer is saved), `windows_login`
 //! (SQL Server's Windows login in the connection form), `named_instance`
@@ -94,6 +95,7 @@ mod named_instance;
 mod pins;
 mod profiles;
 mod results;
+mod row_details;
 mod runs;
 mod schema;
 mod snapshots;

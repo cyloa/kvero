@@ -335,12 +335,12 @@ impl AppState {
     }
 
     /// The tooltip for (x, y), where the pointer rests: a greyed chip of the setup, a greyed
-    /// item of a menu, a control of the result strip.
+    /// item of a menu or one whose label does not say it all, a control of the result strip.
     pub(super) fn tip_at(&self, x: f64, y: f64) -> Option<String> {
         if let Some(menu) = &self.menu {
             let line = menu.line_at(x, y)?;
             let Entry::Item(item, _) = menu.entries().get(line)? else { return None };
-            return self.menu_tips.iter().find(|(label, _)| *label == item.label && !item.enabled).map(|(_, tip)| tip.clone());
+            return self.menu_tips.iter().find(|(label, _)| *label == item.label).map(|(_, tip)| tip.clone());
         }
         if let Some(s) = &self.setup {
             return s.panel.tip(x, y);

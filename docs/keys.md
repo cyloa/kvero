@@ -4,6 +4,7 @@
 - [Sidebar and tabs](#sidebar-and-tabs)
 - [Editor](#editor)
 - [Results grid](#results-grid)
+- [Row details and filters from values](#row-details-and-filters-from-values)
 - [Cell viewer](#cell-viewer)
 
 For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
@@ -32,6 +33,7 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 | `Ctrl+Shift+P` | Pin result as a Local table |
 | `Ctrl+Shift+L` | Upload rows: from a Local tab into a server tab's temporary table, or from a server tab pull a pin/Local result ([Local](local.md#uploading-rows-to-a-server)). Uses `L` because IBus intercepts `Ctrl+Shift+U` and `Ctrl+Shift+E` for Unicode and emoji input |
 | `Ctrl+C` / `Ctrl+Shift+C` | In results: copy selection as TSV / TSV with column headers |
+| `Space` | In results: open or close the selected rows' details (see [Row details](#row-details-and-filters-from-values)) |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font size |
 | `Ctrl+N` / `Ctrl+D` | In connection list: new connection / duplicate selected connection |
 | `Ctrl+Shift+A` | Open the first pending MCP approval card (or click the status bar badge) |
@@ -107,8 +109,83 @@ offers:
   as a derived table such as `(VALUES (17, 9.90), ...) AS u (id, price)` in the tab's dialect
   (`ROW(...)` on MySQL 8.0.19+, `SELECT ... UNION ALL` on MariaDB), with uniform column types.
   Capped at 5,000 rows or 1 MB since the database parses every literal.
-- **Copy column name**, **Cell viewer**, **Show as chart** ([`charts.md`](charts.md)), **Export**,
-  and (in Local tabs) **Upload to...**
+- **Copy column name**
+- **Open the row** / **Close the row:** Shows or hides the selected rows' details (`Space`).
+- **Add ...:** With one cell selected, adds the cell's value to the query as a filter and runs it
+  (see [Filters from values](#filters-from-values)).
+- **Cell viewer**, **Show as chart** ([`charts.md`](charts.md)), **Export**, and (in Local tabs)
+  **Upload to...**
+
+## Row details and filters from values
+
+A row can open under itself to list its columns, one line per column with its name and value. This
+makes a row with many columns readable at a glance. Click the chevron at the left of the row
+number, or press `Space` to open the selected rows (all of them close again if they were all open;
+with more than 100 rows selected, only the cursor's row opens; rows of large values open until
+they hold 20,000 lines, starting with the cursor's, and `Space` again opens more). Columns holding JSON (Azure Monitor
+`dynamic` columns such as `customDimensions` and `customMeasurements`, PostgreSQL `json`/`jsonb`,
+MySQL `JSON`, and any text column whose value is a JSON object or array, as SQL Server, MariaDB
+and SQLite keep JSON) also list their members, indented under them, at every level. Members
+start folded: click the chevron before a line's name to show what it holds, and again to hide
+it. A member that is a
+string holding JSON opens as what it holds, as the Azure portal shows it: App Insights stores an
+object inside `customDimensions` that way (`"cart": "{\"items\": 2}"` lists `items` under `cart`).
+Up to 200 members of an object or array show, then a line counts the rest; values over 256 KB are
+not expanded.
+
+Clicking a line moves the cell cursor to its column, so `F3`, `Ctrl+C` and the cell viewer show its
+value. Right-clicking a line offers **Copy the value**, **Copy the column's name** (for a member:
+**Copy the path**, written as the tab's server reads it: `customDimensions.Region` in KQL,
+`json_extract(doc, '$.region')` on SQLite), the filter items below, and **Close the row**. Sorting, filtering the grid, or a new run closes the open rows.
+
+### Filters from values
+
+The **Add ...** items write the value into the query that produced the result, then run that
+query at once. The menu shows exactly what is added; a text too long for the menu is named by what
+it does ("Add | where …: only this value") and shown in full in its tooltip. `Ctrl+Z` in the
+editor takes it out again. A result of a selection (part of a statement, the first lines of a KQL
+block) is filtered in that text, which is selected and runs alone, as it ran before.
+
+- **KQL (Azure Monitor Logs):** A `| where` line goes after the query's last operator (before a
+  trailing `| render`): `| where name == 'GET /'` or `!=`. An empty string uses `isempty()` /
+  `isnotempty()`, and a null uses `isnull()` / `isnotnull()`. A member of a dynamic column is
+  converted to its JSON type first, such as `| where tostring(customDimensions.Region) == 'west'`
+  or `| where todouble(customMeasurements['duration ms']) == 12.5`, and a string holding JSON is
+  parsed on the way: `| where todouble(parse_json(tostring(customDimensions.cart)).items) == 2`.
+  A number is compared as a double, since a measurement that shows `3` can be 3.4 in another row
+  (a whole number past 2^53 as a long).
+  For a member there is also
+  **Add | extend ...**, which makes it a column of its own:
+  `| extend Region = tostring(customDimensions.Region)`. The new column takes the member's name,
+  with the dynamic's name in front where the result already has a column of that name.
+- **SQL:** The condition goes into the outermost `SELECT`'s `WHERE`, ANDed with the existing
+  condition (wrapped in parentheses if that has an `OR`), or into a new `WHERE` placed before
+  `GROUP BY`, `ORDER BY`, `LIMIT` and similar clauses: `WHERE status = 'open'`, `<>`, `IS NULL`,
+  `IS NOT NULL`. A column with an alias is compared by its expression (`WHERE o.id = 7` for
+  `o.id AS order_id`), and a column from `t.*` by its table (`WHERE t.id = 7`). A column computed
+  by an aggregate goes into `HAVING` instead. On PostgreSQL, a `real` value is compared as one
+  (`price = CAST(9.9 AS real)`), since the plain literal would be compared as a double and miss.
+  A member inside JSON is read with the server's own JSON functions (PostgreSQL's `->` and
+  `->>`, MySQL's `JSON_EXTRACT`, SQL Server's `JSON_VALUE`, SQLite's `json_extract`) and compared
+  as its JSON type, a string holding JSON parsed on the way. Every row is read so, and none may
+  stop the query: text is read as JSON only where it is JSON (`IS JSON`, `JSON_VALID`, `ISJSON`,
+  `json_valid`), so a row of other text is passed over, and PostgreSQL compares a number or a
+  boolean as `jsonb` (`(doc -> 'n')::jsonb = '2'::jsonb`), so another row's text there fails no
+  cast. On SQLite, `cart.items = 2` in a text column is
+  `json_extract(CASE WHEN json_valid(json_extract(CASE WHEN json_valid(doc) THEN doc END, '$.cart'))
+  THEN json_extract(CASE WHEN json_valid(doc) THEN doc END, '$.cart') END, '$.items') = 2`.
+
+Where the value can't be written in for certain, the item is greyed out, and its tooltip says why.
+This happens for a statement that is not a single `SELECT` (several statements, `INSERT`, `EXEC`,
+`SHOW`), a `SELECT` combined with `UNION`/`INTERSECT`/`EXCEPT`, `SELECT ... INTO`, a column
+computed by a window function, a column from one of several `*`s (whose table isn't known), a
+column name a `*` gives twice (two tables of a join), MySQL `FLOAT` values (the server sends them
+rounded to 6 digits), a KQL block with several queries or with `fork`/`facet`, a whole JSON object
+or array, a JSON column's value on a SQL connection, a string holding JSON on the way on
+PostgreSQL before 16 (it has no `IS JSON`), a string over 4,000 characters on the way on SQL
+Server (whose `JSON_VALUE` reads none), a member whose name has a `"` on SQLite (whose JSON paths
+cannot name it), values over 4 KB, MCP tabs, and results whose statement is no longer in the editor. If the statement was edited after it ran,
+nothing is changed and the status bar asks you to run it again first.
 
 ## Cell viewer
 

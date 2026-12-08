@@ -11,6 +11,10 @@ use std::time::Duration;
 struct Sample {
     rows: u64,
     generation: u64,
+    /// An open row's payload shows members inside it, as a source that sees into JSON does.
+    nested: bool,
+    /// As many more members under the payload, as a large JSON value gives.
+    members: usize,
 }
 
 const COLUMNS: [(&str, Align); 9] = [
@@ -107,6 +111,26 @@ impl GridSource for Sample {
     fn generation(&self) -> u64 {
         self.generation
     }
+
+    fn details(&self, row: u64, out: &mut Vec<DetailLine>) {
+        for col in 0..self.column_count() {
+            let mut value = String::new();
+            let kind = self.cell(row, col, &mut value);
+            out.push(DetailLine { depth: 0, name: self.column_name(col).to_string(), value, kind, col });
+            if self.nested && col == 6 {
+                let member = |depth: u16, name: &str, value: &str, kind: CellKind| DetailLine { depth, name: name.into(), value: value.into(), kind, col };
+                out.push(member(1, "Region", "west", CellKind::Text));
+                out.push(member(1, "items", r#"[{"sku":"A-1","qty":2}]"#, CellKind::Text));
+                out.push(member(2, "[0]", r#"{"sku":"A-1","qty":2}"#, CellKind::Text));
+                out.push(member(3, "qty", "2", CellKind::Number));
+                out.push(member(3, "sku", "A-1", CellKind::Text));
+                out.push(member(1, "deleted", "", CellKind::Null));
+            }
+            if col == 6 {
+                out.extend((0..self.members).map(|i| DetailLine { depth: 1, name: format!("m{i}"), value: i.to_string(), kind: CellKind::Number, col }));
+            }
+        }
+    }
 }
 
 /// A window holding only a grid: the window's events become the grid's input as in the app,
@@ -173,7 +197,7 @@ fn view(w: u32, h: u32, scale: f32, theme: Theme) -> Option<(View, Offscreen<()>
         grid: Grid::new(),
         text: Text::for_test(14.0)?,
         theme,
-        src: Sample { rows: 200, generation: 1 },
+        src: Sample { rows: 200, generation: 1, nested: false, members: 0 },
         now: Instant::now(),
         glide: false,
         rect: Rect::default(),
@@ -203,7 +227,7 @@ fn click(v: &mut View, off: &mut Offscreen<()>, x: f64, y: f64) {
 fn cell_at(g: &Grid, row: u64, col: usize) -> (f64, f64) {
     let b = g.body();
     let x = b.x as i64 + g.offsets[col] + g.widths[col] as i64 / 2 - g.scroll().0;
-    let y = b.y as i64 + row as i64 * g.row_h as i64 + g.row_h as i64 / 2 - g.scroll().1;
+    let y = b.y as i64 + g.row_top(row) + g.row_h as i64 / 2 - g.scroll().1;
     (x as f64, y as f64)
 }
 
@@ -220,6 +244,306 @@ fn key(v: &mut View, k: NamedKey, times: usize) {
 fn chord(v: &mut View, s: &str) -> Reply<GridAction> {
     let mods = v.input.mods;
     v.send(&Input::chord(s, mods))
+}
+
+/// The centre of a rect, as a pointer's position.
+fn centre(r: Rect) -> (f64, f64) {
+    ((r.x + r.w / 2) as f64, (r.y + r.h / 2) as f64)
+}
+
+/// A right click at (x, y): what the grid asks for.
+fn right_click(v: &mut View, off: &mut Offscreen<()>, x: f64, y: f64) -> Reply<GridAction> {
+    off.event(v, Event::PointerMoved { x, y });
+    let mods = v.input.mods;
+    let r = v.send(&Input::Press { x, y, button: MouseButton::Right, clicks: 1, mods });
+    v.send(&Input::Release { x, y, button: MouseButton::Right });
+    r
+}
+
+/// A row's chevron opens it under itself: a line per column, its name and value, and the rows
+/// below move down by the lines; the chevron again closes it.
+#[test]
+fn a_row_opens_under_itself_and_the_rows_below_move_down() {
+    let Some((mut v, mut off)) = view(1100, 500, 1.0, Theme::default()) else { return };
+    let below = cell_at(&v.grid, 3, 1).1;
+    let (x, y) = centre(v.grid.expander_rect(2).unwrap());
+    assert_eq!(v.grid.hit(x, y), Hit::Expander(2));
+    click(&mut v, &mut off, x, y);
+    off.frame(&mut v, Instant::now());
+    assert_eq!(v.grid.open_rows(), vec![2]);
+    let lines = v.grid.details(2).unwrap();
+    let names: Vec<&str> = lines.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, COLUMNS.map(|c| c.0));
+    assert_eq!((lines[1].value.as_str(), lines[1].kind, lines[1].col), (NAMES[2], CellKind::Text, 1));
+    assert_eq!(lines[6].kind, CellKind::Binary);
+    let moved = v.grid.lines_h(COLUMNS.len()) as f64;
+    assert_eq!(cell_at(&v.grid, 3, 1).1, below + moved, "the next row moved down by the lines");
+    assert_eq!(v.grid.hit(cell_at(&v.grid, 3, 1).0, cell_at(&v.grid, 3, 1).1), Hit::Cell(Cell { row: 3, col: 1 }));
+    let (lx, ly) = centre(v.grid.line_rect(2, 4).unwrap());
+    assert_eq!(v.grid.hit(lx, ly), Hit::Detail { row: 2, line: 4 });
+    assert_eq!(v.grid.hit(5.0, ly), Hit::None, "the row numbers beside the lines");
+    assert_eq!(v.grid.max_y(), 200 * v.grid.row_h as i64 + moved as i64 + v.grid.gutter() as i64 - v.grid.body().h as i64);
+    click(&mut v, &mut off, x, y);
+    assert!(v.grid.open_rows().is_empty());
+    assert_eq!(cell_at(&v.grid, 3, 1).1, below);
+}
+
+/// Space opens the selected rows, and closes them once all are open; a selection of every row
+/// opens the cursor's alone.
+#[test]
+fn space_opens_and_closes_the_selected_rows() {
+    let Some((mut v, mut off)) = view(1100, 500, 1.0, Theme::default()) else { return };
+    let (x, y) = cell_at(&v.grid, 3, 2);
+    click(&mut v, &mut off, x, y);
+    key(&mut v, NamedKey::Space, 1);
+    assert_eq!(v.grid.open_rows(), vec![3]);
+    mods(&mut v, &mut off, ModifiersState::SHIFT);
+    key(&mut v, NamedKey::ArrowDown, 2);
+    mods(&mut v, &mut off, ModifiersState::empty());
+    key(&mut v, NamedKey::Space, 1);
+    assert_eq!(v.grid.open_rows(), vec![3, 4, 5], "the closed ones open, the open one stays");
+    key(&mut v, NamedKey::Space, 1);
+    assert!(v.grid.open_rows().is_empty(), "all were open: all close");
+    mods(&mut v, &mut off, ModifiersState::CONTROL);
+    chord(&mut v, "a");
+    mods(&mut v, &mut off, ModifiersState::empty());
+    key(&mut v, NamedKey::Space, 1);
+    assert_eq!(v.grid.open_rows(), vec![v.grid.cursor().row], "every row selected: the cursor's alone");
+    // The cursor's row shows with its lines: here at the end, scrolled up to them.
+    off.frame(&mut v, Instant::now());
+    assert_eq!(v.grid.scroll().1, v.grid.max_y());
+}
+
+/// A line that holds others starts folded: a click on its chevron shows them, each holder of
+/// its own folded in turn, and again hides them; the rows below move by the lines that show.
+#[test]
+fn a_line_that_holds_others_folds() {
+    let Some((mut v, mut off)) = view(1100, 620, 1.0, Theme::default()) else { return };
+    v.src.nested = true;
+    let (x, y) = centre(v.grid.expander_rect(2).unwrap());
+    click(&mut v, &mut off, x, y);
+    off.frame(&mut v, Instant::now());
+    assert_eq!(v.grid.details(2).unwrap().len(), COLUMNS.len() + 6, "every line is the row's, shown or not");
+    assert!(v.grid.line_rect(2, 7).is_none(), "the payload's members fold away");
+    assert!(v.grid.fold_rect(2, 5).is_none(), "a line that holds none has no chevron");
+    let below = cell_at(&v.grid, 3, 1).1;
+    let (fx, fy) = centre(v.grid.fold_rect(2, 6).unwrap());
+    assert_eq!(v.grid.hit(fx, fy), Hit::Fold { row: 2, line: 6 });
+    click(&mut v, &mut off, fx, fy);
+    assert!(v.grid.is_unfolded(2, 6));
+    assert_eq!(v.grid.picked(), Some((2, 6)));
+    assert!(v.grid.line_rect(2, 7).is_some());
+    assert!(v.grid.line_rect(2, 9).is_none(), "items' own members stay folded");
+    assert_eq!(cell_at(&v.grid, 3, 1).1, below + 3.0 * v.grid.row_h as f64, "Region, items and deleted show");
+    let (ix, iy) = centre(v.grid.fold_rect(2, 8).unwrap());
+    click(&mut v, &mut off, ix, iy);
+    let (lx, ly) = centre(v.grid.line_rect(2, 9).unwrap());
+    assert_eq!(v.grid.hit(lx, ly), Hit::Detail { row: 2, line: 9 }, "past the chevron, the line");
+    click(&mut v, &mut off, lx, ly);
+    assert_eq!(v.grid.picked(), Some((2, 9)));
+    // The payload folded: its members hide, items' too, which stays unfolded for the next time.
+    assert!(v.grid.toggle_line(2, 6));
+    assert!(v.grid.line_rect(2, 9).is_none() && v.grid.is_unfolded(2, 8));
+    assert_eq!(v.grid.picked(), None, "the picked line folded away");
+    assert_eq!(cell_at(&v.grid, 3, 1).1, below);
+    assert!(!v.grid.toggle_line(2, 5), "a line that holds none");
+}
+
+/// Held down, Space repeats: the rows open or close once per press, not on every repeat.
+#[test]
+fn a_held_space_toggles_once() {
+    let Some((mut v, mut off)) = view(1100, 500, 1.0, Theme::default()) else { return };
+    let (x, y) = cell_at(&v.grid, 3, 2);
+    click(&mut v, &mut off, x, y);
+    key(&mut v, NamedKey::Space, 1);
+    let mut held = Input::named(NamedKey::Space, ModifiersState::empty());
+    if let Input::Key(k) = &mut held {
+        k.repeat = true;
+    }
+    for _ in 0..3 {
+        v.send(&held);
+    }
+    assert_eq!(v.grid.open_rows(), vec![3], "opened by the press, and left so by its repeats");
+}
+
+/// The rows Space acts on, which the grid's menu names: the selected ones, or the cursor's
+/// alone of a selection of more than [`TOGGLE_ROWS`] or of whole columns.
+/// Space on many rows of large values opens them until they hold [`TOGGLE_LINES`] lines, the
+/// cursor's first: each row's lines are read at once, which takes long for so many. Space
+/// again opens more.
+#[test]
+fn space_opens_rows_until_they_hold_enough_lines() {
+    let Some((mut v, mut off)) = view(1100, 500, 1.0, Theme::default()) else { return };
+    v.src.members = 3000;
+    let (x, y) = cell_at(&v.grid, 3, 2);
+    click(&mut v, &mut off, x, y);
+    v.grid.select_rows(40, 10);
+    key(&mut v, NamedKey::Space, 1);
+    let open = v.grid.open_rows();
+    let per_row = COLUMNS.len() + 3000;
+    assert_eq!(open.len(), TOGGLE_LINES.div_ceil(per_row), "{open:?}");
+    assert_eq!(open[0], 10, "the cursor's first, then the selection's from its top");
+    assert_eq!(open[1], 11);
+    key(&mut v, NamedKey::Space, 1);
+    assert_eq!(v.grid.open_rows().len(), 2 * TOGGLE_LINES.div_ceil(per_row), "more open");
+    v.src.members = 0;
+    v.grid.close_rows();
+    key(&mut v, NamedKey::Space, 1);
+    assert_eq!(v.grid.open_rows().len(), 31, "small rows: all of them");
+}
+
+/// A picked line lets go once the cursor goes elsewhere (a click on a cell, an arrow key, rows
+/// selected), so it is not drawn picked while Ctrl+C copies another cell.
+#[test]
+fn a_picked_line_lets_go_when_the_cursor_moves() {
+    let Some((mut v, mut off)) = view(1100, 620, 1.0, Theme::default()) else { return };
+    let (x, y) = centre(v.grid.expander_rect(2).unwrap());
+    click(&mut v, &mut off, x, y);
+    off.frame(&mut v, Instant::now());
+    fn pick(v: &mut View, off: &mut Offscreen<()>) {
+        let (lx, ly) = centre(v.grid.line_rect(2, 1).unwrap());
+        click(v, off, lx, ly);
+        assert_eq!(v.grid.picked(), Some((2, 1)));
+    }
+    pick(&mut v, &mut off);
+    let (cx, cy) = cell_at(&v.grid, 0, 3);
+    click(&mut v, &mut off, cx, cy);
+    assert_eq!(v.grid.picked(), None, "a cell clicked");
+    pick(&mut v, &mut off);
+    key(&mut v, NamedKey::ArrowDown, 1);
+    assert_eq!(v.grid.picked(), None, "an arrow key");
+    pick(&mut v, &mut off);
+    v.grid.select_rows(0, 1);
+    assert_eq!(v.grid.picked(), None, "rows selected");
+    pick(&mut v, &mut off);
+    v.grid.select_cell(Cell { row: 5, col: 0 }, Instant::now());
+    assert_eq!(v.grid.picked(), None, "a cell selected");
+}
+
+/// The row at the top of the view counts the lines of the open rows above it: a paused
+/// result's next page is fetched by it.
+#[test]
+fn the_first_row_in_view_counts_the_open_rows_above_it() {
+    let Some((mut v, mut off)) = view(1100, 500, 1.0, Theme::default()) else { return };
+    v.src.nested = true;
+    let (x, y) = centre(v.grid.expander_rect(0).unwrap());
+    click(&mut v, &mut off, x, y);
+    off.frame(&mut v, Instant::now());
+    let top = v.grid.row_top(2);
+    v.grid.scroll_to(0, top);
+    assert_eq!(v.grid.scroll().1, top);
+    assert_eq!(v.grid.first_row(), 2);
+    assert!(top / v.grid.row_height() as i64 > 2, "counted as plain rows, a later one");
+}
+
+#[test]
+fn the_rows_space_acts_on_are_known() {
+    let Some((mut v, mut off)) = view(1100, 500, 1.0, Theme::default()) else { return };
+    let (x, y) = cell_at(&v.grid, 3, 2);
+    click(&mut v, &mut off, x, y);
+    assert_eq!(v.grid.toggle_rows(), Some(3..=3));
+    v.grid.select_rows(3, 9);
+    assert_eq!(v.grid.toggle_rows(), Some(3..=9));
+    mods(&mut v, &mut off, ModifiersState::CONTROL);
+    chord(&mut v, "a");
+    mods(&mut v, &mut off, ModifiersState::empty());
+    let cursor = v.grid.cursor().row;
+    assert_eq!(v.grid.toggle_rows(), Some(cursor..=cursor), "every row selected: the cursor's");
+    v.grid.select_columns(1, 1);
+    let cursor = v.grid.cursor().row;
+    assert_eq!(v.grid.toggle_rows(), Some(cursor..=cursor), "a column: the cursor's");
+}
+
+/// A right click on a row's chevron or number outside the selection selects that row first, as
+/// one on a cell or a header does, so that the menu's "Open the row" is that row's; inside a
+/// selection of rows, it keeps the selection.
+#[test]
+fn a_right_click_on_a_rows_chevron_or_number_selects_the_row() {
+    let Some((mut v, mut off)) = view(1100, 500, 1.0, Theme::default()) else { return };
+    let (x, y) = cell_at(&v.grid, 3, 2);
+    click(&mut v, &mut off, x, y);
+    let (ex, ey) = centre(v.grid.expander_rect(10).unwrap());
+    right_click(&mut v, &mut off, ex, ey);
+    let sel = v.grid.selection().unwrap();
+    assert_eq!((sel.rows, sel.mode), (10..=10, SelectionMode::Rows), "the chevron's row");
+    let number_x = (v.grid.body().x - 5) as f64;
+    let (_, ny) = cell_at(&v.grid, 12, 0);
+    right_click(&mut v, &mut off, number_x, ny);
+    assert_eq!(v.grid.selection().unwrap().rows, 12..=12, "the number's row");
+    v.grid.select_rows(4, 8);
+    let (_, ny) = cell_at(&v.grid, 6, 0);
+    right_click(&mut v, &mut off, number_x, ny);
+    assert_eq!(v.grid.selection().unwrap().rows, 4..=8, "a row of the selection keeps it");
+}
+
+/// A click on a line picks it and puts the cursor on its column's cell; a right click picks it
+/// and asks for its menu, where on a cell it asks for the grid's.
+#[test]
+fn a_line_is_picked_by_a_click_and_has_a_menu_of_its_own() {
+    let Some((mut v, mut off)) = view(1100, 500, 1.0, Theme::default()) else { return };
+    let (x, y) = centre(v.grid.expander_rect(1).unwrap());
+    click(&mut v, &mut off, x, y);
+    off.frame(&mut v, Instant::now());
+    let (lx, ly) = centre(v.grid.line_rect(1, 3).unwrap());
+    click(&mut v, &mut off, lx, ly);
+    assert_eq!(v.grid.picked(), Some((1, 3)));
+    assert_eq!(v.grid.cursor(), Cell { row: 1, col: 3 });
+    let (lx, ly) = centre(v.grid.line_rect(1, 5).unwrap());
+    let r = right_click(&mut v, &mut off, lx, ly);
+    assert!(matches!(r, Reply::Action(GridAction::DetailMenu { row: 1, line: 5, .. })), "{r:?}");
+    assert_eq!(v.grid.picked(), Some((1, 5)));
+    let (cx, cy) = cell_at(&v.grid, 4, 2);
+    assert!(matches!(right_click(&mut v, &mut off, cx, cy), Reply::Action(GridAction::Menu(_))));
+    assert_eq!(v.grid.cursor(), Cell { row: 4, col: 2 });
+}
+
+/// The open rows close when the rows are put in another order or filtered (the caller forgets
+/// the cells) and when another result comes.
+#[test]
+fn the_open_rows_close_when_the_rows_change() {
+    let Some((mut v, mut off)) = view(1100, 500, 1.0, Theme::default()) else { return };
+    let ui_open = |v: &mut View, row: u64| {
+        let now = v.now;
+        v.grid.toggle_row(&v.src, row, now)
+    };
+    assert!(ui_open(&mut v, 4));
+    v.grid.forget_cells();
+    assert!(v.grid.open_rows().is_empty(), "sorted or filtered");
+    assert!(ui_open(&mut v, 4));
+    v.src.generation += 1;
+    off.frame(&mut v, Instant::now());
+    assert!(v.grid.open_rows().is_empty(), "another result");
+    assert!(ui_open(&mut v, 4));
+    v.src.rows = 3;
+    off.frame(&mut v, Instant::now());
+    assert!(v.grid.open_rows().is_empty(), "the row is gone");
+}
+
+/// With rows open the rows and lines that show are found by walking the open ones: scrolled
+/// into a row's lines, that row draws (its lines show), and a drag across them selects rows.
+#[test]
+fn open_rows_scroll_and_draw_as_part_of_the_rows() {
+    let Some((mut v, mut off)) = view(1100, 300, 1.0, Theme::default()) else { return };
+    for row in [0, 1, 150] {
+        let now = v.now;
+        v.grid.toggle_row(&v.src, row, now);
+    }
+    off.frame(&mut v, Instant::now());
+    let rh = v.grid.row_h as i64;
+    let lines = v.grid.lines_h(COLUMNS.len());
+    // Into row 1's lines: row 1 is the first that draws.
+    v.grid.scroll_to(0, v.grid.row_top(1) + rh + lines / 2);
+    off.frame(&mut v, Instant::now());
+    assert_eq!(v.grid.visible().0.start, 1);
+    assert_eq!(v.grid.part_at(v.grid.row_top(1) + rh + v.grid.px(details::PAD_Y) as i64), Some(details::Part::Detail(1, Some(0))));
+    assert_eq!(v.grid.part_at(v.grid.row_top(2)), Some(details::Part::Row(2)));
+    assert_eq!(v.grid.part_at(v.grid.row_top(151)), Some(details::Part::Row(151)));
+    assert_eq!(v.grid.part_at(v.grid.row_top(150) + rh), Some(details::Part::Detail(150, None)), "the padding above the lines");
+    // To the end: the last row shows whole.
+    v.grid.scroll_to(0, v.grid.max_y());
+    off.frame(&mut v, Instant::now());
+    assert_eq!(v.grid.visible().0.end, 200);
+    assert_eq!(v.grid.row_top(199) + rh, 200 * rh + 3 * lines);
 }
 
 fn snapshot_dir() -> PathBuf {
@@ -255,11 +579,27 @@ fn grid_snapshots() {
     // Rows 5–8 by their numbers, dragged.
     let (_, y5) = cell_at(&v.grid, 5, 0);
     let (_, y8) = cell_at(&v.grid, 8, 0);
-    off.event(&mut v, Event::PointerMoved { x: 10.0, y: y5 });
+    let rx = v.grid.body().x as f64 - 5.0;
+    off.event(&mut v, Event::PointerMoved { x: rx, y: y5 });
     off.event(&mut v, Event::Button { button: MouseButton::Left, pressed: true });
-    off.event(&mut v, Event::PointerMoved { x: 10.0, y: y8 });
+    off.event(&mut v, Event::PointerMoved { x: rx, y: y8 });
     off.event(&mut v, Event::Button { button: MouseButton::Left, pressed: false });
     save(&mut off, &mut v, "rows");
+
+    // Row 2 open under itself, its payload's members unfolded inside it (items', [0], folded), a
+    // line of it picked, and the pointer on row 10's chevron.
+    let Some((mut v, mut off)) = view(1100, 620, 1.0, Theme::default()) else { return };
+    v.src.nested = true;
+    let (x, y) = centre(v.grid.expander_rect(2).unwrap());
+    click(&mut v, &mut off, x, y);
+    off.frame(&mut v, Instant::now());
+    v.grid.toggle_line(2, 6);
+    v.grid.toggle_line(2, 8);
+    let (lx, ly) = centre(v.grid.line_rect(2, 3).unwrap());
+    click(&mut v, &mut off, lx, ly);
+    let (ex, ey) = centre(v.grid.expander_rect(9).unwrap());
+    off.event(&mut v, Event::PointerMoved { x: ex, y: ey });
+    save(&mut off, &mut v, "open-row");
 
     // Scrolled down and to the right, with a column selected.
     v.grid.scroll_to(260, 60 * v.grid.row_h as i64 + 7);
@@ -402,9 +742,10 @@ fn mouse_selects_blocks_rows_and_columns() {
     mods(&mut v, &mut off, ModifiersState::empty());
     let s = v.grid.selection().unwrap();
     assert_eq!((s.rows, s.cols, s.mode), (0..=199, 2..=4, SelectionMode::Columns));
-    // A row number.
+    // A row number, right of the chevron that opens the row.
     let y = cell_at(&v.grid, 7, 0).1;
-    click(&mut v, &mut off, 5.0, y);
+    let x = v.grid.body().x as f64 - 5.0;
+    click(&mut v, &mut off, x, y);
     let s = v.grid.selection().unwrap();
     assert_eq!((s.rows, s.cols, s.mode), (7..=7, 0..=COLUMNS.len() - 1, SelectionMode::Rows));
 }
