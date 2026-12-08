@@ -51,7 +51,7 @@ impl TestView {
             expected.insert(0, Stage::Script);
         }
         let azure = c.azure_target().map(|t| {
-            let host = api_host(&t.base_url(c.endpoint.as_deref()));
+            let host = api_host(&t.base_url(c.cloud, c.endpoint.as_deref()));
             (t, host)
         });
         TestView { id, expected, passed: Vec::new(), result: None, azure, scripts, took: Vec::new() }

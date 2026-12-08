@@ -20,7 +20,7 @@ use kvero_ui::widgets::form_dialog::{FormDialog, Note, NoteColor};
 use kvero_ui::widgets::{ButtonKind, Host, Input, Ui};
 use kvero_ui::window::{Key, NamedKey};
 
-use crate::prompts::{ModalReply, form_overlay};
+use crate::panel::{ModalReply, form_overlay};
 
 /// Matches listed under the field at most.
 const LISTED: usize = 8;
@@ -154,9 +154,8 @@ pub fn is_plain_tab(input: &Input) -> bool {
 
 /// What tells a version of a file on disk at a glance: its modification time and size. An edit
 /// that keeps the size within the file system's timestamp resolution keeps it too, and so does
-/// a tool that sets the time back (`touch -r`, a restore), so it is not enough alone: a tab's
-/// file is compared by a hash of its bytes as well ([`Seen`]), `connections.toml`, which is
-/// small, by its bytes ([`crate::connections::Connections::changed_on_disk`]).
+/// a tool that sets the time back (`touch -r`, a restore), so it is not enough alone: a file is
+/// compared by a hash of its bytes as well ([`Seen`]).
 pub type Stamp = (SystemTime, u64);
 
 /// The file's stamp now; `None` when it is not there (or cannot be looked at).
@@ -172,13 +171,14 @@ pub fn digest(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// The version of a file a tab last read or wrote: the file's stamp after that, and the hash
-/// of the bytes it read or wrote. The hash is of the tab's own bytes, so someone else's edit
-/// between the tab's write and the stamp taken after it still tells.
+/// The version of a file last read or written here (a tab's file, `connections.toml`): the
+/// file's stamp after that, and the hash of the bytes read or written. The hash is of our own
+/// bytes, so someone else's edit between our write and the stamp taken after it still tells.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
     pub stamp: Option<Stamp>,
-    /// `None` when the tab does not know the bytes (a session saved before they were kept).
+    /// `None` when the bytes are not known: a tab's session saved before they were kept, or a
+    /// file that could not be read ([`Seen::read`]).
     pub digest: Option<u64>,
 }
 
@@ -188,11 +188,20 @@ impl Seen {
         Seen { stamp: stamp(path), digest: Some(digest(bytes)) }
     }
 
+    /// The file at `path` as it is now, read whole for its hash: none when it cannot be read or
+    /// is not there. The stamp is taken before the read, so an edit in between makes it differ
+    /// from the file, and the next check reads the file again.
+    pub fn read(path: &Path) -> Seen {
+        let stamp = stamp(path);
+        Seen { stamp, digest: std::fs::read(path).ok().map(|bytes| digest(&bytes)) }
+    }
+
     /// Whether the file at `path` is no longer this version (or is gone). Another stamp says
     /// so at once; the same stamp is checked by reading the file and comparing its hash. That
     /// read costs what reading the file costs, but the check runs only before the tab's text
     /// is saved over the file (a save writes it whole anyway) and once per tab when the session
-    /// comes back; nothing looks at the file in between.
+    /// comes back; nothing looks at the file in between. `connections.toml`, which is small, is
+    /// checked when the window gets the focus and before the profiles are saved.
     pub fn changed(&self, path: &Path) -> bool {
         let now = stamp(path);
         if now != self.stamp {

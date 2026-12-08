@@ -26,6 +26,9 @@ pub(super) struct About<'a> {
     pub account: Option<&'a str>,
     /// The server-side timeout the request was sent with, in seconds.
     pub wait: u16,
+    /// How the user signs the Azure CLI in again for the target's cloud
+    /// ([`AzCli::sign_in`](crate::entra::AzCli::sign_in)).
+    pub sign_in: String,
 }
 
 impl About<'_> {
@@ -105,8 +108,9 @@ pub(super) fn failure(status: u16, body: Option<&Value>, retry_after: Option<&st
         (401 | 403, _) if refuses_token(status, body) => DbError::new(
             Stage::Query,
             with_server(format!(
-                "Azure Monitor did not accept the sign-in token for {}, also after a new one was asked for; sign in again with `az login`.",
-                about.account()
+                "Azure Monitor did not accept the sign-in token for {}, also after a new one was asked for; sign in again with {}.",
+                about.account(),
+                about.sign_in
             )),
         ),
         (403, _) => {

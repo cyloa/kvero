@@ -1,11 +1,11 @@
 //! The connection form for Azure Monitor Logs (PLAN-APPINSIGHTS section 8): the target and its
 //! ID in place of a server, the hint where the ID is found, the Azure CLI's sign-in, the time
-//! range and timeout of new tabs, and the account, tenant, endpoint and CA file under
-//! "Advanced"; what it refuses, what it writes into the file (whose comments stay), and the
+//! range and timeout of new tabs, and the Azure cloud, account, tenant, endpoint and CA file
+//! under "Advanced"; what it refuses, what it writes into the file (whose comments stay), and the
 //! steps of a connection test. The engine is played by hand: no test here reaches Azure or
 //! runs `az`.
 
-use kvero_core::config::{AzureTarget, Connection, ConnectionsFile};
+use kvero_core::config::{AzureTarget, Cloud, Connection, ConnectionsFile};
 use kvero_core::driver::{Engine, TimeRange};
 
 use super::*;
@@ -40,7 +40,7 @@ fn new_form(r: &mut Rig) {
 
 /// Opens the form of profile `id`, as F2 in the sidebar does.
 fn edit(r: &mut Rig, id: &str) {
-    r.sidebar_select(Row::Conn(id.into(), false));
+    r.sidebar_select(Row::Conn { id: id.into(), grouped: false });
     r.key(NamedKey::F2, NONE);
     assert!(r.top::<ConnForm>().is_some(), "the form opens; notice {:?}", r.notice());
 }
@@ -106,8 +106,8 @@ fn last_test(rec: &Recorder) -> (u64, Connection, bool) {
 
 /// Azure Monitor Logs has no server to name: after the connection's own fields come the target,
 /// the Azure CLI's sign-in, the ID across the form with the hint where it is found while it is
-/// empty, the time range and the timeout; then SSH and MCP, and the account and tenant under
-/// "Advanced". No host, port, database, user, password, TLS or read-only switch. The target can
+/// empty, the time range and the timeout; then SSH and MCP, and the Azure cloud, account and
+/// tenant under "Advanced". No host, port, database, user, password, TLS or read-only switch. The target can
 /// be chosen after the ID is typed: the ID stays, the label and the hint follow the target.
 #[test]
 fn the_fields_follow_the_target() {
@@ -118,9 +118,10 @@ fn the_fields_follow_the_target() {
         tab_stops(&mut r),
         [
             "Environment", "Name", "Group", "Target", "Sign-in", "Application ID", "Time range of new tabs", "Server timeout in seconds", "SSH",
-            "SSH profile…", "MCP", "Account", "Tenant", "Test"
+            "SSH profile…", "MCP", "Azure cloud", "Account", "Tenant", "Test"
         ]
     );
+    assert_eq!(shown(&r, "Azure cloud").0, "Global Azure");
     let labels: Vec<String> = r.modal::<ConnForm>().labels().into_iter().map(str::to_string).collect();
     for server in ["Host and port", "Port", "Database", "User", "Password", "TLS", "Read only", "API endpoint", "CA certificates"] {
         assert!(!labels.iter().any(|l| l == server), "{server} in {labels:?}");
@@ -243,6 +244,67 @@ fn a_new_profile_is_saved_with_the_files_comments_kept() {
     assert_eq!(shown(&r, "Tenant").0, "contoso.onmicrosoft.com");
 }
 
+/// A profile in Azure in China: the cloud chosen under "Advanced" goes into the file as
+/// `cloud = "china"` and comes back in the form; a test connects to that cloud's API host. An
+/// endpoint of global Azure's API is refused at its field in China, saying which `cloud` reaches
+/// it, and nothing is written or tested.
+#[test]
+fn a_profile_in_azure_in_china() {
+    let away = format!(
+        "[[connection]]\nid = \"cn\"\nname = \"China logs\"\nengine = \"azure-logs\"\nworkspace = \"{WORKSPACE}\"\nendpoint = \"https://api.loganalytics.io\"\n"
+    );
+    let Some(mut r) = Rig::builder().connections(&away).scripted() else { return };
+    let rec = r.rec.clone();
+    new_form(&mut r);
+    type_into(&mut r, "Name", "Shop logs CN");
+    tab_to_field(&mut r, "Target");
+    r.key(NamedKey::ArrowRight, NONE);
+    type_into(&mut r, "Workspace ID", WORKSPACE);
+    tab_to_field(&mut r, "Azure cloud");
+    r.key(NamedKey::ArrowRight, NONE);
+    assert_eq!(r.modal::<ConnForm>().focused_field(), Some("Azure cloud"), "the keyboard stays on the choice");
+    assert_eq!(shown(&r, "Azure cloud").0, "Azure in China (21Vianet)");
+    assert_eq!(shown(&r, "Workspace ID").0, WORKSPACE, "laid out again, the ID stays");
+
+    r.tab_to::<ConnForm>("Test");
+    r.key(NamedKey::Space, NONE);
+    let (_, c, _) = last_test(&rec);
+    assert_eq!((c.cloud, c.azure_target()), (Cloud::China, Some(AzureTarget::Workspace(WORKSPACE.into()))));
+    let steps: Vec<String> = r.modal::<ConnForm>().steps().iter().map(|s| s.label.clone()).collect();
+    assert_eq!(steps, ["Sign-in token", "Connection to api.loganalytics.azure.cn", "Test query (print 1)"]);
+
+    // Back to global Azure and to China again: the test was of the other cloud, and goes.
+    tab_to_field(&mut r, "Azure cloud");
+    r.key(NamedKey::ArrowLeft, NONE);
+    assert!(r.modal::<ConnForm>().steps().is_empty(), "{:?}", r.modal::<ConnForm>().steps());
+    r.key(NamedKey::ArrowRight, NONE);
+    save(&mut r);
+    assert!(r.no_modal(), "{:?}", r.notice());
+    let id = r.conns().list().last().unwrap().id.clone();
+    assert!(on_disk(&r).ends_with(&format!("workspace = \"{WORKSPACE}\"\ncloud = \"china\"\n")), "{}", on_disk(&r));
+    assert_eq!(r.conns().get(&id).unwrap().cloud, Cloud::China);
+    edit(&mut r, &id);
+    assert_eq!(shown(&r, "Azure cloud").0, "Azure in China (21Vianet)");
+    r.key(NamedKey::Escape, NONE);
+    assert!(r.no_modal(), "{:?}", r.notice());
+
+    // Global Azure's API as the endpoint: fine there, refused in China.
+    let before = on_disk(&r);
+    edit(&mut r, "cn");
+    assert_eq!(shown(&r, "API endpoint"), ("https://api.loganalytics.io".to_string(), None));
+    tab_to_field(&mut r, "Azure cloud");
+    r.key(NamedKey::ArrowRight, NONE);
+    save(&mut r);
+    assert!(r.top::<ConnForm>().is_some(), "not saved");
+    let why = shown(&r, "API endpoint").1.unwrap_or_default();
+    assert!(why.contains("in Azure in China (21Vianet) would be sent to api.loganalytics.io") && why.ends_with("which cloud = \"global\" chooses"), "{why}");
+    let tests = commands(&rec, "Test").len();
+    r.tab_to::<ConnForm>("Test");
+    r.key(NamedKey::Space, NONE);
+    assert_eq!(commands(&rec, "Test").len(), tests, "a test is refused alike");
+    assert_eq!(on_disk(&r), before, "nothing written");
+}
+
 /// A profile written by hand opens in the form (it used to be refused) with everything it
 /// names, the endpoint and the CA file under "Advanced" as it has them; a change to the time
 /// range and the timeout changes those two values in the file and nothing else, their
@@ -261,7 +323,7 @@ fn an_existing_profile_opens_and_saves() {
     assert_eq!(shown(&r, "API endpoint").0, "https://127.0.0.1:8443");
     assert_eq!(shown(&r, "CA certificates").0, r.dir.path().join("ca.pem").display().to_string());
     let labels = r.modal::<ConnForm>().labels();
-    assert_eq!(labels[labels.len() - 4..], ["Account", "Tenant", "API endpoint", "CA certificates"], "under Advanced, last");
+    assert_eq!(labels[labels.len() - 5..], ["Azure cloud", "Account", "Tenant", "API endpoint", "CA certificates"], "under Advanced, last");
 
     // From four hours to "set in query", past the longer presets.
     tab_to_field(&mut r, "Time range of new tabs");

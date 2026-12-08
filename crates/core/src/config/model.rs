@@ -106,10 +106,17 @@ impl Engine {
             ConnField::Database | ConnField::ReadOnly | ConnField::McpDetails => !https,
             ConnField::TlsCa => reach != Reach::File,
             ConnField::Tenant | ConnField::Account => self.logins().iter().any(|l| l.is_entra()),
-            ConnField::AppId | ConnField::Workspace | ConnField::Timespan | ConnField::Wait | ConnField::Endpoint => https,
+            ConnField::AppId | ConnField::Workspace | ConnField::Cloud | ConnField::Timespan | ConnField::Wait | ConnField::Endpoint => https,
         }
     }
 }
+
+// The Azure CLI's own names of the clouds too (`az cloud set --name`), and 21Vianet, who runs
+// Azure in China.
+keywords!(Cloud {
+    Cloud::Global => ["global", "public", "azurecloud"],
+    Cloud::China => ["china", "azurechinacloud", "21vianet"],
+});
 
 keywords!(SshAuth {
     SshAuth::Agent => ["agent"],
@@ -331,6 +338,28 @@ impl DbAuth {
     /// certificate: the token opens every database its account can reach, not only this one.
     pub fn is_entra(self) -> bool {
         matches!(self, DbAuth::EntraCli | DbAuth::EntraToken)
+    }
+}
+
+/// The Azure cloud an Azure Monitor Logs profile's target is in. Each has its own query API
+/// hosts, its own token resources, and its own sign-in, which `az` is set to with `az cloud set`
+/// (PLAN-APPINSIGHTS section 8, "Other clouds").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cloud {
+    /// Azure as most of the world has it (`AzureCloud` to `az`).
+    #[default]
+    Global,
+    /// Azure in China, operated by 21Vianet (`AzureChinaCloud` to `az`).
+    China,
+}
+
+impl Cloud {
+    /// What the form and the messages call it.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Cloud::Global => "Global Azure",
+            Cloud::China => "Azure in China (21Vianet)",
+        }
     }
 }
 
@@ -609,6 +638,9 @@ conn_fields! {
     /// Azure Monitor Logs: the ID of a Log Analytics workspace, whose tables (`AppRequests`, and
     /// every other one in it) the queries read.
     Place   workspace: Option<String>                   => Workspace "workspace",    read string;
+    /// Azure Monitor Logs: the Azure cloud the target is in, which picks the API's hosts and the
+    /// token's resource ([`AzureTarget::base_url`], [`AzureTarget::resource`]).
+    Place   cloud: Cloud = Cloud::Global                => Cloud "cloud",            read keyword;
     // A label: it changes no session, and tabs keep their own.
     /// Azure Monitor Logs: the time range of new query tabs, as the profile names it;
     /// [`Connection::timespan`] gives the one in effect.
@@ -617,9 +649,9 @@ conn_fields! {
     /// names it; [`Connection::wait`] gives the one in effect.
     Place   wait: Option<u16>                           => Wait "wait",              read seconds(MAX_WAIT);
     /// Azure Monitor Logs: an `https://` URL that takes the place of the API's scheme and host
-    /// ([`AzureTarget::base_url`]): another name of the query API, or a fake server on this
-    /// computer in tests; no other host, as the token goes with every request
-    /// ([`endpoint_problem`](super::endpoint_problem)). Later another cloud, with its own token.
+    /// ([`AzureTarget::base_url`]): another name of the query API of the profile's `cloud`, or a
+    /// fake server on this computer in tests; no other host, as the token goes with every request
+    /// ([`endpoint_problem`](super::endpoint_problem)).
     Place   endpoint: Option<String>                    => Endpoint "endpoint",      read string;
     /// Opens sessions read-only on the server where the engine has it.
     Place   read_only: bool = false                     => ReadOnly "read_only",     read bool;
@@ -672,6 +704,38 @@ impl AzureTargetKind {
         AzureTargetKind::named(c).map_or(AzureTargetKind::App, |(kind, _)| kind)
     }
 
+    /// The scheme and host of the query API for this kind of target in `cloud`. Global Azure's
+    /// are Microsoft's documented names (`endpoint_problem` has the sources), and A1 queried
+    /// both. Azure in China's App Insights API is `api.applicationinsights.azure.cn` (checked
+    /// 2026-12-08:
+    /// [Override default endpoints](https://learn.microsoft.com/en-us/azure/azure-monitor/app/custom-endpoints),
+    /// "Azure China | REST API"). Its Log Analytics API is taken to answer at the name of its
+    /// token resource, as Azure Government's does: Microsoft's Python SDK readme points a
+    /// `LogsQueryClient` for Azure Government at `https://api.loganalytics.us`, that cloud's
+    /// resource **(assumption**: no Microsoft page names China's host, and nothing has been run
+    /// against Azure in China).
+    pub const fn api_host(self, cloud: Cloud) -> &'static str {
+        match (self, cloud) {
+            (AzureTargetKind::App, Cloud::Global) => "https://api.applicationinsights.io",
+            (AzureTargetKind::Workspace, Cloud::Global) => "https://api.loganalytics.azure.com",
+            (AzureTargetKind::App, Cloud::China) => "https://api.applicationinsights.azure.cn",
+            (AzureTargetKind::Workspace, Cloud::China) => "https://api.loganalytics.azure.cn",
+        }
+    }
+
+    /// The resource `az account get-access-token --resource` is asked a token for, for this
+    /// kind of target in `cloud`: the Azure CLI's own `log_analytics_resource_id` and
+    /// `app_insights_resource_id` of the cloud (its `cloud.py`, read 2026-12-08). Global Azure's
+    /// workspace API's is not its own host's name.
+    pub const fn resource(self, cloud: Cloud) -> &'static str {
+        match (self, cloud) {
+            (AzureTargetKind::App, Cloud::Global) => "https://api.applicationinsights.io",
+            (AzureTargetKind::Workspace, Cloud::Global) => "https://api.loganalytics.io",
+            (AzureTargetKind::App, Cloud::China) => "https://api.applicationinsights.azure.cn",
+            (AzureTargetKind::Workspace, Cloud::China) => "https://api.loganalytics.azure.cn",
+        }
+    }
+
     /// The ID the profile names for this kind of target, as written.
     pub fn id(self, c: &Connection) -> Option<&str> {
         match self {
@@ -713,28 +777,17 @@ impl AzureTarget {
         }
     }
 
-    /// The scheme and host of the target's API.
-    fn api_host(&self) -> &'static str {
-        match self {
-            AzureTarget::App(_) => "https://api.applicationinsights.io",
-            AzureTarget::Workspace(_) => "https://api.loganalytics.azure.com",
-        }
-    }
-
-    /// The resource `az account get-access-token --resource` is asked a token for. The
-    /// workspace API's is not its own host's name.
-    pub fn resource(&self) -> &'static str {
-        match self {
-            AzureTarget::App(_) => "https://api.applicationinsights.io",
-            AzureTarget::Workspace(_) => "https://api.loganalytics.io",
-        }
+    /// The resource a token for the target in `cloud` is asked for
+    /// ([`AzureTargetKind::resource`]).
+    pub fn resource(&self, cloud: Cloud) -> &'static str {
+        self.kind().resource(cloud)
     }
 
     /// The URL the target's requests go under, without a trailing `/`: `…/query` and
-    /// `…/metadata` follow it. `endpoint` (the profile's) takes the place of the API's scheme
-    /// and host, a path of its own kept in front of `/v1`.
-    pub fn base_url(&self, endpoint: Option<&str>) -> String {
-        let host = endpoint.map(|e| e.trim().trim_end_matches('/')).unwrap_or(self.api_host());
+    /// `…/metadata` follow it. `endpoint` (the profile's) takes the place of the scheme and host
+    /// of `cloud`'s API, a path of its own kept in front of `/v1`.
+    pub fn base_url(&self, cloud: Cloud, endpoint: Option<&str>) -> String {
+        let host = endpoint.map(|e| e.trim().trim_end_matches('/')).unwrap_or(self.kind().api_host(cloud));
         match self {
             AzureTarget::App(id) => format!("{host}/v1/apps/{id}"),
             AzureTarget::Workspace(id) => format!("{host}/v1/workspaces/{id}"),

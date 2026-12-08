@@ -89,8 +89,12 @@ pub enum Note {
 pub enum Row {
     Section(Section),
     Group(Group),
-    /// A connection, by id, and whether it sits in a group (indented).
-    Conn(String, bool),
+    /// A connection, by its id.
+    Conn {
+        id: String,
+        /// It sits in a group, indented under the group's header.
+        grouped: bool,
+    },
     Local,
     /// A pinned table, or a pin under way, by its name: its second line names where it came
     /// from.
@@ -124,8 +128,8 @@ impl Row {
     fn depth(&self) -> usize {
         match self {
             Row::Section(_) | Row::ThisTab => 0,
-            Row::Conn(_, true) | Row::Local | Row::Pin(_) | Row::Note(Note::NoPins) => 2,
-            Row::Group(_) | Row::Conn(_, false) | Row::History(_) | Row::Note(_) => 1,
+            Row::Conn { grouped: true, .. } | Row::Local | Row::Pin(_) | Row::Note(Note::NoPins) => 2,
+            Row::Group(_) | Row::Conn { grouped: false, .. } | Row::History(_) | Row::Note(_) => 1,
         }
     }
 
@@ -260,7 +264,7 @@ impl Sidebar {
         if conns.is_empty() {
             rows.push(Row::Note(Note::NoConnections));
         }
-        rows.extend(conns.iter().filter(|c| c.group.is_none()).map(|c| Row::Conn(c.id.clone(), false)));
+        rows.extend(conns.iter().filter(|c| c.group.is_none()).map(|c| Row::Conn { id: c.id.clone(), grouped: false }));
         let mut groups: Vec<&str> = Vec::new();
         for c in conns {
             if let Some(g) = c.group.as_deref()
@@ -271,7 +275,7 @@ impl Sidebar {
         }
         for g in groups {
             rows.push(Row::Group(Group::Named(g.to_string())));
-            rows.extend(conns.iter().filter(|c| c.group.as_deref() == Some(g)).map(|c| Row::Conn(c.id.clone(), true)));
+            rows.extend(conns.iter().filter(|c| c.group.as_deref() == Some(g)).map(|c| Row::Conn { id: c.id.clone(), grouped: true }));
         }
         rows.push(Row::Group(Group::Local));
         rows.push(Row::Local);
@@ -405,7 +409,7 @@ impl Sidebar {
         }
         // This tab's connection is on a neutral band.
         let marked = content.active.and_then(|a| {
-            self.rows.iter().position(|row| matches!(row, Row::Conn(id, _) if *id == a.id) || (*row == Row::Local && a.id == LOCAL_CONNECTION_ID))
+            self.rows.iter().position(|row| matches!(row, Row::Conn { id, .. } if *id == a.id) || (*row == Row::Local && a.id == LOCAL_CONNECTION_ID))
         });
         let look = Look { focused: self.focused && !self.tree_focused, inset: ROW_MARGIN, gap: false, marked };
         self.buttons.clear();

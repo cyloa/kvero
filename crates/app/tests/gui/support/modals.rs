@@ -1,6 +1,7 @@
 //! The modal on top, asked for by what it holds: [`ModalKind`] says which of `Modal`'s variants
 //! holds which, so the tests never match them; and its buttons, found by their names.
 
+use kvero::card::Card;
 use kvero::connections::{ConnForm, ScriptForm, SshForm};
 use kvero::export::ExportForm;
 use kvero::files::PathPrompt;
@@ -11,7 +12,6 @@ use kvero::state::mcp::RequestCard;
 use kvero::state::{Choice, Confirm, Modal};
 use kvero::time_range::RangeForm;
 use kvero::upload::{UploadForm, UploadPick};
-use kvero_ui::widgets::card::Card;
 use kvero_ui::widgets::form_dialog::FormDialog;
 use kvero_ui::widgets::palette::Palette;
 use kvero_ui::window::NamedKey;

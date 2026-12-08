@@ -17,6 +17,12 @@
 //! left ([`Form::add_button_left`]). The container may own stops of its own at the front of the
 //! Tab order ([`Form::set_outer`]): a dialog's Copy buttons.
 //!
+//! A form can arm ([`Form::arm`]), as a safety question's does: until a moment after it shows
+//! (and again after the window comes back), the buttons that wait ([`Form::set_waits`]) are drawn
+//! inactive and a press of one does nothing, and the run key presses nothing at all, so a key or
+//! a click meant for something else does not answer it. A click on a button of such a form leaves
+//! the focus where it was, where a stray Enter answers nothing.
+//!
 //! A container that scrolls the fields says where they show ([`Form::set_view`]): a field
 //! scrolled out of it takes no press and no hover, so one under the footer cannot take a press
 //! meant for a button there. It asks where the keyboard is ([`Form::focus_span`]) to scroll that
@@ -29,6 +35,8 @@
 //! it. Text fields are [`TextField`]s, so they edit, undo and compose as every other text input
 //! does: a key goes to the focused field first, and the form acts only on what the field
 //! leaves, so while the input method composes every key is the field's.
+
+use std::time::Instant;
 
 use super::buttons::{ButtonLook, ButtonRow, FocusRing, button_width, checkbox, checkbox_radius, control_box, draw_button, focus_ring, is_run_key};
 use super::menu::{Entry, Menu, MenuAction, MenuItem};
@@ -165,6 +173,14 @@ pub struct Form<B> {
     sides: Vec<Side<B>>,
     side_hover: Option<usize>,
     buttons: ButtonRow<B>,
+    /// From when the buttons that wait, and the run key, act; `None` for a form that does not
+    /// arm.
+    arm_at: Option<Instant>,
+    /// The buttons that wait for the form to be armed.
+    waits: Vec<usize>,
+    /// The last draw showed the buttons that wait as waiting: once the form is armed it wants a
+    /// new frame, which nothing else may bring.
+    drawn_waiting: bool,
     focus: Focus,
     focused: bool,
     /// The field the pointer is over (the button row keeps its own).
@@ -197,6 +213,9 @@ impl<B: Copy> Form<B> {
             sides: Vec::new(),
             side_hover: None,
             buttons: ButtonRow::new(),
+            arm_at: None,
+            waits: Vec::new(),
+            drawn_waiting: false,
             focus: Focus::Field(0),
             focused: false,
             hover: None,
@@ -363,6 +382,34 @@ impl<B: Copy> Form<B> {
     /// The first primary button, if there is one.
     pub fn primary_button(&self) -> Option<usize> {
         self.buttons.primary()
+    }
+
+    /// Button `i` waits: it acts only once the form is armed ([`Form::arm`]).
+    pub fn set_waits(&mut self, i: usize) {
+        self.waits.push(i);
+    }
+
+    /// The buttons that wait, and the run key, act from `at` on: a moment after the form shows,
+    /// and again after the window comes back to the front. A form that is never told so does
+    /// not arm: its buttons act at once.
+    pub fn arm(&mut self, at: Instant) {
+        self.arm_at = Some(at);
+    }
+
+    /// Whether the buttons that wait act at `now`.
+    pub fn armed(&self, now: Instant) -> bool {
+        self.arm_at.is_none_or(|at| now >= at)
+    }
+
+    /// When the form becomes armed, for a redraw then; `None` once it is.
+    pub fn arming_at(&self, now: Instant) -> Option<Instant> {
+        self.arm_at.filter(|&at| now < at)
+    }
+
+    /// Whether the form was last drawn with its buttons waiting and is armed now: it is to be
+    /// drawn again, so they show they act.
+    pub fn armed_since_drawn(&self, now: Instant) -> bool {
+        self.drawn_waiting && self.armed(now)
     }
 
     /// What the `i`th button from the left stands for: for a test of a form's layout.
@@ -598,8 +645,12 @@ impl<B: Copy> Form<B> {
         FocusRing(ring)
     }
 
-    /// What pressing button `b` gives.
-    fn press(&self, b: usize) -> Reply<FormAction<B>> {
+    /// What pressing button `b` at `now` gives: nothing for a button that waits while the form
+    /// is not armed.
+    fn press(&self, b: usize, now: Instant) -> Reply<FormAction<B>> {
+        if self.waits.contains(&b) && !self.armed(now) {
+            return Reply::Handled;
+        }
         self.buttons.value(b).map_or(Reply::Handled, |v| Reply::Action(FormAction::Pressed(v)))
     }
 
@@ -801,14 +852,17 @@ impl<B: Copy> Form<B> {
 
     /// Draws the buttons in a footer `r`, centred in its height: the left ones from its left,
     /// the others ending at its right. A button whose value `live` says no to is drawn
-    /// inactive (the request card's, before it is armed).
+    /// inactive, as is a button that waits while the form is not armed.
     pub fn draw_buttons(&mut self, c: &mut Canvas, ui: &mut Ui, r: Rect, live: impl Fn(&B) -> bool) {
         let focused_button = match (self.focused, self.focus) {
             (true, Focus::Button(k)) => Some(k),
             _ => None,
         };
+        let armed = self.armed(ui.now);
+        self.drawn_waiting = self.arm_at.is_some() && !armed;
+        let waits = &self.waits;
         let y = r.y + (r.h - ButtonRow::<B>::height(ui)) / 2;
-        self.buttons.draw(c, ui, (r.x, r.right(), y), focused_button, live);
+        self.buttons.draw(c, ui, (r.x, r.right(), y), focused_button, |k, value| live(value) && (armed || !waits.contains(&k)));
     }
 
     /// The width the buttons set apart at the footer's left take, with the gap after them.
@@ -909,7 +963,7 @@ impl<B: Copy> Form<B> {
                     Focus::Field(i) if i < self.fields.len() => self.field_key(ui, host, i, input),
                     _ => Reply::Ignored,
                 };
-                if taken.handled() { taken } else { self.form_key(host, k) }
+                if taken.handled() { taken } else { self.form_key(host, k, ui.now) }
             }
             Input::Ime(_) => match self.focus {
                 Focus::Field(i) if self.input(i).is_some() => self.field_key(ui, host, i, input),
@@ -920,11 +974,14 @@ impl<B: Copy> Form<B> {
                 if *b != MouseButton::Left {
                     return Reply::Handled;
                 }
-                if hit != self.focus {
+                // A form that arms keeps the focus off a button clicked: where it was, a stray
+                // Enter answers nothing.
+                let keep = self.arm_at.is_some() && matches!(hit, Focus::Button(_));
+                if hit != self.focus && !keep {
                     self.set_focus(host, hit);
                 }
                 match hit {
-                    Focus::Button(k) => self.press(k),
+                    Focus::Button(k) => self.press(k, ui.now),
                     Focus::Side(k) => self.press_side(k),
                     Focus::Outer(_) => Reply::Handled,
                     Focus::Field(i) => match &mut self.fields[i].control {
@@ -965,10 +1022,10 @@ impl<B: Copy> Form<B> {
         }
     }
 
-    /// A key the focused field left: Tab moves on, Esc cancels, Enter presses a button (the run
-    /// key the default one, from anywhere); on a button Space presses it, and Left and Right
-    /// move to the next one.
-    fn form_key(&mut self, host: &mut dyn Host, k: &KeyInput) -> Reply<FormAction<B>> {
+    /// A key the focused field left at `now`: Tab moves on, Esc cancels, Enter presses a button
+    /// (the run key the default one, from anywhere, once the form is armed); on a button Space
+    /// presses it, and Left and Right move to the next one.
+    fn form_key(&mut self, host: &mut dyn Host, k: &KeyInput, now: Instant) -> Reply<FormAction<B>> {
         let ctrl = k.mods.control_key();
         match (&k.key, self.focus) {
             (Key::Named(NamedKey::Tab), _) if !ctrl && !k.mods.alt_key() => {
@@ -978,14 +1035,16 @@ impl<B: Copy> Form<B> {
                 Reply::Redraw
             }
             (Key::Named(NamedKey::Escape), _) => Reply::Action(FormAction::Cancel),
-            _ if is_run_key(k) => self.buttons.default_button().map_or(Reply::Handled, |b| self.press(b)),
+            // Before the form is armed the run key presses nothing, whichever button it would.
+            _ if is_run_key(k) && !self.armed(now) => Reply::Handled,
+            _ if is_run_key(k) => self.buttons.default_button().map_or(Reply::Handled, |b| self.press(b, now)),
             // The run key held, or with Shift or Alt: nothing.
             (Key::Named(NamedKey::Enter), _) if ctrl => Reply::Handled,
-            (Key::Named(NamedKey::Enter), Focus::Button(b)) => self.press(b),
+            (Key::Named(NamedKey::Enter), Focus::Button(b)) => self.press(b, now),
             (Key::Named(NamedKey::Enter | NamedKey::Space), Focus::Side(s)) if !ctrl => self.press_side(s),
             (Key::Named(NamedKey::Enter), Focus::Field(_)) if self.quiet_enter => Reply::Handled,
-            (Key::Named(NamedKey::Enter), Focus::Field(_)) => self.buttons.default_button().map_or(Reply::Handled, |b| self.press(b)),
-            (Key::Named(NamedKey::Space), Focus::Button(b)) => self.press(b),
+            (Key::Named(NamedKey::Enter), Focus::Field(_)) => self.buttons.default_button().map_or(Reply::Handled, |b| self.press(b, now)),
+            (Key::Named(NamedKey::Space), Focus::Button(b)) => self.press(b, now),
             (Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight), Focus::Button(b)) => {
                 self.focus = Focus::Button(self.buttons.step(b, k.key == Key::Named(NamedKey::ArrowRight)));
                 Reply::Redraw

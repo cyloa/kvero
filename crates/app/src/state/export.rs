@@ -11,8 +11,8 @@ use kvero_ui::widgets::{ButtonKind, Host};
 use crate::export::{ExportForm, Exported, FullResult, Job, Plan};
 use crate::fmt::{duration, thousands};
 use crate::pins::suggest_name;
-use crate::results::stale_note;
-use crate::tab::NoRerun;
+use crate::results::{ResultKey, ResultView, stale_note};
+use crate::tab::{NoRerun, QueryTab, ResultAt};
 
 use super::modal::{Choice, confirmation, confirmation_of};
 use super::{AppState, Confirm, Modal};
@@ -31,11 +31,9 @@ impl AppState {
             return self.ask(host, dialog, Confirm::CancelExport);
         }
         let t = self.tabs.active();
-        let Some(r) = t.shown_or_last_result() else {
-            if t.stale().is_some() {
-                return self.note(stale_note("export"), false, now);
-            }
-            return self.note("Run a query first: export writes its result to a file", false, now);
+        let r = match t.subject() {
+            Ok(r) => r,
+            Err(n) => return self.note(n.note("export", "Run a query first: export writes its result to a file"), false, now),
         };
         let name = suggest_name(t.engine(), &r.sql, &[]);
         // The format of the last export, and its extension.
@@ -67,7 +65,7 @@ impl AppState {
             name: if first_table(t.engine(), &r.sql).is_some() { r.name.clone() } else { String::new() },
             connection: t.connection().id.clone(),
             dialect: t.engine(),
-            sql: r.rerun.clone().unwrap_or_else(|| r.sql.clone()),
+            sql: r.rerun_sql().to_string(),
             // What the loaded rows are as the grid shows them: filtered, fewer.
             rows: r.shown_rows(),
             columns: r.set.columns().len(),
@@ -75,7 +73,7 @@ impl AppState {
             viewed: r.is_viewed(),
             full,
             database,
-            origin: r.origin,
+            result: r.key(),
         };
         let mut form = ExportForm::new(of, &path, &self.export_choices);
         form.range = r.range;
@@ -109,8 +107,8 @@ impl AppState {
         }
         // The result the dialog was opened on, and none other: a run since may have replaced
         // it, and its rows would go out under this dialog's name and SQL.
-        let origin = f.origin;
-        let result_of = |t| opened_on(t, origin);
+        let key = f.result;
+        let result_of = |t| opened_on(t, key);
         if self.tabs.get(f.tab).is_some_and(|t| result_of(t).is_none()) {
             return f.problem("The result this dialog was opened on is gone: a run since replaced it. Open the export again for the result that shows");
         }
@@ -196,7 +194,9 @@ impl AppState {
     pub(super) fn export_done(&mut self, export: ExportId, end: &JobEnd<u64>, now: Instant) -> bool {
         let Some(job) = self.export.take_if(|j| j.export == export) else { return false };
         // A full export ran its SQL again, which the history has now.
-        self.side_history_stale |= job.full;
+        if job.full {
+            self.side_history.mark_stale();
+        }
         let where_ = crate::files::display(&job.path);
         match end {
             JobEnd::Done(rows) => {
@@ -211,11 +211,11 @@ impl AppState {
     }
 }
 
-/// The result of tab `t` an export dialog was opened on, by its `origin`; one without an origin
-/// is the one that shows (or the last one), as when the dialog opened.
-fn opened_on(t: &crate::tab::QueryTab, origin: Option<(kvero_engine::RunId, u32)>) -> Option<&crate::results::ResultView> {
-    match origin {
-        Some(o) => t.output.results.iter().find(|r| r.origin == Some(o)),
-        None => t.shown_or_last_result(),
+/// Result `key` of tab `t`, which an export dialog was opened on, while it is one of the tab's
+/// results.
+fn opened_on(t: &QueryTab, key: ResultKey) -> Option<&ResultView> {
+    match t.find_result(key)? {
+        ResultAt::Live(i) => t.results().get(i),
+        ResultAt::Stale => None,
     }
 }

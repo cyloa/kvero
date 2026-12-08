@@ -3,11 +3,11 @@
 //! fields and hands on only its answer ([`ModalReply`]); what the answer does needs the window,
 //! and is done here.
 
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use kvero_engine::{Answer, Command, PinRequest, PromptKind, TabId};
-use kvero_ui::widgets::card::{Card, CardAction};
 use kvero_ui::widgets::dialog::Body;
 use kvero_ui::widgets::form::{Form, FormAction};
 use kvero_ui::widgets::form_dialog::FormDialog;
@@ -15,12 +15,14 @@ use kvero_ui::widgets::palette::{Palette, PaletteAction};
 use kvero_ui::widgets::{ButtonKind, Host, Input, Overlay, Reply, Ui};
 use kvero_ui::window::MouseButton;
 
+use crate::card::{Card, CardAction};
 use crate::connections::{ConnForm, FormButton, ScriptForm, SshButton, SshForm};
 use crate::export::{ExportForm, Plan};
 use crate::files::PathPrompt;
 use crate::history::HistoryView;
+use crate::panel::ModalReply;
 use crate::pins::PinForm;
-use crate::prompts::{ModalReply, PromptDialog};
+use crate::prompts::PromptDialog;
 use crate::results::ResultKey;
 use crate::tab::{ResultAt, RunText};
 use crate::time_range::RangeForm;
@@ -28,6 +30,7 @@ use crate::upload::{Decided, PickOption, UploadButton, UploadForm, UploadPick};
 
 use super::AppState;
 use super::mcp;
+use super::pins::AfterRefresh;
 use super::transactions::AfterTx;
 
 /// What a confirmation dialog confirms.
@@ -73,7 +76,7 @@ pub enum Confirm {
     /// Refreshing pins whose SQL does more than read: refreshing runs it again.
     RefreshPins {
         names: Vec<String>,
-        then: Option<(TabId, RunText)>,
+        then: Option<AfterRefresh>,
     },
     /// A transaction is open where a session is about to end: rolled back (the session ends,
     /// and the server rolls back), or committed first.
@@ -174,6 +177,11 @@ impl Modal {
         }
     }
 
+    /// Tells it whether it has the keyboard.
+    pub(super) fn set_focused(&mut self, host: &mut dyn Host, on: bool) {
+        self.overlay().set_focused(host, on);
+    }
+
     /// Whether it glides: only the palettes do.
     pub fn animating(&self) -> bool {
         match self {
@@ -213,6 +221,107 @@ impl Modal {
     }
 }
 
+/// The modals over the window, the one on top last: it takes all input and has the keyboard.
+/// What changes the stack goes through its methods, which tell a modal as it takes or loses the
+/// keyboard by coming to or leaving the top, and the cards' arming is asked of all of them at
+/// once. The modals are read through the slice it derefs to, and changed in place through
+/// [`Modals::last_mut`], [`Modals::get_mut`] and [`Modals::iter_mut`]; the slice itself is not
+/// handed out to change, so no modal takes another's place but through [`Modals::replace`].
+#[derive(Default)]
+pub struct Modals(Vec<Modal>);
+
+impl Deref for Modals {
+    type Target = [Modal];
+
+    fn deref(&self) -> &[Modal] {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a Modals {
+    type Item = &'a Modal;
+    type IntoIter = std::slice::Iter<'a, Modal>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Modals {
+    type Item = &'a mut Modal;
+    type IntoIter = std::slice::IterMut<'a, Modal>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
+}
+
+impl Modals {
+    /// The top modal, to change in place.
+    pub(super) fn last_mut(&mut self) -> Option<&mut Modal> {
+        self.0.last_mut()
+    }
+
+    /// The modal at depth `at`, to change in place.
+    pub(super) fn get_mut(&mut self, at: usize) -> Option<&mut Modal> {
+        self.0.get_mut(at)
+    }
+
+    /// Each modal from the bottom up, to change in place.
+    pub(super) fn iter_mut(&mut self) -> std::slice::IterMut<'_, Modal> {
+        self.0.iter_mut()
+    }
+
+    /// Puts `m` on top. It is told it has the keyboard as the focus is moved to it
+    /// ([`AppState::push_modal`]).
+    fn push(&mut self, m: Modal) {
+        self.0.push(m);
+    }
+
+    /// Takes the top modal off, telling it it lost the keyboard.
+    fn pop(&mut self, host: &mut dyn Host) -> Option<Modal> {
+        let mut m = self.0.pop()?;
+        m.set_focused(host, false);
+        Some(m)
+    }
+
+    /// Takes the modal at depth `at` off: from under the top, which keeps the keyboard, or the
+    /// top one, as [`Modals::pop`].
+    fn remove(&mut self, host: &mut dyn Host, at: usize) -> Option<Modal> {
+        if at + 1 == self.0.len() {
+            return self.pop(host);
+        }
+        (at < self.0.len()).then(|| self.0.remove(at))
+    }
+
+    /// Puts `m` in place of the modal at depth `at` (the request card made again for the queue
+    /// as it is now). On top, it has the keyboard as the one it replaces had.
+    pub(super) fn replace(&mut self, host: &mut dyn Host, at: usize, mut m: Modal) {
+        if at + 1 == self.0.len() {
+            m.set_focused(host, true);
+        }
+        self.0[at] = m;
+    }
+
+    /// The window came back to the front at `now`: the open cards wait a moment again.
+    pub(super) fn arm_cards(&mut self, now: Instant) {
+        for m in &mut self.0 {
+            m.arm(now + mcp::ARM_DELAY);
+        }
+    }
+
+    /// When an open card becomes armed, for a frame then.
+    pub(super) fn card_deadline(&self, now: Instant) -> Option<Instant> {
+        self.0.iter().filter_map(|m| m.arming_at(now)).min()
+    }
+
+    /// Whether an open card was drawn waiting and is armed now: its buttons are to be drawn
+    /// as acting.
+    pub(super) fn cards_armed_since_drawn(&self, now: Instant) -> bool {
+        self.0.iter().any(|m| m.armed_since_drawn(now))
+    }
+}
+
 /// What the window does once a modal answered.
 enum Then {
     Redraw(bool),
@@ -238,7 +347,7 @@ enum Then {
     PathGo,
     ExportGo,
     RangeGo,
-    Card(kvero_ui::widgets::card::CardAction<mcp::CardCmd>),
+    Card(CardAction<mcp::CardCmd>),
     UploadPicked(PickOption),
     Upload(UploadButton),
 }
@@ -255,11 +364,6 @@ impl<A> ModalReply<A> {
 }
 
 impl AppState {
-    /// Tells modal `m` whether it has the keyboard.
-    pub(super) fn modal_focus(m: &mut Modal, host: &mut dyn Host, on: bool) {
-        m.overlay().set_focused(host, on);
-    }
-
     /// Shows `m` over the window and what was over it; it takes the keyboard.
     pub(super) fn push_modal(&mut self, host: &mut dyn Host, m: Modal) {
         self.menu = None;
@@ -267,21 +371,23 @@ impl AppState {
         self.focus_new_modal(host);
     }
 
-    /// Puts `m` in place of the modal at depth `at` (the request card made again for the queue
-    /// as it is now). On top, it has the keyboard as the one it replaces had.
-    pub(super) fn replace_modal(&mut self, host: &mut dyn Host, at: usize, mut m: Modal) {
-        if at + 1 == self.modals.len() {
-            Self::modal_focus(&mut m, host, true);
-        }
-        self.modals[at] = m;
-    }
-
     /// Takes the top modal off; the keyboard goes back to what is under it.
     pub(super) fn pop_modal(&mut self, host: &mut dyn Host) -> Option<Modal> {
-        let mut m = self.modals.pop()?;
-        Self::modal_focus(&mut m, host, false);
+        let m = self.modals.pop(host)?;
         self.reconcile_focus(host);
         Some(m)
+    }
+
+    /// Takes the modal at depth `at` off, wherever it is (a card whose queue emptied, an upload
+    /// dialog whose upload ended, under another modal or on top); from the top, the keyboard
+    /// goes back to what is under it.
+    pub(super) fn remove_modal(&mut self, host: &mut dyn Host, at: usize) -> Option<Modal> {
+        let top = at + 1 == self.modals.len();
+        let m = self.modals.remove(host, at);
+        if top {
+            self.reconcile_focus(host);
+        }
+        m
     }
 
     pub(super) fn modal_input(&mut self, host: &mut dyn Host, input: &Input, now: Instant) -> bool {
@@ -387,7 +493,7 @@ impl AppState {
                 // result's only. A result gone stale gave up what waited as it went.
                 if let Confirm::LoadRest { tab, result } = what
                     && let Ok(ResultAt::Live(i)) = self.result_of(tab, result)
-                    && let Some(r) = self.tabs.get_mut(tab).and_then(|t| t.output.results.get_mut(i))
+                    && let Some(r) = self.tabs.get_mut(tab).and_then(|t| t.result_mut(i))
                 {
                     r.give_up_waiting();
                 }
@@ -420,7 +526,7 @@ impl AppState {
         // SQLite. Only what the engine reported as begun and not ended counts: a pin a refresh
         // skipped or never reached, and a refused one, end without a PinDone.
         let name = p.name();
-        if self.pinning.iter().any(|j| j.name.trim().eq_ignore_ascii_case(name.trim())) {
+        if self.pins.name_under_way(&name) {
             p.name_problem("a pin of this name is still being made: wait for it, or stop it in the list first");
             return p.focus_problem(host);
         }
@@ -428,24 +534,6 @@ impl AppState {
         let tab = p.tab;
         self.pop_modal(host);
         self.send(Command::Pin { pin, tab: Some(tab) });
-    }
-
-    /// The window came back to the front: the open cards wait a moment again.
-    pub(super) fn arm_cards(&mut self, now: Instant) {
-        for m in &mut self.modals {
-            m.arm(now + mcp::ARM_DELAY);
-        }
-    }
-
-    /// When an open card becomes armed, for a frame then.
-    pub(super) fn card_deadline(&self, now: Instant) -> Option<Instant> {
-        self.modals.iter().filter_map(|m| m.arming_at(now)).min()
-    }
-
-    /// Whether an open card was drawn waiting and is armed now: its buttons are to be drawn
-    /// as acting.
-    pub(super) fn cards_armed_since_drawn(&self, now: Instant) -> bool {
-        self.modals.iter().any(|m| m.armed_since_drawn(now))
     }
 
     /// Asks `dialog` before doing `what`.
@@ -481,5 +569,74 @@ impl AppState {
             Confirm::LargeUpload { upload, decided } => self.send_upload(upload, *decided),
             Confirm::ReferenceValue { tab, result, typed } => self.reference_value_typed(tab, result, &typed, now),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kvero_ui::widgets::MemoryHost;
+
+    use super::*;
+
+    fn info() -> Modal {
+        Modal::Info(Box::new(FormDialog::message("Host key changed", Body::text("…"), Form::new())))
+    }
+
+    fn safety(now: Instant) -> Modal {
+        Modal::Safety { card: Box::new(Card::new("Run on prod?", now)), what: Confirm::CancelExport }
+    }
+
+    fn kinds(m: &Modals) -> Vec<&'static str> {
+        m.iter()
+            .map(|m| match m {
+                Modal::Info(_) => "info",
+                Modal::Safety { .. } => "safety",
+                Modal::Confirm { .. } => "confirm",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    /// A modal comes off wherever it is in the stack: from under the top, the others keep their
+    /// order; from the top, as a pop. A place past the top takes nothing off.
+    #[test]
+    fn a_modal_comes_off_from_anywhere_in_the_stack() {
+        let (mut host, now) = (MemoryHost::default(), Instant::now());
+        let mut m = Modals::default();
+        m.push(info());
+        m.push(safety(now));
+        m.push(Modal::Confirm { dialog: Box::new(confirmation("Drop?", "…", "Drop", ButtonKind::Destructive)), what: Confirm::CancelExport });
+        assert!(matches!(m.remove(&mut host, 0), Some(Modal::Info(_))));
+        assert_eq!(kinds(&m), ["safety", "confirm"]);
+        assert!(m.remove(&mut host, 5).is_none());
+        assert!(matches!(m.remove(&mut host, 1), Some(Modal::Confirm { .. })));
+        assert_eq!(kinds(&m), ["safety"]);
+        m.replace(&mut host, 0, info());
+        assert_eq!(kinds(&m), ["info"]);
+        assert!(m.pop(&mut host).is_some() && m.is_empty());
+    }
+
+    /// The cards among the modals become armed at their own times, and the window's deadline is
+    /// the first of them; coming back to the front makes every card wait again. Other modals
+    /// have no arming.
+    #[test]
+    fn the_cards_wait_again_when_the_window_comes_back() {
+        let now = Instant::now();
+        let mut m = Modals::default();
+        m.push(info());
+        m.push(safety(now));
+        assert_eq!(m.card_deadline(now), None, "armed as it was made");
+        let later = safety(now);
+        let Modal::Safety { mut card, what } = later else { unreachable!() };
+        card.arm(now + Duration::from_secs(5));
+        m.push(Modal::Safety { card, what });
+        assert_eq!(m.card_deadline(now), Some(now + Duration::from_secs(5)));
+        let back = now + Duration::from_secs(1);
+        m.arm_cards(back);
+        assert_eq!(m.card_deadline(back), Some(back + mcp::ARM_DELAY));
+        assert_eq!(m.card_deadline(back + mcp::ARM_DELAY), None);
+        assert!(!m.cards_armed_since_drawn(back + mcp::ARM_DELAY), "never drawn waiting");
     }
 }

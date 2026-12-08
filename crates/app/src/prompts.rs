@@ -1,8 +1,7 @@
-//! Modal panels: what an input to one comes to ([`ModalReply`]), the first rows of a safety
-//! question (where it runs: [`env_strip`]; what the SQL does: [`verdict`]), and the engine's
-//! questions (PLAN section 7: unknown host keys, passwords, passphrases, keyboard-interactive;
-//! section 6: a SQL Server that knows only outdated TLS), drawn as the connection, SSH and pin
-//! forms are, in a [`FormDialog`].
+//! The engine's questions (PLAN section 7: unknown host keys, passwords, passphrases,
+//! keyboard-interactive; section 6: a SQL Server that knows only outdated TLS), drawn as the
+//! connection, SSH and pin forms are, in a [`FormDialog`]; and the dialog and the Messages line
+//! of a host key that failed the connection.
 //!
 //! The engine's questions arrive as [`Event::Prompt`](kvero_engine::Event::Prompt) and are
 //! answered with [`Command::Answer`](kvero_engine::Command::Answer). Each shows the host that
@@ -13,128 +12,18 @@
 //! and [`host_key_failure`] says so in a danger dialog with only Close. Fingerprints and
 //! commands sit on lines of their own in the monospace face, with a Copy button each.
 
-use kvero_core::config::{Connection, Env};
-use kvero_core::driver::{DbError, Engine, HostKeyFailure, Language, Stage};
-use kvero_core::query::Outline;
+use kvero_core::driver::{DbError, HostKeyFailure, Stage};
 use kvero_core::secrets::{KeyringStatus, Secret};
 use kvero_engine::{Answer, HopChain, HostKeyDecision, LoginTarget, PromptKind};
 use kvero_ssh::HostKeyError;
 use kvero_ui::metrics::PANEL_WIDE;
-use kvero_ui::theme::{EnvColors, Theme};
-use kvero_ui::widgets::card::{EnvStrip, Verdict};
 use kvero_ui::widgets::dialog::{Block, Body, Hop, HopState};
 use kvero_ui::widgets::form::{Form, FormAction};
 use kvero_ui::widgets::form_dialog::FormDialog;
 use kvero_ui::widgets::{ButtonKind, Host, Input, Reply, Ui};
 
-use crate::colors::look_as;
 use crate::fmt::host_port;
-
-/// What came of an input to a modal panel, for the window to act on. A form reacts to its own
-/// fields itself (a field that fills in another, a note that follows a choice); what it hands
-/// on is what needs the window: its answer.
-#[derive(Debug)]
-pub enum ModalReply<A> {
-    /// Taken; whether to draw again.
-    Redraw(bool),
-    /// Done without an answer (Esc, Cancel): the panel goes.
-    Close,
-    /// The panel's answer.
-    Act(A),
-}
-
-impl<A> ModalReply<A> {
-    /// The same reply with the answer made into another.
-    pub fn map<B>(self, f: impl FnOnce(A) -> B) -> ModalReply<B> {
-        match self {
-            ModalReply::Redraw(r) => ModalReply::Redraw(r),
-            ModalReply::Close => ModalReply::Close,
-            ModalReply::Act(a) => ModalReply::Act(f(a)),
-        }
-    }
-
-    /// A widget's reply that was not an answer.
-    pub fn shown<X>(r: &Reply<X>) -> ModalReply<A> {
-        ModalReply::Redraw(r.redraw())
-    }
-}
-
-impl<A: PartialEq> ModalReply<A> {
-    /// A form's reply as its panel's, for a form whose buttons are its answers: Esc and the
-    /// `cancel` button close the panel, another button is the answer, and the rest (a field
-    /// that changed, which the form took care of) only wants drawing.
-    pub fn of_form(r: Reply<FormAction<A>>, cancel: A) -> ModalReply<A> {
-        match r {
-            Reply::Action(FormAction::Pressed(b)) if b != cancel => ModalReply::Act(b),
-            Reply::Action(FormAction::Pressed(_) | FormAction::Cancel) => ModalReply::Close,
-            r => ModalReply::shown(&r),
-        }
-    }
-}
-
-/// Makes a form that shows itself in its `dialog` field, a [`FormDialog`], an
-/// [`Overlay`](kvero_ui::widgets::Overlay): the window focuses and draws it as it does the dialog.
-macro_rules! form_overlay {
-    ($form:ty) => {
-        impl kvero_ui::widgets::Overlay for $form {
-            fn set_focused(&mut self, host: &mut dyn kvero_ui::widgets::Host, focused: bool) {
-                self.dialog.set_focused(host, focused);
-            }
-
-            fn draw(&mut self, c: &mut kvero_ui::canvas::Canvas, ui: &mut kvero_ui::widgets::Ui, window: kvero_ui::canvas::Rect) {
-                self.dialog.draw(c, ui, window);
-            }
-        }
-    };
-}
-pub(crate) use form_overlay;
-
-/// The lines of `sql` a dialog shows of it: the first few, each cut to a length a dialog
-/// holds, with `…` for what is left out.
-pub fn sql_excerpt(sql: &str) -> String {
-    const LINES: usize = 6;
-    const CHARS: usize = 110;
-    let lines: Vec<&str> = sql.trim().lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
-    let mut out: Vec<String> = lines
-        .iter()
-        .take(LINES)
-        .map(|l| if l.chars().count() > CHARS { format!("{}…", l.chars().take(CHARS).collect::<String>()) } else { l.to_string() })
-        .collect();
-    if lines.len() > LINES {
-        out.push(format!("… and {} more lines", lines.len() - LINES));
-    }
-    out.join("\n")
-}
-
-/// The first row of a safety question (a write on production, an MCP client's request): the
-/// environment `env` as a word, the connection's name and its database (a SQLite file by its
-/// name). A solid block on production, a tint elsewhere, neutral without an environment.
-pub fn env_strip(theme: &Theme, c: &Connection, env: Option<Env>) -> EnvStrip {
-    let neutral = EnvColors { env: theme.sel_blur, on: theme.fg, tint: theme.sel_blur, text: theme.fg_muted, inactive: theme.sel_blur };
-    let look = look_as(theme, c, env);
-    EnvStrip {
-        word: look.word.map(str::to_string),
-        connection: c.name.clone(),
-        database: look.place,
-        colors: look.colors.unwrap_or(neutral),
-        solid: look.solid,
-    }
-}
-
-/// What a text does, as a safety question says it before the text: "writes" or "reads", the
-/// tables it names, and the verbs and count of the statements that run ("DELETE, 1
-/// statement"), as core outlines them ([`outline`](kvero_core::query::outline): in T-SQL, looked
-/// through `IF`, `WHILE` and blocks); for KQL, the table each query starts from and the count of
-/// queries. `hot` when it writes where that is confirmed (production).
-pub fn verdict(engine: Engine, o: &Outline, writes: bool, hot: bool) -> Verdict {
-    let (one, many) = match engine.language() {
-        Language::Sql => ("statement", "statements"),
-        Language::Kql => ("query", "queries"),
-    };
-    let count = if o.count == 1 { format!("1 {one}") } else { format!("{} {many}", o.count) };
-    let detail = if o.verbs.is_empty() { count } else { format!("{}, {count}", o.verbs.join(", ")) };
-    Verdict { word: if writes { "writes" } else { "reads" }.into(), tables: o.tables.clone(), detail, hot }
-}
+use crate::panel::{ModalReply, form_overlay};
 
 /// An engine question on screen.
 pub struct PromptDialog {
@@ -143,19 +32,59 @@ pub struct PromptDialog {
     dialog: FormDialog<Choice>,
     /// The question in full, on one line.
     question: String,
+    /// What Esc answers: what the safe button answers.
+    esc: Choice,
     /// The form's fields: the secrets typed, and the "remember" checkbox if there is one.
     secrets: Vec<usize>,
     remember: Option<usize>,
 }
 
-/// What a button of the question answers.
+/// What an engine question says, in plain text: its title, whose question it is (after the
+/// title), the question in full on one line, and the message under it.
+struct Heading {
+    title: String,
+    subtitle: String,
+    question: String,
+    message: String,
+}
+
+/// What a button of a question answers, named by its answer: the same button answers the same
+/// whichever question it is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
+    /// The question is not answered: the connection does not go on.
     Cancel,
+    /// The host key is not trusted.
     Reject,
-    Once,
-    Save,
-    Submit,
+    /// The host key is trusted for this connection only.
+    HostOnce,
+    /// The host key is trusted and saved in known_hosts.
+    HostSave,
+    /// What the question asks to allow (outdated TLS, a script) is allowed this time.
+    AllowOnce,
+    /// Allowed, and saved: in the profile, or for a connection test in its form.
+    AllowSave,
+    /// The one secret typed, remembered or not.
+    Secret,
+    /// What was typed into each field, in order (a keyboard-interactive round).
+    Secrets,
+}
+
+impl Choice {
+    /// The answer to the engine. `typed` is what the question's fields hold, in order, and
+    /// `remember` whether its "Remember" is ticked; only a choice that sends a secret reads them.
+    fn answer(self, typed: impl FnOnce() -> Vec<Secret>, remember: bool) -> Answer {
+        match self {
+            Choice::Cancel => Answer::Cancel,
+            Choice::Reject => Answer::HostKey(HostKeyDecision::Reject),
+            Choice::HostOnce => Answer::HostKey(HostKeyDecision::AcceptOnce),
+            Choice::HostSave => Answer::HostKey(HostKeyDecision::AcceptAndSave),
+            Choice::AllowOnce => Answer::Allow { remember: false },
+            Choice::AllowSave => Answer::Allow { remember: true },
+            Choice::Secret => Answer::Secret { secret: typed().into_iter().next().unwrap_or_else(|| Secret::new("")), remember },
+            Choice::Secrets => Answer::Secrets(typed()),
+        }
+    }
 }
 
 /// Said under the question for a pasted Entra ID token.
@@ -246,8 +175,11 @@ impl PromptDialog {
         let can_remember = !matches!(keyring, KeyringStatus::SessionOnly(_));
         let mut blocks = Vec::new();
         let mut keys = Vec::new();
-        // The title, whose question it is, the question in full, and the message.
-        let (title, subtitle, question, message) = match &kind {
+        // Esc answers as Cancel does. A question that asks to trust or allow something is wide,
+        // for what it explains.
+        let mut esc = Choice::Cancel;
+        let mut wide = false;
+        let heading = match &kind {
             PromptKind::HostKey(k) => {
                 let at = format!("{}:{}", k.host, k.port);
                 blocks.push(Block::Text(format!(
@@ -271,11 +203,18 @@ impl PromptDialog {
                 // The dialog takes the focus whenever the engine asks, maybe while the user is
                 // typing: Enter must not trust a key. Cancel is the default button and has the
                 // focus; the ways to trust are set apart at the left.
-                form.add_button_left("Trust once", ButtonKind::Normal, Choice::Once);
-                form.add_button_left("Trust and save", ButtonKind::Normal, Choice::Save);
+                form.add_button_left("Trust once", ButtonKind::Normal, Choice::HostOnce);
+                form.add_button_left("Trust and save", ButtonKind::Normal, Choice::HostSave);
                 let cancel = form.add_button("Cancel", ButtonKind::Normal, Choice::Reject);
                 form.set_default(cancel);
-                ("Unknown host key".to_string(), k.host.clone(), format!("The SSH host {} is not known", k.host), String::new())
+                esc = Choice::Reject;
+                wide = true;
+                Heading {
+                    title: "Unknown host key".to_string(),
+                    subtitle: k.host.clone(),
+                    question: format!("The SSH host {} is not known", k.host),
+                    message: String::new(),
+                }
             }
             // The question names the SSH profile that logs in: two profiles may reach the same
             // host as the same user. "Remember" only where the engine would look it up again.
@@ -286,10 +225,14 @@ impl PromptDialog {
                     remember = Some(form.add_checkbox("Remember", false));
                 }
                 form.add_button("Cancel", ButtonKind::Normal, Choice::Cancel);
-                form.add_button("Connect", ButtonKind::Primary, Choice::Submit);
+                form.add_button("Connect", ButtonKind::Primary, Choice::Secret);
                 keys = answer_keys("connects");
-                let question = format!("SSH password for {}@{} (profile {})", t.user, t.host, t.profile);
-                ("SSH password".to_string(), format!("profile {}", t.profile), question, keyring_note(keyring, false).unwrap_or("").to_string())
+                Heading {
+                    title: "SSH password".to_string(),
+                    subtitle: format!("profile {}", t.profile),
+                    question: format!("SSH password for {}@{} (profile {})", t.user, t.host, t.profile),
+                    message: keyring_note(keyring, false).unwrap_or("").to_string(),
+                }
             }
             PromptKind::KeyPassphrase { target, key, can_remember: kept } => {
                 blocks.push(login_hops(target));
@@ -298,10 +241,14 @@ impl PromptDialog {
                     remember = Some(form.add_checkbox("Remember", false));
                 }
                 form.add_button("Cancel", ButtonKind::Normal, Choice::Cancel);
-                form.add_button("Unlock", ButtonKind::Primary, Choice::Submit);
+                form.add_button("Unlock", ButtonKind::Primary, Choice::Secret);
                 keys = answer_keys("unlocks");
-                let question = format!("Passphrase for the key {} (profile {})", key.display(), target.profile);
-                ("Key passphrase".to_string(), format!("profile {}", target.profile), question, keyring_note(keyring, false).unwrap_or("").to_string())
+                Heading {
+                    title: "Key passphrase".to_string(),
+                    subtitle: format!("profile {}", target.profile),
+                    question: format!("Passphrase for the key {} (profile {})", key.display(), target.profile),
+                    message: keyring_note(keyring, false).unwrap_or("").to_string(),
+                }
             }
             PromptKind::KeyboardInteractive(round) => {
                 let t = &round.target;
@@ -322,9 +269,14 @@ impl PromptDialog {
                     m.push_str(&round.instructions);
                 }
                 form.add_button("Cancel", ButtonKind::Normal, Choice::Cancel);
-                form.add_button("Continue", ButtonKind::Primary, Choice::Submit);
+                form.add_button("Continue", ButtonKind::Primary, Choice::Secrets);
                 keys = answer_keys("continues");
-                ("SSH login".to_string(), format!("{}@{} · profile {}", t.user, t.host, t.profile), format!("{}@{} asks", t.user, t.host), m)
+                Heading {
+                    title: "SSH login".to_string(),
+                    subtitle: format!("{}@{} · profile {}", t.user, t.host, t.profile),
+                    question: format!("{}@{} asks", t.user, t.host),
+                    message: m,
+                }
             }
             PromptKind::DatabasePassword { connection, name, user, retry } => {
                 secrets.push(form.add_password(&format!("Password for {user}")));
@@ -342,9 +294,14 @@ impl PromptDialog {
                     m.push_str(n);
                 }
                 form.add_button("Cancel", ButtonKind::Normal, Choice::Cancel);
-                form.add_button("Connect", ButtonKind::Primary, Choice::Submit);
+                form.add_button("Connect", ButtonKind::Primary, Choice::Secret);
                 keys = answer_keys("connects");
-                ("Database password".to_string(), name.clone(), format!("Password for {user} on {name}"), m.trim().to_string())
+                Heading {
+                    title: "Database password".to_string(),
+                    subtitle: name.clone(),
+                    question: format!("Password for {user} on {name}"),
+                    message: m.trim().to_string(),
+                }
             }
             PromptKind::EntraToken { name, again, .. } => {
                 secrets.push(form.add_password("Access token"));
@@ -355,9 +312,9 @@ impl PromptDialog {
                 }
                 m.push_str(ENTRA_TOKEN_NOTE);
                 form.add_button("Cancel", ButtonKind::Normal, Choice::Cancel);
-                form.add_button("Connect", ButtonKind::Primary, Choice::Submit);
+                form.add_button("Connect", ButtonKind::Primary, Choice::Secret);
                 keys = answer_keys("connects");
-                ("Entra ID token".to_string(), name.clone(), format!("Access token for {name}"), m)
+                Heading { title: "Entra ID token".to_string(), subtitle: name.clone(), question: format!("Access token for {name}"), message: m }
             }
             PromptKind::LegacyTls { connection, name, host, reason } => {
                 blocks.push(Block::Text(format!(
@@ -370,11 +327,17 @@ impl PromptDialog {
                 // As for a host key, Enter must not allow it: Cancel is the default button.
                 // Saving goes into the profile, or for a test into its form.
                 let save = if connection.is_none() { "Allow in the form" } else { "Allow and save" };
-                form.add_button_left("Allow once", ButtonKind::Normal, Choice::Once);
-                form.add_button_left(save, ButtonKind::Normal, Choice::Save);
+                form.add_button_left("Allow once", ButtonKind::Normal, Choice::AllowOnce);
+                form.add_button_left(save, ButtonKind::Normal, Choice::AllowSave);
                 let cancel = form.add_button("Cancel", ButtonKind::Normal, Choice::Cancel);
                 form.set_default(cancel);
-                ("Outdated TLS".to_string(), name.clone(), format!("{host} refused the TLS handshake"), String::new())
+                wide = true;
+                Heading {
+                    title: "Outdated TLS".to_string(),
+                    subtitle: name.clone(),
+                    question: format!("{host} refused the TLS handshake"),
+                    message: String::new(),
+                }
             }
             // PLAN-CONNECT-SCRIPT section 7: a program named in connections.toml, which may have
             // changed in a synced folder, never runs without the user's word.
@@ -395,20 +358,26 @@ impl PromptDialog {
                     .to_string(),
                 ));
                 // As for a host key, Enter must not run it: "Don't run" is the default button.
-                form.add_button_left("Run", ButtonKind::Normal, Choice::Once);
+                form.add_button_left("Run", ButtonKind::Normal, Choice::AllowOnce);
                 let cancel = form.add_button("Don't run", ButtonKind::Normal, Choice::Cancel);
                 form.set_default(cancel);
-                ("Script before connecting".to_string(), name.clone(), format!("Run {script} before connecting?"), String::new())
+                wide = true;
+                Heading {
+                    title: "Script before connecting".to_string(),
+                    subtitle: name.clone(),
+                    question: format!("Run {script} before connecting?"),
+                    message: String::new(),
+                }
             }
         };
-        let mut dialog = FormDialog::new(&title, &message, form);
-        dialog.subtitle = subtitle;
+        let mut dialog = FormDialog::new(&heading.title, &heading.message, form);
+        dialog.subtitle = heading.subtitle;
         dialog.body = Body::new(blocks);
         dialog.keys = keys;
-        if matches!(kind, PromptKind::HostKey(_) | PromptKind::LegacyTls { .. } | PromptKind::RunScript { .. }) {
+        if wide {
             dialog.width = PANEL_WIDE;
         }
-        PromptDialog { prompt, kind, dialog, question, secrets, remember }
+        PromptDialog { prompt, kind, dialog, question: heading.question, esc, secrets, remember }
     }
 
     /// Whether the secret should go into the keyring.
@@ -450,34 +419,16 @@ impl PromptDialog {
         }
     }
 
-    /// The answer `c` gives.
+    /// The answer `c` gives, with what the fields hold.
     fn answer_for(&self, c: Choice) -> Answer {
-        match c {
-            Choice::Cancel => Answer::Cancel,
-            Choice::Reject => Answer::HostKey(HostKeyDecision::Reject),
-            Choice::Once | Choice::Save if matches!(self.kind, PromptKind::LegacyTls { .. } | PromptKind::RunScript { .. }) => {
-                Answer::Allow { remember: c == Choice::Save }
-            }
-            Choice::Once => Answer::HostKey(HostKeyDecision::AcceptOnce),
-            Choice::Save => Answer::HostKey(HostKeyDecision::AcceptAndSave),
-            Choice::Submit => {
-                let values: Vec<Secret> = self.secrets.iter().map(|&i| Secret::new(self.dialog.form.value(i))).collect();
-                match &self.kind {
-                    PromptKind::KeyboardInteractive(_) => Answer::Secrets(values),
-                    _ => Answer::Secret { secret: values.into_iter().next().unwrap_or_else(|| Secret::new("")), remember: self.remember() },
-                }
-            }
-        }
+        c.answer(|| self.secrets.iter().map(|&i| Secret::new(self.dialog.form.value(i))).collect(), self.remember())
     }
 
     /// Input; the answer once the user gave one (Esc and Cancel are answers too).
     pub fn handle(&mut self, ui: &mut Ui, host: &mut dyn Host, input: &Input) -> ModalReply<Answer> {
         match self.dialog.handle(ui, host, input) {
             Reply::Action(FormAction::Pressed(c)) => ModalReply::Act(self.answer_for(c)),
-            Reply::Action(FormAction::Cancel) => ModalReply::Act(match self.kind {
-                PromptKind::HostKey(_) => Answer::HostKey(HostKeyDecision::Reject),
-                _ => Answer::Cancel,
-            }),
+            Reply::Action(FormAction::Cancel) => ModalReply::Act(self.answer_for(self.esc)),
             r => ModalReply::shown(&r),
         }
     }
@@ -676,6 +627,50 @@ mod tests {
         typed(&mut d, "x");
         let Ok(Some(Answer::Secret { remember: true, .. })) = press(&mut d, Input::named(NamedKey::Enter, NONE)) else { panic!() };
         assert!(matches!(press(&mut d, Input::named(NamedKey::Escape, NONE)), Ok(Some(Answer::Cancel))));
+    }
+
+    /// Each question's buttons, in order, answer what they are named for, whichever question
+    /// they are on; Esc answers as the safe button does (a host key is rejected, the rest
+    /// cancelled). The questions that ask to trust or allow something are wide.
+    #[test]
+    fn each_question_answers_by_its_buttons() {
+        let t = LoginTarget { profile: "gw".into(), user: "root".into(), host: "gw".into(), port: 22, chain: Default::default() };
+        let key = UnknownHostKey {
+            host: "gw".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:abc".into(),
+            other_known_types: vec![],
+            certificate_set_aside: None,
+            chain: Default::default(),
+        };
+        let tls = |connection: Option<&str>| PromptKind::LegacyTls {
+            connection: connection.map(str::to_string),
+            name: "ERP".into(),
+            host: "db".into(),
+            reason: "protocol version".into(),
+        };
+        let script = PromptKind::RunScript { name: "ERP".into(), profile: None, script: "vpn".into(), command: "vpn up".into(), kept: true };
+        let round = KeyboardInteractive { target: t.clone(), name: String::new(), instructions: String::new(), prompts: vec![("Code:".into(), true)] };
+        let secret = "Secret { secret: Secret(***), remember: false }";
+        let cases: [(PromptKind, &[&str], &str, bool); 8] = [
+            (PromptKind::HostKey(key), &["HostKey(AcceptOnce)", "HostKey(AcceptAndSave)", "HostKey(Reject)"], "HostKey(Reject)", true),
+            (tls(Some("erp")), &["Allow { remember: false }", "Allow { remember: true }", "Cancel"], "Cancel", true),
+            (tls(None), &["Allow { remember: false }", "Allow { remember: true }", "Cancel"], "Cancel", true),
+            (script, &["Allow { remember: false }", "Cancel"], "Cancel", true),
+            (PromptKind::SshPassword { target: t.clone(), can_remember: false }, &["Cancel", secret], "Cancel", false),
+            (PromptKind::KeyPassphrase { target: t, key: "/keys/id".into(), can_remember: false }, &["Cancel", secret], "Cancel", false),
+            (PromptKind::KeyboardInteractive(round), &["Cancel", "Secrets([Secret(***)])"], "Cancel", false),
+            (PromptKind::EntraToken { connection: None, name: "ERP".into(), again: false }, &["Cancel", secret], "Cancel", false),
+        ];
+        for (kind, buttons, esc, wide) in cases {
+            let what = format!("{kind:?}");
+            let d = PromptDialog::new(1, kind, &KeyringStatus::Available);
+            let answers: Vec<String> = (0..).map_while(|i| d.dialog.form.button(i)).map(|c| format!("{:?}", d.answer_for(c))).collect();
+            assert_eq!(answers, buttons, "{what}");
+            assert_eq!(format!("{:?}", d.answer_for(d.esc)), esc, "{what}");
+            assert_eq!(d.dialog.width == PANEL_WIDE, wide, "{what}");
+        }
     }
 
     /// An SSH password or passphrase question names the profile that logs in, and offers

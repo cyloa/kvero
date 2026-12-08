@@ -4,7 +4,7 @@
 //! target and its ID instead (PLAN-APPINSIGHTS section 8).
 
 use kvero_core::config::{
-    AzureTargetKind, ConnField, Connection, ConnectionsFile, DEFAULT_WAIT, DbAuth, Env, MAX_WAIT, McpAccess, Problem, Reach, TlsMode, generate_id,
+    AzureTargetKind, Cloud, ConnField, Connection, ConnectionsFile, DEFAULT_WAIT, DbAuth, Env, MAX_WAIT, McpAccess, Problem, Reach, TlsMode, generate_id,
 };
 use kvero_core::driver::{Engine, TimeRange};
 use kvero_ui::canvas::{Canvas, Rect};
@@ -14,7 +14,7 @@ use kvero_ui::widgets::{ButtonKind, Host, Input, Overlay, Reply, Ui};
 
 use super::{TestView, cap, show_problems};
 use crate::colors::env_colors;
-use crate::prompts::ModalReply;
+use crate::panel::ModalReply;
 
 /// The form's width, logical: wider than other panels, for its fields in two columns.
 const WIDTH: f32 = 640.0;
@@ -55,6 +55,9 @@ const AZURE_LOGINS: [(DbAuth, &str); 1] = [(DbAuth::EntraCli, "Entra ID (Azure C
 /// laid out again. A profile that names none gets an App Insights resource, whose tables the
 /// portal's App Insights queries are written for ([`AzureTargetKind::of`]).
 const TARGETS: [(AzureTargetKind, &str); 2] = [(AzureTargetKind::App, "App Insights resource"), (AzureTargetKind::Workspace, "Log Analytics workspace")];
+
+/// The Azure clouds as the form offers them, in the order of [`Cloud::ALL`].
+const CLOUDS: [(Cloud, &str); 2] = [(Cloud::Global, Cloud::Global.label()), (Cloud::China, Cloud::China.label())];
 
 /// The ID field's label, as Azure's portal names the ID.
 fn id_label(target: AzureTargetKind) -> &'static str {
@@ -104,8 +107,10 @@ struct Fields {
     /// SQL Server's logins, or Azure Monitor Logs' one.
     auth: Option<Choice<DbAuth>>,
     tls: Option<Choice<TlsMode>>,
-    /// Azure Monitor Logs: what it queries, and the time range new tabs start with.
+    /// Azure Monitor Logs: what it queries, in which cloud, and the time range new tabs start
+    /// with.
     target: Option<Choice<AzureTargetKind>>,
+    cloud: Option<Choice<Cloud>>,
     timespan: Option<Choice<TimeRange>>,
     /// The script before connecting: only a server's, as nothing of ours goes over the network
     /// before an API's requests or a file.
@@ -236,7 +241,7 @@ impl ConnForm {
 
         let reach = c.engine.reach();
         let https = matches!(reach, Reach::Https { .. });
-        let (mut auth, mut password, mut token, mut tls, mut target_choice, mut timespan) = (None, None, None, None, None, None);
+        let (mut auth, mut password, mut token, mut tls, mut target_choice, mut cloud, mut timespan) = (None, None, None, None, None, None, None);
         match reach {
             Reach::Https { .. } => {
                 form.group("Target");
@@ -378,10 +383,13 @@ impl ConnForm {
             shown.push((ConnField::McpCounts, counts));
         }
 
-        // What few change: whom `az` signs in as and for which tenant, and the API host and its
-        // CA, which only tests and other clouds set, so they show only once the profile has them.
+        // What few change: the Azure cloud, whom `az` signs in as and for which tenant, and the
+        // API host and its CA, which only tests set, so they show only once the profile has them.
         if https {
             form.group("Advanced");
+            let choice = form.add_enum("Azure cloud", &CLOUDS, &c.cloud);
+            shown.push((ConnField::Cloud, choice.field()));
+            cloud = Some(choice);
             Self::add_account_and_tenant(&mut form, c, &mut shown);
             if let Some(e) = &c.endpoint {
                 shown.push((ConnField::Endpoint, form.add_text("API endpoint", e)));
@@ -394,7 +402,7 @@ impl ConnForm {
         form.add_button_left("Test", ButtonKind::Normal, FormButton::Test);
         form.add_button("Cancel", ButtonKind::Normal, FormButton::Cancel);
         form.add_button("Save", ButtonKind::Primary, FormButton::Save);
-        let fields = Fields { shown, engine, env, ssh, auth, tls, target: target_choice, timespan, before, mcp, password, token };
+        let fields = Fields { shown, engine, env, ssh, auth, tls, target: target_choice, cloud, timespan, before, mcp, password, token };
         (form, fields)
     }
 
@@ -443,7 +451,13 @@ impl ConnForm {
     fn changed(&mut self, host: &mut dyn Host, i: usize) {
         let fl = &self.fields;
         let is = |c: Option<usize>| c == Some(i);
-        let lays_out = [Some(fl.engine.field()), Some(fl.mcp.field()), fl.auth.as_ref().map(Choice::field), fl.target.as_ref().map(Choice::field)];
+        let lays_out = [
+            Some(fl.engine.field()),
+            Some(fl.mcp.field()),
+            fl.auth.as_ref().map(Choice::field),
+            fl.target.as_ref().map(Choice::field),
+            fl.cloud.as_ref().map(Choice::field),
+        ];
         if lays_out.contains(&Some(i)) {
             self.relayout();
             // Each of these choices comes before the fields it brings or takes, so it keeps its
@@ -463,19 +477,19 @@ impl ConnForm {
     }
 
     /// A choice that decides which fields the form has changed: the engine, SQL Server's login,
-    /// the target of Azure Monitor Logs, or the MCP level. The form is read and laid out again for
-    /// it, keeping what each field held (a password typed too), so that what the choice takes
-    /// away comes back with it. Another engine takes the port along: one that was the old
+    /// the target or cloud of Azure Monitor Logs, or the MCP level. The form is read and laid out
+    /// again for it, keeping what each field held (a password typed too), so that what the choice
+    /// takes away comes back with it. Another engine takes the port along: one that was the old
     /// engine's default (or empty) becomes the new one's, but for a SQL Server instance, whose
-    /// port the SQL Server Browser gives. Another engine or target drops a test's steps, which
-    /// were of the one before.
+    /// port the SQL Server Browser gives. Another engine, target or cloud drops a test's steps,
+    /// which were of the one before.
     fn relayout(&mut self) {
-        let (engine, target) = (self.draft.engine, self.target);
+        let (engine, target, cloud) = (self.draft.engine, self.target, self.draft.cloud);
         let mut c = self.read();
         if c.engine != engine && (c.port.is_none() || c.port == engine.default_port()) {
             c.port = if c.instance().is_some() { None } else { c.engine.default_port() };
         }
-        if c.engine != engine || self.target != target {
+        if c.engine != engine || self.target != target || c.cloud != cloud {
             self.test = None;
         }
         self.draft = c;
@@ -774,6 +788,9 @@ impl ConnForm {
         }
         if let Some(b) = &fl.before {
             c.before = f.get(b);
+        }
+        if let Some(cloud) = &fl.cloud {
+            c.cloud = f.get(cloud);
         }
         if let Some(ts) = &fl.timespan {
             // As with TLS: a profile that names no range names one only once another is chosen.
@@ -1132,9 +1149,9 @@ mod tests {
 
     /// Azure Monitor Logs, chosen as the engine of a form filled in for PostgreSQL: the server's
     /// fields go, from the form and from the profile; the target, its ID with the hint where it
-    /// is found, the Azure CLI's sign-in, the time range and the timeout come, and the account
-    /// and tenant under "Advanced". The ID typed stays when the target changes, and goes into
-    /// the profile under the target chosen. Back to PostgreSQL, nothing of it is left.
+    /// is found, the Azure CLI's sign-in, the time range and the timeout come, and the cloud,
+    /// account and tenant under "Advanced". The ID typed stays when the target changes, and goes
+    /// into the profile under the target chosen. Back to PostgreSQL, nothing of it is left.
     #[test]
     fn azure_monitor_logs_asks_for_a_target_instead_of_a_server() {
         let f = file();
@@ -1149,9 +1166,10 @@ mod tests {
             form.labels(),
             [
                 "Engine", "Environment", "Name", "Group", "Target", "Sign-in", "Application ID", "Time range of new tabs", "Server timeout in seconds", "SSH",
-                "MCP", "Account", "Tenant"
+                "MCP", "Azure cloud", "Account", "Tenant"
             ]
         );
+        assert_eq!(form.field("Azure cloud").unwrap().0, "Global Azure");
         let id = form.fields.at(ConnField::AppId).unwrap();
         assert_eq!(form.dialog.form.message(id), Some(cap(id_where(AzureTargetKind::App)).as_str()));
         assert_eq!(form.field("Time range of new tabs").unwrap().0, "Last 24 hours");

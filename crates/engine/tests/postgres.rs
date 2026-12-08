@@ -608,18 +608,18 @@ fn local_joins_two_servers() {
     let o = h.run(9, "SELECT count(*) FROM orders o JOIN customers c ON c.code = o.code", false);
     assert_eq!(o.text(0, 0, 0), "2");
 
-    // Refresh all re-runs the sources, then the Local query.
+    // Refresh all re-runs the sources; the Local query run after it reads them as they are now.
+    // That the app sends it once the refresh worked is the app's (gui/pins.rs).
     rig.psql(1, "UPDATE customers SET name = 'Robert' WHERE name = 'Bob'");
-    let then = h.run_id();
-    h.send(Command::RefreshPins { refresh: 0, names: Vec::new(), then: Some((9, then, join.into())) });
+    h.send(Command::RefreshPins { refresh: 0, names: Vec::new() });
     let done = h.wait_for(T, |e| matches!(e, Event::RefreshDone { .. }));
     assert!(matches!(done, Event::RefreshDone { end: JobEnd::Done(()), .. }), "{done:?}");
-    let o = h.collect(9, false, T);
+    let o = h.run(9, join, false);
     assert_eq!(o.rows(0)[1], ["2", "Robert", "1234567890123.4567", "text"]);
 
     // Refresh one.
     rig.psql(0, "DELETE FROM orders WHERE id = 1");
-    h.send(Command::RefreshPins { refresh: 0, names: vec!["orders".into()], then: None });
+    h.send(Command::RefreshPins { refresh: 0, names: vec!["orders".into()] });
     h.wait_for(T, |e| matches!(e, Event::RefreshDone { end: JobEnd::Done(()), .. }));
     assert_eq!(h.run(9, "SELECT count(*) FROM orders", false).text(0, 0, 0), "2");
 

@@ -5,15 +5,21 @@
   prompts for confirmation (including when pinning or refreshing a pinned result). Full-result
   export is only available for read-only queries.
 - **SQL Server:**
-  - Supports SQL logins and, on Windows, the signed-in Windows user (`auth = "windows"`, using
-    NTLM; servers that require Kerberos only will reject it). Logging in as a different Windows
-    account is not supported.
+  - Supports SQL logins and, on Windows, the signed-in Windows user (`auth = "windows"`, through
+    Negotiate: Kerberos where the domain has an SPN for the profile's host and port, NTLM
+    otherwise). Logging in as a different Windows account is not supported, and the server gets
+    no delegated credentials (no "double hop" to linked servers).
+  - With `tls = "off"` and no SSH host, SQL Server encrypts only the login message itself, so the
+    Windows login's later answer (the NTLM response) crosses the network unencrypted, where it
+    could be captured for an offline attack or a relay. Use another `tls` mode or an SSH host
+    with `auth = "windows"`.
   - Entra ID auth uses the Azure CLI (`az`) or a pasted token only. Interactive browser login,
     device code flow, and built-in service principal auth are not supported (a service principal
     already signed into `az` works).
   - Azure Government and Azure China endpoints are detected by hostname
-    (`*.database.usgovcloudapi.net`, `*.database.chinacloudapi.cn`) and require `az cloud set` to
-    match; only the public cloud has been tested.
+    (`*.database.usgovcloudapi.net`, `*.database.chinacloudapi.cn`); `az` is signed in to them in a
+    folder of Kvero's own ([configuration](configuration.md#azure-clouds-other-than-global-azure)).
+    Only the public cloud has been tested.
   - Azure SQL's `Redirect` connection policy is not followed; if connecting through a jump host
     inside Azure, set the server's connection policy to `Proxy`.
   - Named instances behind SSH require an explicit port because SSH does not forward UDP for the

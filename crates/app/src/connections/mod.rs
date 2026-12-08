@@ -21,7 +21,7 @@ use kvero_ui::widgets::form_dialog::FormDialog;
 use kvero_ui::widgets::palette::PaletteItem;
 
 use crate::colors::{look, place};
-use crate::files::{Stamp, stamp};
+use crate::files::Seen;
 
 pub use conn_form::{ConnForm, FormButton, MCP_SETUP_NOTE, SshChoice};
 pub use script_form::{ScriptButton, ScriptForm};
@@ -84,10 +84,9 @@ pub enum EditError<E> {
 pub struct Connections {
     pub file: ConnectionsFile,
     pub path: PathBuf,
-    /// The file as it was last read or written here: its stamp, and its bytes, which tell an
-    /// edit that kept the size and came within the file system's timestamp resolution.
-    stamp: Option<Stamp>,
-    bytes: Option<Vec<u8>>,
+    /// The file as it was last read or written here. Its hash tells an edit that kept the size
+    /// and came within the file system's timestamp resolution.
+    seen: Seen,
     /// Why the file could not be read, the last time it was tried.
     pub load_error: Option<String>,
     /// Connection ids, most recently opened first.
@@ -102,7 +101,7 @@ impl Connections {
     /// are written back at once, so they stay what the keyring and history use.
     pub fn load(path: PathBuf, recent_path: Option<PathBuf>, ssh_config: Option<PathBuf>) -> Connections {
         let mut c =
-            Connections { file: ConnectionsFile::default(), path, stamp: None, bytes: None, load_error: None, recent: Vec::new(), recent_path, ssh_config };
+            Connections { file: ConnectionsFile::default(), path, seen: Seen::default(), load_error: None, recent: Vec::new(), recent_path, ssh_config };
         let _ = c.reload();
         if let Some(p) = &c.recent_path
             && let Ok(text) = std::fs::read_to_string(p)
@@ -114,10 +113,9 @@ impl Connections {
 
     /// Reads the file again. On failure the profiles stay as they were.
     pub fn reload(&mut self) -> Result<(), String> {
-        // Taken before the file is read: an edit in between makes them differ from the file, so
+        // Taken before the file is loaded: an edit in between makes it differ from the file, so
         // the next check reads it again.
-        self.stamp = stamp(&self.path);
-        self.bytes = std::fs::read(&self.path).ok();
+        self.seen = Seen::read(&self.path);
         match ConnectionsFile::load(&self.path) {
             Ok(f) => {
                 self.file = f;
@@ -135,10 +133,11 @@ impl Connections {
         }
     }
 
-    /// Whether the file changed on disk since it was read or written here: its stamp, or else
-    /// its bytes. The file is small, and read on each check.
+    /// Whether the file changed on disk since it was read or written here ([`Seen::changed`]).
+    /// One that could not be read then has changed too once it can be, also when its stamp
+    /// stayed (its mode was fixed): it is read again then, as the error asked for.
     pub fn changed_on_disk(&self) -> bool {
-        stamp(&self.path) != self.stamp || std::fs::read(&self.path).ok() != self.bytes
+        self.seen.changed(&self.path) || (self.seen.digest.is_none() && std::fs::read(&self.path).is_ok())
     }
 
     /// Makes the profiles in memory the file's before they are changed and saved: a file edited
@@ -193,8 +192,7 @@ impl Connections {
             kvero_platform::paths::create_private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         file.save(&self.path).map_err(|e| format!("cannot save {}: {e}", self.path.display()))?;
-        self.stamp = stamp(&self.path);
-        self.bytes = Some(file.to_toml().into_bytes());
+        self.seen = Seen::of(&self.path, file.to_toml().as_bytes());
         Ok(())
     }
 
@@ -415,6 +413,28 @@ mod tests {
         edit("shop-pq", "shop-pX");
         assert!(c.changed_on_disk(), "after a save");
         assert!(c.save().is_err(), "the hand edit is not undone");
+    }
+
+    /// A file that could not be read is read again once it can be, also when its stamp stayed
+    /// (as when its mode is fixed): here a folder in its place, then a file of the same size and
+    /// time.
+    #[test]
+    fn a_file_that_could_not_be_read_is_read_once_it_can_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.toml");
+        std::fs::create_dir(&path).unwrap();
+        let mut c = Connections::load(path.clone(), None, None);
+        assert!(c.load_error.is_some());
+        assert!(!c.changed_on_disk(), "nothing new to read");
+        let before = std::fs::metadata(&path).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        // A comment as long as the folder's size: the same stamp, and a file that loads.
+        std::fs::write(&path, "#".repeat(before.len() as usize)).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(before.modified().unwrap()).unwrap();
+        assert_eq!(crate::files::stamp(&path), Some((before.modified().unwrap(), before.len())));
+        assert!(c.changed_on_disk(), "readable now");
+        c.reload().unwrap();
+        assert!(c.load_error.is_none() && !c.changed_on_disk());
     }
 
     /// A change is made all or nothing: one refused part way, or one whose save fails, leaves

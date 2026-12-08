@@ -90,6 +90,11 @@ token" stage first. If `az` is not signed in, Kvero prompts you to run `az login
 if the connection specifies one). Tokens from `az` are cached in memory until shortly before they
 expire, so multiple connections in the same tenant only invoke `az` once.
 
+Servers in Azure China (`*.database.chinacloudapi.cn`) and Azure Government
+(`*.database.usgovcloudapi.net`) are recognized by their hostname. See
+[Azure clouds other than global Azure](#azure-clouds-other-than-global-azure) for how `az` is signed
+in to them alongside global Azure.
+
 Most Entra ID users only exist in a specific database, so set `database` explicitly; otherwise the
 login defaults to `master` and is rejected. For paused serverless Azure SQL databases (with any auth
 method), the first login fails after ~15 seconds with a waking-up error; wait about a minute and
@@ -108,6 +113,7 @@ name = "Shop telemetry"
 engine = "azure-logs"
 app_id = "6d1c..."              # Application Insights Application ID (classic tables)
 # workspace = "a9f2..."         # Log Analytics Workspace ID (workspace tables); set one or the other
+# cloud = "china"               # the Azure cloud: "global" (the default) or "china" (Azure in China)
 auth = "entra-cli"              # only supported option, and the default
 # tenant = "contoso.onmicrosoft.com"  # passed to az via --tenant
 # account = "someone@contoso.com"     # reject tokens for any other account
@@ -129,6 +135,12 @@ env = "prod"
   take up to an hour to take effect in Azure.
 - **Authentication:** Uses `az login` via the `[azure] cli` setting below (the same flow as Entra ID
   for Azure SQL). API keys are not supported.
+- **`cloud`:** The Azure cloud the target is in. `global` (the default) queries
+  `api.applicationinsights.io` or `api.loganalytics.azure.com`. `china` queries Azure in China
+  (operated by 21Vianet) at `api.applicationinsights.azure.cn` or `api.loganalytics.azure.cn`, with
+  tokens for those APIs; `az` is signed in to it separately, see
+  [Azure clouds other than global Azure](#azure-clouds-other-than-global-azure). Azure Government
+  is not supported for Azure Monitor Logs.
 - **`timespan`:** Default range for new tabs: an ISO 8601 duration (`PT30M`, `PT4H`, `P1D`, `P7D`),
   a `start/end` pair, or `query` (omit the API timespan so the query's own `where` clause controls
   it). Defaults to `P1D`. All times are UTC. Each tab can override its range from the toolbar above
@@ -136,16 +148,17 @@ env = "prod"
   ranges are saved with the session, and loading a query from history restores its original range.
 - **`wait`:** Server-side timeout in seconds (default `180`, maximum `600`, matching Azure's cap).
 - **`endpoint`:** Overrides the API host. Because the bearer token is sent with every request, only
-  Azure Monitor query API hosts (`api.loganalytics.azure.com`, `api.loganalytics.io`,
-  `api.applicationinsights.io`) or loopback addresses (`localhost`, `127.0.0.1`, `::1`, for local
-  testing) are allowed, with any port and path. Other hosts, including Azure Government and Azure
-  China endpoints, are rejected.
+  the Azure Monitor query API hosts of the profile's `cloud` (global: `api.loganalytics.azure.com`,
+  `api.loganalytics.io`, `api.applicationinsights.io`; china: `api.loganalytics.azure.cn`,
+  `api.applicationinsights.azure.cn`) or loopback addresses (`localhost`, `127.0.0.1`, `::1`, for
+  local testing) are allowed, with any port and path. Other hosts, including the other cloud's API,
+  are rejected.
 - **HTTP proxy:** Connections without `ssh` honor `HTTPS_PROXY` (for `http://` proxies, including
   `user:password@`) and `NO_PROXY` (`*`, hostnames/subdomains, IP addresses, CIDR ranges like
   `10.0.0.0/8`, with optional `:port`), following `curl` rules. Both variables are read at startup.
 - **Connection form:** Shows a "Target" selector and ID field instead of host/port, plus time range
-  and timeout fields. Account and tenant are under "Advanced"; `endpoint` and `tls_ca` only appear
-  there if already set in the profile. Certificate verification is always enabled.
+  and timeout fields. The Azure cloud, account and tenant are under "Advanced"; `endpoint` and
+  `tls_ca` only appear there if already set in the profile. Certificate verification is always enabled.
 - **Testing:** **Test** acquires the token, connects (directly or over SSH), runs `print 1`, and
   reports the signed-in account, tenant, and target.
 - **Schema tree:** For workspaces, tables that ingested data in the last 30 days are listed first
@@ -153,6 +166,33 @@ env = "prod"
   `F5`), with the full list under "All tables". Application Insights targets list their tables
   directly without querying `Usage`.
 - **MCP:** Clients write KQL; see [`mcp.md`](mcp.md) for restrictions and timespan handling.
+
+### Azure clouds other than global Azure
+
+The Azure CLI is signed in to one cloud at a time per configuration folder. So that global Azure and
+another cloud work side by side, Kvero runs `az` for global Azure as you have it set up (`~/.azure`,
+or your `AZURE_CONFIG_DIR`), and for every other cloud (Azure China for Azure Monitor Logs and Azure
+SQL, Azure Government for Azure SQL) in a folder of its own for that cloud:
+`azure-cli/AzureChinaCloud` or `azure-cli/AzureUSGovernment` in Kvero's state folder
+(`~/.local/state/kvero` on Linux; `kvero\state` in the local application data folder on Windows).
+Kvero creates the folder, private to you, with a configuration that names its cloud, and sets
+`AZURE_CONFIG_DIR` and `AZURE_CLOUD_NAME` when it runs `az` there.
+
+Sign in to that cloud once with `az login` run with `AZURE_CONFIG_DIR` set to the folder; the error
+on the "Sign-in token" stage gives the full path. For example on Linux:
+
+```sh
+AZURE_CONFIG_DIR=~/.local/state/kvero/azure-cli/AzureChinaCloud az login
+```
+
+and in PowerShell:
+
+```powershell
+$env:AZURE_CONFIG_DIR = "$env:LOCALAPPDATA\kvero\state\azure-cli\AzureChinaCloud"; az login
+```
+
+Your own `az` commands for global Azure are unaffected. The state folder is among the folders
+`kvero mcp --print-config` hides from an MCP client's sandbox, so these sign-ins are hidden too.
 
 ## `settings.toml`
 

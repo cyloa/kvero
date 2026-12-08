@@ -27,9 +27,18 @@
 //! double click sizes the column to its content) or a scrollbar. A plain click on a header asks
 //! the caller to sort by that column ([`GridAction::Sort`]); a right click selects what it is on,
 //! unless that is in the selection already, and asks for the context menu ([`GridAction::Menu`]).
+//!
+//! A row opens under itself to show its columns as lines of a name and a value, the members of
+//! a value the source sees into (JSON) indented under it ([`details`]): by the chevron at its
+//! row number's left, or Space for the selected rows. A click on a line picks it and puts the
+//! cursor on its column's cell; a right click picks it and asks for the line's own menu
+//! ([`GridAction::DetailMenu`]). The open rows close when the rows change their order or
+//! number (a sort, a filter) or another result comes.
 
+mod details;
 mod draw;
 
+pub use details::DetailLine;
 pub use draw::one_line;
 
 use crate::canvas::Rect;
@@ -89,6 +98,16 @@ pub trait GridSource {
     fn column_sort(&self, _col: usize) -> Option<bool> {
         None
     }
+    /// The lines row `row` shows open, into `out`, which comes empty: by default a line per
+    /// column, its name and its value as its cell shows it. A source that sees into a value
+    /// (JSON) adds its members after its line, deeper.
+    fn details(&self, row: u64, out: &mut Vec<DetailLine>) {
+        for col in 0..self.column_count() {
+            let mut value = String::new();
+            let kind = self.cell(row, col, &mut value);
+            out.push(DetailLine { depth: 0, name: self.column_name(col).to_string(), value, kind, col });
+        }
+    }
 }
 
 /// A cell position.
@@ -124,6 +143,19 @@ pub enum Hit {
     /// Near the right edge of a column's header: resizes it.
     ColumnEdge(usize),
     RowNumber(u64),
+    /// The chevron at a row number's left, which opens and closes the row.
+    Expander(u64),
+    /// Line `line` of open row `row`.
+    Detail {
+        row: u64,
+        line: usize,
+    },
+    /// The chevron of line `line` of open row `row`, which shows the lines it holds or hides
+    /// them.
+    Fold {
+        row: u64,
+        line: usize,
+    },
     Corner,
     VScrollbar,
     HScrollbar,
@@ -138,6 +170,9 @@ pub enum GridAction {
     /// A right click at this point: the caller shows the context menu, which acts on the
     /// selection.
     Menu((i32, i32)),
+    /// A right click on line `line` of open row `row`, at this point: the caller shows the
+    /// line's menu. The line is picked ([`Grid::picked`]).
+    DetailMenu { row: u64, line: usize, at: (i32, i32) },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -161,6 +196,14 @@ const START_COL_MAX: f32 = 320.0;
 const AUTOSIZE_MAX: f32 = 900.0;
 /// Rows sampled for a column's first width.
 const SAMPLE_ROWS: u64 = 50;
+/// Space opens or closes at most this many selected rows; a larger selection, only the
+/// cursor's.
+pub const TOGGLE_ROWS: u64 = 100;
+
+/// Space opens rows until they hold this many lines, more at the next press: each row's lines
+/// are read when it opens, a large JSON value's members all, which for many rows would hold
+/// the window up.
+pub const TOGGLE_LINES: usize = 20_000;
 /// A column's first width takes its type in only while that makes it at most this many times
 /// as wide as its name and values alone. The type is small and faint, and every column shows
 /// one, so this is generous.
@@ -223,6 +266,10 @@ pub struct Grid {
     rownum_w: i32,
     /// The header's height at the last draw.
     head_h: i32,
+    /// The open rows, in order ([`details`]).
+    open: Vec<details::Open>,
+    /// The line of an open row picked last: its row and index.
+    picked: Option<(u64, usize)>,
     /// The grid has the keyboard: its selection and cursor are in the accent's colours, else
     /// neutral.
     pub focused: bool,
@@ -265,6 +312,8 @@ impl Grid {
             text_h: 18,
             rownum_w: 40,
             head_h: 24,
+            open: Vec::new(),
+            picked: None,
             focused: true,
         }
     }
@@ -331,6 +380,7 @@ impl Grid {
     /// cursor is clamped to the rows at the next draw).
     pub fn forget_cells(&mut self) {
         self.cache.map.clear();
+        self.close_rows();
     }
 
     /// Puts the cursor (and the anchor) on `cell` and shows it.
@@ -340,6 +390,7 @@ impl Grid {
 
     /// Drops every kept run and measures the widths again, as for a new result.
     pub fn forget_runs(&mut self) {
+        self.close_rows();
         self.cache.map = HashMap::new();
         self.headers.clear();
         self.types.clear();
@@ -375,7 +426,7 @@ impl Grid {
     }
 
     fn content_h(&self) -> i64 {
-        self.rows as i64 * self.row_h as i64
+        self.rows as i64 * self.row_h as i64 + self.details_h()
     }
 
     /// Lays the scrolled view out on the body, for the content plus room for the bars that lie
@@ -439,6 +490,7 @@ impl Grid {
                 self.anchor = Cell::default();
                 self.mode = SelectionMode::Cells;
                 self.scroll.reset();
+                self.close_rows();
             }
             self.made_for = Some(key);
         }
@@ -451,10 +503,12 @@ impl Grid {
             self.cursor.row = self.cursor.row.min(last);
             self.anchor.row = self.anchor.row.min(last);
         }
-        // Digits of the last row number, plus padding: 40 at least.
+        let rows = self.rows;
+        self.open.retain(|o| o.row < rows);
+        // Digits of the last row number, plus padding and the chevron's room: 40 at least.
         let digits = self.rows.max(1).ilog10() as usize + 1;
         let digit_w = text.measure("0", Face::MonoTiny);
-        self.rownum_w = ((digit_w * digits.max(2) as f32).ceil() as i32 + self.px(16.0)).max(self.px(40.0));
+        self.rownum_w = ((digit_w * digits.max(2) as f32).ceil() as i32 + self.px(16.0) + self.px(details::EXPANDER) - self.px(8.0)).max(self.px(40.0));
         self.layout_scroll(true);
     }
 
@@ -511,9 +565,8 @@ impl Grid {
     fn visible(&self) -> (std::ops::Range<u64>, std::ops::Range<usize>) {
         let body = self.body();
         let (sx, sy) = self.scroll.offset();
-        let rh = self.row_h.max(1) as i64;
-        let first = (sy / rh) as u64;
-        let last = (((sy + body.h as i64 + rh - 1) / rh) as u64).min(self.rows);
+        let first = self.row_near(sy).min(self.rows);
+        let last = if self.rows == 0 { 0 } else { (self.row_near(sy + body.h as i64) + 1).min(self.rows) };
         if self.widths.is_empty() {
             return (first..last.max(first), 0..0);
         }
@@ -604,18 +657,27 @@ impl Grid {
             return Hit::Header(self.col_at(cx));
         }
         let cy = y as i64 - body.y as i64 + sy;
-        let row = cy / self.row_h.max(1) as i64;
-        if row < 0 || row as u64 >= self.rows {
-            return Hit::None;
-        }
+        let row = match self.part_at(cy) {
+            None | Some(details::Part::Detail(_, None)) => return Hit::None,
+            Some(details::Part::Detail(row, Some(line))) => {
+                return if in_rownum {
+                    Hit::None
+                } else if self.on_fold(row, line, x) {
+                    Hit::Fold { row, line }
+                } else {
+                    Hit::Detail { row, line }
+                };
+            }
+            Some(details::Part::Row(row)) => row,
+        };
         if in_rownum {
-            return Hit::RowNumber(row as u64);
+            return if x < (r.x + self.px(details::EXPANDER)) as f64 { Hit::Expander(row) } else { Hit::RowNumber(row) };
         }
         let cx = x as i64 - body.x as i64 + sx;
         if self.widths.is_empty() || cx >= self.content_w() {
             return Hit::None;
         }
-        Hit::Cell(Cell { row: row as u64, col: self.col_at(cx) })
+        Hit::Cell(Cell { row, col: self.col_at(cx) })
     }
 
     /// The pointer shape: a resize arrow over a column edge and while resizing.
@@ -631,7 +693,7 @@ impl Grid {
     fn reveal_cursor(&mut self, glide: bool, now: Instant) {
         let g = self.gutter() as i64;
         let (rh, cur) = (self.row_h as i64, self.cursor);
-        let top = cur.row as i64 * rh;
+        let top = self.row_top(cur.row);
         self.scroll.reveal(None, Some((top, top + rh + g)), glide, now);
         if !self.widths.is_empty() && self.mode != SelectionMode::Rows {
             let (left, right) = (self.offsets[cur.col], self.offsets[cur.col + 1]);
@@ -650,6 +712,8 @@ impl Grid {
         let row = to.0.clamp(0, self.rows as i64 - 1) as u64;
         let col = to.1.clamp(0, self.widths.len() as i64 - 1) as usize;
         self.cursor = Cell { row, col };
+        // The line picked is the cursor's no more.
+        self.picked = None;
         if !extend {
             self.anchor = self.cursor;
             self.mode = SelectionMode::Cells;
@@ -665,8 +729,10 @@ impl Grid {
     /// A key; whether it changed anything, `None` for a key that is not the grid's. Arrows move
     /// the cell cursor (with Shift they extend the selection), Page Up/Down by a page, Home/End
     /// to the first/last column (with Ctrl to the first/last row), Ctrl+A selects all,
-    /// Shift+Space the rows and Ctrl+Space the columns of the selection.
-    fn key(&mut self, key: &Key, now: Instant) -> Option<bool> {
+    /// Shift+Space the rows and Ctrl+Space the columns of the selection, and Space alone opens
+    /// or closes the selected rows ([`Grid::toggle_selected`]), once per press: held down, it
+    /// `repeat`s, which the rows' lines read anew each time would make flicker.
+    fn key(&mut self, key: &Key, repeat: bool, src: &dyn GridSource, now: Instant) -> Option<bool> {
         let (shift, ctrl) = (self.mods.shift_key(), self.mods.control_key());
         let cur = (self.cursor.row as i64, self.cursor.col as i64);
         let last_row = self.rows as i64 - 1;
@@ -683,16 +749,55 @@ impl Grid {
             Key::Named(NamedKey::End) => self.move_cursor(if ctrl { (last_row, cur.1) } else { (cur.0, last_col) }, shift, now),
             Key::Named(NamedKey::Space) if shift => self.mode = SelectionMode::Rows,
             Key::Named(NamedKey::Space) if ctrl => self.mode = SelectionMode::Columns,
+            Key::Named(NamedKey::Space) if !self.mods.alt_key() && !self.mods.super_key() => return Some(!repeat && self.toggle_selected(src, now)),
             Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("a") => self.select_all(),
             _ => return None,
         }
         Some(before != (self.cursor, self.anchor, self.mode, self.scroll.goal()))
     }
 
+    /// Space: the selected rows open, or close if all of them are open. A selection of more
+    /// than [`TOGGLE_ROWS`] rows (all of them, a column) opens or closes the cursor's row only;
+    /// rows open until they hold [`TOGGLE_LINES`] lines, and the next press opens more.
+    /// Whether anything changed.
+    pub fn toggle_selected(&mut self, src: &dyn GridSource, now: Instant) -> bool {
+        let Some(rows) = self.toggle_rows() else { return false };
+        let all_open = rows.clone().all(|r| self.is_open(r));
+        let cursor = self.cursor;
+        if all_open {
+            for row in rows.rev() {
+                self.toggle_row(src, row, now);
+            }
+            return true;
+        }
+        // The cursor's row first, then the others from the top, until they hold enough lines.
+        let mut lines = 0;
+        for row in std::iter::once(cursor.row).chain(rows.filter(|&r| r != cursor.row)) {
+            if lines >= TOGGLE_LINES {
+                break;
+            }
+            if !self.is_open(row) && self.toggle_row(src, row, now) {
+                lines += self.details(row).map_or(0, <[DetailLine]>::len);
+            }
+        }
+        // The cursor's row shows, its lines below it as far as they fit.
+        self.reveal_lines(cursor.row, now);
+        true
+    }
+
+    /// The rows Space opens or closes ([`Grid::toggle_selected`]): the selected ones, or the
+    /// cursor's alone of a selection of more than [`TOGGLE_ROWS`] rows or of whole columns.
+    pub fn toggle_rows(&self) -> Option<RangeInclusive<u64>> {
+        let sel = self.selection()?;
+        let few = sel.mode != SelectionMode::Columns && sel.rows.end() - sel.rows.start() < TOGGLE_ROWS;
+        Some(if few { sel.rows } else { self.cursor.row..=self.cursor.row })
+    }
+
     pub fn select_all(&mut self) {
         if self.rows == 0 || self.widths.is_empty() {
             return;
         }
+        self.picked = None;
         self.anchor = Cell::default();
         self.cursor = Cell { row: self.rows - 1, col: self.widths.len() - 1 };
         self.mode = SelectionMode::Cells;
@@ -700,6 +805,7 @@ impl Grid {
 
     /// Selects whole rows `from..=to`, the cursor on `to`.
     pub fn select_rows(&mut self, from: u64, to: u64) {
+        self.picked = None;
         self.anchor = Cell { row: from, col: 0 };
         self.cursor = Cell { row: to, col: self.cursor.col.min(self.widths.len().saturating_sub(1)) };
         self.anchor.col = self.cursor.col;
@@ -708,6 +814,7 @@ impl Grid {
 
     /// Selects whole columns `from..=to`, the cursor in `to`.
     pub fn select_columns(&mut self, from: usize, to: usize) {
+        self.picked = None;
         self.anchor = Cell { row: self.cursor.row, col: from };
         self.cursor = Cell { row: self.cursor.row, col: to };
         self.mode = SelectionMode::Columns;
@@ -756,7 +863,7 @@ impl Grid {
         let cx = (x as i64 - body.x as i64 + sx).clamp(0, self.content_w() - 1);
         let mut to = self.cursor;
         if mode != SelectionMode::Columns {
-            to.row = (cy / self.row_h.max(1) as i64) as u64;
+            to.row = self.row_near(cy);
         }
         if mode != SelectionMode::Rows {
             to.col = self.col_at(cx);
@@ -779,7 +886,7 @@ impl Grid {
         match *input {
             Input::Key(ref k) => {
                 self.mods = k.mods;
-                self.key(&k.key, now).map_or(Reply::Ignored, Reply::changed)
+                self.key(&k.key, k.repeat, src, now).map_or(Reply::Ignored, Reply::changed)
             }
             Input::PointerMove { x, y } => Reply::changed(self.pointer_move(x, y, now)),
             Input::Press { x, y, button, clicks, mods } => {
@@ -788,8 +895,11 @@ impl Grid {
                 match button {
                     MouseButton::Left => Reply::changed(self.press(x, y, clicks, src, ui.text, now) || moved),
                     MouseButton::Right => {
-                        self.select_for_menu(x, y, now);
-                        Reply::Action(GridAction::Menu((x as i32, y as i32)))
+                        let at = (x as i32, y as i32);
+                        match self.select_for_menu(x, y, now) {
+                            Some((row, line)) => Reply::Action(GridAction::DetailMenu { row, line, at }),
+                            None => Reply::Action(GridAction::Menu(at)),
+                        }
                     }
                     _ => Reply::changed(moved),
                 }
@@ -837,7 +947,17 @@ impl Grid {
                 self.select_rows(from, row);
                 self.drag = Some(Drag::Select(SelectionMode::Rows));
             }
+            Hit::Expander(row) => {
+                self.pressed = None;
+                self.toggle_row(src, row, now);
+            }
+            Hit::Detail { row, line } => self.pick(row, line, now),
+            Hit::Fold { row, line } => {
+                self.toggle_line(row, line);
+                self.pick(row, line, now);
+            }
             Hit::Cell(cell) => {
+                self.picked = None;
                 self.cursor = cell;
                 if !shift {
                     self.anchor = cell;
@@ -873,24 +993,41 @@ impl Grid {
         }
     }
 
+    /// Picks line `line` of open row `row` and puts the cursor on its column's cell, without
+    /// scrolling: the line shows, and the cell is the line's.
+    fn pick(&mut self, row: u64, line: usize, _now: Instant) {
+        let Some(col) = self.details(row).and_then(|l| l.get(line)).map(|l| l.col) else { return };
+        self.picked = Some((row, line));
+        self.cursor = Cell { row, col: col.min(self.widths.len().saturating_sub(1)) };
+        self.anchor = self.cursor;
+        self.mode = SelectionMode::Cells;
+    }
+
     /// A right click at (x, y), before the menu: it acts on the selection, so a click on a cell,
-    /// a header or a row number outside the selection selects that first.
-    fn select_for_menu(&mut self, x: f64, y: f64, now: Instant) {
+    /// a header or a row number outside the selection selects that first. On a line of an open
+    /// row it picks the line, which the line's menu acts on: its row and index.
+    fn select_for_menu(&mut self, x: f64, y: f64, now: Instant) -> Option<(u64, usize)> {
         let hit = self.hit(x, y);
+        if let Hit::Detail { row, line } | Hit::Fold { row, line } = hit {
+            self.pick(row, line, now);
+            return Some((row, line));
+        }
         let inside = self.selection().is_some_and(|sel| match hit {
             Hit::Cell(c) => sel.rows.contains(&c.row) && sel.cols.contains(&c.col),
             Hit::Header(c) => sel.cols.contains(&c) && sel.mode == SelectionMode::Columns,
+            Hit::RowNumber(r) | Hit::Expander(r) => sel.rows.contains(&r) && sel.mode == SelectionMode::Rows,
             _ => true,
         });
         if inside {
-            return;
+            return None;
         }
         match hit {
             Hit::Cell(c) => self.select_cell(c, now),
             Hit::Header(c) => self.select_columns(c, c),
-            Hit::RowNumber(row) => self.select_rows(row, row),
+            Hit::RowNumber(row) | Hit::Expander(row) => self.select_rows(row, row),
             _ => {}
         }
+        None
     }
 
     /// Sizes column `col` to its widest visible value and its name. Whether it changed.

@@ -5,12 +5,12 @@
 use std::collections::HashMap;
 use std::ops::{Index, IndexMut};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use kvero_core::config::Connection;
 use kvero_core::driver::Engine;
 use kvero_core::query::first_table;
-use kvero_engine::{Command, History, HistoryLimits, LOCAL_CONNECTION_ID, TabId, TxState};
+use kvero_engine::{Command, LOCAL_CONNECTION_ID, TabId, TxState};
 use kvero_ui::widgets::textfield::Pos;
 use kvero_ui::widgets::{ButtonKind, Host};
 
@@ -21,9 +21,6 @@ use crate::tab::{QueryTab, TabKind};
 use super::modal::confirmation;
 use super::transactions::AfterTx;
 use super::{AppState, Confirm};
-
-/// The session is saved this long after the last edit.
-const SESSION_DELAY: Duration = Duration::from_secs(3);
 
 /// The history entries from before the file kept the hashes of the texts that a close looks
 /// through for a tab's text, newest first: as many as Ctrl+R ranks. Text that ran only before
@@ -208,7 +205,7 @@ impl AppState {
     /// Opens the tabs of the saved session, without connecting; whether there was one. The
     /// choices of the last export come back even without tabs.
     pub(super) fn restore_session(&mut self) -> bool {
-        let Some(saved) = self.session_path.as_deref().and_then(Session::load) else { return false };
+        let Some(saved) = self.session_file.load() else { return false };
         if let Some(choices) = &saved.export {
             self.export_choices = choices.clone();
         }
@@ -263,10 +260,10 @@ impl AppState {
             }
         }
         if let Some(w) = saved.sidebar {
-            self.side_split.pos = w;
+            self.panes.side_split.pos = w;
         }
         if let Some(h) = saved.editor {
-            self.edit_split.pos = h;
+            self.panes.edit_split.pos = h;
         }
         self.sidebar.set_folded(&saved.folded);
         if let Some(tab) = self.tabs.id_at(saved.active.min(self.tabs.len() - 1)) {
@@ -316,8 +313,8 @@ impl AppState {
         Session {
             tabs,
             active,
-            sidebar: Some(self.side_split.pos),
-            editor: Some(self.edit_split.pos),
+            sidebar: Some(self.panes.side_split.pos),
+            editor: Some(self.panes.edit_split.pos),
             folded: self.sidebar.folded(),
             export: Some(self.export_choices.clone()),
         }
@@ -325,8 +322,7 @@ impl AppState {
 
     /// Writes the session file now (on exit, and when the delay after an edit is over).
     pub fn save_session(&mut self) {
-        self.session_due = None;
-        let Some(path) = self.session_path.clone() else { return };
+        let Some(path) = self.session_file.saving() else { return };
         if let Err(e) = self.session().save(&path) {
             self.note(format!("The session could not be saved: {e}"), true, Instant::now());
         }
@@ -334,14 +330,12 @@ impl AppState {
 
     /// Something the session keeps changed: it is saved a few seconds from now.
     pub(super) fn touched(&mut self) {
-        if self.session_path.is_some() {
-            self.session_due = Some(Instant::now() + SESSION_DELAY);
-        }
+        self.session_file.touched(Instant::now());
     }
 
     /// When the session will be saved, for tests.
     pub fn session_due(&self) -> Option<Instant> {
-        self.session_due
+        self.session_file.due()
     }
 
     /// Sends the `Open` (an MCP tab's `OpenMcp`) that gives tab `tab` a session on its
@@ -420,7 +414,7 @@ impl AppState {
         let Some(t) = self.tabs.remove(tab) else { return };
         self.send(Command::Close { tab });
         self.mcp_tab_closed(tab);
-        self.commits.retain(|c| c.tab != tab);
+        self.commits.tab_closed(tab);
         self.touched();
         if !self.tabs.iter().any(|t| !t.is_mcp()) {
             // The window always has a tab of the user's: a fresh one keeps the connection. It
@@ -508,11 +502,7 @@ impl AppState {
     /// however long ago; no entry is read. The entries recorded before the file kept those hashes are read as before: the
     /// last ones of the tab's connection.
     fn history_holds_text(&mut self, tab: TabId) -> bool {
-        let Some(path) = self.history_path.as_deref() else { return false };
-        if self.history.is_none() {
-            self.history = History::open(path, HistoryLimits::default()).ok();
-        }
-        let (Some(h), Some(t)) = (&self.history, self.tabs.get(tab)) else { return false };
+        let (Some(h), Some(t)) = (self.history.handle(), self.tabs.get(tab)) else { return false };
         // What the tab's own runs cover holds while the file has every one of them: one lookup
         // a run, the common case of a tab whose text all ran.
         if let Some(runs) = t.held_by_own_runs()

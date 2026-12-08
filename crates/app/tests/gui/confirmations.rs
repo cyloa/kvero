@@ -22,7 +22,7 @@ fn confirmations_start_on_cancel() {
         }
         assert!(r.no_modal(), "{what}");
     };
-    r.sidebar_select(kvero::sidebar::Row::Conn("a".into(), false));
+    r.sidebar_select(kvero::sidebar::Row::Conn { id: "a".into(), grouped: false });
     r.key(NamedKey::Delete, NONE);
     assert!(matches!(r.top::<Confirm>(), Some(Confirm::DeleteConnection(_))));
     starts_on_cancel(&mut r, "Delete");

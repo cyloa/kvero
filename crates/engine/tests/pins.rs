@@ -48,7 +48,7 @@ fn pins_are_written_while_a_local_result_is_paused() {
     let t0 = std::time::Instant::now();
     assert_eq!(pin(&mut h, "more", "SELECT 1 AS one"), JobEnd::Done(1));
     source.execute_batch("INSERT INTO big VALUES (5001)").unwrap();
-    h.send(Command::RefreshPins { refresh: 0, names: vec!["items".into()], then: None });
+    h.send(Command::RefreshPins { refresh: 0, names: vec!["items".into()] });
     let done = h.wait_for(T, |e| matches!(e, Event::RefreshDone { .. }));
     assert!(matches!(done, Event::RefreshDone { end: JobEnd::Done(()), .. }), "{done:?}");
     assert!(t0.elapsed() < Duration::from_secs(5), "the pins took {:?}", t0.elapsed());
@@ -156,7 +156,7 @@ fn pins_report_progress_and_can_be_cancelled() {
     assert_eq!(pins(&h), ["small", "Big"]);
     let o = h.run(1, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name", false);
     assert_eq!(o.rows(0), [["Big"], ["small"]]);
-    h.send(Command::RefreshPins { refresh: 0, names: vec!["BIG".into()], then: None });
+    h.send(Command::RefreshPins { refresh: 0, names: vec!["BIG".into()] });
     let done = h.wait_for(T, |e| matches!(e, Event::RefreshDone { .. }));
     assert!(matches!(done, Event::RefreshDone { end: JobEnd::Done(()), .. }), "{done:?}");
     assert_eq!(h.run(1, "SELECT count(*) FROM big", false).text(0, 0, 0), "2");
@@ -257,7 +257,7 @@ fn dropping_a_pin_during_its_refresh_drops_it() {
         )
         .unwrap();
     h.seen.clear();
-    h.send(Command::RefreshPins { refresh: 0, names: vec!["items".into()], then: None });
+    h.send(Command::RefreshPins { refresh: 0, names: vec!["items".into()] });
     h.wait_for(T, |e| matches!(e, Event::PinProgress { name, stage: PinStage::Rows(_), .. } if name == "items"));
     h.send(Command::DropPin { name: "items".into() });
     h.wait_for(T, |e| matches!(e, Event::RefreshDone { .. }));
@@ -271,7 +271,7 @@ fn dropping_a_pin_during_its_refresh_drops_it() {
     // The refresh is asked for and the drop comes at once, before the refresh starts.
     let lock = hold_history(dir.path());
     hold_core(&mut h, 1);
-    h.send(Command::RefreshPins { refresh: 0, names: Vec::new(), then: None });
+    h.send(Command::RefreshPins { refresh: 0, names: Vec::new() });
     h.send(Command::DropPin { name: "other".into() });
     h.collect(1, false, T);
     drop(lock);

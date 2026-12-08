@@ -375,9 +375,11 @@ fn refreshes(r: &Rig) -> usize {
 }
 
 /// "Refresh all" from a Local tab re-runs every pin, then the tab's query if every pin
-/// refreshed: the engine runs it, and its results carry its SQL.
+/// refreshed: the app sends it once the refresh ended, as Run all sends it, and its results
+/// carry its SQL.
 #[test]
 fn a_refresh_that_worked_runs_its_local_query() {
+    use kvero_engine::{Delivery, Split};
     let Some((mut r, tab)) = local_with_pins("SELECT * FROM p1 JOIN p2 USING (id)") else { return };
     refresh_from(&mut r, Row::Local);
     assert_eq!(refreshes(&r), 1);
@@ -385,13 +387,86 @@ fn a_refresh_that_worked_runs_its_local_query() {
         r.event(Event::PinProgress { name: p.into(), connection_name: "A".into(), stage: PinStage::Running });
         r.event(Event::PinDone { name: p.into(), end: JobEnd::Done(1) });
     }
+    assert!(r.sent_runs(tab).is_empty(), "the query waits for the refresh's end");
     r.refresh_done(0, Ok(()));
     assert_eq!(r.notice().unwrap_or_default(), "Pins refreshed");
+    let sent = r.rec.0.lock().unwrap().iter().rev().find_map(|c| match c {
+        Command::Run { tab: t, sql, delivery, split, range, .. } if *t == tab => Some((sql.clone(), *delivery, split.clone(), *range)),
+        _ => None,
+    });
+    assert_eq!(sent, Some(("SELECT * FROM p1 JOIN p2 USING (id)".to_string(), Delivery::Grid, Split::Batches, None)));
     let run = r.start(tab);
     assert_eq!(run.sql, "SELECT * FROM p1 JOIN p2 USING (id)");
     run.select(&mut r, "id", &[1]);
     run.done(&mut r);
     assert_eq!(r.results(tab), ["SELECT * FROM p1 JOIN p2 USING (id)"]);
+}
+
+/// A Local tab switched to another connection while its refresh ran: once the refresh worked,
+/// the Local query does not run there. It was written for Local, and on a production connection
+/// its write would have run without the question every write there asks first.
+#[test]
+fn a_local_query_never_follows_its_tab_to_another_connection() {
+    let conns = format!("{}{}", sqlite("a", "A"), sqlite_conn("p", "ERP", "p.sqlite", "env = \"prod\""));
+    let Some(mut r) = Rig::builder().connections(&conns).scripted() else { return };
+    r.event(Event::Pins(vec![pin("p1")]));
+    r.switch_to("local");
+    let tab = r.tab_id();
+    let i = r.tabs().active_index();
+    r.editor_mut(i).set_text("DELETE FROM p1");
+    refresh_from(&mut r, Row::Local);
+    assert_eq!(refreshes(&r), 1);
+    r.switch_to("ERP");
+    assert_eq!(r.tab_of(tab).connection().id, "p");
+    r.refresh_done(0, Ok(()));
+    assert_eq!(r.notice().unwrap_or_default(), "Pins refreshed; the Local query did not run: its tab changed connection since");
+    // Nothing of the refresh waits in the tab: the next run is the user's own.
+    r.run_all("SELECT 2 AS n");
+    let run = r.start(tab);
+    assert_eq!(run.sql, "SELECT 2 AS n");
+    run.select(&mut r, "n", &[2]);
+    run.done(&mut r);
+    assert_eq!(r.results(tab), ["SELECT 2 AS n"]);
+    assert_eq!(r.sent_runs(tab), ["SELECT 2 AS n"]);
+}
+
+/// The Local tab ran a query of the user's while its refresh ran: once the refresh worked, the
+/// Local query asked with it does not follow. Sent while the user's query still runs, the
+/// engine would refuse it with an error in the tab; once that query paused or ended, it would
+/// give up or replace its result for the text the tab had before. The notice says it did not
+/// run.
+#[test]
+fn a_local_query_never_runs_over_a_later_one() {
+    for ended in [false, true] {
+        let Some((mut r, tab)) = local_with_pins("SELECT * FROM p1") else { return };
+        refresh_from(&mut r, Row::Local);
+        r.run_all("SELECT 2 AS n");
+        let run = r.start(tab);
+        run.select(&mut r, "n", &[2]);
+        if ended {
+            run.done(&mut r);
+        }
+        r.refresh_done(0, Ok(()));
+        assert_eq!(r.sent_runs(tab), ["SELECT 2 AS n"], "ended: {ended}");
+        assert_eq!(r.notice().unwrap_or_default(), "Pins refreshed; the Local query did not run: its tab ran another query since", "ended: {ended}");
+        if !ended {
+            run.done(&mut r);
+        }
+        assert_eq!(r.results(tab), ["SELECT 2 AS n"], "ended: {ended}");
+        assert!(r.tab_of(tab).summary().is_some_and(|s| s.error.is_none()), "ended: {ended}");
+    }
+}
+
+/// A Local tab whose run was sent and has not started when the refresh ends counts as one that
+/// ran another query: the Local query does not queue up behind it.
+#[test]
+fn a_local_query_never_queues_behind_one_not_started() {
+    let Some((mut r, tab)) = local_with_pins("SELECT * FROM p1") else { return };
+    refresh_from(&mut r, Row::Local);
+    r.run_all("SELECT 2 AS n");
+    r.refresh_done(0, Ok(()));
+    assert_eq!(r.sent_runs(tab), ["SELECT 2 AS n"]);
+    assert_eq!(r.notice().unwrap_or_default(), "Pins refreshed; the Local query did not run: its tab ran another query since");
 }
 
 /// PLAN-APPINSIGHTS section 3: a pin of an Azure Monitor Logs result is made with the range its
@@ -449,8 +524,8 @@ fn a_refresh_ending_before_an_earlier_one_is_its_own_failure() {
     assert_eq!(r.results(tab), ["SELECT 2 AS n"]);
 }
 
-/// As above, but the second refresh fails first and the first works: the engine runs the first
-/// one's Local query, and its results carry its SQL.
+/// As above, but the second refresh fails first and the first works: the first one's Local
+/// query runs, and its results carry its SQL.
 #[test]
 fn a_refresh_failing_before_an_earlier_one_leaves_that_ones_query() {
     let Some((mut r, tab)) = local_with_pins("SELECT * FROM p1") else { return };

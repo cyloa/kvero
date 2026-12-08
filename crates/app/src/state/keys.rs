@@ -12,7 +12,6 @@ use crate::keymap::{self, Action, Focus};
 use crate::results::View;
 
 use super::AppState;
-use super::schema::pane_of;
 
 impl AppState {
     pub(super) fn key(&mut self, host: &mut dyn Host, k: &KeyInput, now: Instant) -> bool {
@@ -23,7 +22,7 @@ impl AppState {
             return self.find_input(host, &Input::Key(k.clone()), now);
         }
         // Ctrl+C in the messages is theirs: they copy their selection, as the cell viewer does.
-        let messages = focus == Focus::Results && self.tabs.active().output.view == View::Messages;
+        let messages = focus == Focus::Results && self.tabs.active().view() == View::Messages;
         if let Some(a) = keymap::action(k, focus).filter(|a| !(messages && matches!(a, Action::Copy { .. }))) {
             self.act(host, a, now);
             return true;
@@ -59,7 +58,7 @@ impl AppState {
                         }
                     }
                     Reply::Action(EditorAction::Completed(_)) => {
-                        self.completion_wait = None;
+                        self.schemas.completion = None;
                         self.touched();
                     }
                     r => return r.redraw(),
@@ -67,7 +66,7 @@ impl AppState {
                 true
             }
             Focus::Results => {
-                if self.tabs.active().output.view == View::Messages {
+                if self.tabs.active().view() == View::Messages {
                     return self.messages_input(host, input, now);
                 }
                 if let Some(redraw) = self.filter_input(host, input, now) {
@@ -79,7 +78,7 @@ impl AppState {
             Focus::Find => self.find_input(host, input, now),
             Focus::Sidebar => {
                 let mut ui = ui!(self, now);
-                let r = self.sidebar.handle(&mut ui, host, input, pane_of(&mut self.schemas, self.tabs.active()));
+                let r = self.sidebar.handle(&mut ui, host, input, self.schemas.pane(self.tabs.active()));
                 let redraw = self.side_reply(host, r, now);
                 // Moving into the tree is using it: its top level loads.
                 if self.sidebar.tree_focused {
@@ -98,7 +97,7 @@ impl AppState {
         let t = self.tabs.active_mut();
         if focus == Focus::Editor && t.editor.completion_open() {
             t.editor.close_completion();
-            self.completion_wait = None;
+            self.schemas.completion = None;
             return;
         }
         if focus == Focus::Find {

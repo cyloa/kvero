@@ -11,7 +11,7 @@ fn on_disk(r: &Rig) -> String {
 }
 
 fn edit(r: &mut Rig) {
-    r.sidebar_select(Row::Conn("erp".into(), false));
+    r.sidebar_select(Row::Conn { id: "erp".into(), grouped: false });
     r.key(NamedKey::F2, NONE);
     for _ in 0..10 {
         if r.modal::<ConnForm>().focused_field() == Some("Host and port") {

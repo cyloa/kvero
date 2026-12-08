@@ -29,9 +29,9 @@ use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
 
 pub use connections::{ConnectionsFile, connect_check};
-pub use endpoint::{AZURE_MONITOR_HOSTS, Authority, AuthorityError, EndpointError, HttpsEndpoint, endpoint_problem, valid_endpoint};
+pub use endpoint::{Authority, AuthorityError, EndpointError, HttpsEndpoint, azure_monitor_hosts, endpoint_problem, valid_endpoint};
 pub use model::{
-    AzureTarget, AzureTargetKind, ConnField, Connection, DEFAULT_SCRIPT_TIMEOUT, DEFAULT_WAIT, DbAuth, ENTRA_NEEDS_A_NAME, Env, JumpError, Keyword,
+    AzureTarget, AzureTargetKind, Cloud, ConnField, Connection, DEFAULT_SCRIPT_TIMEOUT, DEFAULT_WAIT, DbAuth, ENTRA_NEEDS_A_NAME, Env, JumpError, Keyword,
     MAX_SCRIPT_TIMEOUT, MAX_WAIT, McpAccess, Port, Reach, Script, ScriptField, ScriptUse, ScriptWhen, SshAuth, SshField, SshProfile, SshVia, TlsMode,
     generate_id, is_ip_address, jump_chain, parse_command_line, scripts_before, valid_guid, valid_tenant,
 };

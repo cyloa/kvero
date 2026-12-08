@@ -1,38 +1,40 @@
 //! The results pane of a query tab: one grid per result set over core's [`ResultSet`], the
-//! messages of the run, and the strip of sub-tabs that switches between them. A result's tab is
-//! named after the table its statement reads first ("orders", "orders (2)" for a second one in
-//! the same run, "Result 3" when there is none), its row count after it, dimmed. F4 shows a
-//! result as a chart in the place of its grid ([`chart`]).
+//! messages of the run ([`messages`]), and the strip of sub-tabs that switches between them
+//! ([`strip`]). A result's tab is named after the table its statement reads first ("orders",
+//! "orders (2)" for a second one in the same run, "Result 3" when there is none), its row count
+//! after it, dimmed. F4 shows a result as a chart in the place of its grid ([`chart`]). A row
+//! opens under itself to show its columns, and inside a JSON column its members ([`details`]).
 
 pub mod chart;
+pub mod details;
+pub mod messages;
 pub mod strip;
 mod view;
 
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use kvero_core::driver::{Engine, MessageLevel};
+use kvero_core::driver::{Engine, RunRange};
 use kvero_core::export::{RowFormat, copy_selection, try_copy_selection};
 use kvero_core::query::first_table;
 use kvero_core::result::{ResultSet, ResultState};
 use kvero_core::value::number;
 use kvero_core::value::{Cell, write_display};
+use kvero_engine::RunId;
 use kvero_ui::canvas::{Canvas, Rect};
 use kvero_ui::icons::{self, Icon};
-use kvero_ui::metrics::{ACCENT_LINE, BAR_FIELD_INSET, BAR_FIELD_MIN_WIDTH, BAR_PAD, Bar, CLOSE_SIZE, EDITOR_LINE_HEIGHT, PANE_PAD};
+use kvero_ui::metrics::{BAR_FIELD_INSET, BAR_FIELD_MIN_WIDTH, BAR_PAD, Bar, CLOSE_SIZE, PANE_PAD};
 use kvero_ui::text::Face;
-use kvero_ui::theme::Swatch;
-use kvero_ui::theme::Theme;
-use kvero_ui::widgets::editor::{Class, Span};
-use kvero_ui::widgets::grid::{Align, CELL_BYTES, CellKind, Grid, GridSource};
+use kvero_ui::widgets::grid::{Align, CELL_BYTES, CellKind, DetailLine, Grid, GridSource};
 use kvero_ui::widgets::textfield::TextField;
-use kvero_ui::widgets::textview::{TextAction, TextLook, TextSource, TextView};
-use kvero_ui::widgets::{Host, Input, Reply, Ui, chip, chip_width};
+use kvero_ui::widgets::{Host, Ui};
 
 use crate::fmt::thousands;
+use crate::tab::ProfileMark;
+pub use messages::{Excerpt, MessageLine, Messages};
+pub use strip::ResultTabs;
 pub use view::Asked;
 use view::ViewState;
 
@@ -84,24 +86,40 @@ impl GridSource for SetSource<'_> {
         self.sort.filter(|(c, _)| *c == col).map(|(_, desc)| desc)
     }
 
-    /// A cell's text and kind: a number is what core's [`number`] says is one, which sorts and
-    /// exports as a number too. A column of numbers aligns right as a whole
+    /// A cell's text and kind ([`cell_text`]). A column of numbers aligns right as a whole
     /// ([`Self::column_align`]), also where a cell of it is no number (`$5.00`).
     fn cell(&self, row: u64, col: usize, out: &mut String) -> CellKind {
-        let Some(cell) = self.row(row).and_then(|row| self.set.cell(row, col)) else { return CellKind::Null };
-        match cell {
-            Cell::Null => CellKind::Null,
-            Cell::Bytes(b) => {
-                // Hex, cut to what a cell shows, and the length, which the cut hides: after a
-                // space, which the grid draws it from in a small, faint face of its own.
-                write_display(cell, out, 2 + 2 * 32);
-                let _ = write!(out, " {} byte{}", b.len(), if b.len() == 1 { "" } else { "s" });
-                CellKind::Binary
-            }
-            _ => {
-                write_display(cell, out, CELL_BYTES);
-                if number(self.set.columns()[col].kind, cell).is_some() { CellKind::Number } else { CellKind::Text }
-            }
+        match self.row(row) {
+            Some(row) => cell_text(self.set, row, col, out),
+            None => CellKind::Null,
+        }
+    }
+
+    /// The row's columns, and the members of the JSON one holds ([`details::nodes`]).
+    fn details(&self, row: u64, out: &mut Vec<DetailLine>) {
+        if let Some(row) = self.row(row) {
+            out.extend(details::nodes(self.set, row).into_iter().map(|n| n.line));
+        }
+    }
+}
+
+/// The text of cell (`row`, `col`) of `set` (a row of its own order) as the grid shows it, into
+/// `out`, and its kind: a number is what core's [`number`] says is one, which sorts and exports
+/// as a number too; binary is hex, cut, with its length after it.
+pub fn cell_text(set: &ResultSet, row: u64, col: usize, out: &mut String) -> CellKind {
+    let Some(cell) = set.cell(row, col) else { return CellKind::Null };
+    match cell {
+        Cell::Null => CellKind::Null,
+        Cell::Bytes(b) => {
+            // Hex, cut to what a cell shows, and the length, which the cut hides: after a
+            // space, which the grid draws it from in a small, faint face of its own.
+            write_display(cell, out, 2 + 2 * 32);
+            let _ = write!(out, " {} byte{}", b.len(), if b.len() == 1 { "" } else { "s" });
+            CellKind::Binary
+        }
+        _ => {
+            write_display(cell, out, CELL_BYTES);
+            if number(set.columns()[col].kind, cell).is_some() { CellKind::Number } else { CellKind::Text }
         }
     }
 }
@@ -111,19 +129,34 @@ impl GridSource for SetSource<'_> {
 /// scan of every cell would freeze it. Smaller ones are done at once.
 pub const BACKGROUND_ROWS: u64 = 50_000;
 
-/// Names one [`ResultView`] for as long as it lives, also once it is stale: what a menu was
-/// opened on, which a result put in its place does not answer to. Its index among the tab's
-/// results does not do: a run clears them, and an MCP tab drops its oldest, which moves the
-/// others.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResultKey(u64);
+/// Names one [`ResultView`] for as long as it lives, also once it is stale, as the engine names
+/// its result set: the run it came from, and its place among that run's result sets. What a
+/// menu or a dialog was opened on is found again by it, and a result put in its place does not
+/// answer to it; so are the late events of a run that is no longer the tab's current one
+/// (what the schema says of its columns, an MCP tab's earlier results). Its index among the
+/// tab's results does not do: a run clears them, and an MCP tab drops its oldest, which moves
+/// the others. The application numbers its runs once each, so no two results share a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResultKey {
+    pub run: RunId,
+    /// Its place among the run's result sets, from 0.
+    pub set: u32,
+}
 
-impl ResultKey {
-    /// A key no result had before: they rise, one counter for the whole process.
-    fn next() -> ResultKey {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        ResultKey(NEXT.fetch_add(1, Ordering::Relaxed))
-    }
+/// What a result came from, and what follows from that: its key, the statement it came from and
+/// the SQL that gives it again, its name on its sub-tab and its place in the editor, the time
+/// range its run was sent with, and whether the tab's profile still connects where it came
+/// from. The tab works it out as the result's columns come, all at once, and works it out again
+/// for the results of a SQL Server batch that turns out to have one statement per result
+/// ([`ResultView::narrow`]).
+pub struct ResultOrigin {
+    pub key: ResultKey,
+    pub sql: String,
+    pub rerun: Option<String>,
+    pub name: String,
+    pub source: Option<(Range<usize>, u64)>,
+    pub range: Option<RunRange>,
+    pub profile: ProfileMark,
 }
 
 /// One result set of a run, with its grid and the statement that produced it. A fully loaded
@@ -149,17 +182,14 @@ pub struct ResultView {
     pub filter: TextField,
     /// The sort and filter as asked for, and the view the grid shows for them ([`view`]).
     view: ViewState,
-    /// The run and result set it came from, for the events of a run that is no longer the
-    /// tab's current one (an MCP tab keeps earlier results).
-    pub origin: Option<(kvero_engine::RunId, u32)>,
     /// Whether the tab's profile changed where or how it connects after this result came
     /// (another database file, host, user, …), for now or for good. The rows stay to be read,
     /// but a pin or a full export does not run the SQL again then: that would read from the new
     /// place, not the one they came from ([`crate::tab::QueryTab::rerun_of`]).
-    pub profile: crate::tab::ProfileMark,
+    pub profile: ProfileMark,
     /// The time range its run was sent with, made absolute (Azure Monitor Logs): a pin or a
     /// full export of the result sends the same one.
-    pub range: Option<kvero_core::driver::RunRange>,
+    pub range: Option<RunRange>,
     /// What the server says the query cost (Azure Monitor Logs), for the status line.
     pub stats: Option<Arc<kvero_core::driver::QueryStats>>,
     /// The result as a chart (F4), and whether it shows in the place of the grid.
@@ -168,7 +198,9 @@ pub struct ResultView {
 }
 
 impl ResultView {
-    pub fn new(set: ResultSet, sql: String) -> ResultView {
+    /// Result set `set`, which came as `origin` says.
+    pub fn new(set: ResultSet, origin: ResultOrigin) -> ResultView {
+        let ResultOrigin { key, sql, rerun, name, source, range, profile } = origin;
         let mut grid = Grid::new();
         // The grid has its own size (`grid_size` in the settings), in the UI's family.
         grid.set_face(Face::Grid);
@@ -177,25 +209,44 @@ impl ResultView {
         ResultView {
             set,
             grid,
-            rerun: Some(sql.clone()),
             sql,
-            name: String::new(),
-            source: None,
+            rerun,
+            name,
+            source,
             note: None,
             filter,
             view: ViewState::default(),
-            origin: None,
-            profile: crate::tab::ProfileMark::Current,
-            range: None,
+            profile,
+            range,
             stats: None,
             chart: chart::ChartView::default(),
-            key: ResultKey::next(),
+            key,
         }
+    }
+
+    /// The batch the result came from turned out to have one statement per result: it takes
+    /// `origin`, of its own statement, in place of the batch's. It is the same result of the
+    /// same run, under the same key.
+    pub fn narrow(&mut self, origin: ResultOrigin) {
+        let ResultOrigin { key, sql, rerun, name, source, range, profile } = origin;
+        debug_assert_eq!(key, self.key, "the same result, narrowed");
+        self.sql = sql;
+        self.rerun = rerun;
+        self.name = name;
+        self.source = source;
+        self.range = range;
+        self.profile = profile;
     }
 
     /// What names this result and no other ([`ResultKey`]).
     pub fn key(&self) -> ResultKey {
         self.key
+    }
+
+    /// The SQL that gives the result's rows: what runs it again ([`ResultView::rerun`]), else
+    /// the statement it came from (a later result set of a batch: the batch whole).
+    pub fn rerun_sql(&self) -> &str {
+        self.rerun.as_deref().unwrap_or(&self.sql)
     }
 
     /// The row count as the sub-tab shows it: "4 rows", "1 row", "1,000+ rows" while more
@@ -375,10 +426,12 @@ impl ResultView {
         self.view.order()
     }
 
-    /// The rows the grid shows, as of its last draw: first and one past the last.
+    /// The rows the grid shows, as of its last draw: first (the open rows' lines above it
+    /// counted) and one past the last, a screen of rows on; with an open row's lines in view
+    /// fewer show, which only fetches a page a little early.
     pub fn visible_rows(&self) -> (u64, u64) {
         let rh = self.grid.row_height().max(1) as i64;
-        let first = (self.grid.scroll().1 / rh).max(0) as u64;
+        let first = self.grid.first_row();
         let shown = (self.grid.body().h as i64 / rh + 1) as u64;
         (first, first + shown)
     }
@@ -447,267 +500,6 @@ impl ResultView {
     pub fn filter_close(ui: &Ui, r: Rect) -> Rect {
         let xs = ui.px(CLOSE_SIZE);
         Rect::new(r.right() - ui.px(PANE_PAD) - xs, r.y + (r.h - xs) / 2, xs, xs)
-    }
-}
-
-/// A message in the messages pane: what was said, and how the pane shows it, in the layout a
-/// compiler uses: "error: what", and for an error with a place in the SQL the line and column
-/// after an arrow, then the line itself with marks under the column.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MessageLine {
-    pub level: MessageLevel,
-    /// The message as it was said ("Error at line 4, column 8: …"): what copying all the
-    /// messages and the tests go by.
-    pub text: String,
-    /// What the pane shows.
-    shown: String,
-    /// How stretches of `shown` are painted where not in the text colour.
-    paints: Vec<(Range<usize>, Paint)>,
-    /// The stretches of `shown` set in bold: an error's or a warning's first line, and the
-    /// marks under the place it was.
-    bold: Vec<Range<usize>>,
-}
-
-/// How a stretch of a message is painted; the theme gives the colour when it is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Paint {
-    /// The level's colour: "error" and the marks in red, "warning" in yellow, "info" muted.
-    Level,
-    Faint,
-    Muted,
-    /// SQL, as the editor colours it.
-    Code(Class),
-}
-
-/// Where in the SQL an error was: its line (from 1), its column (from 1) when the server says,
-/// the line's text with the editor's highlighting, and how many characters the marks go under.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Excerpt {
-    pub line: usize,
-    pub column: Option<usize>,
-    pub source: String,
-    pub spans: Vec<Span>,
-    pub width: usize,
-}
-
-impl MessageLine {
-    /// A message as the server or the app said it.
-    pub fn new(level: MessageLevel, text: impl Into<String>) -> MessageLine {
-        let text = text.into();
-        let what = text.clone();
-        MessageLine::compose(level, text, &what, None)
-    }
-
-    /// An error: its whole `text`, `what` it says, and where it was when the SQL says.
-    pub fn error(text: String, what: &str, excerpt: Option<&Excerpt>) -> MessageLine {
-        MessageLine::compose(MessageLevel::Error, text, what, excerpt)
-    }
-
-    fn compose(level: MessageLevel, text: String, what: &str, excerpt: Option<&Excerpt>) -> MessageLine {
-        let word = match level {
-            MessageLevel::Error => "error",
-            MessageLevel::Warning => "warning",
-            MessageLevel::Info => "info",
-        };
-        let mut shown = format!("{word}: {what}");
-        let mut paints = vec![(0..word.len(), Paint::Level)];
-        let mut bold = Vec::new();
-        if level != MessageLevel::Info {
-            bold.push(0..shown.len());
-        }
-        let mut put = |shown: &mut String, s: &str, paint: Paint| {
-            paints.push((shown.len()..shown.len() + s.len(), paint));
-            shown.push_str(s);
-        };
-        if let Some(x) = excerpt {
-            // The line numbers' column: two wide at least, as rustc lays it out.
-            let w = x.line.to_string().len().max(2);
-            let pad = " ".repeat(w);
-            shown.push('\n');
-            put(&mut shown, &format!("{pad}--> "), Paint::Faint);
-            let at = match x.column {
-                Some(c) => format!("line {}, column {c}", x.line),
-                None => format!("line {}", x.line),
-            };
-            put(&mut shown, &at, Paint::Muted);
-            shown.push('\n');
-            put(&mut shown, &format!("{pad} |"), Paint::Faint);
-            shown.push('\n');
-            put(&mut shown, &format!("{:>w$} | ", x.line), Paint::Faint);
-            let base = shown.len();
-            shown.push_str(&x.source);
-            let spans: Vec<(Range<usize>, Paint)> = x.spans.iter().map(|sp| (base + sp.start..base + sp.end, Paint::Code(sp.class))).collect();
-            if let Some(col) = x.column {
-                shown.push('\n');
-                put(&mut shown, &format!("{pad} | "), Paint::Faint);
-                // Under the column: a tab where the line has one, so the marks line up.
-                let lead: String = x.source.chars().take(col.saturating_sub(1)).map(|ch| if ch == '\t' { '\t' } else { ' ' }).collect();
-                shown.push_str(&lead);
-                let marks = shown.len()..shown.len() + x.width.max(1);
-                put(&mut shown, &"^".repeat(x.width.max(1)), Paint::Level);
-                bold.push(marks);
-            }
-            paints.extend(spans);
-        }
-        MessageLine { level, text, shown, paints, bold }
-    }
-
-    /// What the pane shows for the message.
-    pub fn shown(&self) -> &str {
-        &self.shown
-    }
-}
-
-/// The run's messages: notices, warnings, "n rows affected", errors with their position. The
-/// pane is the messages and a [`TextView`] that shows them a message a block: wrapped to the
-/// pane's width, a dot before a warning or an error in its colour, scrolled with the wheel and
-/// the keys. A message is wrapped when it first comes into view, so a run with thousands of
-/// messages costs the few on screen.
-///
-/// The text can be selected with the mouse, across messages; Ctrl+A selects all of it and
-/// Ctrl+C copies the selection, else all the messages, as in the cell viewer
-/// ([`Messages::handle`]).
-pub struct Messages {
-    pub lines: Vec<MessageLine>,
-    view: TextView,
-}
-
-/// How the messages are set: in the editor's face on lines as tall as the editor's, a blank
-/// line between two messages, a pane's padding above and under them and 16 at their sides.
-const MESSAGES_LOOK: TextLook =
-    TextLook { face: Face::Mono, margins: [MESSAGES_SIDE, PANE_PAD, MESSAGES_SIDE, PANE_PAD], gap: EDITOR_LINE_HEIGHT, line_h: EDITOR_LINE_HEIGHT };
-const MESSAGES_SIDE: f32 = 16.0;
-
-impl Default for Messages {
-    fn default() -> Self {
-        let view = TextView::new(MESSAGES_LOOK);
-        Messages { lines: Vec::new(), view }
-    }
-}
-
-/// The messages as the view reads them.
-struct Shown<'a>(&'a [MessageLine]);
-
-impl TextSource for Shown<'_> {
-    fn blocks(&self) -> usize {
-        self.0.len()
-    }
-
-    fn block(&self, i: usize) -> &str {
-        &self.0[i].shown
-    }
-
-    fn color_at(&self, i: usize, byte: usize, t: &Theme) -> Option<u32> {
-        let m = &self.0[i];
-        let (_, paint) = m.paints.iter().find(|(r, _)| r.contains(&byte))?;
-        Some(match paint {
-            Paint::Level => match m.level {
-                MessageLevel::Error => t.error,
-                MessageLevel::Warning => t.warn,
-                MessageLevel::Info => t.fg_muted,
-            },
-            Paint::Faint => t.fg_faint,
-            Paint::Muted => t.fg_muted,
-            Paint::Code(class) => class.color(t).unwrap_or(t.fg),
-        })
-    }
-
-    fn bold(&self, i: usize) -> &[Range<usize>] {
-        &self.0[i].bold
-    }
-
-    /// All the messages as they were said, one a line: an error's place is in its text.
-    fn all_text(&self) -> Option<String> {
-        (!self.0.is_empty()).then(|| self.0.iter().map(|m| m.text.as_str()).collect::<Vec<_>>().join("\n"))
-    }
-}
-
-impl Messages {
-    pub fn clear(&mut self) {
-        self.lines.clear();
-        self.view.reset();
-    }
-
-    /// How many messages have been wrapped for the width they were last drawn at, for tests.
-    pub fn wrapped_count(&self) -> usize {
-        self.view.wrapped_count()
-    }
-
-    pub fn push(&mut self, level: MessageLevel, text: impl Into<String>) {
-        self.lines.push(MessageLine::new(level, text));
-    }
-
-    /// A message made already: an error with its place in the SQL.
-    pub fn push_line(&mut self, line: MessageLine) {
-        self.lines.push(line);
-    }
-
-    /// Adds the message, if there is one.
-    pub fn extend(&mut self, line: Option<MessageLine>) {
-        self.lines.extend(line);
-    }
-
-    pub fn errors(&self) -> usize {
-        self.lines.iter().filter(|l| l.level == MessageLevel::Error).count()
-    }
-
-    /// The selected text, if any: the parts of the messages it covers, one message a line.
-    pub fn selected_text(&self) -> Option<String> {
-        self.view.selected_text(&Shown(&self.lines))
-    }
-
-    /// What Ctrl+C copies: the selection, else all the messages.
-    pub fn copy_text(&self) -> Option<String> {
-        self.view.copy_text(&Shown(&self.lines))
-    }
-
-    /// All the messages, one a line.
-    pub fn copy_all(&self) -> Option<String> {
-        Shown(&self.lines).all_text()
-    }
-
-    pub fn select_all(&mut self) {
-        self.view.select_all(&Shown(&self.lines));
-    }
-
-    /// How far the pane scrolls, as of the last draw.
-    pub fn max_scroll(&self) -> i64 {
-        self.view.max_scroll()
-    }
-
-    /// The message drawn at (x, y), if any (not the gap between two).
-    pub fn message_at(&self, x: f64, y: f64) -> Option<usize> {
-        self.view.block_at(x, y)
-    }
-
-    /// Takes one input, as the cell viewer does: the keys (the scrolling keys, Ctrl+A, and
-    /// Ctrl+C, which copies and says how that went), and the pointer and the wheel over the
-    /// pane. A press in it puts the caret there (Shift extends the selection), and a drag
-    /// selects.
-    pub fn handle(&mut self, ui: &mut Ui, host: &mut dyn Host, input: &Input) -> Reply<TextAction> {
-        self.view.handle(ui, host, input, &Shown(&self.lines))
-    }
-
-    /// Whether the pane's scrolling glides.
-    pub fn animating(&self) -> bool {
-        self.view.animating()
-    }
-
-    /// Moves the glide on to `now`; whether another frame is wanted.
-    pub fn animate(&mut self, now: Instant) -> bool {
-        self.view.animate(now)
-    }
-
-    pub fn draw(&mut self, c: &mut Canvas, ui: &mut Ui, r: Rect) {
-        let t = ui.theme;
-        let was = c.narrow_clip(r);
-        c.fill(r, t.bg);
-        if self.lines.is_empty() {
-            let text_w = self.view.text_width(ui, r);
-            ui.text.draw(c, (r.x + ui.px(12.0), r.y + ui.px(10.0)), "No messages", Face::Sans, t.fg_faint, text_w);
-        }
-        self.view.draw(c, ui, r, &Shown(&self.lines));
-        c.set_clip(was);
     }
 }
 
@@ -792,134 +584,6 @@ impl StaleResult {
     }
 }
 
-/// The sub-tab strip over the results: one per result set, then "Messages"; at its right the
-/// controls of the result that shows ([`strip`]).
-#[derive(Default)]
-pub struct ResultTabs {
-    /// Each label's rect and view, as of the last draw.
-    hits: Vec<(Rect, View)>,
-    /// The controls at the right, as of the last draw.
-    pub controls: strip::Controls,
-}
-
-impl ResultTabs {
-    /// Draws the strip: a tab per result set and Messages, on the `alt` surface between two
-    /// lines. The active tab's name is bold over an underline, in the accent while the results
-    /// have the keyboard and quiet otherwise; counts are small monospace, and Messages with
-    /// errors counts them on a red chip.
-    /// A result kept from the run before (`stale`) comes first, dimmed: its tab is there to go
-    /// back to it from the messages while the run is under way. The `controls` take the right
-    /// of the strip, as much of it as the tabs leave them.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw(
-        &mut self,
-        c: &mut Canvas,
-        ui: &mut Ui,
-        r: Rect,
-        stale: Option<&StaleResult>,
-        results: &[ResultView],
-        messages: &Messages,
-        view: View,
-        focused: bool,
-        controls: &strip::StripControls,
-    ) {
-        let t = ui.theme;
-        let was = c.narrow_clip(r);
-        c.fill(r, t.alt);
-        c.fill(Rect::new(r.x, r.y, r.w, 1), t.line);
-        c.fill(Rect::new(r.x, r.bottom() - 1, r.w, 1), t.line);
-        self.hits.clear();
-        let mut x = r.x + ui.px(STRIP_PAD);
-        let pad = ui.px(PANE_PAD);
-        let gap = ui.px(COUNT_GAP);
-        // Name, the count after it, the view, whether the count is of errors, and whether the
-        // tab is of the stale result.
-        let shown = stale.map(|s| (s.name(), s.rows_label(), View::Stale, true));
-        let live = results.iter().enumerate().map(|(i, rv)| (rv.name.as_str(), rv.rows_label(), View::Result(i), false));
-        let mut labels: Vec<(String, String, View, bool, bool)> = Vec::new();
-        for (name, count, v, dim) in shown.into_iter().chain(live) {
-            labels.push((ui.text.fit_middle(name, Face::Small, ui.px(NAME_MAX)).into_owned(), count, v, false, dim));
-        }
-        let errors = messages.errors();
-        let count = if errors > 0 {
-            errors.to_string()
-        } else if messages.lines.is_empty() {
-            String::new()
-        } else {
-            messages.lines.len().to_string()
-        };
-        labels.push(("Messages".to_string(), count, View::Messages, errors > 0, false));
-        let inner = Rect::new(r.x, r.y + 1, r.w, r.h - 2);
-        // The tabs' widths first: the controls take what they leave.
-        let widths: Vec<(i32, i32)> = labels
-            .iter()
-            .map(|(name, count, v, bad, _)| {
-                let face = if *v == view { Face::SmallBold } else { Face::Small };
-                let nw = ui.text.measure(name, face).ceil() as i32;
-                let cw = match (count.is_empty(), *bad) {
-                    (true, _) => 0,
-                    (false, false) => gap + ui.text.measure(count, Face::MonoTiny).ceil() as i32,
-                    (false, true) => gap + chip_width(ui, count, Face::MonoTiny),
-                };
-                (nw, cw)
-            })
-            .collect();
-        let tabs_w: i32 = widths.iter().map(|(nw, cw)| nw + cw + 2 * pad).sum();
-        let edge = ui.px(STRIP_PAD);
-        let controls_r = Rect::new(r.x, inner.y, r.w - edge, inner.h);
-        // Many tabs leave the controls two fifths of the strip at least: the tabs scroll out of
-        // sight at their end before the switch does.
-        let room = (r.w - 2 * edge - tabs_w - ui.px(CONTROLS_GAP)).max(r.w * 2 / 5);
-        let used = self.controls.draw(c, ui, controls_r, room, controls, t.alt);
-        let tabs_end = if used > 0 { controls_r.right() - used - ui.px(CONTROLS_GAP) } else { r.right() };
-        c.narrow_clip(Rect::new(r.x, r.y, tabs_end - r.x, r.h));
-        for ((name, count, v, bad, dim), (nw, cw)) in labels.into_iter().zip(widths) {
-            let active = v == view;
-            let face = if active { Face::SmallBold } else { Face::Small };
-            let w = nw + cw + 2 * pad;
-            let tr = Rect::new(x, inner.y, w, inner.h);
-            if active {
-                let line = Rect::new(tr.x, tr.bottom() - ui.px(ACCENT_LINE), tr.w, ui.px(ACCENT_LINE));
-                c.fill(
-                    line,
-                    if dim {
-                        t.fg_faint
-                    } else if focused {
-                        t.accent
-                    } else {
-                        t.fg_muted
-                    },
-                );
-            }
-            let fg = if dim {
-                t.fg_faint
-            } else if active {
-                t.fg
-            } else {
-                t.fg_muted
-            };
-            ui.text.draw(c, (x + pad, ui.text_y(tr, face)), &name, face, fg, nw + 1);
-            let cx = x + pad + nw + gap;
-            if bad {
-                chip(c, ui, tr, cx, &count, Face::MonoTiny, Swatch { fill: t.error_chip, fg: t.error });
-            } else if !count.is_empty() {
-                ui.text.draw(c, (cx, ui.text_y(tr, Face::MonoTiny)), &count, Face::MonoTiny, t.fg_faint, cw);
-            }
-            self.hits.push((tr, v));
-            x += w;
-            if x > tabs_end {
-                break;
-            }
-        }
-        c.set_clip(was);
-    }
-
-    /// The view under (x, y).
-    pub fn hit(&self, x: f64, y: f64) -> Option<View> {
-        self.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, v)| *v)
-    }
-}
-
 /// Why `what` (export, pin, copy) is not done while the result that shows is stale
 /// ([`StaleResult`]).
 pub fn stale_note(what: &str) -> String {
@@ -936,21 +600,30 @@ pub fn result_name(dialect: Engine, sql: &str, index: usize, earlier: &[ResultVi
     if same == 0 { table } else { format!("{table} ({})", same + 1) }
 }
 
-/// The longest a result's name gets on its sub-tab, in logical pixels; longer ones are cut in
-/// the middle.
-const NAME_MAX: f32 = 180.0;
-
-/// Where the strip's first sub-tab starts, and the room between a sub-tab's name and its
-/// count, logical.
-const STRIP_PAD: f32 = 4.0;
-const COUNT_GAP: f32 = 6.0;
-/// The least room between the last sub-tab and the controls, logical.
-const CONTROLS_GAP: f32 = 12.0;
-
 /// The filter strip, and the room in it between the label and the field, and around the count.
 const FILTER_BAR: Bar = Bar { least: 32.0, face: Face::Sans, pad: BAR_PAD };
 const FILTER_LABEL_GAP: f32 = 10.0;
 const FILTER_GAP: f32 = 12.0;
+
+#[cfg(test)]
+impl ResultOrigin {
+    /// A result of `sql` as a test makes one: the only one of a run of its own, nowhere in an
+    /// editor, named nothing, which `sql` gives again. Each has its own key, as the
+    /// application's results do; the runs are numbered far above those a test plays itself.
+    pub(crate) fn of_sql(sql: &str) -> ResultOrigin {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static RUNS: AtomicU64 = AtomicU64::new(1 << 32);
+        ResultOrigin {
+            key: ResultKey { run: RUNS.fetch_add(1, Ordering::Relaxed), set: 0 },
+            sql: sql.to_string(),
+            rerun: Some(sql.to_string()),
+            name: String::new(),
+            source: None,
+            range: None,
+            profile: ProfileMark::Current,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

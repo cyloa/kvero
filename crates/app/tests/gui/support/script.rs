@@ -44,9 +44,6 @@ pub struct Queued {
     pub cancelled: bool,
 }
 
-/// The Local query a refresh runs when it worked: its tab, its run and its SQL.
-pub type LocalQuery = (TabId, RunId, String);
-
 /// What the engine does, as far as the tests need it.
 #[derive(Default)]
 pub struct Script {
@@ -60,8 +57,8 @@ pub struct Script {
     pub sessions: HashMap<TabId, VecDeque<SessionId>>,
     /// The runs started and not ended, in the order they started, with their session.
     pub under_way: Vec<(TabId, RunId, SessionId)>,
-    /// Each refresh sent, with the Local query it runs when it worked.
-    pub refreshes: Vec<(RefreshId, Option<LocalQuery>)>,
+    /// Each refresh sent.
+    pub refreshes: Vec<RefreshId>,
     pub next_prompt: u64,
 }
 
@@ -355,7 +352,7 @@ impl Rig {
                         q.cancelled = true;
                     }
                 }
-                Command::RefreshPins { refresh, then, .. } => s.refreshes.push((*refresh, then.clone())),
+                Command::RefreshPins { refresh, .. } => s.refreshes.push(*refresh),
                 _ => {}
             }
         }
@@ -391,19 +388,16 @@ impl Rig {
     }
 
     /// Run `run` of tab `tab`, to play by hand, on the session the tab has now: one the app
-    /// sent (a `Run`, or the Local query of a refresh) with its SQL, or one the test makes up
-    /// with none. Nothing of it is played yet.
+    /// sent with its SQL, or one the test makes up with none. Nothing of it is played yet.
     pub fn run_of(&self, tab: TabId, run: RunId) -> Run {
         let sql = self.rec.0.lock().unwrap().iter().find_map(|c| match c {
             Command::Run { tab: t, run: x, sql, .. } if (*t, *x) == (tab, run) => Some(sql.clone()),
-            Command::RefreshPins { then: Some((t, x, sql)), .. } if (*t, *x) == (tab, run) => Some(sql.clone()),
             _ => None,
         });
         Run { tab, run, session: self.session_of(tab), sql: sql.unwrap_or_default(), ended: false }
     }
 
-    /// The run the app sent to tab `tab` last (a `Run`, or the Local query of a refresh), as
-    /// [`Rig::run_of`].
+    /// The run the app sent to tab `tab` last, as [`Rig::run_of`].
     pub fn last_run(&self, tab: TabId) -> Run {
         self.run_of(tab, last_run(&self.rec, tab))
     }
@@ -524,20 +518,16 @@ impl Rig {
         self.event_undrawn(Event::Schema { connection: connection.into(), request, result: Ok(part) });
     }
 
-    /// The refresh sent `k`-th (from 0) ended. One that worked runs its Local query in its tab
-    /// next, as the engine does.
+    /// The refresh sent `k`-th (from 0) ended. The Local query that waited for one that worked
+    /// is the app's to send, as a `Run`.
     pub fn refresh_done(&mut self, k: usize, result: Result<(), DbError>) {
         self.sync();
-        let (refresh, then) = self.script.refreshes.get(k).cloned().unwrap_or_else(|| panic!("refresh {k} was sent"));
-        let ok = result.is_ok();
+        let refresh = self.script.refreshes.get(k).copied().unwrap_or_else(|| panic!("refresh {k} was sent"));
         let end = match result {
             Ok(()) => JobEnd::Done(()),
             Err(e) => JobEnd::Failed(e),
         };
         self.event(Event::RefreshDone { refresh, end });
-        if ok && let Some((tab, run, sql)) = then {
-            self.script.queue(tab, run, &sql, false);
-        }
     }
 
     /// The engine asks the user; the question shows. On a rig with `.keyring()` it offers
@@ -568,7 +558,7 @@ impl Rig {
     }
 }
 
-/// The run the app sent to tab `tab` last: a `Run`, or the Local query of a refresh.
+/// The run the app sent to tab `tab` last.
 pub fn last_run(rec: &Recorder, tab: TabId) -> RunId {
     rec.0
         .lock()
@@ -577,7 +567,6 @@ pub fn last_run(rec: &Recorder, tab: TabId) -> RunId {
         .rev()
         .find_map(|c| match c {
             Command::Run { tab: t, run, .. } if *t == tab => Some(*run),
-            Command::RefreshPins { then: Some((t, run, _)), .. } if *t == tab => Some(*run),
             _ => None,
         })
         .unwrap_or_else(|| panic!("a run was sent to tab {tab}"))

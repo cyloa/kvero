@@ -27,6 +27,7 @@ use crate::sql::{Batch, Redacted, Span};
 use crate::{kql, sql};
 
 mod kept;
+pub mod refine;
 mod statements;
 
 pub use kept::Kept;

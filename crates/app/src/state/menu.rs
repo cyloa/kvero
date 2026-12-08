@@ -7,13 +7,17 @@ use std::time::Instant;
 
 use kvero_core::config::{McpAccess, scripts_before};
 use kvero_core::export::{CsvOptions, RowFormat};
+use kvero_core::query::refine::{How, Value, path_text, refine};
 use kvero_core::upload::Dialect;
+use kvero_core::value::Cell;
 use kvero_engine::TabId;
 use kvero_ui::widgets::menu::{Entry, Menu, MenuAction, MenuItem};
 use kvero_ui::widgets::{Host, Input, Reply, Ui};
 
-use crate::results::{Messages, ResultKey, ResultView, View, stale_note};
+use crate::results::details::{self, At};
+use crate::results::{Messages, ResultKey, stale_note};
 use crate::sidebar::{Group, Row};
+use crate::tab::NoResult;
 
 use super::AppState;
 use super::chart::ChartCmd;
@@ -120,6 +124,48 @@ pub(super) enum MenuCmd {
     /// write it.
     UploadAgain(String),
     DropTemporary(String),
+    /// "Open the row" and "Close the row" on the grid: the selected rows (Space).
+    ToggleRows,
+    /// "Close the row" on a line of open row `.0` (a row of the grid's).
+    CloseRow(u64),
+    /// Text from an open row's line onto the clipboard, and what the status bar says of it.
+    CopyText {
+        text: String,
+        what: String,
+    },
+    /// "Add | where …" and its kin: the statement the result that shows came from, `from`,
+    /// becomes `to` in the editor, and runs; `written` is what was added, for the status bar.
+    Refine {
+        from: String,
+        to: String,
+        written: String,
+    },
+}
+
+/// The longest a menu item shows of what it writes into the query; more is cut with `…`.
+const WRITTEN_CHARS: usize = 80;
+
+/// What an item says it writes into the query, `how`, on one line; and all it writes, for its
+/// tooltip, where the label does not say it all. What fits in [`WRITTEN_CHARS`] is said as it
+/// is written; anything longer says what it does, its clause's word and the end left out: a cut
+/// at its end would take the operator and the value, which tell `== 2` from `!= 2` (a value
+/// deep in a dynamic has a long path).
+fn written_label(written: &str, how: How) -> (String, Option<String>) {
+    let one: String = written.chars().map(|c| if c == '\n' || c == '\r' { '⏎' } else { c }).collect();
+    if one.chars().count() <= WRITTEN_CHARS {
+        return (format!("Add {one}"), None);
+    }
+    let word = |s: &str| s.split(' ').next().unwrap_or("").to_string();
+    let clause = match one.strip_prefix("| ") {
+        Some(rest) => format!("| {}", word(rest)),
+        None => word(&one),
+    };
+    let what = match how {
+        How::Only => "only this value",
+        How::Without => "all but this value",
+        How::Extend => "this value as a column",
+    };
+    (format!("Add {clause} …: {what}"), Some(one))
 }
 
 /// An item labelled `label`, with the key that does the same, doing `cmd`.
@@ -194,8 +240,8 @@ impl AppState {
         let tab = self.tabs.active().id();
         let takes_upload = self.takes_upload();
         let entries = match row {
-            Row::Pin(name) if self.is_pinning(&name) => vec![item("Cancel", "Delete", MenuCmd::CancelPin(name))],
-            Row::Conn(id, _) => {
+            Row::Pin(name) if self.pins.is_pinning(&name) => vec![item("Cancel", "Delete", MenuCmd::CancelPin(name))],
+            Row::Conn { id, .. } => {
                 let mut v = vec![
                     item("Open", "Enter", MenuCmd::OpenConnection { id: id.clone(), new_tab: false }),
                     item("Open in a new tab", "Ctrl+Enter", MenuCmd::OpenConnection { id: id.clone(), new_tab: true }),
@@ -331,6 +377,22 @@ impl AppState {
             entries.push(copy("Copy as VALUES table", "", RowFormat::ValuesTable(Dialect::for_server(sql, version.as_deref()))));
         }
         entries.extend([item("Copy column name", "", MenuCmd::CopyColumnName), Entry::Separator]);
+        // A row's columns under it; and for one cell, its value into the query.
+        let mut tips = Vec::new();
+        if let Some(r) = self.tabs.active().current_result() {
+            // Named for what Space does: the selected rows, or the cursor's of a large selection.
+            let open = r.grid.toggle_rows().is_some_and(|mut rows| rows.all(|row| r.grid.is_open(row)));
+            entries.push(item(if open { "Close the row" } else { "Open the row" }, "Space", MenuCmd::ToggleRows));
+            let one = r.grid.selection().filter(|s| s.rows.start() == s.rows.end() && s.cols.start() == s.cols.end());
+            if let Some(sel) = one
+                && let Some(row) = r.row_at(*sel.rows.start())
+            {
+                let col = *sel.cols.start();
+                let cell = r.set.cell(row, col).unwrap_or(Cell::Null);
+                entries.extend(self.refine_entries(col, Value::Cell(cell), false, &mut tips));
+            }
+            entries.push(Entry::Separator);
+        }
         // A Local result goes to a server's temporary table (PLAN-UPLOAD).
         if self.tabs.active().connection().id == kvero_engine::LOCAL_CONNECTION_ID {
             entries.push(item("Upload to…", "Ctrl+Shift+L", MenuCmd::UploadTo));
@@ -341,6 +403,96 @@ impl AppState {
             item("Export…", "Ctrl+E", MenuCmd::Export),
         ]);
         self.menu = Some(Menu::new(on_result(tab, key, entries), at));
+        self.menu_tips = tips;
+    }
+
+    /// The menu of line `line` of the grid's open row `row`, at `at`: copy its value (and its
+    /// column's name, or its path inside the column's JSON), write it into the query, close
+    /// the row.
+    pub(super) fn detail_menu(&mut self, row: u64, line: usize, at: (i32, i32)) {
+        let t = self.tabs.active();
+        let tab = t.id();
+        let (Some(key), Some(r)) = (t.shown_result_key(), t.current_result()) else { return };
+        let Some(result_row) = r.row_at(row) else { return };
+        let nodes = details::nodes(&r.set, result_row);
+        let Some(node) = nodes.get(line) else { return };
+        let col = node.line.col;
+        let mut tips = Vec::new();
+        let mut entries = Vec::new();
+        match &node.at {
+            At::Column => {
+                entries.push(item("Copy the value", "Ctrl+C", MenuCmd::CopyCells(RowFormat::SpreadsheetTsv { header: false })));
+                entries.push(item("Copy the column's name", "", MenuCmd::CopyColumnName));
+                entries.push(Entry::Separator);
+                let cell = r.set.cell(result_row, col).unwrap_or(Cell::Null);
+                entries.extend(self.refine_entries(col, Value::Cell(cell), false, &mut tips));
+            }
+            At::Inner(path) => {
+                let root = details::json_of(&r.set, result_row, col);
+                if let Some((root, v)) = root.as_ref().and_then(|root| Some((root, details::value_at(root, path)?))) {
+                    // The path as the tab's server reads it, for pasting into its query.
+                    let p = path_text(t.engine(), &r.set.columns()[col], path);
+                    entries.push(item("Copy the value", "", MenuCmd::CopyText { text: details::copy_text(&v), what: format!("Copied the value of {p}") }));
+                    entries.push(item("Copy the path", "", MenuCmd::CopyText { text: p.clone(), what: format!("Copied {p}") }));
+                    entries.push(Entry::Separator);
+                    entries.extend(self.refine_entries(col, Value::Inner(path, root), true, &mut tips));
+                }
+            }
+            At::More => {}
+        }
+        if !entries.is_empty() {
+            entries.push(Entry::Separator);
+        }
+        entries.push(item(if self.viewer_open { "Hide the cell viewer" } else { "Show the cell viewer" }, "F3", MenuCmd::ToggleViewer));
+        entries.push(item("Close the row", "Space", MenuCmd::CloseRow(row)));
+        self.menu = Some(Menu::new(on_result(tab, key, entries), at));
+        self.menu_tips = tips;
+    }
+
+    /// The items that write `value` of column `col` of the result that shows into its query
+    /// (PLAN.md section 5, "Results grid"): `Add | where c == …` and `Add | where c != …` (SQL's
+    /// `=`, `<>`, `IS NULL` in its WHERE), and for a value `inner` a dynamic, `Add | extend …`.
+    /// One that cannot be written is greyed, its tooltip in `tips` saying why.
+    fn refine_entries(&self, col: usize, value: Value<'_>, inner: bool, tips: &mut Vec<(String, String)>) -> Vec<Entry<MenuCmd>> {
+        let t = self.tabs.active();
+        let Some(r) = t.current_result() else { return Vec::new() };
+        let engine = t.engine();
+        let server = t.info().and_then(|i| i.server_version.clone());
+        let not_here = if t.is_mcp() {
+            Some("an MCP tab's query is the agent's".to_string())
+        } else if r.source.is_none() {
+            Some("its statement is not in the editor".to_string())
+        } else {
+            None
+        };
+        let mut hows = vec![How::Only, How::Without];
+        if inner && engine.sql_dialect().is_none() {
+            hows.push(How::Extend);
+        }
+        let mut out = Vec::new();
+        for how in hows {
+            let refined = match &not_here {
+                Some(why) => Err(why.clone()),
+                None => refine(engine, server.as_deref(), &r.sql, r.set.columns(), col, value, how).map_err(|e| e.to_string()),
+            };
+            match refined {
+                Ok(x) => {
+                    let (label, all) = written_label(&x.written, how);
+                    if let Some(all) = all {
+                        tips.push((label.clone(), all));
+                    }
+                    out.push(item(&label, "", MenuCmd::Refine { from: r.sql.clone(), to: x.sql, written: x.written }));
+                }
+                Err(why) => {
+                    let label = if how == How::Extend { "Add it as a column of its own" } else { "Filter the query by this value" };
+                    if !tips.iter().any(|(l, _)| l == label) {
+                        out.push(Entry::Item(MenuItem::new(label, "").disabled(), MenuCmd::ToggleRows));
+                        tips.push((label.to_string(), format!("Not here: {why}")));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The entries of a connection's menu for the scripts a connect of it runs, its SSH
@@ -371,7 +523,7 @@ impl AppState {
     /// The messages' menu at `at`, for the message under the pointer at (x, y).
     pub(super) fn messages_menu(&mut self, at: (i32, i32), x: f64, y: f64) {
         let t = self.tabs.active();
-        let (tab, m) = (t.id(), &t.output.messages);
+        let (tab, m) = (t.id(), t.messages());
         let message = m.message_at(x, y);
         let on = |item: MenuItem, yes: bool, cmd| Entry::Item(if yes { item } else { item.disabled() }, cmd);
         let entries = vec![
@@ -416,7 +568,7 @@ impl AppState {
             MenuCmd::CopySelectedText => self.copy_from_messages(host, Messages::selected_text, "Copied the selected text", now),
             MenuCmd::CopyMessage(k) => self.copy_from_messages(host, |m| Some(m.lines.get(k?)?.text.clone()), "Copied the message", now),
             MenuCmd::CopyMessages => self.copy_from_messages(host, Messages::copy_all, "Copied the messages", now),
-            MenuCmd::SelectAllMessages => self.tabs.active_mut().output.messages.select_all(),
+            MenuCmd::SelectAllMessages => self.tabs.active_mut().messages_mut().select_all(),
             MenuCmd::ActivateTab(to) => self.activate(host, to),
             MenuCmd::Chart(cmd) => self.chart_command(host, cmd, now),
             MenuCmd::TimeRange(range) => self.pick_range(tab, range),
@@ -426,6 +578,22 @@ impl AppState {
             MenuCmd::UploadPin { name, here } => self.upload_pin(host, &name, here, now),
             MenuCmd::UploadAgain(table) => self.upload_again(host, tab, &table, now),
             MenuCmd::DropTemporary(table) => self.drop_temporary(tab, &table, now),
+            MenuCmd::ToggleRows => {
+                if let Some(r) = self.tabs.active_mut().current_result_mut() {
+                    let (grid, src) = r.grid_and_source();
+                    grid.toggle_selected(&src, now);
+                }
+            }
+            MenuCmd::CloseRow(row) => {
+                if let Some(r) = self.tabs.active_mut().current_result_mut() {
+                    let (grid, src) = r.grid_and_source();
+                    if grid.is_open(row) {
+                        grid.toggle_row(&src, row, now);
+                    }
+                }
+            }
+            MenuCmd::CopyText { text, what } => self.copy_and_note(host, &text, &what, now),
+            MenuCmd::Refine { from, to, written } => self.refine_query(host, &from, &to, &written, now),
         }
     }
 
@@ -439,11 +607,12 @@ impl AppState {
 
     /// "Copy column name": copies the names of the selected columns of the result that shows.
     fn copy_column_name(&mut self, host: &mut dyn Host, now: Instant) {
-        let t = self.tabs.active();
-        if t.view() == View::Stale {
-            return self.note(stale_note("copy"), false, now);
-        }
-        if let Some(n) = t.current_result().and_then(ResultView::column_names) {
+        let names = match self.tabs.active().shown() {
+            Ok(r) => r.column_names(),
+            Err(NoResult::Stale) => return self.note(stale_note("copy"), false, now),
+            Err(NoResult::None) => None,
+        };
+        if let Some(n) = names {
             self.copy_and_note(host, &n, &format!("Copied {n}"), now);
         }
     }
@@ -451,8 +620,31 @@ impl AppState {
     /// Copies what `text` takes from the messages of the tab that shows, and says `what` was
     /// copied; nothing when there is nothing to copy.
     fn copy_from_messages(&mut self, host: &mut dyn Host, text: impl FnOnce(&Messages) -> Option<String>, what: &str, now: Instant) {
-        if let Some(text) = text(&self.tabs.active().output.messages) {
+        if let Some(text) = text(self.tabs.active().messages()) {
             self.copy_and_note(host, &text, what, now);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A filter's item says what it writes where that fits; a longer one says what it does,
+    /// so that `== 2` and `!= 2` deep in a dynamic still differ, all of it in its tooltip.
+    #[test]
+    fn a_long_filter_says_what_it_does() {
+        assert_eq!(written_label("| where name == 'GET /'", How::Only), ("Add | where name == 'GET /'".to_string(), None));
+        assert_eq!(written_label("AND x =\n 1", How::Only).0, "Add AND x =⏎ 1");
+        let at = "tolong(parse_json(tostring(parse_json(tostring(customDimensions.cart)).inner)).items)";
+        let (only, all) = written_label(&format!("| where {at} == 2"), How::Only);
+        let (without, _) = written_label(&format!("| where {at} != 2"), How::Without);
+        let (extend, _) = written_label(&format!("| extend items = {at}"), How::Extend);
+        assert_eq!(
+            [only.as_str(), without.as_str(), extend.as_str()],
+            ["Add | where …: only this value", "Add | where …: all but this value", "Add | extend …: this value as a column"]
+        );
+        assert_eq!(all, Some(format!("| where {at} == 2")));
+        assert_eq!(written_label(&format!("WHERE {at} = 2"), How::Only).0, "Add WHERE …: only this value");
     }
 }

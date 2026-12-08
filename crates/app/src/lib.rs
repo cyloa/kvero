@@ -2,6 +2,7 @@
 //! the widgets. `main.rs` is the binary; `gui` is the window around [`state::AppState`], which
 //! holds everything that can be tested without a window.
 
+pub mod card;
 pub mod colors;
 pub mod complete;
 pub mod connections;
@@ -19,9 +20,11 @@ pub mod latest;
 pub mod layout;
 pub mod mcp;
 pub mod mcp_hub;
+pub mod panel;
 pub mod pins;
 pub mod prompts;
 pub mod results;
+pub mod safety;
 pub mod schema;
 pub mod session;
 pub mod sidebar;

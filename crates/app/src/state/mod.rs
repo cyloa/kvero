@@ -9,20 +9,18 @@
 //! each part of the window does is in a child module of its own (`tabs`, `focus`, `modal`,
 //! `menu`, `pointer`, `keys`, `results`, …), which sees the state's fields as this module does.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use kvero_core::config::{Connection, Settings, SshProfile};
+use kvero_core::config::Settings;
 use kvero_core::export::RowFormat;
 use kvero_core::result::ResultState;
 use kvero_core::secrets::Secrets;
-use kvero_engine::{Command, Event, History, PinInfo, RefreshId, RunEvent, RunId, TabId, UploadId};
+use kvero_engine::{Command, Event, RunEvent, RunId, TabEvent, TabId};
 use kvero_ui::text::Text;
 use kvero_ui::theme::Theme;
 use kvero_ui::widgets::menu::Menu;
-use kvero_ui::widgets::splitter::Splitter;
 use kvero_ui::widgets::statusbar::StatusBar;
 use kvero_ui::widgets::tabs::Tabs;
 use kvero_ui::widgets::{Host, Input};
@@ -32,11 +30,10 @@ use crate::control::ControlEvent;
 use crate::export::Job;
 use crate::find::FindBar;
 use crate::keymap::{Action, Focus};
-use crate::layout::{self, Layout};
 use crate::mcp_hub::CallRef;
-use crate::pins::Pinning;
 use crate::prompts::PromptDialog;
-use crate::schema::ConnSchema;
+use crate::schema::Schemas;
+use crate::session::SessionFile;
 use crate::sidebar::{Row, Sidebar};
 use crate::tab::{Activity, TabKind};
 use crate::viewer::CellViewer;
@@ -59,6 +56,7 @@ mod keys;
 pub mod mcp;
 mod menu;
 mod modal;
+mod panes;
 mod pins;
 mod pointer;
 mod range;
@@ -73,19 +71,21 @@ mod testing;
 mod transactions;
 mod upload;
 
-pub use modal::{Choice, Confirm, Modal};
+pub use modal::{Choice, Confirm, Modal, Modals};
 pub use tabs::TabSet;
 #[cfg(feature = "testing")]
 pub use testing::MenuLine;
 pub use transactions::AfterTx;
 
+use config::SeenProfiles;
 use focus::FocusTarget;
 use menu::Scoped;
-use pins::RefreshThen;
-use pointer::Capture;
+use panes::Panes;
+use pins::Pins;
 use pointer::StatusCmd;
-use schema::CompletionWait;
-use transactions::CommitWait;
+use sidebar::{HistoryFile, SideHistory};
+use transactions::Commits;
+use upload::CancelledUpload;
 
 /// Where commands for the engine go: the engine itself, or a recorder in tests.
 pub trait EngineLink {
@@ -151,8 +151,6 @@ pub struct AppState {
     pub(crate) text: Text,
     theme: Theme,
     scale: f32,
-    w: i32,
-    h: i32,
     settings: Settings,
     font_step: f32,
     link: Box<dyn EngineLink>,
@@ -161,19 +159,15 @@ pub struct AppState {
     tabs: TabSet,
     strip: Tabs,
     sidebar: Sidebar,
-    side_split: Splitter,
-    edit_split: Splitter,
-    /// The divider between the chart and the grid under it in the split view.
-    chart_split: Splitter,
-    /// The results pane takes the editor's room (the strip's Maximize); a click in the editor,
-    /// or its keys, give it back.
-    maximized: bool,
+    /// Where the panes are, and the pointer over them.
+    panes: Panes,
     /// What a control of the result strip does, once the pointer rests on it.
     tip: kvero_ui::widgets::tooltip::Tooltip,
     /// The part the user asked to have the keyboard; [`AppState::focus_in_use`] is the one that
     /// has it.
     focus: Focus,
-    modals: Vec<Modal>,
+    /// The panels over the window, the one on top last.
+    modals: Modals,
     /// The context menu that shows, and what its items do to what.
     menu: Option<Menu<Scoped>>,
     /// Why greyed items of the menu that shows cannot be chosen, by their labels (the kinds a
@@ -181,19 +175,14 @@ pub struct AppState {
     menu_tips: Vec<(String, String)>,
     /// The chart setup, while open.
     setup: Option<chart_setup::SetupState>,
-    pins: Vec<PinInfo>,
-    /// Uploads cancelled while they ran, with their tab and table: one that had finished before
-    /// the cancel came still made its table, which is dropped when its end arrives.
-    cancelled_uploads: Vec<(UploadId, TabId, String)>,
-    /// Pins and refreshes under way, as the engine last reported them.
-    pinning: Vec<Pinning>,
+    /// The pins in Local, those under way, and what follows their refreshes.
+    pins: Pins,
+    /// Uploads cancelled while they ran.
+    cancelled_uploads: Vec<CancelledUpload>,
     /// The number the next run or refresh sent to the engine gets; they rise.
     next_id: u64,
     notice: Option<Notice>,
     status: StatusBar<StatusCmd>,
-    layout: Layout,
-    capture: Option<Capture>,
-    pointer: (f64, f64),
     next_test: u64,
     /// The last run of each script before connecting, and those asked to run now.
     scripts: scripts::ScriptRuns,
@@ -204,19 +193,14 @@ pub struct AppState {
     focused: Option<FocusTarget>,
     /// Pin ages are measured from this instead of the clock (snapshots).
     fixed_time: Option<SystemTime>,
-    /// The schema of each connection used so far, by connection id.
-    schemas: HashMap<String, ConnSchema>,
-    completion_wait: Option<CompletionWait>,
-    history_path: Option<PathBuf>,
-    /// The history file as the sidebar reads it, opened when it is first shown.
-    history: Option<History>,
-    /// The last statements of the connection named with them, for the sidebar.
-    side_history: (Option<String>, Vec<crate::sidebar::HistoryLine>),
-    /// A run ended since the sidebar's history was read: it is read again before the next frame.
-    side_history_stale: bool,
-    session_path: Option<PathBuf>,
-    /// When the session is to be saved (a few seconds after an edit).
-    session_due: Option<Instant>,
+    /// The schema of each connection used so far, and completion waiting for their levels.
+    schemas: Schemas,
+    /// `history.db`, which the engine records into, as the window reads it.
+    history: HistoryFile,
+    /// The sidebar's last statements.
+    side_history: SideHistory,
+    /// The session file the tabs are restored from and saved to.
+    session_file: SessionFile,
     /// When the running query's clock in the status bar shows its next second.
     clock_due: Option<Instant>,
     /// Where relative paths in the file prompt start, and where it starts: the folder of the
@@ -234,17 +218,12 @@ pub struct AppState {
     /// What the next export dialog starts from: the choices of the last export, kept in the
     /// session.
     export_choices: crate::export::ExportChoices,
-    /// The refreshes sent and not ended, by their number. The engine runs a refresh's Local
-    /// query only when every pin refreshed, so the query's text goes to the tab when its
-    /// RefreshDone says so.
-    refreshes: HashMap<RefreshId, RefreshThen>,
     /// COMMITs sent before a tab closes, switches or the app quits.
-    commits: Vec<CommitWait>,
+    commits: Commits,
     /// Every open transaction was committed or given up: the window may close.
     quit_ready: bool,
-    /// The profiles as the tabs and schemas last followed them, to see where a change moves a
-    /// connection to.
-    seen: (Vec<Connection>, Vec<SshProfile>),
+    /// The profiles as the tabs and schemas last followed them.
+    seen: SeenProfiles,
     /// The MCP bridges, their requests, the MCP tabs and their runs.
     mcp: crate::mcp_hub::Hub,
     /// The window is in front (a waiting request is then not notified on the desktop).
@@ -261,12 +240,11 @@ impl AppState {
     /// the most recently used connection (or the first, or Local), without connecting.
     pub fn new(opts: Options, text: Text, link: Box<dyn EngineLink>) -> AppState {
         let conns = Connections::load(opts.connections, opts.recent, opts.ssh_config);
+        let seen = SeenProfiles::of(&conns);
         let mut s = AppState {
             text,
             theme: opts.theme,
             scale: 1.0,
-            w: 0,
-            h: 0,
             settings: opts.settings,
             font_step: 0.0,
             link,
@@ -275,38 +253,27 @@ impl AppState {
             tabs: TabSet::new(),
             strip: Tabs::new(),
             sidebar: Sidebar::new(),
-            side_split: layout::side_splitter(),
-            edit_split: layout::editor_splitter(),
-            chart_split: layout::chart_splitter(),
-            maximized: false,
+            panes: Panes::new(),
             tip: kvero_ui::widgets::tooltip::Tooltip::new(),
             focus: Focus::Editor,
-            modals: Vec::new(),
+            modals: Modals::default(),
             menu: None,
             menu_tips: Vec::new(),
             setup: None,
-            pins: Vec::new(),
+            pins: Pins::default(),
             cancelled_uploads: Vec::new(),
-            pinning: Vec::new(),
             next_id: 1,
             notice: None,
             status: StatusBar::default(),
-            layout: Layout::default(),
-            capture: None,
-            pointer: (-1.0, -1.0),
             next_test: 1,
             scripts: scripts::ScriptRuns::default(),
             glide: true,
             focused: None,
             fixed_time: None,
-            schemas: HashMap::new(),
-            completion_wait: None,
-            history_path: opts.history,
-            history: None,
-            side_history: (None, Vec::new()),
-            side_history_stale: false,
-            session_path: opts.session,
-            session_due: None,
+            schemas: Schemas::default(),
+            history: HistoryFile::new(opts.history),
+            side_history: SideHistory::default(),
+            session_file: SessionFile::new(opts.session),
             clock_due: None,
             base_dir: opts.base_dir,
             viewer: CellViewer::new(),
@@ -315,16 +282,14 @@ impl AppState {
             export: None,
             picture: chart::PictureJob::default(),
             export_choices: Default::default(),
-            refreshes: HashMap::new(),
-            commits: Vec::new(),
+            commits: Commits::default(),
             quit_ready: false,
-            seen: (Vec::new(), Vec::new()),
+            seen,
             mcp: crate::mcp_hub::Hub::default(),
             window_focused: true,
             range_lit: None,
             range_hover: false,
         };
-        s.seen = (s.conns.list().to_vec(), s.conns.file.ssh_profiles().to_vec());
         s.send_config();
         if let Some(e) = s.conns.load_error.clone() {
             s.note(format!("connections.toml: {e}"), true, Instant::now());
@@ -351,18 +316,31 @@ impl AppState {
         id
     }
 
+    /// One turn of the state, which every entry point that is given a host takes (an input, an
+    /// engine or control event, a wake, the window's focus, a request to quit): `f` does its
+    /// work between two reconciles of the focus, and what the next frame shows is made ready
+    /// after it ([`AppState::settle`]). The first reconcile tells the widgets what changed
+    /// since the last turn without a host at hand (before the first turn they were told
+    /// nothing), so `f` finds them told who has the keyboard; the last one tells them what `f`
+    /// changed.
+    fn turn<R>(&mut self, host: &mut dyn Host, f: impl FnOnce(&mut Self, &mut dyn Host) -> R) -> R {
+        self.reconcile_focus(host);
+        let r = f(self, host);
+        self.settle();
+        self.reconcile_focus(host);
+        r
+    }
+
     /// The window gained or lost the focus. Coming back, the open cards wait a moment again,
     /// and a changed `connections.toml` is read again: it was probably just edited by hand.
     pub fn window_focus(&mut self, host: &mut dyn Host, focused: bool, now: Instant) -> bool {
-        self.reconcile_focus(host);
-        self.window_focused = focused;
-        if focused {
-            self.arm_cards(now);
-        }
-        let redraw = focused && self.check_config(host, now);
-        self.settle();
-        self.reconcile_focus(host);
-        redraw
+        self.turn(host, |s, host| {
+            s.window_focused = focused;
+            if focused {
+                s.modals.arm_cards(now);
+            }
+            focused && s.check_config(host, now)
+        })
     }
 
     fn wall(&self) -> SystemTime {
@@ -400,15 +378,15 @@ impl AppState {
         // A sort or filter on its thread, a filter waiting for typing to pause, a value the
         // cell viewer's thread makes ready, the history search looking past the lines, and a
         // chart's picture being made for the clipboard.
-        let views = (self.tabs.iter().any(|t| t.output.results.iter().any(|r| r.view_work().is_some()))
+        let views = (self.tabs.iter().any(|t| t.results().iter().any(|r| r.view_work().is_some()))
             || self.viewer.waiting()
             || self.modals.iter().any(|m| matches!(m, Modal::History(h) if h.searching()))
             || self.picture_pending())
         .then(|| Instant::now() + VIEW_POLL);
-        let card = self.card_deadline(Instant::now());
+        let card = self.modals.card_deadline(Instant::now());
         let lit = self.range_lit.map(|(_, until)| until);
         let tip = self.tip.deadline();
-        [self.notice.as_ref().map(|n| n.until), self.session_due, views, card, self.clock_due, lit, tip].into_iter().flatten().min()
+        [self.notice.as_ref().map(|n| n.until), self.session_file.due(), views, card, self.clock_due, lit, tip].into_iter().flatten().min()
     }
 
     /// A deadline came: an old notice goes, a session due is saved, sorts and filters on their
@@ -418,39 +396,40 @@ impl AppState {
     /// armed, the time range's box is no longer lit. (An export is the engine's: its progress
     /// comes as events.)
     pub fn wake(&mut self, host: &mut dyn Host, now: Instant) -> bool {
-        if self.session_due.is_some_and(|d| d <= now) {
-            self.save_session();
-        }
-        let mut redraw = self.clock_due.is_some_and(|d| d <= now) || self.cards_armed_since_drawn(now);
-        self.clock_due = self.next_clock_tick(now);
-        for t in &mut self.tabs {
-            for r in &mut t.output.results {
-                redraw |= r.poll_view(now);
+        self.turn(host, |s, host| {
+            if s.session_file.due().is_some_and(|d| d <= now) {
+                s.save_session();
             }
-        }
-        redraw |= self.viewer.poll();
-        redraw |= self.poll_picture(host, now);
-        for m in &mut self.modals {
-            if let Modal::History(h) = m {
-                redraw |= h.poll();
+            let mut redraw = s.clock_due.is_some_and(|d| d <= now) || s.modals.cards_armed_since_drawn(now);
+            s.clock_due = s.next_clock_tick(now);
+            for t in &mut s.tabs {
+                for r in t.results_mut() {
+                    redraw |= r.poll_view(now);
+                }
             }
-        }
-        if self.notice.as_ref().is_some_and(|n| n.until <= now) {
-            self.notice = None;
-            redraw = true;
-        }
-        if self.range_lit.is_some_and(|(_, until)| until <= now) {
-            self.range_lit = None;
-            redraw = true;
-        }
-        // The pointer rested on a control of the result strip: what it does shows.
-        if self.tip.deadline().is_some_and(|d| d <= now) {
-            let (x, y) = self.pointer;
-            let text = self.tip_at(x, y);
-            redraw |= self.tip.show_if_due(now, || text);
-        }
-        self.settle();
-        redraw
+            redraw |= s.viewer.poll();
+            redraw |= s.poll_picture(host, now);
+            for m in &mut s.modals {
+                if let Modal::History(h) = m {
+                    redraw |= h.poll();
+                }
+            }
+            if s.notice.as_ref().is_some_and(|n| n.until <= now) {
+                s.notice = None;
+                redraw = true;
+            }
+            if s.range_lit.is_some_and(|(_, until)| until <= now) {
+                s.range_lit = None;
+                redraw = true;
+            }
+            // The pointer rested on a control of the result strip: what it does shows.
+            if s.tip.deadline().is_some_and(|d| d <= now) {
+                let (x, y) = s.panes.pointer;
+                let text = s.tip_at(x, y);
+                redraw |= s.tip.show_if_due(now, || text);
+            }
+            redraw
+        })
     }
 
     /// When the clock of the active tab's running query next shows another second: the window
@@ -462,52 +441,82 @@ impl AppState {
 
     /// UI input. Whether a new frame is wanted.
     pub fn input(&mut self, host: &mut dyn Host, input: &Input, now: Instant) -> bool {
-        self.reconcile_focus(host);
-        if let Some(p) = input.position() {
-            self.pointer = p;
-        }
-        // A tooltip goes with a key, a click or a scroll, and waits again as the pointer moves.
-        let mut redraw = match input {
-            Input::PointerMove { .. } => false,
-            _ => self.tip.hide(),
-        };
-        redraw |= if self.menu.is_some() {
-            self.menu_input(host, input, now)
-        } else if self.setup.is_some() && self.modals.is_empty() {
-            self.setup_input(input, now)
-        } else if !self.modals.is_empty() {
-            let redraw = self.modal_input(host, input, now);
-            self.card_touched(input);
-            redraw
-        } else {
-            match input {
-                Input::Key(k) => self.key(host, k, now),
-                Input::Ime(_) => self.focused_input(host, input, now),
-                _ => self.pointer_input(host, input, now),
+        self.turn(host, |s, host| {
+            if let Some(p) = input.position() {
+                s.panes.pointer = p;
             }
-        };
-        // A text field anywhere (the editor, a filter, a dialog's field) that could not copy
-        // has nowhere to say so: its host kept the error for the status bar.
-        if let Some(e) = host.take_copy_failure() {
-            self.note(format!("Could not copy: {e}"), true, now);
-            redraw = true;
-        }
-        self.settle();
-        self.reconcile_focus(host);
-        redraw
+            // A tooltip goes with a key, a click or a scroll, and waits again as the pointer
+            // moves.
+            let mut redraw = match input {
+                Input::PointerMove { .. } => false,
+                _ => s.tip.hide(),
+            };
+            redraw |= if s.menu.is_some() {
+                s.menu_input(host, input, now)
+            } else if s.setup.is_some() && s.modals.is_empty() {
+                s.setup_input(input, now)
+            } else if !s.modals.is_empty() {
+                let redraw = s.modal_input(host, input, now);
+                s.card_touched(input);
+                redraw
+            } else {
+                match input {
+                    Input::Key(k) => s.key(host, k, now),
+                    Input::Ime(_) => s.focused_input(host, input, now),
+                    _ => s.pointer_input(host, input, now),
+                }
+            };
+            // A text field anywhere (the editor, a filter, a dialog's field) that could not copy
+            // has nowhere to say so: its host kept the error for the status bar.
+            if let Some(e) = host.take_copy_failure() {
+                s.note(format!("Could not copy: {e}"), true, now);
+                redraw = true;
+            }
+            redraw
+        })
     }
 
-    /// An event from the engine: the tabs see it first, then the MCP hub, which answers the
-    /// clients from it. Whether a new frame is wanted.
+    /// An event from the engine. Whether a new frame is wanted.
     pub fn engine_event(&mut self, host: &mut dyn Host, ev: Event, now: Instant) -> bool {
-        self.reconcile_focus(host);
-        // The engine records a run in the history before it says the run is done.
-        if matches!(ev.run(), Some((_, _, RunEvent::Done { .. }))) {
-            self.side_history_stale = true;
-        }
-        let redraw = match &ev {
+        self.turn(host, |s, host| s.event(host, &ev, now))
+    }
+
+    /// An event from the engine, each arm doing all of its work, the MCP hub's part included.
+    /// Where the hub and the rest of the window both take an event, the order is:
+    ///
+    /// - A run's events and its refusal reach the hub first, then the tab. The hub's lane
+    ///   follows a run by its number, also on a session the tab no longer has, and makes the
+    ///   client's answer from the run's events alone, so the answer is made before anything the
+    ///   tab does with the event (a COMMIT ending that closes the tab, and its lane with it).
+    ///   A refusal has to reach the hub first in any case: only the hub knows a refusal that
+    ///   is its own to send again (an MCP run refused as busy), which the tab then does not
+    ///   report.
+    /// - Only once both know does an MCP tab that is free again (its run ended, or only its
+    ///   paused result is left) start its next approved request: whether it may start reads
+    ///   the tab's activity and the lane's run ([`AppState::mcp_next`]).
+    /// - A schema level goes into the schema cache first, and the requests that waited for
+    ///   their tables are checked against the cache after ([`AppState::mcp_tables_arrived`]).
+    ///
+    /// The rest is the hub's alone (a check, a describe, an estimate) or the window's alone.
+    fn event(&mut self, host: &mut dyn Host, ev: &Event, now: Instant) -> bool {
+        match ev {
+            Event::Tab { tab, session, event: tab_ev @ TabEvent::Run { run, event } } => {
+                if let RunEvent::Done { .. } = event {
+                    // The engine records a run in the history before it says the run is done.
+                    self.side_history.mark_stale();
+                }
+                self.mcp.run_event(*tab, *run, event, now, &self.conns, &self.schemas);
+                let redraw = self.tab_event(host, *tab, *session, tab_ev, now);
+                if matches!(event, RunEvent::Done { .. } | RunEvent::ResultState { state: ResultState::Paused, .. }) && self.mcp.has_waiting(*tab) {
+                    self.mcp_next(*tab);
+                }
+                redraw
+            }
             Event::Tab { tab, session, event } => self.tab_event(host, *tab, *session, event, now),
-            Event::RunRefused { tab, run, why } => self.run_refused(host, *tab, *run, *why, now),
+            Event::RunRefused { tab, run, why } => {
+                let retried = self.mcp.run_refused(*tab, *run, *why);
+                self.run_refused(host, *tab, *run, *why, retried, now)
+            }
             Event::TestStep { test, passed } => {
                 self.test_step(*test, *passed);
                 true
@@ -552,43 +561,40 @@ impl AppState {
                 true
             }
             Event::Script(e) => self.script_event(e, now),
-            Event::Checked { .. } | Event::Described { .. } => false,
-            Event::Estimated { .. } => true,
+            Event::Checked { job, result } => {
+                self.mcp.checked(*job, result, &self.schemas);
+                false
+            }
+            Event::Described { job, result } => {
+                self.mcp.described(*job, result, &self.conns);
+                false
+            }
+            Event::Estimated { job, result } => {
+                if let Some(call) = self.mcp.estimated(*job, result) {
+                    self.card_estimate(call);
+                }
+                true
+            }
             Event::Stopped => false,
-        };
-        self.mcp_event(&ev, now);
-        // An MCP tab that is free again (its run ended, or only its paused result is left)
-        // takes its next approved request, now that both the tab and the hub know.
-        if let Some((tab, _, RunEvent::Done { .. } | RunEvent::ResultState { state: ResultState::Paused, .. })) = ev.run()
-            && self.mcp.has_waiting(tab)
-        {
-            self.mcp_next(tab);
         }
-        self.settle();
-        self.reconcile_focus(host);
-        redraw
     }
 
     /// Something came on the control socket. Whether a new frame is wanted.
     pub fn control_event(&mut self, host: &mut dyn Host, ev: ControlEvent, now: Instant) -> bool {
-        self.reconcile_focus(host);
-        let redraw = match ev {
+        self.turn(host, |s, host| match ev {
             ControlEvent::Connected(b) => {
-                self.mcp.bridge_connected(b);
+                s.mcp.bridge_connected(b);
                 false
             }
             ControlEvent::Disconnected(b) => {
-                self.mcp_bridge_gone(host, b, now);
+                s.mcp_bridge_gone(host, b, now);
                 true
             }
             ControlEvent::Request { bridge, call, request } => {
-                self.mcp_request(host, CallRef { bridge, call }, request, now);
+                s.mcp_request(host, CallRef { bridge, call }, request, now);
                 true
             }
-        };
-        self.settle();
-        self.reconcile_focus(host);
-        redraw
+        })
     }
 
     fn act(&mut self, host: &mut dyn Host, a: Action, now: Instant) {
@@ -625,7 +631,7 @@ impl AppState {
             Action::Upload => self.open_upload(host, now),
             Action::NewConnection => self.new_connection(host, now),
             Action::DuplicateConnection => {
-                if let Some(Row::Conn(id, _)) = self.sidebar.selected().cloned() {
+                if let Some(Row::Conn { id, .. }) = self.sidebar.selected().cloned() {
                     self.duplicate_connection(host, &id, now);
                 }
             }
@@ -659,8 +665,8 @@ impl AppState {
         self.sync_chart();
         // The editor taking the keys (a click, a key, a new tab) brings it back: a maximized
         // results pane gives it its room.
-        if self.maximized && matches!(self.focus, Focus::Editor | Focus::Find) {
-            self.maximized = false;
+        if self.panes.maximized && matches!(self.focus, Focus::Editor | Focus::Find) {
+            self.panes.maximized = false;
         }
         if self.viewer_open {
             self.follow_cell();

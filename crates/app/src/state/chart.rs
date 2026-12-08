@@ -45,7 +45,7 @@ use crate::results::chart::pane::PaneHit;
 use crate::results::chart::{TSV_CELLS, TooLarge};
 use crate::results::strip::{ChartControls, StripControls, StripHit, kind_label, stacking_label};
 use crate::results::{ResultKey, View, stale_note};
-use crate::tab::{ResultAt, RunText};
+use crate::tab::{NoResult, ResultAt, RunText};
 
 use super::AppState;
 use super::menu::{MenuCmd, Scoped, on_result};
@@ -194,13 +194,12 @@ impl AppState {
     /// come open the same way. A chart of a paused result asks to load the rest, as a sort does.
     pub(super) fn toggle_chart(&mut self, host: &mut dyn Host, now: Instant) {
         let t = self.tabs.active_mut();
-        let set = match t.output.view {
-            View::Result(set) if set < t.output.results.len() => set,
-            View::Stale => return self.note(stale_note("chart"), false, now),
-            _ => return self.note("No result to chart: F4 charts the result that shows", false, now),
+        let set = match t.current_index() {
+            Ok(set) => set,
+            Err(n) => return self.note(n.note("chart", "No result to chart: F4 charts the result that shows"), false, now),
         };
         // The chart comes as the tab last showed one: alone, or over the grid.
-        let pane = match (t.output.results[set].chart.shown(), t.chart.split) {
+        let pane = match (t.results()[set].chart.shown(), t.chart.split) {
             (true, _) => ChartPane::None,
             (false, false) => ChartPane::Alone,
             (false, true) => ChartPane::Split,
@@ -215,10 +214,10 @@ impl AppState {
     /// the keyboard, the chart's part of them where it comes.
     pub(super) fn show_pane(&mut self, host: &mut dyn Host, pane: ChartPane, now: Instant) {
         let t = self.tabs.active_mut();
-        let set = match t.output.view {
-            View::Result(set) if set < t.output.results.len() => set,
-            View::Stale => return self.note(stale_note("chart"), false, now),
-            _ => return,
+        let set = match t.current_index() {
+            Ok(set) => set,
+            Err(NoResult::Stale) => return self.note(stale_note("chart"), false, now),
+            Err(NoResult::None) => return,
         };
         let opened = t.show_chart(set, pane);
         if self.focus != Focus::Results {
@@ -232,15 +231,15 @@ impl AppState {
     /// The strip's Maximize: the results pane takes the editor's room, or gives it back. The
     /// results take the keyboard as they grow.
     pub(super) fn toggle_maximized(&mut self, host: &mut dyn Host) {
-        self.maximized = !self.maximized;
-        if self.maximized && matches!(self.focus, Focus::Editor | Focus::Find) {
+        self.panes.maximized = !self.panes.maximized;
+        if self.panes.maximized && matches!(self.focus, Focus::Editor | Focus::Find) {
             self.set_focus(host, Focus::Results);
         }
     }
 
     /// Whether the results pane is maximized, for tests.
     pub fn results_maximized(&self) -> bool {
-        self.maximized
+        self.panes.maximized
     }
 
     /// The tooltip that shows, for tests.
@@ -251,7 +250,7 @@ impl AppState {
     /// Esc on the chart: the grid shows again, and the tab's results to come open as grids.
     pub(super) fn leave_chart(&mut self) {
         let t = self.tabs.active_mut();
-        if let View::Result(set) = t.output.view {
+        if let Ok(set) = t.current_index() {
             t.show_chart(set, ChartPane::None);
         }
     }
@@ -260,7 +259,7 @@ impl AppState {
     /// for every row, and asks once to load them.
     fn chart_opened(&mut self, host: &mut dyn Host, set: usize) {
         let t = self.tabs.active();
-        let Some(r) = t.output.results.get(set) else { return };
+        let Some(r) = t.results().get(set) else { return };
         if r.set.state() == ResultState::Paused && !t.loading_rest() {
             let (tab, key) = (t.id(), r.key());
             self.ask_load_rest(host, tab, key, "A chart");
@@ -299,7 +298,7 @@ impl AppState {
                 chart
             }
             Input::WheelLines { .. } | Input::WheelPixels { .. } => {
-                let (x, y) = self.pointer;
+                let (x, y) = self.panes.pointer;
                 r.over_chart(x, y)
             }
             Input::Release { .. } => r.chart.widget().dragging(),
@@ -335,8 +334,7 @@ impl AppState {
     pub(super) fn pane_pressed(&mut self, host: &mut dyn Host, hit: PaneHit, now: Instant) {
         let t = self.tabs.active_mut();
         let tab = t.id();
-        let View::Result(set) = t.output.view else { return };
-        let Some(r) = t.output.results.get_mut(set) else { return };
+        let Some(r) = t.current_result_mut() else { return };
         match hit {
             PaneHit::OpenRow => self.chart_enter(host),
             PaneHit::Alone => {
@@ -365,7 +363,7 @@ impl AppState {
     /// A press on a control of the result strip.
     pub(super) fn strip_pressed(&mut self, host: &mut dyn Host, hit: StripHit, now: Instant) {
         let t = self.tabs.active();
-        let at = t.output.result_tabs.controls.rect(hit).unwrap_or_default();
+        let at = t.result_tabs().controls.rect(hit).unwrap_or_default();
         match hit {
             StripHit::View(pane) => self.show_pane(host, pane, now),
             StripHit::Kind => self.kind_menu(Some(at), now),
@@ -398,7 +396,7 @@ impl AppState {
     /// What the result strip's controls show for the active tab's result.
     pub(super) fn strip_controls(&self) -> StripControls {
         let t = self.tabs.active();
-        let maximized = self.maximized;
+        let maximized = self.panes.maximized;
         let Some(r) = t.current_result() else { return StripControls { pane: None, chart: None, maximized } };
         let chart = r.chart.shown().then(|| {
             let drawn = r.chart.drawn();
@@ -429,10 +427,9 @@ impl AppState {
     pub(super) fn kind_menu(&mut self, at: Option<Rect>, now: Instant) {
         let t = self.tabs.active();
         let tab = t.id();
-        let Some(r) = t.current_result() else {
-            let why =
-                if t.view() == View::Stale { stale_note("chart") } else { "No result to chart: Shift+F4 picks the kind of the result's chart".to_string() };
-            return self.note(why, false, now);
+        let r = match t.shown() {
+            Ok(r) => r,
+            Err(n) => return self.note(n.note("chart", "No result to chart: Shift+F4 picks the kind of the result's chart"), false, now),
         };
         let key = r.key();
         let shown = r.chart.shown();
@@ -482,7 +479,7 @@ impl AppState {
             Some(at) => self.strip_menu(entries, at),
             None => {
                 // Under the strip's kind pill where it shows, else over the chart or the grid.
-                let menu_at = match t.output.result_tabs.controls.rect(StripHit::Kind) {
+                let menu_at = match t.result_tabs().controls.rect(StripHit::Kind) {
                     Some(p) => (p.x, p.bottom() + (MENU_GAP * self.scale).round() as i32),
                     None => self.menu_corner(),
                 };
@@ -495,7 +492,7 @@ impl AppState {
     /// Where a menu opened from the keyboard goes: a little into the chart where it shows, else
     /// into the grid.
     fn menu_corner(&self) -> (i32, i32) {
-        let g = if self.layout.chart.is_empty() { self.layout.grid } else { self.layout.chart };
+        let g = if self.panes.layout.chart.is_empty() { self.panes.layout.grid } else { self.panes.layout.chart };
         let inset = (MENU_INSET * self.scale).round() as i32;
         (g.x + inset, g.y + inset)
     }
@@ -622,9 +619,9 @@ impl AppState {
     /// crosshair. On a paused result, which has no chart yet, it asks to load the rest.
     fn chart_enter(&mut self, host: &mut dyn Host) {
         let t = self.tabs.active_mut();
-        let View::Result(set) = t.output.view else { return };
+        let Ok(set) = t.current_index() else { return };
         let loading_rest = t.loading_rest();
-        let Some(r) = t.output.results.get_mut(set) else { return };
+        let Some(r) = t.result_mut(set) else { return };
         if r.set.state() == ResultState::Paused && !loading_rest {
             let key = r.key();
             let tab = t.id();
@@ -650,9 +647,9 @@ impl AppState {
         }
         let t = self.tabs.active();
         let tab = t.id();
-        let Some(r) = t.current_result() else {
-            let why = if t.view() == View::Stale { stale_note("chart") } else { "No result to chart: F4 shows the result as one".to_string() };
-            return self.note(why, false, now);
+        let r = match t.shown() {
+            Ok(r) => r,
+            Err(n) => return self.note(n.note("chart", "No result to chart: F4 shows the result as one"), false, now),
         };
         let key = r.key();
         let shown = r.chart.shown();
@@ -775,12 +772,11 @@ impl AppState {
     /// session keeps.
     pub(super) fn chart_command(&mut self, host: &mut dyn Host, cmd: ChartCmd, now: Instant) {
         let t = self.tabs.active_mut();
-        let View::Result(set) = t.output.view else {
+        let set = match t.current_index() {
+            Ok(set) => set,
             // A menu opened on a result that a run has since made stale gets here too.
-            if t.output.view == View::Stale {
-                self.note(stale_note("chart"), false, now);
-            }
-            return;
+            Err(NoResult::Stale) => return self.note(stale_note("chart"), false, now),
+            Err(NoResult::None) => return,
         };
         match cmd {
             ChartCmd::Toggle => self.toggle_chart(host, now),
@@ -790,7 +786,7 @@ impl AppState {
             ChartCmd::RunZoomed => self.run_zoomed(host, now),
             ChartCmd::Setup(at) => {
                 let at = at.or_else(|| {
-                    let p = self.tabs.active().output.result_tabs.controls.rect(StripHit::Setup)?;
+                    let p = self.tabs.active().result_tabs().controls.rect(StripHit::Setup)?;
                     Some((p.x, p.bottom() + (MENU_GAP * self.scale).round() as i32))
                 });
                 self.open_setup(at, now);
@@ -803,13 +799,13 @@ impl AppState {
             }
             ChartCmd::FilterItem(item) => self.filter_by_chart(Some(item), None, now),
             ChartCmd::Hide(item) => {
-                if let Some(r) = t.output.results.get_mut(set) {
+                if let Some(r) = t.result_mut(set) {
                     r.chart.widget_mut().toggle(item);
                 }
             }
             ChartCmd::ReferenceValue => self.ask_reference_value(host),
             ChartCmd::Figure(_) | ChartCmd::LocalTime(_) | ChartCmd::Reference(_) | ChartCmd::Compare | ChartCmd::Panels => {
-                let Some(r) = t.output.results.get_mut(set) else { return };
+                let Some(r) = t.result_mut(set) else { return };
                 match cmd {
                     ChartCmd::Figure(f) => r.chart.widget_mut().set_figure(Some(f)),
                     ChartCmd::LocalTime(on) => r.chart.widget_mut().set_local_time(on),
@@ -825,22 +821,22 @@ impl AppState {
                 }
             }
             ChartCmd::Order(o) => {
-                let Some(r) = t.output.results.get_mut(set) else { return };
+                let Some(r) = t.result_mut(set) else { return };
                 r.chart.edit_choice(|c| c.order = Some(o));
                 t.chart_chosen(set);
             }
             ChartCmd::EveryCategory => {
-                let Some(r) = t.output.results.get_mut(set) else { return };
+                let Some(r) = t.result_mut(set) else { return };
                 let on = !r.chart.every_category();
                 r.chart.show_every_category(on);
             }
             ChartCmd::LogY => {
-                if let Some(r) = t.output.results.get_mut(set) {
+                if let Some(r) = t.result_mut(set) {
                     r.chart.toggle_log_y();
                 }
             }
             ChartCmd::ZoomOut | ChartCmd::WholeRange | ChartCmd::Alone(_) | ChartCmd::ShowAll => {
-                let Some(w) = t.output.results.get_mut(set).map(|r| r.chart.widget_mut()) else { return };
+                let Some(w) = t.result_mut(set).map(|r| r.chart.widget_mut()) else { return };
                 match cmd {
                     ChartCmd::ZoomOut => w.zoom_out(),
                     ChartCmd::WholeRange => w.zoom_reset(),
@@ -849,7 +845,7 @@ impl AppState {
                 };
             }
             ChartCmd::Kind(_) | ChartCmd::Stacking(_) => {
-                let Some(r) = t.output.results.get_mut(set) else { return };
+                let Some(r) = t.result_mut(set) else { return };
                 let was = r.chart.shown();
                 match cmd {
                     ChartCmd::Kind(kind) => {
@@ -898,7 +894,7 @@ impl AppState {
             Ok(ResultAt::Stale) => return self.note(stale_note("draw a line on"), false, now),
             Err(why) => return self.note(why, false, now),
         };
-        if let Some(r) = self.tabs.get_mut(tab).and_then(|t| t.output.results.get_mut(i)) {
+        if let Some(r) = self.tabs.get_mut(tab).and_then(|t| t.result_mut(i)) {
             r.chart.widget_mut().set_reference(Some(Reference::Value(v)));
         }
     }
@@ -1069,8 +1065,8 @@ impl AppState {
         if t.time_range().is_none() || t.is_mcp() {
             return self.note("Only a tab with a time range (Azure Monitor Logs) runs again over a chart's zoom", false, now);
         }
-        let View::Result(set) = t.output.view else { return };
-        let Some(r) = t.output.results.get(set) else { return };
+        let Ok(set) = t.current_index() else { return };
+        let r = &t.results()[set];
         let Some(range) = r.chart.zoomed_range().filter(|_| r.chart.shown()) else {
             return self.note("Zoom into a range of times first: drag across the chart's x axis", false, now);
         };
@@ -1085,7 +1081,7 @@ impl AppState {
         // several), the one to show of the new run.
         let (offset, version) = r.source.as_ref().map_or((0, None), |(at, version)| (at.start, Some(*version)));
         let run = RunText { sql: r.sql.clone(), offset, version, split: Split::whole(&r.sql) };
-        let nth = t.output.results[..set].iter().filter(|o| o.source == r.source && o.sql == r.sql).count();
+        let nth = t.results()[..set].iter().filter(|o| o.source == r.source && o.sql == r.sql).count();
         let seed = r.chart.seed();
         let tab = t.id();
         self.tabs.active_mut().set_time_range(TimeRange::Between(range));
@@ -1105,8 +1101,8 @@ impl AppState {
     pub(super) fn sync_chart(&mut self) {
         let active = self.tabs.active_index();
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            let shows = if i == active { t.output.view } else { View::Messages };
-            for (k, r) in t.output.results.iter_mut().enumerate() {
+            let shows = if i == active { t.view() } else { View::Messages };
+            for (k, r) in t.results_mut().enumerate() {
                 if shows != View::Result(k) || !r.chart.shown() {
                     r.chart.widget_mut().cancel_drag();
                 }

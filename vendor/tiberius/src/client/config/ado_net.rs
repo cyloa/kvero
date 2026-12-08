@@ -376,22 +376,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
-    fn parsing_sspi_authentication() -> crate::Result<()> {
-        let test_str = "IntegratedSecurity=SSPI;";
-        let ado: AdoNetConfig = test_str.parse()?;
-
-        assert_eq!(AuthMethod::Integrated, ado.authentication()?);
-
-        let test_str = "Integrated Security=SSPI;";
-        let ado: AdoNetConfig = test_str.parse()?;
-
-        assert_eq!(AuthMethod::Integrated, ado.authentication()?);
-
-        Ok(())
-    }
-
-    #[test]
     #[cfg(all(feature = "integrated-auth-gssapi", unix))]
     fn parsing_sspi_authentication() -> crate::Result<()> {
         let test_str = "IntegratedSecurity=true;";
@@ -403,28 +387,6 @@ mod tests {
         let ado: AdoNetConfig = test_str.parse()?;
 
         assert_eq!(AuthMethod::Integrated, ado.authentication()?);
-
-        Ok(())
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn parsing_windows_authentication() -> crate::Result<()> {
-        let test_str = "uid=Musti;pwd=Naukio; IntegratedSecurity=SSPI;";
-        let ado: AdoNetConfig = test_str.parse()?;
-
-        assert_eq!(
-            AuthMethod::windows("Musti", "Naukio"),
-            ado.authentication()?
-        );
-
-        let test_str = "uid=Musti;pwd=Naukio; Integrated Security=SSPI;";
-        let ado: AdoNetConfig = test_str.parse()?;
-
-        assert_eq!(
-            AuthMethod::windows("Musti", "Naukio"),
-            ado.authentication()?
-        );
 
         Ok(())
     }

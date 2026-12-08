@@ -8,7 +8,10 @@
 //! runs out or is refused. [`Entra`] is what a connect is given to get either.
 //!
 //! `az` runs with a fixed argument list, no terminal and a time limit, never through a shell on
-//! Unix. Its answer is read into a [`Secret`] and the rest of it wiped. Its stderr is only
+//! Unix. For global Azure it runs as the user has it set up (`~/.azure`, or their
+//! `AZURE_CONFIG_DIR`); for any other cloud in a folder of Kvero's own for that cloud
+//! ([`AzCli::config_dir`]), so that a sign-in to Azure in China and one to global Azure hold
+//! side by side. Its answer is read into a [`Secret`] and the rest of it wiped. Its stderr is only
 //! matched against known markers (the hint to run `az login`, `AADSTS` codes) and never shown or
 //! logged, as some version of it could echo a token.
 //!
@@ -18,12 +21,12 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use kvero_core::config::{Connection, DbAuth, valid_tenant};
+use kvero_core::config::{AzureTargetKind, Cloud, Connection, DbAuth, valid_tenant};
 use kvero_core::driver::{DbError, Stage};
 use kvero_core::secrets::Secret;
 use serde_json::Value;
@@ -42,19 +45,34 @@ pub(crate) struct Resource {
     az_cloud: &'static str,
 }
 
-/// The name of the public cloud in `az cloud set --name`.
+/// The names of the public cloud and of Azure in China in `az cloud set --name`.
 const PUBLIC_CLOUD: &str = "AzureCloud";
+const CHINA_CLOUD: &str = "AzureChinaCloud";
 
 impl Resource {
     /// Azure SQL in the public cloud.
     pub(crate) const SQL: Resource = Resource { url: "https://database.windows.net/", az_cloud: PUBLIC_CLOUD };
     const SQL_GOVERNMENT: Resource = Resource { url: "https://database.usgovcloudapi.net/", az_cloud: "AzureUSGovernment" };
-    const SQL_CHINA: Resource = Resource { url: "https://database.chinacloudapi.cn/", az_cloud: "AzureChinaCloud" };
-    /// The query API of an Application Insights resource (`api.applicationinsights.io`).
-    pub(crate) const APP_INSIGHTS: Resource = Resource { url: "https://api.applicationinsights.io", az_cloud: PUBLIC_CLOUD };
-    /// The query API of a Log Analytics workspace (`api.loganalytics.azure.com`). The two Azure
-    /// Monitor APIs accept each other's tokens (A1), but each asks for its own.
-    pub(crate) const LOG_ANALYTICS: Resource = Resource { url: "https://api.loganalytics.io", az_cloud: PUBLIC_CLOUD };
+    const SQL_CHINA: Resource = Resource { url: "https://database.chinacloudapi.cn/", az_cloud: CHINA_CLOUD };
+    /// The query API of an Application Insights resource in global Azure
+    /// (`api.applicationinsights.io`), by the name the tests give it.
+    #[cfg(test)]
+    pub(crate) const APP_INSIGHTS: Resource = Resource::azure_monitor(AzureTargetKind::App, Cloud::Global);
+    /// The query API of a Log Analytics workspace in global Azure (`api.loganalytics.azure.com`),
+    /// by the name the tests give it. The two Azure Monitor APIs accept each other's tokens (A1),
+    /// but each asks for its own.
+    #[cfg(test)]
+    pub(crate) const LOG_ANALYTICS: Resource = Resource::azure_monitor(AzureTargetKind::Workspace, Cloud::Global);
+
+    /// The query API of `target`'s kind in `cloud`: the resource core names for it, and the cloud
+    /// `az` has to be set to.
+    pub(crate) const fn azure_monitor(target: AzureTargetKind, cloud: Cloud) -> Resource {
+        let az_cloud = match cloud {
+            Cloud::Global => PUBLIC_CLOUD,
+            Cloud::China => CHINA_CLOUD,
+        };
+        Resource { url: target.resource(cloud), az_cloud }
+    }
 
     /// Azure SQL's resource for the server named `host`, in the cloud its domain is of. Azure
     /// Government and Azure China have their own; every other name is the public cloud's (a
@@ -195,15 +213,42 @@ pub(crate) struct AzCli {
     configured: bool,
     /// How long it may take: [`AZ_TIMEOUT`], shorter in tests.
     timeout: Duration,
+    /// Where the folders of the clouds other than global Azure are
+    /// ([`EngineOptions::azure_cli_dir`](crate::EngineOptions::azure_cli_dir)).
+    clouds: PathBuf,
 }
 
 impl AzCli {
-    /// The CLI of the setting `[azure] cli` (`~` allowed); empty or `None` looks on `PATH`.
-    pub(crate) fn new(setting: Option<&str>) -> AzCli {
-        match setting.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(p) => AzCli { program: kvero_platform::paths::expand_tilde(p), configured: true, timeout: AZ_TIMEOUT },
+    /// The CLI of the setting `[azure] cli` (`~` allowed); empty or `None` looks on `PATH`. The
+    /// clouds other than global Azure get their folders in `clouds`.
+    pub(crate) fn new(setting: Option<&str>, clouds: PathBuf) -> AzCli {
+        let (program, configured) = match setting.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => (kvero_platform::paths::expand_tilde(p), true),
             // On Windows `az` is a batch file, which a bare name does not find.
-            None => AzCli { program: kvero_platform::process::script_command("az"), configured: false, timeout: AZ_TIMEOUT },
+            None => (kvero_platform::process::script_command("az"), false),
+        };
+        AzCli { program, configured, timeout: AZ_TIMEOUT, clouds }
+    }
+
+    /// The folder `az` keeps its configuration and sign-in in for `resource`'s cloud, when that
+    /// is not global Azure: one of Kvero's own for the cloud, which `az` takes from
+    /// `AZURE_CONFIG_DIR`. `az` signs in to one cloud at a time in a folder, so the user's own
+    /// (`~/.azure`) stays global Azure's, as `az` finds it without Kvero.
+    fn config_dir(&self, resource: Resource) -> Option<PathBuf> {
+        (resource.az_cloud != PUBLIC_CLOUD).then(|| self.clouds.join(resource.az_cloud))
+    }
+
+    /// How the user signs `az` in for `resource` and `tenant`, as a message says it after "run":
+    /// `az login`, and for a cloud other than global Azure the folder to run it with. That
+    /// folder's configuration names its cloud ([`prepare`]), so `az login` there signs in to it.
+    pub(crate) fn sign_in(&self, resource: Resource, tenant: Option<&str>) -> String {
+        let login = match tenant {
+            Some(t) => format!("`az login --tenant {t}`"),
+            None => "`az login`".to_string(),
+        };
+        match self.config_dir(resource) {
+            Some(dir) => format!("{login} with AZURE_CONFIG_DIR set to {}", dir.display()),
+            None => login,
         }
     }
 
@@ -219,6 +264,14 @@ impl AzCli {
         cmd.args(["account", "get-access-token", "--resource", resource.url, "--output", "json"]);
         if let Some(t) = tenant {
             cmd.args(["--tenant", t]);
+        }
+        let dir = self.config_dir(resource);
+        if let Some(dir) = &dir {
+            prepare(dir, resource.az_cloud)
+                .map_err(|e| token_error(format!("the Azure CLI's folder for {} could not be made at {}: {e}", resource.az_cloud, dir.display())))?;
+            // The cloud also by name, so that this run asks that cloud whatever the folder's
+            // configuration came to say since.
+            cmd.env("AZURE_CONFIG_DIR", dir).env("AZURE_CLOUD_NAME", resource.az_cloud);
         }
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         kvero_platform::process::hide_console(&mut cmd);
@@ -259,7 +312,29 @@ impl AzCli {
             Ok(Err(e)) => return Err(token_error(format!("the Azure CLI (az) could not be run: {e}"))),
             Ok(Ok(status)) => status,
         };
-        if status.success() { answer(&stdout) } else { Err(failure(&stderr, status, resource, tenant)) }
+        if status.success() { answer(&stdout) } else { Err(self.failure(&stderr, status, resource, tenant, dir.as_deref())) }
+    }
+
+    /// The error for an `az` that ended with `status`, run in `dir` when not the user's own
+    /// folder. Its stderr picks the message and is not part of it: only an `AADSTS` code is
+    /// taken over, which is safe to show and what the user or their admin looks up.
+    fn failure(&self, stderr: &[u8], status: ExitStatus, resource: Resource, tenant: Option<&str>, dir: Option<&Path>) -> DbError {
+        let sign_in = self.sign_in(resource, tenant);
+        match (aadsts(stderr), contains(stderr, b"az login")) {
+            (Some(code), _) => {
+                let at = tenant.map(|t| format!(", tenant {t}")).unwrap_or_default();
+                token_error(format!("the Azure CLI could not get a token ({code}{at}): run {sign_in}, then try again"))
+            }
+            (None, true) => {
+                let to = if dir.is_some() { format!(" to {}", resource.az_cloud) } else { String::new() };
+                token_error(format!("the Azure CLI is not signed in{to}: run {sign_in}, then try again"))
+            }
+            (None, false) => {
+                let code = status.code().map(|c| format!("exit code {c}")).unwrap_or_else(|| "ended by a signal".to_string());
+                let with = dir.map(|d| format!(" with AZURE_CONFIG_DIR set to {}", d.display())).unwrap_or_default();
+                token_error(format!("the Azure CLI failed ({code}); `az account get-access-token --resource {}`{with} in a terminal shows why", resource.url))
+            }
+        }
     }
 
     /// The error for an `az` that could not be started.
@@ -312,34 +387,17 @@ fn answer(stdout: &[u8]) -> Result<Token, DbError> {
     Ok(Token::new(secret, tenant, expires))
 }
 
-/// The error for an `az` that ended with `status`. Its stderr picks the message and is not part
-/// of it: only an `AADSTS` code is taken over, which is safe to show and what the user or their
-/// admin looks up.
-fn failure(stderr: &[u8], status: ExitStatus, resource: Resource, tenant: Option<&str>) -> DbError {
-    let login = login_command(resource, tenant);
-    match (aadsts(stderr), contains(stderr, b"az login")) {
-        (Some(code), _) => {
-            let at = tenant.map(|t| format!(", tenant {t}")).unwrap_or_default();
-            token_error(format!("the Azure CLI could not get a token ({code}{at}): run `{login}`, then try again"))
-        }
-        (None, true) => token_error(format!("the Azure CLI is not signed in: run `{login}`, then try again")),
-        (None, false) => {
-            let code = status.code().map(|c| format!("exit code {c}")).unwrap_or_else(|| "ended by a signal".to_string());
-            token_error(format!("the Azure CLI failed ({code}); `az account get-access-token --resource {}` in a terminal shows why", resource.url))
-        }
-    }
-}
-
-/// What signs `az` in again for `resource` and `tenant`, as the messages quote it.
-fn login_command(resource: Resource, tenant: Option<&str>) -> String {
-    let login = match tenant {
-        Some(t) => format!("az login --tenant {t}"),
-        None => "az login".to_string(),
-    };
-    // `az` signs in to one cloud at a time; another cloud's server needs it switched first.
-    match resource.az_cloud {
-        PUBLIC_CLOUD => login,
-        cloud => format!("az cloud set --name {cloud}` and `{login}"),
+/// Makes `dir`, the Azure CLI's folder for `cloud`, for the user alone (it will hold the
+/// sign-in's tokens), and when it has no configuration yet one that names `cloud`, as
+/// `az cloud set --name <cloud>` writes it: so that the user's `az login` in it signs in to
+/// that cloud. A configuration that is there already is left as it is.
+fn prepare(dir: &Path, cloud: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    kvero_platform::paths::create_private_dir(dir)?;
+    match kvero_platform::paths::create_private_file(&dir.join("config")) {
+        Ok(mut f) => f.write_all(format!("[cloud]\nname = {cloud}\n").as_bytes()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -500,11 +558,11 @@ impl Entra {
         let token = self.run_az(want, &key).await?;
         if self.tokens.was_refused(&key, &token.secret) {
             return Err(token_error(format!(
-                "the Azure CLI hands out the token that was refused before: run `{}`, then try again",
-                login_command(want.resource, want.tenant.as_deref())
+                "the Azure CLI hands out the token that was refused before: run {}, then try again",
+                self.cli.sign_in(want.resource, want.tenant.as_deref())
             )));
         }
-        check_account(&token, want.account.as_deref())?;
+        self.check_account(&token, want)?;
         Ok(token)
     }
 
@@ -529,8 +587,25 @@ impl Entra {
         if self.tokens.was_refused(&key, &token.secret) {
             return Ok(None);
         }
-        check_account(&token, want.account.as_deref())?;
+        self.check_account(&token, want)?;
         Ok(Some(token))
+    }
+
+    /// Whether `token` is for `want`'s account, when the connection names one.
+    fn check_account(&self, token: &Token, want: &TokenFor) -> Result<(), DbError> {
+        let Some(account) = want.account.as_deref() else { return Ok(()) };
+        match token.account() {
+            None => Err(token_error(format!(
+                "the token from the Azure CLI does not say whose it is, so it cannot be checked against the account {account}; \
+                 leave the connection's account empty to connect anyway"
+            ))),
+            Some(_) if token.is_for(account) => Ok(()),
+            Some(who) => Err(token_error(format!(
+                "the Azure CLI is signed in as {who}, the connection expects {account}: sign in as {account} with {}, \
+                 or change the connection's account",
+                self.cli.sign_in(want.resource, want.tenant.as_deref())
+            ))),
+        }
     }
 
     /// Notes that the server refused `refused` for being the token it is, without asking `az`
@@ -629,22 +704,6 @@ impl Tokens {
         if let Some(entry) = self.pasted.lock().unwrap().get_mut(id) {
             *entry = None;
         }
-    }
-}
-
-/// Whether `token` is for `account`, when the connection names one.
-fn check_account(token: &Token, account: Option<&str>) -> Result<(), DbError> {
-    let Some(account) = account else { return Ok(()) };
-    match token.account() {
-        None => Err(token_error(format!(
-            "the token from the Azure CLI does not say whose it is, so it cannot be checked against the account {account}; \
-             leave the connection's account empty to connect anyway"
-        ))),
-        Some(_) if token.is_for(account) => Ok(()),
-        Some(who) => Err(token_error(format!(
-            "the Azure CLI is signed in as {who}, the connection expects {account}: sign in as {account} with `az login`, \
-             or change the connection's account"
-        ))),
     }
 }
 

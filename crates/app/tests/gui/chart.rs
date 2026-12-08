@@ -84,14 +84,10 @@ fn f4_charts_the_result_and_shows_the_grid_again() {
     r.run_to_end(HITS.rsplit_once('\n').unwrap().1);
     assert!(!res(&r).chart.shown());
 
-    // The grid's menu has it too, after the cell viewer (past the copies, the VALUES table's
-    // among them).
+    // The grid's menu has it too.
     let body = res(&r).grid.body();
     r.click(body.x + 10, body.y + 4, MouseButton::Right);
-    for _ in 0..9 {
-        r.key(NamedKey::ArrowDown, NONE);
-    }
-    r.key(NamedKey::Enter, NONE);
+    r.menu_pick("Show as a chart");
     assert!(res(&r).chart.shown());
 
     // Something to chart is needed.

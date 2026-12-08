@@ -1338,11 +1338,6 @@ pub(crate) trait ConfigString {
             .get("integratedsecurity")
             .or_else(|| self.dict().get("integrated security"))
         {
-            #[cfg(all(windows, feature = "winauth"))]
-            Some(val) if Self::is_sspi_or_truthy(val)? => match (user, pw) {
-                (None, None) => Ok(AuthMethod::Integrated),
-                _ => Ok(AuthMethod::windows(user.unwrap_or(""), pw.unwrap_or(""))),
-            },
             // On Unix with `sspi-rs`, `IntegratedSecurity=SSPI` (or a truthy
             // value) uses NTLM when a username/password is supplied, and falls
             // back to Kerberos (`Integrated`) only if `integrated-auth-gssapi`
@@ -1359,6 +1354,18 @@ pub(crate) trait ConfigString {
                 not(all(unix, feature = "sspi-rs"))
             ))]
             Some(val) if Self::is_sspi_or_truthy(val)? => Ok(AuthMethod::Integrated),
+            // Kvero: the SSPI login needs its security context from the application
+            // (`AuthMethod::sspi`), which a connection string cannot name; refused rather than
+            // taken as a SQL login with no user.
+            #[cfg(all(
+                feature = "kvero-sspi",
+                not(any(all(unix, feature = "sspi-rs"), feature = "integrated-auth-gssapi"))
+            ))]
+            Some(val) if Self::is_sspi_or_truthy(val)? => Err(crate::Error::Conversion(
+                "integrated security in a connection string is not supported; \
+                 use `AuthMethod::sspi`"
+                    .into(),
+            )),
             // Default (no integrated security): SQL Server authentication. A
             // missing user or password is intentionally passed through as an
             // empty string rather than rejected here — validation of the
@@ -1497,9 +1504,9 @@ pub(crate) trait ConfigString {
     /// feature-gated; gate the helper identically so builds without any
     /// integrated-auth backend do not warn about it being unused.
     #[cfg(any(
-        all(windows, feature = "winauth"),
         all(unix, feature = "sspi-rs"),
-        feature = "integrated-auth-gssapi"
+        feature = "integrated-auth-gssapi",
+        feature = "kvero-sspi"
     ))]
     fn is_sspi_or_truthy<T: AsRef<str>>(v: T) -> crate::Result<bool> {
         let v = v.as_ref();

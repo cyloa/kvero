@@ -38,7 +38,7 @@ fn pin(name: &str) -> kvero_engine::PinInfo {
 /// session, nor uploaded into.
 #[test]
 fn a_sidebar_item_for_a_tab_that_closed_under_its_menu_does_nothing() {
-    for (row, label) in [(Row::Conn("b".into(), false), "Open"), (Row::Pin("orders".into()), "Upload into this tab…")] {
+    for (row, label) in [(Row::Conn { id: "b".into(), grouped: false }, "Open"), (Row::Pin("orders".into()), "Upload into this tab…")] {
         let Some(mut r) = Rig::builder().connections(&format!("{}{}", sqlite("a", "A"), sqlite("b", "B"))).scripted() else { return };
         r.event(Event::Pins(vec![pin("orders")]));
         let first = r.tab_id();

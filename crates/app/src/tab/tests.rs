@@ -1,5 +1,8 @@
 use super::*;
-use kvero_core::driver::SqlPosition;
+use crate::results::ResultOrigin;
+use kvero_core::driver::{DbError, MessageLevel, SqlPosition};
+use kvero_core::result::ResultSet;
+use kvero_engine::{RunEvent, TabEvent};
 
 /// B88: Ctrl+Enter on a MySQL statement with a client command in it runs the command too
 /// (`\u shop` switches the database first), and the run's text, which the history keeps,
@@ -71,11 +74,8 @@ fn error_texts() {
 fn a_result_runs_again_only_from_where_the_profile_connects() {
     let c = Connection::new(kvero_core::driver::Engine::Sqlite);
     let mut t = QueryTab::new(1, TabKind::User { proposed: false }, c.clone());
-    let result = |sql: Option<&str>| {
-        let mut r = ResultView::new(ResultSet::new(Vec::new()), "SELECT 1".into());
-        r.rerun = sql.map(str::to_string);
-        r
-    };
+    let result =
+        |sql: Option<&str>| ResultView::new(ResultSet::new(Vec::new()), ResultOrigin { rerun: sql.map(str::to_string), ..ResultOrigin::of_sql("SELECT 1") });
     t.output.results = vec![result(Some("SELECT 1")), result(None)];
     assert_eq!(t.rerun_of(&t.output.results[0]), Ok("SELECT 1"));
     assert_eq!(t.rerun_of(&t.output.results[1]), Err(NoRerun::LaterResultSet));
@@ -241,6 +241,34 @@ fn only_a_result_that_shows_is_kept() {
     t.switch_to(Connection::new(Engine::Sqlite));
     assert!(t.stale().is_none());
     assert_eq!(t.view(), View::Messages);
+}
+
+/// Only what is there shows: a result the tab has, the stale result while it is kept, or the
+/// messages. Why no result is there to act on follows what shows; for an action about the
+/// tab's result ([`QueryTab::subject`]), whether the stale one is kept.
+#[test]
+fn only_what_is_there_shows() {
+    let mut t = tab_with_a_result();
+    assert!(!t.show(View::Result(1)), "no second result");
+    assert!(!t.show(View::Stale), "nothing is stale");
+    assert_eq!(t.view(), View::Result(0));
+    assert_eq!(t.current_index(), Ok(0));
+
+    start_run(&mut t, 2, "SELECT b FROM u");
+    assert_eq!(t.current_index(), Err(NoResult::Stale));
+    assert!(!t.show(View::Result(0)), "the result went stale");
+    assert_eq!(t.view(), View::Stale);
+    assert!(t.show(View::Messages));
+    assert_eq!(t.current_index(), Err(NoResult::None));
+    assert_eq!(t.subject().err(), Some(NoResult::Stale), "the stale one is kept, under the messages");
+    assert!(t.show(View::Stale));
+
+    end_run(&mut t, 2, Summary { cancelled: true, ..Summary::default() });
+    assert!(!t.show(View::Stale), "it went as the run ended");
+    assert_eq!(t.view(), View::Messages);
+    assert_eq!(t.subject().err(), Some(NoResult::None));
+    assert_eq!(NoResult::None.note("pin", "Run a query first"), "Run a query first");
+    assert_eq!(NoResult::Stale.note("pin", "Run a query first"), stale_note("pin"));
 }
 
 /// Run `run` gives result set `set`: integer columns `x` and `y`, with `rows`, complete.

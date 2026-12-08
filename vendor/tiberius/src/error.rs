@@ -51,6 +51,11 @@ pub enum Error {
     /// connection, or answered that it has none of the protocol versions, ciphers or signatures
     /// offered. A server that knows only outdated TLS does that.
     TlsRefused(String),
+    #[cfg(feature = "kvero-sspi")]
+    /// Kvero: the security context of the SSPI login (`AuthMethod::Sspi`) failed, before or
+    /// between the server's answers: the system could not make or answer a token.
+    #[error("SSPI error: {}", _0)]
+    Sspi(String),
     #[cfg(any(all(unix, feature = "integrated-auth-gssapi"), doc))]
     #[cfg_attr(docsrs, doc(cfg(all(unix, feature = "integrated-auth-gssapi"))))]
     /// An error from the GSSAPI library.

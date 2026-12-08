@@ -199,6 +199,28 @@ fn a_click_on_a_stale_tab_that_went_keeps_the_messages() {
     assert_eq!(r.tab().view(), View::Messages);
 }
 
+/// A click on a result's sub-tab lands on the last frame's strip too: when the next run
+/// started before the frame after, that result is no longer one of the tab's (it is kept
+/// stale), and the click leaves the stale result showing rather than naming a result the tab
+/// does not have, which showed nothing.
+#[test]
+fn a_click_on_a_results_tab_that_went_keeps_the_stale_one() {
+    let Some(mut r) = rig_with_a_result() else { return };
+    let tab = r.tab_id();
+    r.run_all("SELECT b FROM u");
+    let strip = r.layout().result_tabs;
+    let y = strip.y + strip.h / 2;
+    let x = (strip.x..strip.right()).find(|&x| r.tab().result_tabs().hit(x as f64, y as f64) == Some(View::Result(0))).expect("the result's sub-tab");
+
+    r.last_run(tab).send_undrawn(&mut r, RunEvent::Started);
+    assert_eq!(r.tab().view(), View::Stale);
+    assert!(r.tab().results().is_empty());
+    let (x, y) = (f64::from(x + 2), f64::from(y));
+    r.input_undrawn(Input::Press { x, y, button: MouseButton::Left, clicks: 1, mods: NONE });
+    r.input_undrawn(Input::Release { x, y, button: MouseButton::Left });
+    assert_eq!(r.tab().view(), View::Stale, "the click named a result the tab no longer has");
+}
+
 /// The export dialog writes the result it was opened on or none: when the run after has
 /// replaced that result by the time the dialog is confirmed, the dialog says so rather than
 /// writing the new run's rows (or running the old SQL again) under the old result's name.

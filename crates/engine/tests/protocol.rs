@@ -538,8 +538,8 @@ fn a_refresh_sent_later_can_end_first() {
         r.wait("the pin", |e| matches!(e, Event::PinDone { name: n, end: JobEnd::Done(_) } if n == name));
     }
     let mark = r.mark();
-    r.send(Command::RefreshPins { refresh: 1, names: vec!["slow".into()], then: None });
-    r.send(Command::RefreshPins { refresh: 2, names: vec!["fast".into()], then: None });
+    r.send(Command::RefreshPins { refresh: 1, names: vec!["slow".into()] });
+    r.send(Command::RefreshPins { refresh: 2, names: vec!["fast".into()] });
     let second = r.wait("the second refresh's end", |e| matches!(e, Event::RefreshDone { refresh: 2, end: JobEnd::Done(()) }));
     let first = r.wait("the first refresh's end", |e| matches!(e, Event::RefreshDone { refresh: 1, end: JobEnd::Done(()) }));
     let fast = r.find(mark, |e| matches!(e, Event::PinDone { name, .. } if name == "fast")).unwrap();

@@ -16,7 +16,7 @@ fn on_disk(r: &Rig) -> String {
 
 /// Opens the form for ERP with the keyboard on `field`.
 fn edit_at(r: &mut Rig, field: &str) {
-    r.sidebar_select(Row::Conn("erp".into(), false));
+    r.sidebar_select(Row::Conn { id: "erp".into(), grouped: false });
     r.key(NamedKey::F2, NONE);
     for _ in 0..12 {
         if r.modal::<ConnForm>().focused_field() == Some(field) {

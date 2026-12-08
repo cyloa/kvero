@@ -139,7 +139,9 @@ mod cli {
 
     use super::*;
 
-    /// Where a fake `az` keeps its record: one line per run, its arguments.
+    /// Where a fake `az` keeps its record: one line per run, its arguments, and in `env` one
+    /// line per run, the `AZURE_CONFIG_DIR` and `AZURE_CLOUD_NAME` it was run with (`-` for one
+    /// not set). Its folder also holds the folders of the other clouds (`clouds`).
     struct Fake {
         dir: tempfile::TempDir,
     }
@@ -150,7 +152,16 @@ mod cli {
             let dir = tempfile::tempdir().unwrap();
             let script = dir.path().join("az");
             let runs = dir.path().join("runs");
-            std::fs::write(&script, format!("#!/bin/sh\necho \"$*\" >> '{}'\n{body}\n", runs.display())).unwrap();
+            let env = dir.path().join("env");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> '{}'\necho \"${{AZURE_CONFIG_DIR:--}} ${{AZURE_CLOUD_NAME:--}}\" >> '{}'\n{body}\n",
+                    runs.display(),
+                    env.display()
+                ),
+            )
+            .unwrap();
             kvero_platform::process::make_executable(&script).unwrap();
             Fake { dir }
         }
@@ -188,7 +199,17 @@ echo "{{\"accessToken\": \"token-$((n))\", \"expires_on\": {}}}""#,
         }
 
         fn cli(&self) -> AzCli {
-            AzCli { program: self.dir.path().join("az"), configured: true, timeout: Duration::from_secs(10) }
+            AzCli { program: self.dir.path().join("az"), configured: true, timeout: Duration::from_secs(10), clouds: self.clouds() }
+        }
+
+        /// Where the folders of the clouds other than global Azure are.
+        fn clouds(&self) -> PathBuf {
+            self.dir.path().join("clouds")
+        }
+
+        /// The `AZURE_CONFIG_DIR` and `AZURE_CLOUD_NAME` of each run.
+        fn env(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("env")).unwrap_or_default().lines().map(str::to_owned).collect()
         }
 
         /// What a connect gets: `tokens`, and this fake as the Azure CLI.
@@ -272,9 +293,70 @@ echo "{{\"accessToken\": \"token-$((n))\", \"expires_on\": {}}}""#,
         assert_eq!((e.stage, e.message.as_str()), (Stage::Token, "the Azure CLI is not signed in: run `az login`, then try again"));
         let e = retry(|| rt().block_on(fake.cli().token(Resource::SQL, Some("contoso.com")))).err().unwrap();
         assert!(e.message.contains("`az login --tenant contoso.com`"), "{}", e.message);
-        // `az` signs in to one cloud at a time: for another, it is switched first.
+        // Another cloud has its own folder, which `az login` is run with.
+        let china = fake.clouds().join("AzureChinaCloud");
+        let want =
+            format!("the Azure CLI is not signed in to AzureChinaCloud: run `az login` with AZURE_CONFIG_DIR set to {}, then try again", china.display());
         let e = retry(|| rt().block_on(fake.cli().token(Resource::sql("erp.database.chinacloudapi.cn"), None))).err().unwrap();
-        assert_eq!(e.message, "the Azure CLI is not signed in: run `az cloud set --name AzureChinaCloud` and `az login`, then try again");
+        assert_eq!(e.message, want);
+        let e = retry(|| rt().block_on(fake.cli().token(Resource::azure_monitor(AzureTargetKind::Workspace, Cloud::China), None))).err().unwrap();
+        assert_eq!(e.message, want);
+        let e = retry(|| rt().block_on(fake.cli().token(Resource::sql("erp.database.usgovcloudapi.net"), Some("contoso.us")))).err().unwrap();
+        let gov = fake.clouds().join("AzureUSGovernment");
+        assert!(
+            e.message.ends_with(&format!(": run `az login --tenant contoso.us` with AZURE_CONFIG_DIR set to {}, then try again", gov.display())),
+            "{}",
+            e.message
+        );
+    }
+
+    /// A cloud other than global Azure runs `az` in a folder of its own, which it makes for the
+    /// user alone with a configuration naming the cloud, so that `az login` there signs in to it;
+    /// and names the cloud for the run too. Global Azure runs `az` as the user has it, its
+    /// folder and cloud as the environment says. A configuration already there is kept.
+    #[test]
+    fn another_cloud_runs_az_in_a_folder_of_its_own() {
+        let fake = Fake::answering(&jwt(r#"{"upn":"ann@contoso.com"}"#));
+        retry(|| rt().block_on(fake.cli().token(Resource::SQL, None))).unwrap();
+        retry(|| rt().block_on(fake.cli().token(Resource::sql("erp.database.chinacloudapi.cn"), None))).unwrap();
+        retry(|| rt().block_on(fake.cli().token(Resource::azure_monitor(AzureTargetKind::App, Cloud::China), None))).unwrap();
+        retry(|| rt().block_on(fake.cli().token(Resource::sql("erp.database.usgovcloudapi.net"), None))).unwrap();
+        let (china, gov) = (fake.clouds().join("AzureChinaCloud"), fake.clouds().join("AzureUSGovernment"));
+        let own = |var: &str| std::env::var(var).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "-".into());
+        assert_eq!(
+            fake.env(),
+            [
+                format!("{} {}", own("AZURE_CONFIG_DIR"), own("AZURE_CLOUD_NAME")),
+                format!("{} AzureChinaCloud", china.display()),
+                format!("{} AzureChinaCloud", china.display()),
+                format!("{} AzureUSGovernment", gov.display()),
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(china.join("config")).unwrap(), "[cloud]\nname = AzureChinaCloud\n");
+        assert_eq!(std::fs::read_to_string(gov.join("config")).unwrap(), "[cloud]\nname = AzureUSGovernment\n");
+        assert_eq!(kvero_platform::paths::is_private(&china), Some(true), "the folder will hold the sign-in's tokens");
+
+        std::fs::write(china.join("config"), "[cloud]\nname = AzureChinaCloud\n[core]\noutput = table\n").unwrap();
+        retry(|| rt().block_on(fake.cli().token(Resource::sql("erp.database.chinacloudapi.cn"), None))).unwrap();
+        assert_eq!(std::fs::read_to_string(china.join("config")).unwrap(), "[cloud]\nname = AzureChinaCloud\n[core]\noutput = table\n", "kept");
+    }
+
+    /// Azure Monitor's resources follow the cloud the profile names: Azure in China's are the
+    /// Azure CLI's own for that cloud, and `az` has to be set to it.
+    #[test]
+    fn azure_monitor_resources_follow_the_cloud() {
+        let of = |kind, cloud| {
+            let r = Resource::azure_monitor(kind, cloud);
+            (r.url, r.az_cloud)
+        };
+        assert_eq!(of(AzureTargetKind::App, Cloud::Global), ("https://api.applicationinsights.io", "AzureCloud"));
+        assert_eq!(of(AzureTargetKind::Workspace, Cloud::Global), ("https://api.loganalytics.io", "AzureCloud"));
+        assert_eq!(of(AzureTargetKind::App, Cloud::China), ("https://api.applicationinsights.azure.cn", "AzureChinaCloud"));
+        assert_eq!(of(AzureTargetKind::Workspace, Cloud::China), ("https://api.loganalytics.azure.cn", "AzureChinaCloud"));
+        assert_eq!(
+            (Resource::APP_INSIGHTS, Resource::LOG_ANALYTICS),
+            (Resource::azure_monitor(AzureTargetKind::App, Cloud::Global), Resource::azure_monitor(AzureTargetKind::Workspace, Cloud::Global))
+        );
     }
 
     /// An `AADSTS` code reaches the message, and nothing else of stderr does.
@@ -375,10 +457,10 @@ echo "{{\"accessToken\": \"token-$((n))\", \"expires_on\": {}}}""#,
     #[test]
     fn a_missing_az_says_where_it_was_looked_for() {
         let dir = tempfile::tempdir().unwrap();
-        let configured = AzCli { program: dir.path().join("no-az"), configured: true, timeout: Duration::from_secs(5) };
+        let configured = AzCli { program: dir.path().join("no-az"), configured: true, timeout: Duration::from_secs(5), clouds: dir.path().join("clouds") };
         let e = retry(|| rt().block_on(configured.token(Resource::SQL, None))).err().unwrap();
         assert!(e.message.starts_with("the Azure CLI was not found at ") && e.message.contains("[azure] cli"), "{}", e.message);
-        let on_path = AzCli { program: "kvero-test-no-such-az".into(), configured: false, timeout: Duration::from_secs(5) };
+        let on_path = AzCli { program: "kvero-test-no-such-az".into(), configured: false, timeout: Duration::from_secs(5), clouds: dir.path().join("clouds") };
         let e = retry(|| rt().block_on(on_path.token(Resource::SQL, None))).err().unwrap();
         assert!(e.message.starts_with("the Azure CLI (az) is not installed or not on PATH"), "{}", e.message);
     }
@@ -386,9 +468,9 @@ echo "{{\"accessToken\": \"token-$((n))\", \"expires_on\": {}}}""#,
     /// The setting's path with `~` is the home folder's.
     #[test]
     fn the_setting_names_the_program() {
-        assert!(!AzCli::new(None).configured);
-        assert!(!AzCli::new(Some("  ")).configured);
-        let c = AzCli::new(Some("/opt/az/bin/az"));
+        assert!(!AzCli::new(None, PathBuf::new()).configured);
+        assert!(!AzCli::new(Some("  "), PathBuf::new()).configured);
+        let c = AzCli::new(Some("/opt/az/bin/az"), PathBuf::new());
         assert_eq!((c.program.as_path(), c.configured), (Path::new("/opt/az/bin/az"), true));
     }
 

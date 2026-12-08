@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::*;
-use crate::results::{BACKGROUND_ROWS, ResultView};
+use crate::results::{BACKGROUND_ROWS, ResultOrigin, ResultView};
 use kvero_core::driver::ColumnKind;
 use kvero_core::result::chart::{Axis, Legend, Render, build};
 use kvero_core::result::{ChunkBuilder, ResultState};
@@ -192,7 +192,7 @@ fn a_sparse_chart_is_too_large_to_copy() {
 fn the_view_follows_the_result() {
     let mut set = per_host();
     set.set_state(ResultState::Paused);
-    let mut r = ResultView::new(set, "SELECT …".into());
+    let mut r = ResultView::new(set, ResultOrigin::of_sql("SELECT …"));
     assert!(!r.sync_chart(TabChart::default(), false) && !r.chart.shown());
     r.chart.show(true);
     r.sync_chart(TabChart::default(), false);
@@ -229,7 +229,7 @@ fn the_view_follows_the_result() {
     r.sync_chart(TabChart { on: true, kind: Some(Kind::Pie), split: false, ..Default::default() }, false);
     assert_eq!(r.chart.drawn().map(|d| d.0), Some(Kind::Time));
     let text = result(&[("city", ColumnKind::Text), ("n", ColumnKind::Integer)], &[&[Some("a"), Some("1")]]);
-    let mut t = ResultView::new(text, String::new());
+    let mut t = ResultView::new(text, ResultOrigin::of_sql(""));
     t.sync_chart(TabChart { on: true, kind: Some(Kind::Time), split: false, ..Default::default() }, false);
     assert!(t.chart.shown(), "the tab's charts open it");
     assert_eq!(t.chart.drawn().map(|d| d.0), Some(Kind::Column), "no time column: the default kind");
@@ -253,7 +253,7 @@ fn a_render_hint_opens_its_chart() {
     let hinted = |visualization: &str| {
         let mut set = per_host();
         set.set_render(Some(Arc::new(Render { visualization: visualization.into(), ..Render::default() })));
-        ResultView::new(set, String::new())
+        ResultView::new(set, ResultOrigin::of_sql(""))
     };
     let mut r = hinted("columnchart");
     r.sync_chart(TabChart::default(), false);
@@ -267,7 +267,7 @@ fn a_render_hint_opens_its_chart() {
     r.sync_chart(TabChart { on: true, kind: None, split: false, ..Default::default() }, false);
     assert!(!r.chart.shown());
 
-    let mut r = ResultView::new(per_host(), String::new());
+    let mut r = ResultView::new(per_host(), ResultOrigin::of_sql(""));
     r.chart.show(false);
     r.sync_chart(TabChart::default(), false);
     r.set.set_render(Some(Arc::new(Render { visualization: "barchart".into(), ..Render::default() })));
@@ -309,7 +309,7 @@ fn chart_answer(r: &mut ResultView) {
 #[test]
 fn a_large_result_is_grouped_off_the_window_thread() {
     let rows = BACKGROUND_ROWS + 10;
-    let mut r = ResultView::new(large(rows), String::new());
+    let mut r = ResultView::new(large(rows), ResultOrigin::of_sql(""));
     r.chart.show(true);
     assert!(r.sync_chart(TabChart::default(), false));
     assert!(r.chart.working());
@@ -329,7 +329,7 @@ fn a_large_result_is_grouped_off_the_window_thread() {
 /// rows are not grouped again at once; other rows, or another chart of them, are.
 #[test]
 fn grouping_that_fails_says_so_and_is_not_asked_again() {
-    let mut r = ResultView::new(large(BACKGROUND_ROWS + 10), String::new());
+    let mut r = ResultView::new(large(BACKGROUND_ROWS + 10), ResultOrigin::of_sql(""));
     r.chart.show(true);
     r.sync_chart(TabChart::default(), false);
     chart_answer(&mut r);
@@ -361,7 +361,7 @@ fn grouping_that_fails_says_so_and_is_not_asked_again() {
 #[test]
 fn colours_log_and_zoom_over_the_filter() {
     let colours = |r: &ResultView| r.chart.widget().data().colors.clone();
-    let mut r = ResultView::new(per_host(), String::new());
+    let mut r = ResultView::new(per_host(), ResultOrigin::of_sql(""));
     r.chart.show(true);
     r.filter.set_text("b");
     r.filter_changed(Instant::now());
@@ -393,7 +393,7 @@ fn colours_log_and_zoom_over_the_filter() {
     assert_eq!(r.chart.zoomed_range(), AbsoluteRange::parse("2026-12-03T08:30:00Z/2026-12-03T08:30:01Z"));
     // Numbers along x: no times to zoom into.
     let set = result(&[("x", ColumnKind::Integer), ("y", ColumnKind::Integer)], &[&[Some("1"), Some("1")], &[Some("9"), Some("2")]]);
-    let mut n = ResultView::new(set, String::new());
+    let mut n = ResultView::new(set, ResultOrigin::of_sql(""));
     n.chart.show(true);
     n.sync_chart(TabChart::default(), false);
     assert!(n.chart.widget_mut().zoom_to(2.0, 5.0));
@@ -409,7 +409,7 @@ fn a_zoom_past_the_year_1_or_9999_stays_within_utc_time() {
     use kvero_core::driver::TimeRange;
     for (when, lo, hi) in [("0001-01-01 00:30:00", -HOUR, 0.0), ("9999-12-31 23:30:00", 0.0, HOUR), ("0001-01-01 00:00:00", -HOUR, -0.5 * HOUR)] {
         let set = result(&[("ts", ColumnKind::Timestamp), ("n", ColumnKind::Integer)], &[&[Some(when), Some("5")]]);
-        let mut r = ResultView::new(set, String::new());
+        let mut r = ResultView::new(set, ResultOrigin::of_sql(""));
         r.chart.show(true);
         r.sync_chart(TabChart::default(), false);
         assert_eq!(r.chart.drawn().map(|d| d.0), Some(Kind::Time));
@@ -456,7 +456,7 @@ fn distinct_names(n: usize) -> ResultSet {
 fn many_series_or_slices_take_the_window_thread_briefly() {
     let n = 40_000;
     for kind in [None, Some(Kind::Pie)] {
-        let mut r = ResultView::new(distinct_names(n), String::new());
+        let mut r = ResultView::new(distinct_names(n), ResultOrigin::of_sql(""));
         r.chart.show(true);
         if let Some(kind) = kind {
             r.chart.pick_kind(kind);
@@ -493,7 +493,7 @@ fn a_filter_that_matches_nothing_for_a_moment_keeps_the_zoom() {
     }
     set.push(b.take().unwrap());
     set.set_state(ResultState::Complete);
-    let mut r = ResultView::new(set, String::new());
+    let mut r = ResultView::new(set, ResultOrigin::of_sql(""));
     r.chart.show(true);
     r.sync_chart(TabChart::default(), false);
     assert!(r.chart.widget_mut().zoom_to(0.5 * HOUR, 2.5 * HOUR));
@@ -522,7 +522,7 @@ fn a_filter_that_matches_nothing_for_a_moment_keeps_the_zoom() {
 /// first series that has the row; a row in no series names none.
 #[test]
 fn a_grid_cell_names_its_point() {
-    let mut r = ResultView::new(per_host(), String::new());
+    let mut r = ResultView::new(per_host(), ResultOrigin::of_sql(""));
     r.sync_chart(TabChart { on: true, kind: None, split: true, ..Default::default() }, false);
     assert_eq!(r.chart.pane(), ChartPane::Split);
     // Core's order: host a at 08:00 (row 1), 10:00 (row 0); host b at 08:00 (row 2), 09:00 (row 3).
@@ -538,7 +538,7 @@ fn a_grid_cell_names_its_point() {
 
 /// `set` drawn as a chart as `choice` asks.
 fn charted(set: ResultSet, choice: Choice) -> ResultView {
-    let mut r = ResultView::new(set, String::new());
+    let mut r = ResultView::new(set, ResultOrigin::of_sql(""));
     r.chart.edit_choice(|c| *c = choice);
     r.sync_chart(TabChart::default(), false);
     assert!(r.chart.drawn_chart().is_some(), "{:?}", r.chart.widget().message());
@@ -612,12 +612,12 @@ fn many_categories(n: usize) -> ResultSet {
 /// kind is still tried before the default kind.
 #[test]
 fn the_tabs_kind_is_kept_when_its_columns_do_not_fit() {
-    let mut r = ResultView::new(per_host(), String::new());
+    let mut r = ResultView::new(per_host(), ResultOrigin::of_sql(""));
     let tab = TabChart { on: true, kind: Some(Kind::Bar), columns: Choice { x_column: Some("region".into()), ..Choice::default() }, ..Default::default() };
     r.sync_chart(tab, false);
     assert_eq!(r.chart.drawn().map(|d| d.0), Some(Kind::Bar));
     // With columns that fit, both are taken.
-    let mut r = ResultView::new(per_host(), String::new());
+    let mut r = ResultView::new(per_host(), ResultOrigin::of_sql(""));
     let tab = TabChart { on: true, kind: Some(Kind::Bar), columns: Choice { series: Some(Vec::new()), ..Choice::default() }, ..Default::default() };
     r.sync_chart(tab, false);
     assert_eq!(r.chart.drawn().map(|d| d.0), Some(Kind::Bar));

@@ -12,9 +12,8 @@ impl AsRef<[u8]> for TokenSspi {
 }
 
 impl TokenSspi {
-    // Kvero: Windows means `winauth` here too, which is off (SQL login only).
     #[cfg(any(
-        all(windows, feature = "winauth"),
+        feature = "kvero-sspi",
         all(unix, any(feature = "integrated-auth-gssapi", feature = "sspi-rs"))
     ))]
     pub fn new(bytes: Vec<u8>) -> Self {

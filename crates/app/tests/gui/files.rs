@@ -47,7 +47,7 @@ fn session_restore() {
     let head = r.sidebar().schema_header();
     r.click(head.x + head.w / 2, head.y + head.h / 2, MouseButton::Left);
     assert_eq!(r.session().folded, ["connections", "schema"]);
-    assert!(!r.sidebar().rows.iter().any(|x| matches!(x, kvero::sidebar::Row::Conn(..))));
+    assert!(!r.sidebar().rows.iter().any(|x| matches!(x, kvero::sidebar::Row::Conn { .. })));
     r.chord("1", M::CONTROL);
     r.save_session();
 
@@ -65,7 +65,7 @@ fn session_restore() {
     assert!(!app.tabs()[0].modified());
     assert!((app.session().sidebar.unwrap() - sidebar_w).abs() < 0.01);
     assert_eq!(app.session().folded, ["connections", "schema"]);
-    assert!(!app.sidebar().rows.iter().any(|x| matches!(x, kvero::sidebar::Row::Conn(..))), "still folded");
+    assert!(!app.sidebar().rows.iter().any(|x| matches!(x, kvero::sidebar::Row::Conn { .. })), "still folded");
     let cmds: Vec<String> = rec.0.lock().unwrap().iter().map(|c| format!("{c:?}")).collect();
     assert!(cmds.iter().all(|c| c.starts_with("SetConfig") || (c.starts_with("Open") && c.contains("connect: false"))), "{cmds:?}");
     assert_eq!(cmds.iter().filter(|c| c.starts_with("Open")).count(), 2);

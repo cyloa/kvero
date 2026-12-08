@@ -37,12 +37,11 @@ another build and will go on by itself.
 
 - OS-specific code lives in `crates/platform` only: no `libc::`, `std::os::unix`, or Linux-only
   helper programs (`fc-match`, `wl-copy`, `xclip`) anywhere else. Portable `std` is fine anywhere.
-  Four switches stay outside it on purpose, because moving them would make platform depend on
-  tokio, the keyring crate, tiberius, winit, or OpenSSH syntax: which keyring store core opens
+  Three switches stay outside it on purpose, because moving them would make platform depend on
+  tokio, the keyring crate, winit, or OpenSSH syntax: which keyring store core opens
   (`core/src/secrets.rs`), how ssh reaches the agent and chooses the host's OpenSSH flavour
-  (`ssh/src/session/auth.rs`, `ssh/src/system.rs`), whether SQL Server takes a Windows login
-  (`Sspi` in `engine/src/mssql/login.rs`), and the window's frame colours, icon and Wayland
-  application id (`ui/src/window/os.rs`). Each has an arm for every other target.
+  (`ssh/src/session/auth.rs`, `ssh/src/system.rs`), and the window's frame colours, icon and
+  Wayland application id (`ui/src/window/os.rs`). Each has an arm for every other target.
 - `core` never depends on `ui`, `ui` never on `core`, `ssh` or `engine`.
 - The app uses the engine only through what `kvero_engine` exports at its root; the engine's
   modules are private. The engine's own tests reach driver sessions through
@@ -66,4 +65,4 @@ another build and will go on by itself.
   temporary Docker container (with its own sshd and throwaway keys when SSH is involved). The
   app run for a test gets its own `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` and
   `HOME`, so it cannot read or change the real ones.
-- Do not commit; the user decides when.
+- Do not commit; the user decides when. A commit message is one short line.

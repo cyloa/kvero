@@ -48,12 +48,12 @@ impl AppState {
         entries.push(Entry::Item(MenuItem::new("Custom…", "").checked(matches!(current, TimeRange::Between(_))), MenuCmd::CustomRange));
         let ticked = entries.iter().position(|e| matches!(e, Entry::Item(it, _) if it.checked == Some(true)));
         let anchor = match from {
-            ListFrom::Bar => Some(self.layout.range_box),
+            ListFrom::Bar => Some(self.panes.layout.range_box),
             ListFrom::Status => self.status_range_rect(),
         };
         // Under the box, as wide as it, flipping over it where there is no room below; over the
         // status line's range, which has none.
-        let b = anchor.filter(|r| !r.is_empty()).unwrap_or_else(|| Rect::new(self.layout.editor.x, self.layout.editor.y, 0, 0));
+        let b = anchor.filter(|r| !r.is_empty()).unwrap_or_else(|| Rect::new(self.panes.layout.editor.x, self.panes.layout.editor.y, 0, 0));
         let gap = (2.0 * self.scale).round() as i32;
         let mut menu = Menu::with_flip(on_tab(tab, entries), (b.x, b.bottom() + gap), (b.right(), b.y - gap));
         if from == ListFrom::Bar {
@@ -136,7 +136,7 @@ impl AppState {
     /// The pointer moved to (x, y): whether it went onto the bar's box or off it, which draws
     /// it anew.
     pub(super) fn range_hover_at(&mut self, x: f64, y: f64) -> bool {
-        let over = self.layout.range_box.contains(x, y);
+        let over = self.panes.layout.range_box.contains(x, y);
         std::mem::replace(&mut self.range_hover, over) != over
     }
 }

@@ -11,7 +11,7 @@ use kvero_ui::widgets::{ButtonKind, Host, Input, Reply, Ui};
 
 use super::conn_form::{add_script_choice, script_names};
 use super::show_problems;
-use crate::prompts::{ModalReply, form_overlay};
+use crate::panel::{ModalReply, form_overlay};
 
 /// What a button of the SSH profile form asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

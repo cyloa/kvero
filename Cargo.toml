@@ -35,7 +35,7 @@ serde_json = "1"
 # The SSH client; the engine's tests also run its server. `aws-lc-rs` as the only crypto provider,
 # as everywhere in the project. These are russh's default features today, named so that a later
 # russh cannot bring in another provider by default.
-russh = { version = "0.65.1", default-features = false, features = ["aws-lc-rs", "rsa", "flate2"] }
+russh = { version = "0.65.4", default-features = false, features = ["aws-lc-rs", "rsa", "flate2"] }
 
 [profile.release]
 opt-level = 3
@@ -182,11 +182,7 @@ quick-xml = { opt-level = "s" }
 url = { opt-level = "s" }
 idna = { opt-level = "s" }
 idna_adapter = { opt-level = "s" }
-icu_collections = { opt-level = "s" }
-icu_locale_core = { opt-level = "s" }
-icu_normalizer = { opt-level = "s" }
-icu_properties = { opt-level = "s" }
-icu_provider = { opt-level = "s" }
+idna_mapping = { opt-level = "s" }
 stringprep = { opt-level = "s" }
 unicode-normalization = { opt-level = "s" }
 whoami = { opt-level = "s" }

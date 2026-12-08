@@ -319,3 +319,72 @@ fn a_workspace_group_puts_the_tables_with_data_first() {
     let rows: Vec<String> = s.tree.shown().into_iter().map(|(_, l)| l).collect();
     assert_eq!(rows, ["kvero-logs", "Tables", "requests", "traces"]);
 }
+
+/// F5 puts the cursor back on the column or index it was on, not on the one of the same name in
+/// another schema's table of the same name, whichever table's level comes back first.
+#[test]
+fn f5_puts_the_cursor_back_in_its_own_table() {
+    let col = ColumnInfo { name: "id".into(), type_name: "int".into(), kind: ColumnKind::Integer, nullable: false, key: KeyKind::Primary };
+    let ix = IndexInfo {
+        name: "orders_pkey".into(),
+        parts: vec![IndexPart::Column("id".into())],
+        unique: true,
+        primary: true,
+        partial: false,
+        clustered: false,
+        predicate: None,
+    };
+    // Answers what is asked, then what the answers ask for, in the order asked: `archive`'s
+    // levels before `sales`'.
+    let answer = |s: &mut ConnSchema, mut reqs: Vec<SchemaRequest>| {
+        while !reqs.is_empty() {
+            for req in reqs {
+                let part = match &req {
+                    SchemaRequest::Schemas { .. } => SchemaPart::Schemas(vec!["archive".into(), "sales".into()]),
+                    SchemaRequest::Tables { .. } => SchemaPart::Tables(vec![TableInfo::new("orders", TableKind::Table)]),
+                    SchemaRequest::Routines { .. } => SchemaPart::Routines(vec![]),
+                    SchemaRequest::Columns { .. } => SchemaPart::Columns(vec![col.clone()]),
+                    SchemaRequest::TableObjects { .. } => {
+                        SchemaPart::TableObjects(kvero_core::schema::TableObjects { indexes: vec![ix.clone()], triggers: vec![] })
+                    }
+                    other => panic!("{other:?}"),
+                };
+                s.apply(&req, &Ok(part));
+            }
+            reqs = s.take_requests();
+        }
+    };
+    let schema =
+        |s: &ConnSchema, name: &str| s.items.iter().find(|(_, it)| matches!(it, Item::Schema { name: n, .. } if n == name)).map(|(id, _)| *id).unwrap();
+    let table = |s: &ConnSchema, schema: &str| {
+        s.items.iter().find(|(_, it)| matches!(it, Item::Table { path, .. } if path.schema.as_deref() == Some(schema))).map(|(id, _)| *id).unwrap()
+    };
+    // The table's column, or the index under its Indexes heading.
+    let under = |s: &ConnSchema, table: u64, index: bool| {
+        let Children::Loaded(kids) = &s.tree.node(table).unwrap().children else { panic!("the table is not filled") };
+        if !index {
+            return kids[0].id;
+        }
+        let Children::Loaded(ixs) = &kids[1].children else { panic!("no indexes") };
+        ixs[0].id
+    };
+    for index in [false, true] {
+        let mut s = ConnSchema::new(&conn(Engine::Postgres, None));
+        let roots = s.load_roots().into_iter().collect();
+        answer(&mut s, roots);
+        for name in ["archive", "sales"] {
+            let id = schema(&s, name);
+            s.tree.expand(id);
+            let reqs = s.expand(id);
+            answer(&mut s, reqs);
+            let id = table(&s, name);
+            s.tree.expand(id);
+            let reqs = s.expand(id);
+            answer(&mut s, reqs);
+        }
+        s.tree.select(under(&s, table(&s, "sales"), index), std::time::Instant::now());
+        let reqs = s.refresh().into_iter().collect();
+        answer(&mut s, reqs);
+        assert_eq!(s.tree.selected(), Some(under(&s, table(&s, "sales"), index)), "index: {index}");
+    }
+}

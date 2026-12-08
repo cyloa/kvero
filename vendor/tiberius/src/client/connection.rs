@@ -18,8 +18,7 @@ use crate::{
 };
 use asynchronous_codec::Framed;
 use bytes::BytesMut;
-// Kvero: Windows means `winauth` here too, which is off (SQL login only).
-#[cfg(any(all(windows, feature = "winauth"), feature = "integrated-auth-gssapi", feature = "sspi-rs"))]
+#[cfg(any(feature = "kvero-sspi", feature = "integrated-auth-gssapi", feature = "sspi-rs"))]
 use codec::TokenSspi;
 use futures_util::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use futures_util::ready;
@@ -46,8 +45,6 @@ use std::sync::Arc;
 use std::{cmp, fmt::Debug, io, pin::Pin, task};
 use task::Poll;
 use tracing::{event, Level};
-#[cfg(all(windows, feature = "winauth"))]
-use winauth::{windows::NtlmSspiBuilder, NextBytes};
 use zeroize::{Zeroize, Zeroizing};
 
 /// A `Connection` is an abstraction between the [`Client`] and the server. It
@@ -265,8 +262,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         TokenStream::new(self).flush_done().await
     }
 
-    // Kvero: Windows means `winauth` here too, which is off (SQL login only).
-    #[cfg(any(all(windows, feature = "winauth"), feature = "integrated-auth-gssapi", feature = "sspi-rs"))]
+    #[cfg(any(feature = "integrated-auth-gssapi", feature = "sspi-rs"))]
     /// Flush the incoming token stream until receiving `SSPI` token.
     async fn flush_sspi(&mut self) -> crate::Result<TokenSspi> {
         TokenStream::new(self).flush_sspi().await
@@ -623,36 +619,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         }
 
         match auth {
-            #[cfg(all(windows, feature = "winauth"))]
-            AuthMethod::Integrated => {
-                let mut client = NtlmSspiBuilder::new()
-                    .target_spn(self.context.spn())
-                    .build()?;
+            // Kvero: the SSPI login. The context's first token goes with the login message;
+            // each SSPI token the server answers with goes to the context, and what it gives
+            // back to the server in an SSPI message, for as many rounds as it takes (NTLM has
+            // two, Kerberos one or two), until the server acknowledges the login. Its other
+            // tokens up to DONE are read by `connect`'s `flush_done`, as for every login. An
+            // acknowledgement while the context still waits for the server's proof of who it
+            // is (Kerberos' mutual authentication) is refused: a server that cannot give it is
+            // not the one the ticket was for.
+            #[cfg(feature = "kvero-sspi")]
+            AuthMethod::Sspi(start) => {
+                let sspi_error = |e: io::Error| crate::Error::Sspi(e.to_string());
+                let mut context = start.start(self.context.spn()).map_err(sspi_error)?;
+                let first = context.step(None).await.map_err(sspi_error)?;
+                if first.token.is_empty() {
+                    return Err(crate::Error::Sspi(
+                        "the security context gave no token to log in with".into(),
+                    ));
+                }
+                let mut awaits_proof = first.awaits_proof;
 
-                login_message.integrated_security(client.next_bytes(None)?);
+                login_message.integrated_security(Some(first.token));
 
                 let id = self.context.next_packet_id();
                 self.send(PacketHeader::login(id), login_message).await?;
 
                 self = self.post_login_encryption(encryption);
 
-                let sspi_bytes = self.flush_sspi().await?;
-
-                match client.next_bytes(Some(sspi_bytes.as_ref()))? {
-                    Some(sspi_response) => {
-                        event!(Level::TRACE, sspi_response_len = sspi_response.len());
-
+                while let Some(challenge) = TokenStream::new(&mut self).next_sspi().await? {
+                    let answer = context
+                        .step(Some(challenge.as_ref().to_vec()))
+                        .await
+                        .map_err(sspi_error)?;
+                    event!(Level::TRACE, sspi_answer_len = answer.token.len());
+                    awaits_proof = answer.awaits_proof;
+                    // A complete context has nothing more to say; the server's acknowledgement
+                    // follows in the same message.
+                    if !answer.token.is_empty() {
                         let id = self.context.next_packet_id();
-                        let header = PacketHeader::sspi(id);
+                        self.send(PacketHeader::sspi(id), TokenSspi::new(answer.token))
+                            .await?;
+                    }
+                }
 
-                        let token = TokenSspi::new(sspi_response);
-                        self.send(header, token).await?;
-                    }
-                    None => {
-                        return Err(crate::Error::Protocol(
-                            "NTLM handshake produced no response to the server challenge".into(),
-                        ))
-                    }
+                if awaits_proof {
+                    return Err(crate::Error::Sspi(
+                        "the server acknowledged the login without proving who it is \
+                         (Kerberos' mutual authentication), so it is not the server the \
+                         ticket was for"
+                            .into(),
+                    ));
                 }
             }
             #[cfg(all(unix, feature = "integrated-auth-gssapi"))]
@@ -785,51 +801,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     TokenSspi::new(output[0].buffer.clone()),
                 )
                 .await?;
-            }
-            #[cfg(all(windows, feature = "winauth"))]
-            AuthMethod::Windows(auth) => {
-                let spn = self.context.spn().to_string();
-                let builder = winauth::NtlmV2ClientBuilder::new().target_spn(spn);
-                // `auth.password` is a `SecretString`, but `winauth`
-                // 0.0.5's `build` takes the password by value as a plain
-                // `String` and neither zeroizes it nor exposes it afterwards, so
-                // it cannot be wiped once handed over. Expose it once for a
-                // single `to_string()` copy (no additional retained plaintext
-                // here) and accept a residual: the plaintext lives inside
-                // the `NtlmV2Client` until that value is dropped, un-zeroized.
-                // Closing this fully requires zeroize support upstream in
-                // `winauth`.
-                let mut client = builder.build(
-                    auth.domain,
-                    auth.user,
-                    auth.password.expose_secret().to_string(),
-                );
-
-                login_message.integrated_security(client.next_bytes(None)?);
-
-                let id = self.context.next_packet_id();
-                self.send(PacketHeader::login(id), login_message).await?;
-
-                self = self.post_login_encryption(encryption);
-
-                let sspi_bytes = self.flush_sspi().await?;
-
-                match client.next_bytes(Some(sspi_bytes.as_ref()))? {
-                    Some(sspi_response) => {
-                        event!(Level::TRACE, sspi_response_len = sspi_response.len());
-
-                        let id = self.context.next_packet_id();
-                        let header = PacketHeader::login(id);
-
-                        let token = TokenSspi::new(sspi_response);
-                        self.send(header, token).await?;
-                    }
-                    None => {
-                        return Err(crate::Error::Protocol(
-                            "NTLM handshake produced no response to the server challenge".into(),
-                        ))
-                    }
-                }
             }
             AuthMethod::None => {
                 let id = self.context.next_packet_id();

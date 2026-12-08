@@ -300,7 +300,7 @@ fn is_sql_spelling(cell: Cell<'_>, d: &Decimal<'_>) -> bool {
 /// literal ([`is_sql_spelling`]), else in its plain spelling ([`spelled`]). NaN and the
 /// infinities, also when sent as text, are quoted, as a float's are, and each dialect's float
 /// column takes the string.
-fn sql_value(dialect: sql::Dialect, kind: ColumnKind, cell: Cell<'_>) -> Option<String> {
+pub(crate) fn sql_value(dialect: sql::Dialect, kind: ColumnKind, cell: Cell<'_>) -> Option<String> {
     let val = match (number(kind, cell), cell) {
         (Some(Number::Int(i)), _) => Val::Num(Cow::Owned(i.to_string())),
         (Some(Number::Float(f)), _) if f.is_nan() => Val::Special("NaN"),
@@ -323,7 +323,7 @@ fn sql_value(dialect: sql::Dialect, kind: ColumnKind, cell: Cell<'_>) -> Option<
 }
 
 /// A cell as a KQL list writes it (see [`RowFormat::KqlList`]); `None` for null.
-fn kql_value(kind: ColumnKind, cell: Cell<'_>) -> Option<String> {
+pub(crate) fn kql_value(kind: ColumnKind, cell: Cell<'_>) -> Option<String> {
     let mut v = String::new();
     match (number(kind, cell), cell) {
         (Some(Number::Int(i)), _) => write_plain(Cell::Int(i), &mut v),

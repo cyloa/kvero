@@ -16,7 +16,6 @@ use kvero_engine::TabId;
 use kvero_ui::widgets::Host;
 
 use crate::keymap::Focus;
-use crate::results::View;
 
 use super::AppState;
 
@@ -61,10 +60,7 @@ impl AppState {
         match self.focus_in_use() {
             Focus::Editor => FocusTarget::Editor(t.id()),
             Focus::Results => {
-                let filter = match t.output.view {
-                    View::Result(i) if t.output.results.get(i).is_some_and(|r| !r.filter.is_empty()) => Some(i),
-                    _ => None,
-                };
+                let filter = t.current_index().ok().filter(|&i| !t.results()[i].filter.is_empty());
                 FocusTarget::Results { tab: t.id(), filter }
             }
             Focus::Viewer => FocusTarget::Viewer,
@@ -83,8 +79,8 @@ impl AppState {
         // or a schema made again changes without the focus moving: the tree that shows is told
         // each time whether it has the keys.
         let lit = self.sidebar.focused && self.sidebar.tree_focused;
-        if let Some(s) = self.schemas.get_mut(&self.tabs.active().connection().id) {
-            s.tree.set_focused(host, lit);
+        if let Some(tree) = self.schemas.tree_mut(self.tabs.active()) {
+            tree.set_focused(host, lit);
         }
     }
 
@@ -109,7 +105,7 @@ impl AppState {
         match from {
             FocusTarget::Modal(depth) => {
                 if let Some(m) = self.modals.get_mut(depth) {
-                    Self::modal_focus(m, host, false);
+                    m.set_focused(host, false);
                 }
             }
             FocusTarget::Editor(tab) => {
@@ -124,13 +120,13 @@ impl AppState {
                     _ => None,
                 };
                 let Some(t) = self.tabs.get_mut(tab) else { return };
-                for (i, r) in t.output.results.iter_mut().enumerate() {
+                for (i, r) in t.results_mut().enumerate() {
                     if r.filter.focused() && Some(i) != keep {
                         r.filter.set_focused(host, false);
                     }
                 }
                 // A filter typed into when the run started is now of the stale result.
-                if let Some(s) = &mut t.output.stale {
+                if let Some(s) = t.stale_mut() {
                     s.release_keyboard(host);
                 }
             }
@@ -151,7 +147,7 @@ impl AppState {
         match to {
             FocusTarget::Modal(depth) => {
                 if let Some(m) = self.modals.get_mut(depth) {
-                    Self::modal_focus(m, host, true);
+                    m.set_focused(host, true);
                 }
             }
             FocusTarget::Editor(tab) => {
@@ -160,7 +156,7 @@ impl AppState {
                 }
             }
             FocusTarget::Results { tab, filter } => {
-                if let Some(r) = self.tabs.get_mut(tab).zip(filter).and_then(|(t, i)| t.output.results.get_mut(i))
+                if let Some(r) = self.tabs.get_mut(tab).zip(filter).and_then(|(t, i)| t.result_mut(i))
                     && !r.filter.focused()
                 {
                     r.filter.set_focused(host, true);

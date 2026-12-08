@@ -26,8 +26,8 @@ use crate::session::{SessionInfo, TxState};
 
 /// A query tab, numbered by the UI.
 pub type TabId = u64;
-/// One run, numbered by the application in [`Command::Run`], [`Command::McpRun`] and the Local
-/// query of [`Command::RefreshPins`]. Every event of the run, and its refusal, carries it back.
+/// One run, numbered by the application in [`Command::Run`] and [`Command::McpRun`]. Every event
+/// of the run, and its refusal, carries it back.
 pub type RunId = u64;
 /// One session of a query tab, numbered by the application in [`Command::Open`] and
 /// [`Command::OpenMcp`]. An `Open` on a tab that has a session replaces it, and the old one's
@@ -314,9 +314,10 @@ pub enum Command {
     /// Pins a query result into Local by re-running its SQL into a Local table: on the tab's
     /// session when `tab` is given and shows that connection, else on a session of its own.
     Pin { pin: PinRequest, tab: Option<TabId> },
-    /// Re-runs the pins named (all when empty) from their sources, then runs `then` (the Local
-    /// query: its tab, its run's number and its SQL) if every refresh worked.
-    RefreshPins { refresh: RefreshId, names: Vec<String>, then: Option<(TabId, RunId, String)> },
+    /// Re-runs the pins named (all when empty) from their sources. [`Event::RefreshDone`] says
+    /// whether every one refreshed; a Local query that reads them is the application's to send
+    /// after it, as any run.
+    RefreshPins { refresh: RefreshId, names: Vec<String> },
     /// Stops a pin or refresh under way; the table as it was before stays.
     CancelPin { name: String },
     /// Drops a pinned table. A pin or refresh of it under way is stopped first, and its
@@ -473,8 +474,7 @@ pub enum Event {
         error: DbError,
     },
     /// Refresh `refresh` ended: every pin it reached refreshed; or one was cancelled, which
-    /// ends the refresh; or the first error. Its Local query is sent to its tab after this, if
-    /// every pin refreshed.
+    /// ends the refresh; or the first error.
     RefreshDone {
         refresh: RefreshId,
         end: JobEnd<()>,

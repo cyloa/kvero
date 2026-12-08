@@ -263,3 +263,68 @@ fn the_focus_span_and_fields_out_of_view() {
     f.handle(&mut ui, &mut host, &at_ssh);
     assert_eq!(f.focused_field(), Some(ssh), "everywhere without a view");
 }
+
+/// A form that arms: until it is armed a button that waits presses nothing (Enter, Space or a
+/// click), the run key presses nothing whichever button it would, and a button that does not
+/// wait acts at once; a click on a button leaves the focus where it was. Drawn waiting, it asks
+/// to be drawn again once armed, and then every button acts. A form that never arms is armed
+/// from the start, and a click takes the focus to the button.
+#[test]
+fn buttons_wait_until_the_form_is_armed() {
+    let (Some(mut text), theme, mut host) = (Text::for_test(14.0), Theme::default(), MemoryHost::default()) else { return };
+    let t0 = Instant::now();
+    let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: t0, glide: true };
+    let mut buf = vec![0u32; 400 * 100];
+    let mut c = Canvas::new(&mut buf, 400, 100);
+    let footer = Rect::new(0, 0, 400, 100);
+    let click = |r: Option<Rect>| {
+        let r = r.unwrap();
+        Input::Press { x: r.x as f64 + 4.0, y: r.y as f64 + 4.0, button: MouseButton::Left, clicks: 1, mods: NONE }
+    };
+    let ctrl_enter = Input::named(NamedKey::Enter, ModifiersState::CONTROL);
+    let key = |k| Input::named(k, NONE);
+
+    let mut f: Form<char> = Form::new();
+    let cancel = f.add_button("Cancel", ButtonKind::Normal, 'c');
+    let run = f.add_button("Run", ButtonKind::Primary, 'r');
+    f.set_waits(run);
+    f.focus_button(cancel);
+    f.arm(t0 + std::time::Duration::from_secs(1));
+    f.set_focused(&mut host, true);
+    f.draw_buttons(&mut c, &mut ui, footer, |_| true);
+    assert_eq!(f.arming_at(t0), Some(t0 + std::time::Duration::from_secs(1)));
+    assert!(!f.armed(t0) && !f.armed_since_drawn(t0), "drawn as it is");
+    assert_eq!(f.handle(&mut ui, &mut host, &ctrl_enter), Reply::Handled, "the run key waits");
+    assert_eq!(f.handle(&mut ui, &mut host, &click(f.button_rect(run))), Reply::Handled, "so does a click on a button that waits");
+    assert_eq!(f.focused_button(), Some("Cancel"), "and the focus stays");
+    assert_eq!(f.handle(&mut ui, &mut host, &click(f.button_rect(cancel))), Reply::Action(FormAction::Pressed('c')), "Cancel does not wait");
+    f.handle(&mut ui, &mut host, &key(NamedKey::Tab));
+    assert_eq!(f.focused_button(), Some("Run"));
+    assert_eq!(f.handle(&mut ui, &mut host, &key(NamedKey::Enter)), Reply::Handled);
+    assert_eq!(f.handle(&mut ui, &mut host, &key(NamedKey::Space)), Reply::Handled);
+    f.handle(&mut ui, &mut host, &key(NamedKey::Tab));
+    assert_eq!(f.handle(&mut ui, &mut host, &click(f.button_rect(run))), Reply::Handled);
+    assert_eq!(f.focused_button(), Some("Cancel"), "a click leaves the focus off the button it presses");
+    ui.now = t0 + std::time::Duration::from_secs(1);
+    assert_eq!(f.arming_at(ui.now), None);
+    assert!(f.armed_since_drawn(ui.now), "drawn waiting, armed now: to be drawn again");
+    f.draw_buttons(&mut c, &mut ui, footer, |_| true);
+    assert!(!f.armed_since_drawn(ui.now));
+    assert_eq!(f.handle(&mut ui, &mut host, &ctrl_enter), Reply::Action(FormAction::Pressed('r')));
+    assert_eq!(f.handle(&mut ui, &mut host, &click(f.button_rect(run))), Reply::Action(FormAction::Pressed('r')));
+    assert_eq!(f.focused_button(), Some("Cancel"));
+    f.handle(&mut ui, &mut host, &key(NamedKey::Tab));
+    assert_eq!(f.handle(&mut ui, &mut host, &key(NamedKey::Enter)), Reply::Action(FormAction::Pressed('r')));
+
+    let mut g: Form<char> = Form::new();
+    let cancel = g.add_button("Cancel", ButtonKind::Normal, 'c');
+    let run = g.add_button("Run", ButtonKind::Primary, 'r');
+    g.set_waits(run);
+    g.focus_button(cancel);
+    g.set_focused(&mut host, true);
+    ui.now = t0;
+    g.draw_buttons(&mut c, &mut ui, footer, |_| true);
+    assert!(g.armed(t0) && g.arming_at(t0).is_none() && !g.armed_since_drawn(t0));
+    assert_eq!(g.handle(&mut ui, &mut host, &click(g.button_rect(run))), Reply::Action(FormAction::Pressed('r')));
+    assert_eq!(g.focused_button(), Some("Run"), "the click took the focus");
+}

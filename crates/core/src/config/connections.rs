@@ -406,7 +406,7 @@ fn unusable(c: &Connection) -> Vec<Unusable> {
                     refuse(field, Stage::Driver, "not an ID: a GUID such as aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa".to_string());
                 }
             }
-            if let Some(why) = c.endpoint.as_deref().and_then(endpoint_problem) {
+            if let Some(why) = c.endpoint.as_deref().and_then(|e| endpoint_problem(e, c.cloud)) {
                 refuse(ConnField::Endpoint, Stage::Tcp, why);
             }
         }

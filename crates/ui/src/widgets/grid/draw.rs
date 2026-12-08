@@ -57,7 +57,7 @@ const FAINT: u8 = 1;
 /// The spans of `line`, a cell of `kind` in `face` as [`one_line`] gives it, into `out`: a
 /// binary value's size (from the space after its hex on) in small sans, and each `⏎` faint. A
 /// `⏎` that was in the value itself is drawn faint too; nobody tells the two apart in a cell.
-fn cell_spans(line: &str, kind: CellKind, face: Face, out: &mut Vec<Span>) {
+pub(super) fn cell_spans(line: &str, kind: CellKind, face: Face, out: &mut Vec<Span>) {
     out.clear();
     if kind == CellKind::Binary {
         if let Some(space) = line.find(' ') {
@@ -101,7 +101,7 @@ impl Grid {
 
     /// The face a cell of `kind` is set in: binary values in a small monospace (their size in
     /// small sans, see [`cell_spans`]), NULL a step down, the rest in the grid's face.
-    fn face_of(kind: CellKind, face: Face) -> Face {
+    pub(super) fn face_of(kind: CellKind, face: Face) -> Face {
         match kind {
             CellKind::Binary => Face::MonoSmall,
             CellKind::Null => Face::Small,
@@ -139,7 +139,6 @@ impl Grid {
         let body = self.body();
         let (rows, cols) = self.visible();
         let (rh, pad) = (self.row_h, self.pad());
-        let row_y = |row: u64, sy: i64| body.y + (row as i64 * rh as i64 - sy) as i32;
         let col_x = |offsets: &[i64], col: usize, sx: i64| body.x + (offsets[col] - sx) as i32;
         let (sx, sy) = self.scroll.offset();
         let line = theme.grid_line;
@@ -149,7 +148,7 @@ impl Grid {
         // Rows: stripes, selection, then the cells.
         c.narrow_clip(body);
         for row in rows.clone() {
-            let y = row_y(row, sy);
+            let y = body.y + (self.row_top(row) - sy) as i32;
             if row % 2 == 1 {
                 c.fill(Rect::new(body.x, y, body.w, rh), theme.zebra);
             }
@@ -171,7 +170,7 @@ impl Grid {
         // The cursor cell: tinted, with a one-pixel ring inside it.
         if self.rows > 0 && !self.widths.is_empty() {
             let cur = self.cursor;
-            let frame = Rect::new(col_x(&self.offsets, cur.col, sx), row_y(cur.row, sy), self.widths[cur.col] - 1, rh);
+            let frame = Rect::new(col_x(&self.offsets, cur.col, sx), body.y + (self.row_top(cur.row) - sy) as i32, self.widths[cur.col] - 1, rh);
             let in_selection = self.selection().is_some_and(|s| s.rows.start() != s.rows.end() || s.cols.start() != s.cols.end());
             // Its value again over the tint, while it shows: one scrolled away is not shaped.
             let shows = rows.contains(&cur.row) && cols.contains(&cur.col);
@@ -190,6 +189,15 @@ impl Grid {
                 c.fill(e, ring);
             }
         }
+        // The open rows' lines, under their rows, the width of the body, over the column lines.
+        for i in 0..self.open.len() {
+            let row = self.open[i].row;
+            if rows.contains(&row) {
+                let y = body.y + (self.row_top(row) - sy) as i32 + rh;
+                let h = self.lines_h(self.open[i].shown.len()) as i32;
+                self.draw_details(c, text, theme, i, Rect::new(body.x, y, body.w, h));
+            }
+        }
         c.set_clip(was);
         c.narrow_clip(r);
 
@@ -200,8 +208,14 @@ impl Grid {
         // Whole columns selected light their headers, not every row number.
         let sel_rows = self.selection().filter(|s| s.mode != SelectionMode::Columns).map(|s| s.rows);
         let cur_row = (self.rows > 0).then_some(self.cursor.row);
+        let hover_row = match self.hover {
+            Hit::Cell(cell) => Some(cell.row),
+            Hit::RowNumber(row) | Hit::Expander(row) => Some(row),
+            _ => None,
+        };
+        let expander = self.px(super::details::EXPANDER);
         for row in rows.clone() {
-            let y = row_y(row, sy);
+            let y = body.y + (self.row_top(row) - sy) as i32;
             let lit = sel_rows.as_ref().is_some_and(|s| s.contains(&row)) || cur_row == Some(row);
             if lit {
                 c.fill(Rect::new(rn.x, y, rn.w, rh), sel);
@@ -210,6 +224,14 @@ impl Grid {
             let rw = run.width().ceil() as i32;
             let ty = y + (rh - text.metrics(Face::MonoTiny).height) / 2;
             text.draw_run(c, run, Face::MonoTiny, (rn.right() - pad - rw, ty), if lit { theme.fg } else { theme.fg_faint }, rn.w);
+            // The chevron that opens the row: shown while the row is open or the pointer is on
+            // it, brighter over the chevron itself.
+            let open = self.is_open(row);
+            if open || hover_row == Some(row) {
+                let color = if open || self.hover == Hit::Expander(row) { theme.fg_muted } else { theme.fg_faint };
+                let icon = Icon::Chevron(if open { Dir::Down } else { Dir::Right });
+                icons::draw_scaled(c, self.scale, theme, icon, Rect::new(rn.x + self.px(2.0), y, expander, rh), 10.0, color);
+            }
         }
         c.fill(Rect::new(rn.right() - 1, rn.y, 1, rn.h), theme.line_strong);
         c.set_clip(was);

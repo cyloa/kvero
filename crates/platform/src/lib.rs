@@ -21,6 +21,7 @@ pub mod paths;
 pub mod process;
 pub mod sandbox;
 pub mod secret;
+pub mod sspi;
 pub mod terminal;
 pub mod themewatch;
 pub mod time;

@@ -368,7 +368,7 @@ fn ssh_secrets_are_kept_where_they_work() {
     assert!(holds("web1", None), "port 2201 is the other profile");
 
     // The profile renamed in its form: the password goes along.
-    r.sidebar_select(kvero::sidebar::Row::Conn("w2".into(), false));
+    r.sidebar_select(kvero::sidebar::Row::Conn { id: "w2".into(), grouped: false });
     r.key(NamedKey::F2, NONE);
     assert!(r.top::<ConnForm>().is_some());
     // "SSH profile…" sits beside the SSH choice, and Tab reaches it right after it.
@@ -414,7 +414,7 @@ fn renames_in_a_row_keep_the_secret_under_the_last_name() {
     let secrets = Arc::new(Secrets::slow_keyring(Duration::from_millis(400)));
     secrets.set(&SecretKey::ssh_password("web1"), kvero_core::secrets::Secret::new("right"), true).unwrap();
     let Some(mut r) = Rig::builder().connections(conns).secrets(secrets.clone()).start() else { return };
-    r.sidebar_select(kvero::sidebar::Row::Conn("w".into(), false));
+    r.sidebar_select(kvero::sidebar::Row::Conn { id: "w".into(), grouped: false });
     r.key(NamedKey::F2, NONE);
     for name in ["web2", "web3"] {
         r.tab_to::<ConnForm>("SSH profile…");
@@ -450,7 +450,7 @@ fn a_test_in_the_form_keeps_the_sessions_password() {
     let key = SecretKey::database("pg");
     // As the engine keeps an answer to its password question without Remember.
     secrets.set(&key, Secret::new("given-at-the-prompt"), false).unwrap();
-    r.sidebar_select(kvero::sidebar::Row::Conn("pg".into(), false));
+    r.sidebar_select(kvero::sidebar::Row::Conn { id: "pg".into(), grouped: false });
     r.key(NamedKey::F2, NONE);
     let f = r.modal_mut::<ConnForm>();
     f.set_password("typed-for-the-test");
@@ -480,7 +480,7 @@ fn a_tests_password_stays_out_of_memory_and_the_keyring() {
     let rec = r.rec.clone();
     // Opens the form, types a password and presses Test; the test's number and id.
     let test = |r: &mut Rig, rec: &Recorder| -> (u64, String) {
-        r.sidebar_select(kvero::sidebar::Row::Conn("pg".into(), false));
+        r.sidebar_select(kvero::sidebar::Row::Conn { id: "pg".into(), grouped: false });
         r.key(NamedKey::F2, NONE);
         let f = r.modal_mut::<ConnForm>();
         f.set_password("typed-for-the-test");
@@ -625,7 +625,7 @@ fn a_form_taller_than_the_window_scrolls() {
     let conns = "[ssh.acme-jump]\nhost = \"jump.acme.example\"\n\n[[connection]]\nid = \"erp\"\nname = \"ACME ERP\"\nengine = \"mssql\"\n\
         ssh = \"acme-jump\"\nhost = \"10.0.4.12\"\ndatabase = \"erp\"\nuser = \"report\"\nmcp = \"run\"\n";
     let Some(mut r) = Rig::builder().connections(conns).scripted() else { return };
-    r.sidebar_select(Row::Conn("erp".into(), false));
+    r.sidebar_select(Row::Conn { id: "erp".into(), grouped: false });
     r.key(NamedKey::F2, NONE);
     r.tab_to::<ConnForm>("Test");
     r.key(NamedKey::Space, NONE);
@@ -846,7 +846,7 @@ fn dialog_snapshots() {
         r.key(NamedKey::Tab, NONE);
         s(&mut r, "d19-open-file");
         r.key(NamedKey::Escape, NONE);
-        r.sidebar_select(kvero::sidebar::Row::Conn("shop".into(), false));
+        r.sidebar_select(kvero::sidebar::Row::Conn { id: "shop".into(), grouped: false });
         r.key(NamedKey::Delete, NONE);
         s(&mut r, "d21-confirm");
         r.key(NamedKey::Escape, NONE);
