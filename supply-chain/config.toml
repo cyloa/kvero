@@ -434,10 +434,6 @@ criteria = "safe-to-deploy"
 version = "0.14.7"
 criteria = "safe-to-deploy"
 
-[[exemptions.generic-array]]
-version = "1.4.5"
-criteria = "safe-to-deploy"
-
 [[exemptions.gethostname]]
 version = "1.1.0"
 criteria = "safe-to-deploy"
@@ -891,7 +887,7 @@ version = "0.2.19"
 criteria = "safe-to-deploy"
 
 [[exemptions.pkcs1]]
-version = "0.8.0-rc.4"
+version = "0.8.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.pkcs5]]
@@ -1003,7 +999,7 @@ version = "0.17.14"
 criteria = "safe-to-deploy"
 
 [[exemptions.rsa]]
-version = "0.10.0-rc.18"
+version = "0.10.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusqlite]]
@@ -1011,7 +1007,7 @@ version = "0.42.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.russh]]
-version = "0.65.1"
+version = "0.65.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.russh-cryptovec]]
@@ -1203,7 +1199,7 @@ version = "0.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.ssh-key]]
-version = "0.7.0-rc.11"
+version = "0.7.0-rc.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.stable_deref_trait]]

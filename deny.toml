@@ -24,12 +24,6 @@ feature-depth = 1
 yanked = "deny"
 unmaintained = "all"
 ignore = [
-    # Marvin: the `rsa` crate's private-key operations are not constant-time. russh pins
-    # `rsa = "=0.10.0-rc.18"` and no fixed version exists. Kvero signs with an RSA key only when
-    # it logs in with an `id_rsa` file itself (through the agent, the agent signs): one signature
-    # per login, timed by the server across the network. Verifying a host's RSA key uses only
-    # the public key. Look again when russh moves to an `rsa` with the fix.
-    { id = "RUSTSEC-2023-0071", reason = "one RSA signature per SSH login; no fixed rsa crate for russh" },
     # ttf-parser is unmaintained, with no successor fontdb uses yet. It parses the system's
     # installed fonts (kvero_platform::fonts), not files a user or server sends. Look again when
     # cosmic-text or fontdb move off it.
