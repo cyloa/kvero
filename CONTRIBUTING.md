@@ -43,6 +43,7 @@ cargo install --locked cargo-deny cargo-vet
 cargo deny check     # advisories, licenses, banned crates, where crates come from (deny.toml)
 cargo vet            # whether every crate version has been reviewed (supply-chain/)
 sh contrib/vendor-advisories.sh   # advisories against the crates in vendor/
+sh contrib/build-code-changes.sh  # what of the update runs at build time (see below)
 ```
 
 `cargo deny check` fails on any RustSec advisory: a vulnerability, an unmaintained crate, a
@@ -64,7 +65,22 @@ path is not matched to its crates.io release. `contrib/vendor-advisories.sh` che
 crates.io versions the copies were taken from. When one has an advisory, the fix is merged
 into the copy by hand, and its version in the copy's `Cargo.toml` raised to match.
 
-Update dependencies on purpose and on their own (`cargo update -p <crate>` rather than a plain
-`cargo update`), look at what changed, and build with `--locked` so that nothing else moves.
-Build scripts and procedural macros run on `cargo build`, and in an editor's rust-analyzer, with
-the rights of the user who builds.
+### Updating a dependency
+
+Build scripts and procedural macros run on `cargo build`, `check`, `clippy` and `test`, and in
+an editor's rust-analyzer, with the rights of the user who builds. So a new version is read
+before anything is built with it. Until step 4, nothing runs code of a crate:
+
+1. Close the editor, or turn off rust-analyzer's reload on manifest changes
+   (`rust-analyzer.cargo.autoreload`): it runs the new build scripts as soon as `Cargo.lock`
+   changes.
+2. Update the one crate, not everything: `cargo update -p <crate>` (a plain `cargo update` moves
+   every crate at once). Cargo only resolves versions here.
+3. Read what runs at build time: `sh contrib/build-code-changes.sh` lists the crates the update
+   added or changed that have a build script or are a procedural macro, with the diff of each
+   build script, and the `cargo vet` command for each macro's. A build script that is new, that
+   starts running programs, reaching the network, or reading files outside the crate and
+   `OUT_DIR`, stops the update until it is understood.
+4. Run the checks: `cargo vet`, `cargo deny check`, `sh contrib/vendor-advisories.sh`.
+5. Build and test with `--locked`, so that nothing else moves.
+6. Commit the `Cargo.lock` change on its own, with the review.
