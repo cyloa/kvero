@@ -67,7 +67,9 @@ build_script() {
                  p && /^build *=/ { sub(/^build *= */, ""); gsub(/"/, ""); print }' "$1/Cargo.toml")
     case "$named" in
         false) ;;
-        "") [ -f "$1/build.rs" ] && echo build.rs ;;
+        # An `if`, not `&&`: without the file the function returns 0, as `set -e` would stop
+        # the script at the assignment that calls it.
+        "") if [ -f "$1/build.rs" ]; then echo build.rs; fi ;;
         *) echo "$named" ;;
     esac
 }
