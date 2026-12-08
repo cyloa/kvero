@@ -4,6 +4,8 @@
 cargo test -p kvero                                          # the application, against SQLite files
 cargo test -p kvero --test gui snapshots -- --ignored        # PPM images of every main state
 cargo test -p kvero --test gui end_to_end -- --ignored       # through SSH, needs Docker
+cargo test -p kvero-engine --test mssql outdated_tls -- --ignored                         # without OpenSSL, needs Docker
+cargo test -p kvero-engine --features legacy-tls --test mssql outdated_tls -- --ignored   # with it (on Windows: Perl, make)
 cargo test -p kvero-engine --test mcp_servers -- --ignored      # the MCP tools per engine, needs Docker
 cargo test -p kvero-engine --test azure_logs -- --ignored       # Azure Monitor Logs through SSH, needs Docker
 cargo test -p kvero-engine --test upload_servers -- --ignored --test-threads=2  # uploads and the VALUES copy per server, needs Docker

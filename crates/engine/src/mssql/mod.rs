@@ -11,9 +11,10 @@
 //! A server that knows only outdated TLS (TLS 1.0 or 1.1, CBC ciphers, RSA key exchange, short
 //! keys: SQL Server 2012 and older on old Windows) refuses the `rustls` handshake, Windows by
 //! closing the connection ("tls handshake eof"). The login then asks the user whether it may try
-//! again with those allowed, through OpenSSL ([`crate::tls::legacy_connector`]); a profile with
+//! again with those allowed, through OpenSSL (`crate::tls::legacy_connector`); a profile with
 //! `tls_legacy` goes that way at once. The certificate is checked as the TLS mode says either
-//! way.
+//! way. Only a build with the `legacy-tls` feature has OpenSSL: without it nothing is asked, and
+//! the refusal is the error, saying why.
 //!
 //! `tiberius` comes patched (`vendor/tiberius`): our own rustls configuration ([`crate::tls`]),
 //! exact `money`, and [`Client::batch`], which hands over a batch's whole response (result sets,

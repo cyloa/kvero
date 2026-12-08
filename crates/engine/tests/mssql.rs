@@ -25,7 +25,7 @@ use kvero_core::driver::{ColumnKind, MessageLevel, SqlPosition, Stage};
 use kvero_core::schema::{KeyKind, RoutineKind, SchemaPart, SchemaPath, SchemaRequest, TableKind, TriggerInfo};
 use kvero_core::secrets::Secrets;
 use kvero_core::value::Cell;
-use kvero_engine::{Answer, Command, EngineOptions, Event, PromptKind, TabEvent, TxState};
+use kvero_engine::{Command, EngineOptions, Event, TabEvent, TxState};
 
 const T: Duration = Duration::from_secs(30);
 
@@ -237,10 +237,13 @@ fn an_error_while_rows_stream_counts_the_rows_delivered() {
 /// A server that knows only outdated TLS (TLS 1.0 with a CBC cipher and RSA key exchange)
 /// refuses the `rustls` handshake. The login asks whether outdated TLS may be used; allowed, it gets through
 /// OpenSSL and says so, with the certificate checked in `verify`. Declined, the refusal is the
-/// error. A profile with `tls_legacy` asks nothing.
+/// error. A profile with `tls_legacy` asks nothing. Only a build with `legacy-tls` has OpenSSL.
 #[test]
 #[ignore = "needs Docker; see the file header"]
+#[cfg(feature = "legacy-tls")]
 fn outdated_tls_is_asked_for_and_works() {
+    use kvero_engine::{Answer, PromptKind};
+
     let rig = Rig::start_with(&[], &[Other::MssqlLegacy]);
     let old = rig.other_connection("ml1", Other::MssqlLegacy);
     let mut h = engine(&rig, vec![], |_| {});
@@ -288,7 +291,8 @@ fn outdated_tls_is_asked_for_and_works() {
 }
 
 /// A profile with `tls_legacy` also reaches a current server, through OpenSSL: allowing outdated
-/// TLS does not stop a server that was upgraded since.
+/// TLS does not stop a server that was upgraded since. A build without `legacy-tls` keeps the
+/// profile's `tls_legacy` and connects through `rustls`.
 #[test]
 #[ignore = "needs Docker; see the file header"]
 fn outdated_tls_also_reaches_a_current_server() {
@@ -297,7 +301,27 @@ fn outdated_tls_also_reaches_a_current_server() {
     c.tls_legacy = true;
     let mut h = engine(&rig, vec![], |_| {});
     let (_, r) = common::test_steps(&mut h, 1, c, &rig);
-    assert!(r.expect("connected through OpenSSL").legacy_tls);
+    assert_eq!(r.expect("connected").legacy_tls, kvero_engine::LEGACY_TLS);
+    assert!(!h.asked.iter().any(|a| a.starts_with("legacy tls")), "{:?}", h.asked);
+}
+
+/// A build without `legacy-tls` asks nothing of a server that knows only outdated TLS, as
+/// allowing it would change nothing: the refusal is the error, and says what build connects.
+/// A profile with `tls_legacy` fails the same way.
+#[test]
+#[ignore = "needs Docker; see the file header"]
+#[cfg(not(feature = "legacy-tls"))]
+fn outdated_tls_is_not_in_this_build() {
+    let rig = Rig::start_with(&[], &[Other::MssqlLegacy]);
+    let mut old = rig.other_connection("ml1", Other::MssqlLegacy);
+    let mut h = engine(&rig, vec![], |_| {});
+    for (n, saved) in [(1, false), (2, true)] {
+        old.tls_legacy = saved;
+        let (_, r) = common::test_steps(&mut h, n, old.clone(), &rig);
+        let e = r.expect_err("no outdated TLS in this build");
+        assert_eq!(e.stage, Stage::Tls, "{e:?}");
+        assert!(e.message.contains("a build with the legacy-tls feature"), "{}", e.message);
+    }
     assert!(!h.asked.iter().any(|a| a.starts_with("legacy tls")), "{:?}", h.asked);
 }
 

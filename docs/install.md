@@ -6,6 +6,18 @@ Build the release binary (requires Rust 1.88 or later for edition 2024):
 cargo build --release -p kvero
 ```
 
+Connecting to old SQL Servers that know only outdated TLS (TLS 1.0 or 1.1, `tls_legacy` in a
+profile) needs OpenSSL, which the default build leaves out. Turn it on with the `legacy-tls`
+feature:
+
+```sh
+cargo build --release -p kvero --features legacy-tls
+```
+
+On Linux and macOS it uses the system's OpenSSL. On Windows OpenSSL is built from source into
+the binary, which needs Perl and `make` at build time (for example Strawberry Perl, which brings
+both), and makes the binary a few MB larger.
+
 ## Linux
 
 Install the binary, desktop entry, and icon for the current user:
@@ -26,7 +38,7 @@ entry.
 ### Runtime dependencies (Linux)
 
 - `libdbus-1` (Secret Service keyring)
-- OpenSSL `libssl` (only needed for older SQL Server instances with `tls_legacy`)
+- OpenSSL `libssl` (only for a build with the `legacy-tls` feature)
 - `wl-copy` / `wl-paste` (Wayland) or `xclip` (X11) for clipboard copy/paste and chart PNG copy
 - Standard C libraries and a Wayland compositor or X11 server
 - System `ssh` binary (only needed for SSH profiles with `via = "system"`)
@@ -36,7 +48,7 @@ entry.
 Build with `cargo build --release -p kvero` (or cross-compile using `contrib/windows/cargo.sh`) and
 copy `target/release/kvero.exe` to a directory on your `PATH`.
 
-The application icon is embedded in `kvero.exe`, and clipboard, keyring (Windows Credential
+The application icon and version information are embedded in `kvero.exe`, and clipboard, keyring (Windows Credential
 Manager), and TLS root certificates use native Windows APIs with no extra runtime libraries. The
 system `ssh.exe` is only needed for SSH profiles with `via = "system"`.
 

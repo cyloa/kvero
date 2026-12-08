@@ -313,7 +313,8 @@ impl ConnForm {
                 let modes: Vec<(TlsMode, &str)> = TlsMode::ALL.iter().filter(|t| !entra || **t == TlsMode::Verify).map(|t| (*t, t.key())).collect();
                 let mode = if entra { TlsMode::Verify } else { c.tls() };
                 tls = Some(form.add_enum("TLS", &modes, &mode));
-                if outdated_tls && !entra {
+                // Only where this build has outdated TLS; elsewhere the profile's value is kept.
+                if outdated_tls && !entra && kvero_engine::LEGACY_TLS {
                     let i = form.add_checkbox("Allow outdated TLS (TLS 1.0 and 1.1, old ciphers) for a server that knows nothing newer", c.tls_legacy);
                     form.wide(i);
                     shown.push((ConnField::TlsLegacy, i));
@@ -1063,7 +1064,7 @@ mod tests {
         let mut form = ConnForm::new(c.clone(), Some(c.id.clone()), &f, &[]);
         let auth = form.fields.auth.as_ref().unwrap().field();
         let database = form.fields.at(ConnField::Database).unwrap();
-        assert!(form.fields.at(ConnField::TlsLegacy).is_some());
+        assert_eq!(form.fields.at(ConnField::TlsLegacy).is_some(), kvero_engine::LEGACY_TLS, "only where this build has it");
 
         form.dialog.form.set_choice(auth, 2);
         form.relayout();
