@@ -4,7 +4,8 @@
 #   cargo about generate -c contrib/about.toml contrib/about.hbs -o THIRD-PARTY-LICENSES.md
 #
 # Every license a dependency uses must be listed here; a new dependency under another license
-# makes the command fail, so that someone decides whether it may be shipped.
+# makes the command fail, so that someone decides whether it may be shipped. `deny.toml` holds the
+# same list for `cargo deny check`: change both.
 accepted = [
     "MIT",
     "Apache-2.0",

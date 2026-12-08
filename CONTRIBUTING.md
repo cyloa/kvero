@@ -33,3 +33,32 @@ ships it next to the binary. Regenerate it when the dependencies change:
 cargo install --locked cargo-about --features cli
 cargo about generate -c contrib/about.toml contrib/about.hbs -o THIRD-PARTY-LICENSES.md
 ```
+
+## Dependencies
+
+Two tools check the crates the build pulls in. Run both after every change to `Cargo.lock`:
+
+```sh
+cargo install --locked cargo-deny cargo-vet
+cargo deny check     # advisories, licenses, banned crates, where crates come from (deny.toml)
+cargo vet            # whether every crate version has been reviewed (supply-chain/)
+```
+
+`cargo deny check` fails on any RustSec advisory: a vulnerability, an unmaintained crate, a
+yanked version. An advisory we accept goes into `ignore` in `deny.toml` with the reason. It also
+refuses a license that `contrib/about.toml` does not accept, a crate from git or another
+registry, and `ring` or `native-tls` (one crypto provider, one TLS stack). Crates in more than
+one version are only warned about.
+
+`cargo vet` takes the audits that Mozilla, Google, the Bytecode Alliance, Zcash, ISRG and Embark
+publish, and lists every other crate version in `supply-chain/config.toml` under `exemptions`:
+trusted as it was when the tool was set up, without a review of ours. A new crate or a new
+version of one fails the check until someone reviews it (`cargo vet inspect`, or
+`cargo vet diff` from the version before) and records the result with `cargo vet certify`, or
+decides to exempt it. `cargo vet prune` drops exemptions that imported audits have come to cover.
+The patched copies in `vendor/` are checked as the crates.io versions they come from.
+
+Update dependencies on purpose and on their own (`cargo update -p <crate>` rather than a plain
+`cargo update`), look at what changed, and build with `--locked` so that nothing else moves.
+Build scripts and procedural macros run on `cargo build`, and in an editor's rust-analyzer, with
+the rights of the user who builds.

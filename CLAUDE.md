@@ -66,4 +66,4 @@ another build and will go on by itself.
   temporary Docker container (with its own sshd and throwaway keys when SSH is involved). The
   app run for a test gets its own `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` and
   `HOME`, so it cannot read or change the real ones.
-- Do not commit; the user decides when.
+- Do not commit; the user decides when. A commit message is one short line.
