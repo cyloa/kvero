@@ -93,7 +93,7 @@ impl Panes {
             Capture::SideSplit => &mut self.side_split,
             Capture::EditSplit => &mut self.edit_split,
             Capture::ChartSplit => &mut self.chart_split,
-            Capture::Editor | Capture::Sidebar | Capture::Viewer | Capture::Messages => return false,
+            Capture::Editor | Capture::Sidebar | Capture::Viewer | Capture::Messages | Capture::Tabs(_) => return false,
         };
         split.handle(ui, host, input).redraw()
     }

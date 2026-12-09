@@ -1,5 +1,5 @@
 //! The time range of a tab on Azure Monitor Logs (PLAN-APPINSIGHTS section 3, "The time
-//! range"): the bar over the editor and the status line show it; the bar's box, Ctrl+Shift+T and
+//! range"): the bar over the editor and the status line show it; the bar's box, Ctrl+Shift+D and
 //! the status line's range open its list, which picks a preset, "set in query", or two times
 //! typed into a form that says what will not do; the next run is sent with it, and its result's
 //! status line shows the two times it covers; an entry of the history brings its own range back,
@@ -70,7 +70,7 @@ fn run_block(r: &mut Rig, kql: &str) {
 
 /// The bar over the editor and the status line show the tab's range; a click on the bar's box
 /// opens the list under it, the range ticked and lit, and the arrows and Enter pick another;
-/// Ctrl+Shift+T opens the same list from the keyboard, and a click on the status line's range
+/// Ctrl+Shift+D opens the same list from the keyboard, and a click on the status line's range
 /// opens it over the status line. Each pick goes with the next run, and the session keeps it.
 #[test]
 fn the_list_opens_from_the_bar_the_key_and_the_status_line() {
@@ -102,7 +102,7 @@ fn the_list_opens_from_the_bar_the_key_and_the_status_line() {
     assert_eq!(sent_ranges(&r, tab), [Some(last(12 * 3600))]);
 
     // The key: the same list; End is "Custom…", one up "Set in query", which sends none.
-    r.chord("T", M::CONTROL | M::SHIFT);
+    r.chord("D", M::CONTROL | M::SHIFT);
     assert_eq!(list(&r).2.as_deref(), Some("Last 12 hours"));
     r.key(NamedKey::End, NONE);
     r.key(NamedKey::ArrowUp, NONE);
@@ -137,7 +137,10 @@ fn the_list_opens_from_the_bar_the_key_and_the_status_line() {
 fn custom_times_and_what_will_not_do() {
     let Some(mut r) = Rig::builder().connections(LOGS).scripted() else { return };
     let tab = r.tab_id();
+    // The key it had before reopens closed tabs, and says where the list went.
     r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(r.notice(), Some("No closed tab to reopen. The list of time ranges is on Ctrl+Shift+D"));
+    r.chord("D", M::CONTROL | M::SHIFT);
     r.key(NamedKey::End, NONE);
     assert_eq!(list(&r).2.as_deref(), Some("Custom…"));
     r.key(NamedKey::Enter, NONE);
@@ -184,7 +187,7 @@ fn custom_times_and_what_will_not_do() {
     assert_eq!(sent_ranges(&r, tab), [Some(TimeRange::Between(fixed))]);
 
     // The list ticks "Custom…"; the form starts from the two times. Esc changes nothing.
-    r.chord("T", M::CONTROL | M::SHIFT);
+    r.chord("D", M::CONTROL | M::SHIFT);
     assert_eq!(list(&r).1.as_deref(), Some("Custom…"));
     r.key(NamedKey::Enter, NONE);
     assert_eq!(r.modal::<RangeForm>().times(), ("2026-12-01 00:00".to_string(), "2026-12-02 11:30".to_string()));
@@ -218,7 +221,7 @@ fn the_result_shows_the_times_it_covers() {
     assert_eq!(r.tab().current_result().and_then(|x| x.range), Some(ran));
 
     // Another range for the next run: the result's times stay in the status line.
-    r.chord("T", M::CONTROL | M::SHIFT);
+    r.chord("D", M::CONTROL | M::SHIFT);
     r.key(NamedKey::ArrowDown, NONE);
     r.key(NamedKey::Enter, NONE);
     assert_eq!(r.tab().time_range(), Some(last(4 * 3600)));
@@ -325,7 +328,7 @@ fn the_session_keeps_the_range() {
     let ninety = "[[connection]]\nid = \"logs\"\nname = \"Shop telemetry\"\nengine = \"azure-logs\"\napp_id = \"aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa\"\ntimespan = \"PT90M\"\n";
     let Some(mut r) = Rig::builder().connections(ninety).scripted() else { return };
     assert_eq!(r.tab().time_range(), Some(last(90 * 60)));
-    r.chord("T", M::CONTROL | M::SHIFT);
+    r.chord("D", M::CONTROL | M::SHIFT);
     let (labels, ticked, _) = list(&r);
     assert_eq!(&labels[..3], ["Last 30 minutes", "Last hour", "Last 90 minutes"]);
     assert_eq!(ticked.as_deref(), Some("Last 90 minutes"));
@@ -350,7 +353,7 @@ fn the_session_keeps_the_range() {
 }
 
 /// A tab of a SQL engine has no time range: no bar, nothing in the status line, its runs carry
-/// none, and Ctrl+Shift+T only says why. Switched to Azure Monitor Logs it gets the bar and the
+/// none, and Ctrl+Shift+D only says why. Switched to Azure Monitor Logs it gets the bar and the
 /// profile's range, and loses them again switched back.
 #[test]
 fn a_sql_tab_shows_no_time_range() {
@@ -363,7 +366,7 @@ fn a_sql_tab_shows_no_time_range() {
     assert!(l.range_bar.is_empty() && l.range_box.is_empty(), "{l:?}");
     assert_eq!(r.tab().time_range(), None);
     assert!(!r.status().iter().any(|s| s.contains("last") || s.contains("set in query")), "{:?}", r.status());
-    r.chord("T", M::CONTROL | M::SHIFT);
+    r.chord("D", M::CONTROL | M::SHIFT);
     assert!(r.menu_items().is_none());
     assert_eq!(r.notice(), Some("Only queries on Azure Monitor Logs are sent with a time range"));
     run_block(&mut r, "SELECT 1");

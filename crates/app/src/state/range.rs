@@ -1,6 +1,6 @@
 //! The time range of a tab on Azure Monitor Logs (PLAN-APPINSIGHTS section 3, "The time
 //! range"): its list, opened from the box in the bar over the editor, from the range in the
-//! status line or with Ctrl+Shift+T; what an item of the list does; the form behind "Custom…";
+//! status line or with Ctrl+Shift+D; what an item of the list does; the form behind "Custom…";
 //! and a range an entry of the history brings, which the bar lights up for a moment. What the
 //! bar, the list and the form look like is `time_range`'s.
 

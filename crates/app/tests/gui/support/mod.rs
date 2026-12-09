@@ -743,6 +743,36 @@ impl Rig {
         self.app.strip().tabs().iter().map(|t| (t.title.clone(), t.detail.clone())).collect()
     }
 
+    /// Each tab's badge as the strip drew it at the last frame: its word and colour.
+    pub fn tab_badges(&self) -> Vec<Option<(String, u32)>> {
+        self.app.strip().tabs().iter().map(|t| t.badge.clone()).collect()
+    }
+
+    /// Where the last frame drew the tab at place `i` of the strip.
+    pub fn strip_tab(&self, i: usize) -> Rect {
+        self.app.strip().tab_rect(i).unwrap_or_else(|| panic!("tab {i} shows in the strip"))
+    }
+
+    /// Whether the strip holds a tab pressed in it.
+    pub fn strip_holds(&self) -> bool {
+        self.app.strip().holds()
+    }
+
+    /// The place of the tab the strip shows as active.
+    pub fn strip_active(&self) -> usize {
+        self.app.strip().active()
+    }
+
+    /// A double click at (x, y), the second press saying so.
+    pub fn double_click(&mut self, x: i32, y: i32, mods: M) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        self.send(Input::PointerMove { x, y });
+        for clicks in [1, 2] {
+            self.send(Input::Press { x, y, button: MouseButton::Left, clicks, mods });
+            self.send(Input::Release { x, y, button: MouseButton::Left });
+        }
+    }
+
     pub fn sidebar(&self) -> &Sidebar {
         self.app.sidebar()
     }

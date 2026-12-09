@@ -27,6 +27,11 @@ use crate::time_range;
 use super::pointer::StatusCmd;
 use super::{AppState, Modal};
 
+/// The word on a tab whose transaction is open, and on one whose transaction failed (in the
+/// error colour as well, so the two differ without their colours).
+const TX_OPEN: &str = "TX";
+const TX_FAILED: &str = "TX!";
+
 impl AppState {
     /// Glides on (the default) or off (tests): every widget is drawn and given input with a
     /// `Ui` that says so.
@@ -186,6 +191,11 @@ impl AppState {
         if let Some(n) = &self.notice {
             segs.push(if n.error { Segment::right(&n.text).dot(t.error).colored(t.error) } else { Segment::right(&n.text) });
         }
+        // A tab's name being typed: what Enter and Esc do.
+        if matches!(self.modals.last(), Some(Modal::Rename { .. })) {
+            segs.push(Segment::right("keeps the name").key("Enter"));
+            segs.push(Segment::right("keeps the old one").key("Esc"));
+        }
         // A connection under the cursor in the sidebar: what Enter and Ctrl+Enter do with it.
         if self.focus == Focus::Sidebar && !self.sidebar.tree_focused {
             let name = match self.sidebar.selected() {
@@ -300,6 +310,13 @@ impl AppState {
                     Activity::Running { since } => Some(running_duration(now.saturating_duration_since(since))),
                     _ => None,
                 };
+                // An open transaction holds locks on the server whichever tab shows, so every
+                // tab says it, not only the status bar of the one that shows.
+                let badge = match t.tx() {
+                    TxState::Open => Some((TX_OPEN.to_string(), self.theme.warn)),
+                    TxState::Failed => Some((TX_FAILED.to_string(), self.theme.error)),
+                    TxState::Idle => None,
+                };
                 StripTab {
                     detail: connection,
                     env: look(&self.theme, t.connection()).colors,
@@ -307,6 +324,7 @@ impl AppState {
                     elapsed,
                     modified: t.modified(),
                     fresh: t.is_proposed(),
+                    badge,
                     ..StripTab::new(&name)
                 }
             })
@@ -385,6 +403,11 @@ impl AppState {
         self.sidebar.draw(c, &mut ui, l.sidebar, content, pane, wall);
         self.panes.side_split.draw(c, &mut ui, l.body);
         self.strip.set_tabs(strip_tabs);
+        // The tab whose name is typed stays in view (a narrower window could push it onto
+        // "+N"), so its field has a place.
+        if let Some(i) = self.modals.iter().find_map(|m| if let Modal::Rename { tab, .. } = m { self.tabs.index_of(*tab) } else { None }) {
+            self.strip.set_active(i);
+        }
         c.fill(l.tabs, t.chrome);
         self.strip.draw(c, &mut ui, l.tabs);
         if let Some((project, send_back)) = &mcp_bar {
@@ -416,6 +439,12 @@ impl AppState {
         self.status.segments = segments;
         self.status.draw(c, &mut ui, l.status);
         for m in &mut self.modals {
+            // A name typed in place goes over its tab, where the strip was just drawn.
+            if let Modal::Rename { tab, edit } = m
+                && let Some(r) = self.tabs.index_of(*tab).and_then(|i| self.strip.tab_rect(i))
+            {
+                edit.place(r, l.tabs);
+            }
             m.overlay().draw(c, &mut ui, l.window);
         }
         // The chart setup closes once its result is gone.

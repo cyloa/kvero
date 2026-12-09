@@ -116,6 +116,9 @@ pub struct QueryTab {
     /// at first (`timespan`), then what the user picks ([`QueryTab::set_time_range`]); `None`
     /// on the engines that have none.
     time_range: Option<TimeRange>,
+    /// The name the user gave the tab, which the strip shows in place of the one it works out
+    /// (the file's, the first table's); `None` until one is given.
+    name: Option<String>,
     /// Whether the tab's results open as charts, and the kind last picked for them.
     pub(crate) chart: crate::results::chart::TabChart,
     /// A run of a zoomed chart's block over its zoom (Alt+Enter), the place among the run's
@@ -370,9 +373,21 @@ impl QueryTab {
             run: RunState::default(),
             file: None,
             kept: Kept::default(),
+            name: None,
             chart: Default::default(),
             show_run: None,
         }
+    }
+
+    /// The name the user gave the tab, if any.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Gives the tab the name `name` (on one line, without the spaces around it); an empty one
+    /// takes the name away, and the strip works one out again.
+    pub fn set_name(&mut self, name: Option<&str>) {
+        self.name = name.map(|n| n.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|n| !n.is_empty());
     }
 
     /// The time range the tab's runs are sent with; `None` where the engine has none.
@@ -644,8 +659,12 @@ impl QueryTab {
         false
     }
 
-    /// The tab as a question names it: the connection, after the file's name when there is one.
+    /// The tab as a question names it: the connection, after the name the user gave the tab or
+    /// else the file's, when there is one.
     pub fn title(&self) -> String {
+        if let Some(name) = &self.name {
+            return format!("{name} · {}", self.connection.name);
+        }
         if self.is_mcp() {
             return format!("MCP · {}", self.connection.name);
         }

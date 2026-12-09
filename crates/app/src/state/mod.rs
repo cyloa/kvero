@@ -65,6 +65,7 @@ mod schema;
 mod scripts;
 pub use scripts::OUTPUT_LINES as SCRIPT_OUTPUT_LINES;
 mod sidebar;
+mod tab_menu;
 mod tabs;
 #[cfg(feature = "testing")]
 mod testing;
@@ -297,7 +298,7 @@ impl AppState {
         if !s.restore_session() {
             let first =
                 s.conns.recent.iter().find_map(|id| s.conns.get(id)).or_else(|| s.conns.list().first().cloned()).unwrap_or_else(kvero_engine::local_connection);
-            s.open_tab(TabKind::User { proposed: false }, first);
+            s.open_tab(TabKind::User { proposed: false }, first, tabs::Place::End);
         }
         s.rebuild_sidebar();
         s.apply_font();
@@ -605,6 +606,16 @@ impl AppState {
             Action::Escape => self.escape(host, now),
             Action::NewTab => self.new_tab(host),
             Action::CloseTab => self.request_close(host, self.tabs.active().id()),
+            Action::ReopenTab => self.reopen_closed(host, now),
+            Action::RenameTab => {
+                let tab = self.tabs.active().id();
+                self.start_rename(host, tab);
+            }
+            Action::MoveTab { right } => {
+                let i = self.tabs.active_index();
+                let to = if right { i + 1 } else { i.wrapping_sub(1) };
+                self.move_tab(i, to);
+            }
             Action::NextTab => self.activate_at(host, (self.tabs.active_index() + 1) % self.tabs.len()),
             Action::PrevTab => self.activate_at(host, (self.tabs.active_index() + self.tabs.len() - 1) % self.tabs.len()),
             Action::Tab(i) => self.activate_at(host, i),
@@ -658,6 +669,15 @@ impl AppState {
     /// (or the chart's crosshair), the editor marks the statement the result that shows came
     /// from, and a paused result near its end asks for more.
     fn settle(&mut self) {
+        // A tab held in the strip is let go where it is once a menu, a panel or a dialog takes
+        // the pointer (its release too), or once it is no longer where the strip holds it (a
+        // key moved it, a tab before it closed): the next frame would draw another tab under
+        // the pointer.
+        if let Some(pointer::Capture::Tabs(tab)) = self.panes.capture
+            && (self.menu.is_some() || self.setup.is_some() || !self.modals.is_empty() || self.strip.held() != self.tabs.index_of(tab))
+        {
+            self.let_go_of_tab();
+        }
         self.ensure_active_schema();
         self.sync_temporary();
         self.completion_came_back();

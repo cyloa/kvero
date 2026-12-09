@@ -147,6 +147,7 @@ fn history_in_the_sidebar() {
     r.sidebar_select(Row::History(ids[0]));
     r.key(NamedKey::Enter, M::CONTROL);
     assert_eq!(r.tabs().len(), 3);
+    assert_eq!(r.tabs().active_index(), 1, "the new tab comes right after the one that showed");
     assert_eq!((r.tab().connection().id.as_str(), r.tab().editor().text().as_str()), ("a", "SELECT nope"));
 
     // The sidebar keeps each statement as its line only: one cut there, over lines of its own,
@@ -154,7 +155,7 @@ fn history_in_the_sidebar() {
     let long = format!("SELECT\n  '{}' AS padding\nFROM (SELECT 1) AS zqxneedle", "a".repeat(400));
     r.run_to_end(&long);
     let newest = shown(&r)[0];
-    r.editor_mut(2).set_text("");
+    r.active_editor_mut().set_text("");
     r.sidebar_select(Row::History(newest));
     r.key(NamedKey::Enter, NONE);
     assert_eq!(r.tab().editor().text(), long);

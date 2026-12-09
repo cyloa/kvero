@@ -59,6 +59,7 @@ fn main() {
         let tabs = (0..5)
             .map(|i| SavedTab {
                 connection: LOCAL_CONNECTION_ID.into(),
+                name: None,
                 text: format!("-- tab {i}\nSELECT {i} AS n,\n       'tab {i}' AS label;\n"),
                 caret: (1, 0),
                 file: None,

@@ -54,7 +54,17 @@ pub fn describe(c: &Connection) -> String {
     if c.id == LOCAL_CONNECTION_ID {
         return "scratch database for pinned results".to_string();
     }
-    let mut parts = vec![c.engine.key().to_string()];
+    let at = location(c);
+    if at.is_empty() { c.engine.key().to_string() } else { format!("{} · {at}", c.engine.key()) }
+}
+
+/// Where `c`'s database is, without its engine: the host (and port) and the database, a
+/// file's name, or what Azure Monitor Logs queries. Local's is what it holds.
+pub fn location(c: &Connection) -> String {
+    if c.id == LOCAL_CONNECTION_ID {
+        return "pinned results".to_string();
+    }
+    let mut parts = Vec::new();
     match c.engine.reach() {
         Reach::File => {}
         Reach::Https { .. } => parts.extend(c.azure_target().map(|t| format!("{} {}", t.label(), t.id()))),
@@ -224,7 +234,9 @@ impl Connections {
     }
 
     /// The switcher's items, most recent first, then the others in file order, and the id of
-    /// each.
+    /// each. An item shows the connection's name, its environment, its engine and where its
+    /// database is, each in a column; the group is matched but not shown, as the sidebar shows
+    /// it and it often only repeats the environment.
     pub fn switcher_items(&self, theme: &Theme) -> (Vec<PaletteItem>, Vec<String>) {
         let mut all: Vec<Connection> = self.list().to_vec();
         all.push(local_connection());
@@ -234,10 +246,6 @@ impl Connections {
         let items = all
             .iter()
             .map(|c| {
-                let mut secondary = describe(c);
-                if let Some(g) = &c.group {
-                    secondary = format!("{g} · {secondary}");
-                }
                 // Azure Monitor Logs has no host or database: it is found by its target's kind and ID.
                 let target = c.azure_target();
                 let extra = [c.group.as_deref(), c.host.as_deref(), c.database.as_deref(), target.as_ref().map(|t| t.label()), target.as_ref().map(|t| t.id())]
@@ -248,7 +256,7 @@ impl Connections {
                 // The environment as a word on its tint, not only as the dot's colour.
                 let look = look(theme, c);
                 let tag = look.word.zip(look.colors).map(|(w, e)| (w.to_string(), e.tinted()));
-                PaletteItem { color: look.colors.map(|e| e.env), extra, tag, ..PaletteItem::new(&c.name, &secondary) }
+                PaletteItem { color: look.colors.map(|e| e.env), extra, tag, kind: look.engine.to_string(), ..PaletteItem::new(&c.name, &location(c)) }
             })
             .collect();
         (items, all.into_iter().map(|c| c.id).collect())
@@ -374,6 +382,10 @@ mod tests {
         assert_eq!(ids, ["shop01", "k3f9q2", "local"]);
         assert_eq!(items[1].extra, "ACME 10.0.4.12 erp");
         assert_eq!(items[1].color, Some(Theme::default().red));
+        // The engine in a column of its own; the detail is where the database is, without the
+        // group, which is matched only.
+        assert_eq!((items[1].kind.as_str(), items[1].secondary.as_str()), ("mssql", "10.0.4.12:1435 · erp"), "{:?}", items[1]);
+        assert_eq!((items[2].kind.as_str(), items[2].secondary.as_str()), ("scratch", "pinned results"));
         // The recent list survives.
         let again = Connections::load(path.clone(), Some(dir.path().join("recent")), None);
         assert_eq!(again.recent, ["shop01"]);

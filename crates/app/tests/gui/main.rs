@@ -22,7 +22,9 @@
 //! `kql_completion` (completion in a KQL tab, through the pipes), `ssh` (SSH logins and a jump chain), `ssh_prompts` (the way an
 //! SSH question shows, and when a changed key was trusted), `stale_result` (the result of the
 //! run before, kept dimmed while a run has none yet, and nothing acting on it or on the result
-//! that took the place of the one a dialog was opened on), `time_range` (the
+//! that took the place of the one a dialog was opened on), `tabs` (the tab strip: tabs
+//! dragged and moved, where new ones go, a tab's menu and name, copies, closed tabs reopened,
+//! several closed at once, the mark of an open transaction), `time_range` (the
 //! time range of a tab on Azure Monitor Logs: its bar, its list, custom times, the history and
 //! the session), `upload` (a Local result into a server tab's temporary table, and a pin into
 //! one), `mcp` (MCP runs
@@ -102,6 +104,7 @@ mod snapshots;
 mod ssh;
 mod ssh_prompts;
 mod stale_result;
+mod tabs;
 mod time_range;
 mod transactions;
 mod upload;

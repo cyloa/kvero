@@ -357,7 +357,7 @@ impl AppState {
             // the lane held is cancelled as a closed tab's is.
             self.mcp_tab_closed(tab);
         }
-        let id = self.open_tab(TabKind::Mcp, conn.clone()).id();
+        let id = self.open_tab(TabKind::Mcp, conn.clone(), crate::state::tabs::Place::End).id();
         self.mcp.lane(id, &conn.id);
         id
     }
@@ -511,7 +511,7 @@ impl AppState {
         }
         text.push_str(sql.trim_end());
         text.push('\n');
-        let tab = self.open_tab(TabKind::User { proposed: true }, conn);
+        let tab = self.open_tab(TabKind::User { proposed: true }, conn, crate::state::tabs::Place::End);
         tab.editor.set_text(&text);
         if let Some(r) = timespan {
             tab.set_time_range(r);

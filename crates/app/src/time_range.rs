@@ -21,7 +21,7 @@ use crate::connections::cap;
 use crate::panel::{ModalReply, form_overlay};
 
 /// The key that opens the list, as the bar names it.
-pub const KEY: &str = "Ctrl+Shift+T";
+pub const KEY: &str = "Ctrl+Shift+D";
 
 /// What the bar says before its box.
 const BAR_LABEL: &str = "Time range";

@@ -176,7 +176,7 @@ impl AppState {
         let tab = if new_tab {
             let conn = if connection == LOCAL_CONNECTION_ID { Some(kvero_engine::local_connection()) } else { self.conns.get(connection) };
             let conn = conn.unwrap_or_else(|| self.tabs.active().connection().clone());
-            let t = self.open_tab(TabKind::User { proposed: false }, conn);
+            let t = self.open_tab(TabKind::User { proposed: false }, conn, super::tabs::Place::Beside);
             t.editor.set_text(sql);
             let end = t.editor.field().end();
             t.editor.field_mut().set_cursor(end);

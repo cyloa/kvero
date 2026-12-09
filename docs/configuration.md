@@ -144,7 +144,7 @@ env = "prod"
 - **`timespan`:** Default range for new tabs: an ISO 8601 duration (`PT30M`, `PT4H`, `P1D`, `P7D`),
   a `start/end` pair, or `query` (omit the API timespan so the query's own `where` clause controls
   it). Defaults to `P1D`. All times are UTC. Each tab can override its range from the toolbar above
-  the editor, the status bar, or `Ctrl+Shift+T` (presets, "Set in query", or "Custom..."). Tab
+  the editor, the status bar, or `Ctrl+Shift+D` (presets, "Set in query", or "Custom..."). Tab
   ranges are saved with the session, and loading a query from history restores its original range.
 - **`wait`:** Server-side timeout in seconds (default `180`, maximum `600`, matching Azure's cap).
 - **`endpoint`:** Overrides the API host. Because the bearer token is sent with every request, only

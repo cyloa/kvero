@@ -17,8 +17,11 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 | `Ctrl+Enter` | Run the selection, or the statement under the cursor (in the sidebar, opens the selected connection in a new tab instead). In KQL tabs (Azure Monitor Logs), a query is a block separated by blank lines: runs the block under the cursor (including its `let` statements), or each block in the selection in order |
 | `Ctrl+Shift+Enter` | Run the entire editor (each block in order in KQL tabs) |
 | `Esc` | In order: close completion popup, close find bar, leave cell viewer, switch from chart back to grid, clear grid filter, cancel running or paused query, cancel running export |
-| `Ctrl+T` / `Ctrl+W` | Open new tab on the same connection / close tab (prompts on unsaved text or open transaction; switching connection and quitting also prompt) |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1`..`Ctrl+8`, `Ctrl+9` | Next / previous tab, jump to tab 1–8, jump to last tab |
+| `Ctrl+T` / `Ctrl+W` | Open new tab on the same connection, right after the current one / close tab (prompts on unsaved text or open transaction; switching connection and quitting also prompt) |
+| `Ctrl+Shift+T` | Reopen the last closed tab where it was, with its text, file and name, on a new session (the last 20 closed tabs that held something, until Kvero quits) |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1`..`Ctrl+8`, `Ctrl+9` | Next / previous tab, jump to tab 1–8, jump to last tab (in the order the tabs are in) |
+| `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Move the current tab one place left / right |
+| `F2` | Outside the sidebar: rename the current tab |
 | `Ctrl+Space` | Autocomplete tables and columns (also opens automatically after `.`, `FROM `, `JOIN `, and while typing). In KQL tabs, also completes operators after `\|`, chart types after `render`, and functions (auto-opens after `.`, `\| `, `join `, `lookup `, `union ` in lowercase, since KQL keywords are case-sensitive) |
 | `Ctrl+R` / `Ctrl+Shift+R` | Search query history for this connection / all connections (`Enter` inserts, `Ctrl+Enter` opens a new tab on the original connection) |
 | `Ctrl+F` | Find in editor (`Enter` / `↓` next match, `Shift+Enter` / `↑` previous, `Esc` closes with match selected, `Ctrl+F` again selects the search text) |
@@ -37,8 +40,8 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font size |
 | `Ctrl+N` / `Ctrl+D` | In connection list: new connection / duplicate selected connection |
 | `Ctrl+Shift+A` | Open the first pending MCP approval card (or click the status bar badge) |
-| `Ctrl+Shift+T` | On Azure Monitor Logs: open time range picker (or click the toolbar/status bar range) |
-| `Enter`, `Ctrl+Enter`, `F2`, `Delete`, Menu key | In connection list: open, open in new tab, edit, delete (with confirmation), context menu |
+| `Ctrl+Shift+D` | On Azure Monitor Logs: open time range picker (or click the toolbar/status bar range) |
+| `Enter`, `Ctrl+Enter`, `F2`, `Delete`, Menu key | In connection list: open, open in new tab, edit, delete (with confirmation), context menu. Double-click opens in a new tab, `Ctrl`+double-click in the current tab |
 | `Tab` | In sidebar: switch focus between connection list and schema tree |
 | `Enter` / `→` / `←` | In schema tree: insert table or column name at cursor / expand or collapse node |
 
@@ -53,6 +56,15 @@ The schema pane below the connection list follows the active tab. Its top level 
 on first connect (or earlier on click / `F5`; Local loads immediately), child levels load on expand,
 and the schema refreshes automatically after DDL statements (`CREATE`, `ALTER`, `DROP`). Tabs not
 backed by a file are titled using the connection name and the first table queried.
+
+Tabs can be dragged to another place; the session keeps their order. Double-click a tab (or press
+`F2`) to give it a name of your own, which the session keeps; an empty name goes back to the one
+worked out from its file or text. Right-click a tab for **Rename…**, **Duplicate** (a copy right
+after it, on a session of its own and without the file), **Change connection…**, **Close**,
+**Close others**, **Close to the right**, **Close all**, **Reopen closed tab** and **Copy file
+path**. Closing several tabs asks once, naming the tabs whose text would be lost, and leaves tabs
+with an open transaction open. A tab with an open transaction shows **TX** (**TX!** once it
+failed) whether it is the current tab or not.
 
 ## Editor
 

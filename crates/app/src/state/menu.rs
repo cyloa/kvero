@@ -1,7 +1,8 @@
 //! The context menus of the sidebar, the schema tree, the grid and the messages (the chart's is
-//! `chart`'s, the list of time ranges `range`'s). Each item is built with what it does ([`MenuCmd`])
-//! and what that acts on ([`Scope`]), which choosing it hands back: adding or moving an item cannot
-//! make another one do something else, and one whose tab or tree no longer shows does nothing.
+//! `chart`'s, the list of time ranges `range`'s, a tab's in the strip `tab_menu`'s). Each item is
+//! built with what it does ([`MenuCmd`]) and what that acts on ([`Scope`]), which choosing it
+//! hands back: adding or moving an item cannot make another one do something else, and one whose
+//! tab or tree no longer shows does nothing.
 
 use std::time::Instant;
 
@@ -10,7 +11,7 @@ use kvero_core::export::{CsvOptions, RowFormat};
 use kvero_core::query::refine::{How, Value, path_text, refine};
 use kvero_core::upload::Dialect;
 use kvero_core::value::Cell;
-use kvero_engine::TabId;
+use kvero_engine::{TabId, TxState};
 use kvero_ui::widgets::menu::{Entry, Menu, MenuAction, MenuItem};
 use kvero_ui::widgets::{Host, Input, Reply, Ui};
 
@@ -21,6 +22,7 @@ use crate::tab::NoResult;
 
 use super::AppState;
 use super::chart::ChartCmd;
+use super::tab_menu::Closing;
 
 /// What a menu item's command acts on, which still has to show when the item is chosen. A menu
 /// takes every key and click while it is open, but the engine's events go on: the COMMIT that
@@ -31,6 +33,8 @@ pub(super) enum Scope {
     /// What is there whichever tab shows: the sidebar's connections, groups, pins and history,
     /// the tabs the strip has no room for.
     Window,
+    /// Tab `.0` while it is open, whether it shows or not: the tab strip's menu of a tab.
+    Open(TabId),
     /// Tab `.0`, while it is the one that shows: its messages, time range and temporary tables,
     /// and what the sidebar does to it (a connection or a statement opened in it, an upload into
     /// it).
@@ -103,6 +107,16 @@ pub(super) enum MenuCmd {
     SelectAllMessages,
     /// A tab from the "+N" menu of the tabs that do not fit the strip.
     ActivateTab(TabId),
+    /// The tab strip's menu of a tab: its name typed in place, a copy of it, another connection
+    /// for it (the switcher, over the tab), closing it or other tabs, the closed tab reopened,
+    /// the path of its file copied.
+    RenameTab(TabId),
+    DuplicateTab(TabId),
+    TabConnection(TabId),
+    CloseTab(TabId),
+    CloseTabs(TabId, Closing),
+    ReopenTab,
+    CopyTabPath(TabId),
     /// The chart of the result that shows: on or off, its kind, its stacking.
     Chart(ChartCmd),
     /// The tab runs with this range from now on (the list of time ranges).
@@ -223,6 +237,7 @@ impl AppState {
         let t = self.tabs.active();
         match scope {
             Scope::Window => None,
+            Scope::Open(tab) => self.tabs.get(*tab).is_none().then_some("That tab was closed"),
             Scope::Tab(tab) | Scope::Result(tab, _) | Scope::Tree(tab, _) if *tab != t.id() => match self.tabs.get(*tab) {
                 Some(_) => Some("That tab no longer shows: nothing was done"),
                 None => Some("That tab was closed"),
@@ -294,11 +309,19 @@ impl AppState {
     }
 
     /// The menu of the tabs the strip has no room for, at `at`: each by its name and
-    /// connection.
+    /// connection, and an open transaction's mark, which the strip cannot show for them.
     pub(super) fn tab_menu(&mut self, at: (i32, i32)) {
         let labels = self.tab_labels();
-        let entries =
-            self.strip.hidden().into_iter().filter_map(|i| Some(item(&labels.get(i)?.0, &labels[i].1, MenuCmd::ActivateTab(self.tabs.id_at(i)?)))).collect();
+        let entry = |i: usize| {
+            let (name, connection) = labels.get(i)?;
+            let hint = match self.tabs.get(self.tabs.id_at(i)?)?.tx() {
+                TxState::Open => format!("TX · {connection}"),
+                TxState::Failed => format!("TX! · {connection}"),
+                TxState::Idle => connection.clone(),
+            };
+            Some(item(name, &hint, MenuCmd::ActivateTab(self.tabs.id_at(i)?)))
+        };
+        let entries = self.strip.hidden().into_iter().filter_map(entry).collect();
         self.menu = Some(Menu::new(scoped(entries, |_| Scope::Window), at));
     }
 
@@ -570,6 +593,16 @@ impl AppState {
             MenuCmd::CopyMessages => self.copy_from_messages(host, Messages::copy_all, "Copied the messages", now),
             MenuCmd::SelectAllMessages => self.tabs.active_mut().messages_mut().select_all(),
             MenuCmd::ActivateTab(to) => self.activate(host, to),
+            MenuCmd::RenameTab(to) => self.start_rename(host, to),
+            MenuCmd::DuplicateTab(of) => self.duplicate_tab(host, of, now),
+            MenuCmd::TabConnection(of) => {
+                self.activate(host, of);
+                self.open_switcher(host, now);
+            }
+            MenuCmd::CloseTab(of) => self.request_close(host, of),
+            MenuCmd::CloseTabs(of, which) => self.close_tabs(host, of, which, now),
+            MenuCmd::ReopenTab => self.reopen_closed(host, now),
+            MenuCmd::CopyTabPath(of) => self.copy_tab_path(host, of, now),
             MenuCmd::Chart(cmd) => self.chart_command(host, cmd, now),
             MenuCmd::TimeRange(range) => self.pick_range(tab, range),
             MenuCmd::CustomRange => self.open_custom_range(host, tab),

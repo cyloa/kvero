@@ -150,6 +150,31 @@ fn a_pin_is_one_row_of_two_lines() {
     assert_eq!(s.selected(), Some(&Row::Pin("orders".into())), "a note keeps the cursor where it was");
 }
 
+/// A double click opens a connection in a new tab, and with Ctrl in the tab that shows; Enter
+/// opens it in the tab that shows, and Ctrl+Enter in a new one.
+#[test]
+fn a_double_click_opens_a_connection_in_a_new_tab() {
+    let mut s = Sidebar::new();
+    s.rebuild(&[conn("a", None)], &[], &[], Some(&[]));
+    let (Some(mut text), theme) = (Text::for_test(13.0), Theme::default()) else { return };
+    let mut ui = ui_for(&mut text, &theme);
+    let mut host = MemoryHost::default();
+    lay_out(&mut s, &ui, Rect::new(0, 0, 256, 600));
+    let a = Row::Conn { id: "a".into(), grouped: false };
+    let r = s.row_rect(&a).unwrap();
+    let press = |clicks, mods| Input::Press { x: 60.0, y: f64::from(r.y + 4), button: MouseButton::Left, clicks, mods };
+    let mut input = |s: &mut Sidebar, i: Input| s.handle(&mut ui, &mut host, &i, None);
+    let opens = |reply: Reply<SideAction>| match reply {
+        Reply::Action(SideAction::Activate(Row::Conn { id, .. }, new_tab)) if id == "a" => Some(new_tab),
+        _ => None,
+    };
+    input(&mut s, press(1, ModifiersState::empty()));
+    assert_eq!(opens(input(&mut s, press(2, ModifiersState::empty()))), Some(true), "a double click: a new tab");
+    assert_eq!(opens(input(&mut s, press(2, ModifiersState::CONTROL))), Some(false), "with Ctrl: the tab that shows");
+    assert_eq!(opens(input(&mut s, Input::named(NamedKey::Enter, ModifiersState::empty()))), Some(false), "Enter: the tab that shows");
+    assert_eq!(opens(input(&mut s, Input::named(NamedKey::Enter, ModifiersState::CONTROL))), Some(true), "Ctrl+Enter: a new tab");
+}
+
 /// The history comes last in the list, under its own header, with a note when it is empty
 /// and no section at all when no history is kept.
 #[test]

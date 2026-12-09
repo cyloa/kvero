@@ -14,6 +14,7 @@ use kvero::time_range::RangeForm;
 use kvero::upload::{UploadForm, UploadPick};
 use kvero_ui::widgets::form_dialog::FormDialog;
 use kvero_ui::widgets::palette::Palette;
+use kvero_ui::widgets::tabs::NameEdit;
 use kvero_ui::window::NamedKey;
 
 use super::{NONE, Rig};
@@ -137,6 +138,7 @@ modal_kinds! {
     RangeForm: Modal::Range(x) => x,
     UploadPick: Modal::UploadPick(x) => x,
     UploadForm: Modal::Upload(x) => x,
+    NameEdit: Modal::Rename { edit: x, .. } => x,
 }
 
 /// A modal whose buttons take the focus in turn, so [`Rig::tab_to`] can find one by its name.
@@ -200,6 +202,7 @@ fn kind_name(m: &Modal) -> &'static str {
         Modal::Range(_) => "the custom time range form",
         Modal::UploadPick(_) => "the upload's picker",
         Modal::Upload(_) => "the upload dialog",
+        Modal::Rename { .. } => "a tab's name typed in place",
     }
 }
 

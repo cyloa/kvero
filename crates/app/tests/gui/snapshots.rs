@@ -175,6 +175,24 @@ INSERT INTO orders (customer, city, total, note, data, created_at) VALUES ('Mül
         r.run_to_end("BEGIN;\nUPDATE orders SET note = 'checked' WHERE id = 1;");
         r.pump_until("the transaction", |a| a.tabs()[0].tx() == kvero_engine::TxState::Open);
         s(&mut r, "23-transaction");
+        // The menu of the file's tab, which does not show, beside the tab whose transaction is
+        // open; then the file's tab given a name of its own, typed in place.
+        let file_tab = r.strip_tab(1);
+        r.click(file_tab.x + file_tab.w / 2, file_tab.y + file_tab.h / 2, MouseButton::Right);
+        s(&mut r, "23b-tab-menu");
+        r.key(NamedKey::Escape, NONE);
+        r.double_click(file_tab.x + file_tab.w / 2, file_tab.y + file_tab.h / 2, NONE);
+        r.type_text("Monthly report");
+        s(&mut r, "23c-tab-rename");
+        r.key(NamedKey::Escape, NONE);
+        // The file's tab dragged half way over the tab before it, which keeps its place yet.
+        let (fx, fy) = (f64::from(file_tab.x + 30), f64::from(file_tab.y + file_tab.h / 2));
+        r.send(Input::PointerMove { x: fx, y: fy });
+        r.send(Input::Press { x: fx, y: fy, button: MouseButton::Left, clicks: 1, mods: NONE });
+        r.send(Input::PointerMove { x: fx - 60.0, y: fy });
+        s(&mut r, "23d-tab-drag");
+        r.send(Input::Release { x: fx - 60.0, y: fy, button: MouseButton::Left });
+        r.chord("1", M::CONTROL);
         r.run_to_end("COMMIT;");
 
         // The cell viewer beside the results: JSON pretty-printed, then bytes as a hex dump, and
@@ -471,7 +489,7 @@ fn time_range_snapshots() {
         r.focus(Focus::Editor);
         r.set_sql(kql);
         s(&mut r, "45-time-range-bar");
-        r.chord("T", M::CONTROL | M::SHIFT);
+        r.chord("D", M::CONTROL | M::SHIFT);
         s(&mut r, "46-time-range-list");
         r.key(NamedKey::End, NONE);
         r.key(NamedKey::Enter, NONE);
@@ -481,7 +499,7 @@ fn time_range_snapshots() {
         r.key(NamedKey::Escape, NONE);
 
         // A run of the last 4 hours: the status line shows the two times it covers.
-        r.chord("T", M::CONTROL | M::SHIFT);
+        r.chord("D", M::CONTROL | M::SHIFT);
         r.key(NamedKey::Home, NONE);
         for _ in 0..2 {
             r.key(NamedKey::ArrowDown, NONE);
@@ -696,4 +714,35 @@ fn azure_chart(variant: &str, theme: Theme, scale: f32) {
     r.send(Input::PointerMove { x: b, y });
     r.send(Input::Release { x: b, y, button: MouseButton::Left });
     r.snap(&format!("chart-11-azure-zoomed-{variant}"));
+}
+
+/// Connections of the kinds a switcher lists side by side: production and test of the same
+/// systems, a SQLite file without an environment, Azure Monitor Logs, a named port and a long
+/// host name.
+const SWITCHER_CONNS: &str = "\
+[[connection]]\nid = \"billing\"\nname = \"Billing PROD\"\ngroup = \"PROD\"\nenv = \"prod\"\nengine = \"mysql\"\nhost = \"10.40.0.12\"\ndatabase = \"billing_v4\"\n\n\
+[[connection]]\nid = \"web\"\nname = \"Webshop PROD\"\ngroup = \"PROD\"\nenv = \"prod\"\nengine = \"mssql\"\nhost = \"10.41.0.7\"\ndatabase = \"ShopWebPortal\"\n\n\
+[[connection]]\nid = \"geo\"\nname = \"geodata\"\nengine = \"sqlite\"\ndatabase = \"$DIR/geodata.sqlite\"\n\n\
+[[connection]]\nid = \"store\"\nname = \"Storefront PROD\"\ngroup = \"PROD\"\nenv = \"prod\"\nengine = \"mysql\"\nhost = \"10.40.0.31\"\ndatabase = \"storefront\"\n\n\
+[[connection]]\nid = \"ops\"\nname = \"ops-telemetry\"\nenv = \"dev\"\nengine = \"azure-logs\"\napp_id = \"5c1e8a2d-7b40-4c9e-9f13-2a6d0e4b8c71\"\n\n\
+[[connection]]\nid = \"ledger\"\nname = \"Ledger\"\ngroup = \"PROD\"\nenv = \"prod\"\nengine = \"mssql\"\nhost = \"192.168.10.205\"\ndatabase = \"ledger\"\n\n\
+[[connection]]\nid = \"book-test\"\nname = \"Bookings TEST\"\ngroup = \"TEST\"\nenv = \"staging\"\nengine = \"mssql\"\nhost = \"192.168.20.4\"\ndatabase = \"bookings\"\n\n\
+[[connection]]\nid = \"erp\"\nname = \"ERP\"\ngroup = \"PROD\"\nenv = \"prod\"\nengine = \"mssql\"\nhost = \"192.168.10.36\"\nport = 50000\ndatabase = \"ERP-PROD-2024\"\n\n\
+[[connection]]\nid = \"book\"\nname = \"Bookings PROD\"\ngroup = \"PROD\"\nenv = \"prod\"\nengine = \"mssql\"\nhost = \"q7xk2m4pz.database.windows.net\"\ndatabase = \"bookings\"\n\n\
+[[connection]]\nid = \"store-test\"\nname = \"Storefront TEST\"\ngroup = \"TEST\"\nenv = \"staging\"\nengine = \"mysql\"\nhost = \"10.40.0.19\"\ndatabase = \"storefront\"\n\n\
+[[connection]]\nid = \"crm\"\nname = \"crm-reporting\"\nenv = \"dev\"\nengine = \"postgres\"\nhost = \"localhost\"\nport = 5433\ndatabase = \"crm\"\n";
+
+/// The connection switcher over a list of the kinds above: all of it, then filtered.
+#[test]
+#[ignore = "writes snapshot images to look at; see the file header"]
+fn switcher_snapshots() {
+    for (variant, theme, scale) in variants() {
+        let Some(mut r) = Rig::builder().connections(SWITCHER_CONNS).theme(theme.clone(), scale).scripted() else { return };
+        let s = |r: &mut Rig, name: &str| r.snap(&format!("switcher-{name}-{variant}"));
+        r.chord("p", M::CONTROL);
+        s(&mut r, "01-all");
+        r.type_text("book");
+        s(&mut r, "02-filtered");
+        r.key(NamedKey::Escape, NONE);
+    }
 }

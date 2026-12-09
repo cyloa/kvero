@@ -1,4 +1,5 @@
-//! Session restore (PLAN section 10): the open tabs with their text, connection, caret and file
+//! Session restore (PLAN section 10): the open tabs in their order with their text, connection,
+//! the name the user gave them, caret and file
 //! (with the file's modification time and size and the hash of its bytes as the tab last knew
 //! them, so a file changed on disk meanwhile is noticed), the kind of chart picked for their
 //! results and, on Azure Monitor Logs, their time range as chosen, the active tab, the sizes of the
@@ -74,6 +75,8 @@ impl SessionFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedTab {
     pub connection: String,
+    /// The name the user gave the tab, on one line.
+    pub name: Option<String>,
     pub text: String,
     /// The caret as line and byte index in the line.
     pub caret: (usize, usize),
@@ -129,6 +132,9 @@ impl Session {
         }
         for t in &self.tabs {
             s.push_str(&format!("tab {}\n", t.connection.replace('\n', " ")));
+            if let Some(name) = &t.name {
+                s.push_str(&format!("name {}\n", name.replace('\n', " ")));
+            }
             s.push_str(&format!("caret {} {}\n", t.caret.0, t.caret.1));
             if let Some(f) = &t.file {
                 s.push_str(&format!("file {}\n", f.to_string_lossy().replace('\n', " ")));
@@ -176,6 +182,11 @@ impl Session {
                     s.export.get_or_insert_with(ExportChoices::default).decode(k, value);
                 }
                 "tab" => s.tabs.push(SavedTab { connection: value.to_string(), ..SavedTab::default() }),
+                "name" => {
+                    if let Some(t) = s.tabs.last_mut() {
+                        t.name = Some(value.to_string()).filter(|n| !n.trim().is_empty());
+                    }
+                }
                 "caret" => {
                     let mut it = value.split(' ').map(|v| v.parse::<usize>().unwrap_or(0));
                     if let Some(t) = s.tabs.last_mut() {
@@ -344,6 +355,7 @@ mod tests {
             tabs: vec![
                 SavedTab {
                     connection: "a".into(),
+                    name: Some("Monthly report: orders".into()),
                     text: "SELECT 1;\ntab\nmore\n".into(),
                     caret: (1, 2),
                     file: None,
@@ -363,6 +375,7 @@ mod tests {
                 },
                 SavedTab {
                     connection: "local".into(),
+                    name: None,
                     text: "text 5\nnot a key\n\nä".into(),
                     caret: (0, 0),
                     file: Some("/tmp/x y.sql".into()),
@@ -375,6 +388,7 @@ mod tests {
                 },
                 SavedTab {
                     connection: "b".into(),
+                    name: None,
                     text: String::new(),
                     caret: (0, 0),
                     file: None,
@@ -401,6 +415,9 @@ mod tests {
         // profile's.
         let ranges = Session::decode("kvero session 1\ntab a\nrange PT30M\ntext 0\n\ntab b\nrange P1M\ntext 0\n\ntab c\ntext 0\n\n").unwrap();
         assert_eq!(ranges.tabs.iter().map(|t| t.range).collect::<Vec<_>>(), [TimeRange::parse("PT30M"), None, None]);
+        // A name of blanks is none.
+        let names = Session::decode("kvero session 1\ntab a\nname  \ntext 0\n\ntab b\nname x\ntext 0\n\n").unwrap();
+        assert_eq!(names.tabs.iter().map(|t| t.name.as_deref()).collect::<Vec<_>>(), [None, Some("x")]);
         // Cut short: the damaged tab goes.
         let text = Session { tabs: vec![SavedTab { connection: "a".into(), text: "abc".into(), ..SavedTab::default() }], ..Session::default() }.encode();
         let cut = Session::decode(&text[..text.len() - 3]).unwrap();

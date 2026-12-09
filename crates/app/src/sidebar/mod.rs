@@ -14,7 +14,8 @@
 //! A connection row says where it is used: a tab mark after the name, bright when this tab
 //! works on it and faint when another tab does. The connection of this tab is in bold on a
 //! neutral band. The row under the cursor or the pointer swaps its engine for two buttons:
-//! open here (as Enter) and open in a new tab (as Ctrl+Enter).
+//! open here (as Enter) and open in a new tab (as Ctrl+Enter). A double click on a connection
+//! opens it in a new tab, with Ctrl in the tab that shows.
 //!
 //! Each row is as tall as the design has its kind, or as its text needs with a larger font
 //! ([`Rows`] lays rows of different heights out). `paint` draws each kind of row, and
@@ -174,8 +175,9 @@ fn coming<'a>(pins: &'a [PinInfo], pinning: &'a [Pinning]) -> impl Iterator<Item
 /// What the sidebar asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SideAction {
-    /// Enter, a double click or a row's button; `alt` with Ctrl or the new-tab button (a new
-    /// tab).
+    /// Enter, a double click or a row's button; `alt` for the other place to open it: a new
+    /// tab with Ctrl+Enter or the new-tab button, and for a double click on a connection
+    /// without Ctrl (with Ctrl the tab that shows).
     Activate(Row, bool),
     /// The context menu for a row, at a point.
     Menu(Row, (i32, i32)),
@@ -558,7 +560,11 @@ impl Sidebar {
             Some(Reply::Action(ListAction::Activate(i))) if selectable(i) => {
                 self.list.cursor = Some(i);
                 let ctrl = matches!(input, Input::Press { mods, .. } if mods.control_key());
-                Reply::Action(SideAction::Activate(self.rows[i].clone(), ctrl))
+                // A double click opens a connection in a new tab, with Ctrl in the tab that
+                // shows: Enter keeps "here" and Ctrl+Enter "new", as the switcher has them.
+                let row = self.rows[i].clone();
+                let alt = if matches!(row, Row::Conn { .. }) { !ctrl } else { ctrl };
+                Reply::Action(SideAction::Activate(row, alt))
             }
             Some(Reply::Action(ListAction::Select(i) | ListAction::Activate(i))) => {
                 self.list.cursor = if selectable(i) { Some(i) } else { before };
