@@ -137,7 +137,7 @@ fn runs_wait_for_the_card_and_answer_shapes() {
     assert_eq!(set["columns"][1]["name"], "name");
     assert_eq!(v["statements"][0]["outcome"], "ok");
     let mcp_tab = r.tabs().iter().find(|t| t.is_mcp()).expect("an MCP tab");
-    assert_eq!(mcp_tab.title(), "MCP · Shop prod");
+    assert_eq!(mcp_tab.title(), "MCP (Shop prod)");
     assert_eq!(mcp_tab.results()[0].set.rows(), 2, "the user sees the rows in the grid");
 
     // Rejected, with the reason as typed; the history keeps what was asked.
@@ -541,6 +541,33 @@ fn closing_the_users_last_tab_shows_a_fresh_one() {
     let t = r.tabs().active();
     assert!(!t.is_mcp() && t.editor().text().is_empty(), "the fresh tab shows");
     assert_eq!(r.tabs().iter().filter(|t| t.is_mcp()).count(), 1, "the MCP tab stays");
+}
+
+/// Close all leaves an MCP tab open while it does something for a client (here a request in
+/// its editor), which closing would cancel, and says so; once it is idle, it closes too.
+#[test]
+fn closing_several_leaves_a_busy_mcp_tab() {
+    let Some(mut r) = shop_rig() else { return };
+    let c = r.request(Request::Run { connection: "Shop prod".into(), sql: "SELECT name FROM customers".into(), note: String::new(), timespan: None });
+    r.open_card();
+    r.press("Edit");
+    let mcp = r.tabs().active().id();
+    assert!(r.tabs().active().is_mcp());
+    let mine = r.tabs().iter().position(|t| !t.is_mcp()).expect("a tab of the user's");
+    r.send(Input::chord(&(mine + 1).to_string(), M::CONTROL));
+    r.key(NamedKey::F10, M::SHIFT);
+    r.menu_pick("Close all");
+    assert!(r.no_modal());
+    assert!(r.tabs().iter().any(|t| t.id() == mcp), "left open");
+    assert_eq!(r.notice(), Some("Kept MCP (Shop prod) open: an MCP client is using it"));
+    let at = r.tabs().iter().position(|t| t.id() == mcp).unwrap();
+    r.send(Input::chord(&(at + 1).to_string(), M::CONTROL));
+    r.key(NamedKey::Enter, M::CONTROL);
+    r.answer(c);
+    r.settle(Duration::from_millis(300));
+    r.key(NamedKey::F10, M::SHIFT);
+    r.menu_pick("Close all");
+    assert!(r.tabs().iter().all(|t| !t.is_mcp()), "idle, it closes");
 }
 
 /// No byte the app sent the client holds a marker value of the files.

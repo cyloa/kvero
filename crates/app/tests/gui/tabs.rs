@@ -1,8 +1,12 @@
 //! The tab strip: tabs dragged to another place and moved with the keys, where a new tab goes,
-//! a tab's menu, its name typed in place, a copy of it, closed tabs reopened, several closed
-//! with one question, the mark of an open transaction on every tab, and a double click on a
-//! connection in the sidebar opening a new tab.
+//! a tab's menu, its name typed in place, a copy of it, closed tabs reopened (with their
+//! results, those closed at once at once, after a restart too), several closed with one
+//! question, pinned tabs, the mark of an open transaction on every tab, news of a run that
+//! ended elsewhere, a tab's tooltip, the strip past its tabs, its keys and the tab finder, and
+//! a double click on a connection in the sidebar opening a new tab.
 
+use kvero::state::TabFinder;
+use kvero_engine::TabId;
 use kvero_ui::theme::Theme;
 use kvero_ui::widgets::tabs::NameEdit;
 
@@ -164,8 +168,7 @@ fn new_tabs_go_beside_and_closed_ones_come_back_where_they_were() {
     assert!(r.no_modal(), "an empty tab closes without a question");
     assert_eq!(r.tab().editor().text(), "SELECT * FROM customers", "the tab that took its place shows");
     r.chord("w", M::CONTROL);
-    r.confirm_with("Close");
-    assert_eq!(names(&r), ["orders", "items"]);
+    assert_eq!(names(&r), ["orders", "items"], "its text comes back with Ctrl+Shift+T: no question");
 
     r.chord("T", M::CONTROL | M::SHIFT);
     assert_eq!(names(&r), ["orders", "customers", "items"], "back where it was");
@@ -246,7 +249,7 @@ fn a_copy_of_a_tab_and_its_menu() {
     let labels: Vec<String> = r.menu_entries().into_iter().map(|e| e.label).collect();
     assert_eq!(
         labels,
-        ["Rename…", "Duplicate", "Change connection…", "Close", "Close others", "Close to the right", "Close all", "Reopen closed tab"],
+        ["Rename…", "Duplicate", "Pin tab", "Change connection…", "Close", "Close others", "Close to the right", "Close all", "Reopen closed tab"],
         "no file, so no path to copy"
     );
     assert!(r.menu_entries().iter().find(|e| e.label == "Reopen closed tab").is_some_and(|e| !e.enabled), "nothing closed yet");
@@ -261,19 +264,26 @@ fn a_copy_of_a_tab_and_its_menu() {
 
     tab_menu(&mut r, 0);
     r.menu_pick("Close");
-    assert_eq!(r.confirm_dialog().title, "Close orders (A) and its text?", "it names the tab, which does not show");
-    assert!(!r.confirm_dialog().message.contains("Ctrl+S"), "Ctrl+S would save the tab that shows");
-    r.confirm_with("Close");
+    assert_eq!(r.notice(), Some("Closed orders (A). Ctrl+Shift+T brings it back with its text"), "it names the tab, which does not show");
     assert_eq!(names(&r), ["customers", "customers", "items"]);
     assert_eq!(r.tab_id(), copy, "the tab that showed still shows");
 }
 
-/// "Close others" asks once for all the tabs whose text would be lost, and leaves a tab with a
-/// transaction open, whose "TX" shows on its tab whichever tab shows; the closed ones come back
-/// one at a time, each where it was.
+/// "Close others" asks once, for changes not saved to a file only: text in no file comes back
+/// with Ctrl+Shift+T. It leaves a tab with a transaction open, whose "TX" shows on its tab
+/// whichever tab shows; the closed ones come back with one Ctrl+Shift+T, each where it was,
+/// the changes too.
 #[test]
 fn closing_several_asks_once_and_leaves_open_transactions() {
     let Some(mut r) = three_tabs() else { return };
+    // customers saved to a file, then changed.
+    r.chord("2", M::CONTROL);
+    r.chord("s", M::CONTROL);
+    let path = format!("{}/customers.sql", r.dir.path().display());
+    set_path(&mut r, &path);
+    r.key(NamedKey::Enter, NONE);
+    r.type_text("-- changed\n");
+    assert!(r.tab().modified());
     r.chord("9", M::CONTROL);
     r.chord("t", M::CONTROL);
     let tx = open_transaction(&mut r);
@@ -285,14 +295,20 @@ fn closing_several_asks_once_and_leaves_open_transactions() {
     r.menu_pick("Close others");
     assert!(matches!(r.top::<Confirm>(), Some(Confirm::CloseTabs { .. })), "one question");
     let body = r.confirm_dialog().body.plain();
-    assert_eq!(body, "Text in neither a file nor the history: customers (A) and items (A).\nLeft open, with a transaction open: untitled (A).");
+    assert_eq!(
+        body,
+        "Changes not saved to its file: customers.sql (A). Ctrl+Shift+T brings the tab back with them.\nLeft open, with a transaction open: untitled (A)."
+    );
     r.confirm_with("Close 2 tabs");
     assert_eq!(names(&r), ["orders", "untitled"]);
     assert!(r.has_tab(tx));
+    assert_eq!(r.notice(), Some("Ctrl+Shift+T brings the 2 closed tabs back"), "the question said which stay");
 
     r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(names(&r), ["orders", "customers.sql", "items", "untitled"]);
+    assert!(r.tabs()[1].modified() && r.tabs()[1].editor().text().contains("-- changed"), "with its changes: {:?}", r.tabs()[1].editor().text());
     r.chord("T", M::CONTROL | M::SHIFT);
-    assert_eq!(names(&r), ["orders", "customers", "items", "untitled"]);
+    assert_eq!(r.notice(), Some("No closed tab to reopen"));
 
     // A transaction that ends while the question is up does not add its tab to what the
     // answer closes: the question said it stays.
@@ -359,11 +375,15 @@ fn reopening_a_file_that_is_open_again() {
     assert_eq!(names(&r), ["report.sql"]);
     assert!(r.notice().unwrap_or_default().ends_with("/report.sql is open already"), "{:?}", r.notice());
 
-    // With changes, closed without saving: back without the file, beside the open one.
+    // With changes, closed without saving from its menu while another tab shows, which Ctrl+S
+    // would save: back without the file, beside the open one.
     r.type_text("-- changed\n");
     r.chord("t", M::CONTROL);
-    r.chord("1", M::CONTROL);
-    r.chord("w", M::CONTROL);
+    tab_menu(&mut r, 0);
+    r.menu_pick("Close");
+    assert_eq!(r.confirm_dialog().title, "Close report.sql without saving?");
+    let m = r.confirm_dialog().body.plain();
+    assert!(m.contains("Ctrl+Shift+T brings the tab back") && !m.contains("Ctrl+S saves"), "{m}");
     r.confirm_with("Close without saving");
     open(&mut r);
     r.chord("T", M::CONTROL | M::SHIFT);
@@ -374,10 +394,10 @@ fn reopening_a_file_that_is_open_again() {
 
     tab_menu(&mut r, 0);
     r.menu_pick("Close all");
-    r.confirm_with("Close 2 tabs");
     assert_eq!(names(&r), ["untitled"]);
     r.chord("T", M::CONTROL | M::SHIFT);
-    assert_eq!(r.tabs().len(), 1, "the empty tab gave way");
+    assert_eq!(names(&r).len(), 2, "both, closed at once, come back at once, and the empty tab gave way: {:?}", names(&r));
+    assert!(r.tabs().iter().all(|t| !t.editor().text().is_empty()), "no empty tab is left");
 }
 
 /// Text the history holds closes without a question, also several at once; "Close to the
@@ -418,4 +438,279 @@ fn a_double_click_on_a_connection_opens_a_new_tab() {
     r.double_click(a.x + 30, a.y + a.h / 2, M::CONTROL);
     assert_eq!(r.tabs().len(), 2, "with Ctrl, no new tab");
     assert_eq!(r.tab().connection().id, "a", "the tab that shows switched");
+}
+
+/// The ids of the rig's tabs, left to right.
+fn ids(r: &Rig) -> Vec<TabId> {
+    r.tabs().iter().map(|t| t.id()).collect()
+}
+
+/// Run `run`'s first page of one row, then a pause until the user scrolls, as the engine sends
+/// them.
+fn first_page(r: &mut Rig, run: &Run) {
+    run.statement(r, 0, 0..run.sql.len());
+    run.columns(r, 0, &["n"]);
+    run.rows(r, 0, &[1]);
+    run.pause(r, 0);
+}
+
+/// A run that ends, fails or pauses on its first page while another tab shows leaves news on
+/// its tab, in the colour of how it went, until the tab shows; a cancel leaves none. The
+/// tooltip says so, under the tab's whole name and its connection.
+#[test]
+fn news_of_a_run_that_ended_elsewhere() {
+    let Some(mut r) = three_tabs() else { return };
+    let (theme, id) = (Theme::default(), ids(&r));
+    r.key(NamedKey::Enter, M::CONTROL);
+    let run = r.start(id[0]);
+    r.chord("2", M::CONTROL);
+    run.select(&mut r, "n", &[1, 2]);
+    run.done(&mut r);
+    assert_eq!(r.tab_news(), [Some(theme.ok), None, None]);
+    let (x, y) = middle(&r, 0);
+    let tip = r.rest_on(x, y).unwrap_or_default();
+    assert!(tip.starts_with("orders\nA · sqlite") && tip.ends_with("Its run ended while another tab showed"), "{tip}");
+    r.chord("1", M::CONTROL);
+    assert_eq!(r.tab_news(), [None, None, None], "seen");
+    // customers fails, and items pauses on its first page, while orders shows.
+    for i in [2, 3] {
+        r.chord(&i.to_string(), M::CONTROL);
+        r.key(NamedKey::Enter, M::CONTROL);
+    }
+    let (failing, pausing) = (r.start(id[1]), r.start(id[2]));
+    r.chord("1", M::CONTROL);
+    failing.failed(&mut r, DbError::new(Stage::Query, "no such table: customers"));
+    first_page(&mut r, &pausing);
+    assert_eq!(r.tab_news(), [None, Some(theme.error), Some(theme.ok)]);
+    assert!(!r.tab_marks()[2].0, "its news over the dot of a session it holds");
+    r.chord("3", M::CONTROL);
+    assert!(r.tab_marks()[2].0, "seen, its paused result keeps the session");
+    // The next page, asked for before another tab showed, pauses again: no news.
+    pausing.fetched(&mut r, 0);
+    r.chord("1", M::CONTROL);
+    pausing.rows(&mut r, 0, &[2]);
+    pausing.pause(&mut r, 0);
+    assert_eq!(r.tab_news()[2], None, "a page asked for");
+    // A cancel is the user's own doing.
+    r.chord("1", M::CONTROL);
+    r.key(NamedKey::Enter, M::CONTROL);
+    let run = r.start(id[0]);
+    r.chord("2", M::CONTROL);
+    run.cancelled(&mut r, &[]);
+    assert_eq!(r.tab_news()[0], None);
+}
+
+/// A closed tab comes back with the results it showed; one whose rest was still to be read
+/// stops where it was, and says so, as its session is gone. With no room in the memory budget
+/// it comes back without them.
+#[test]
+fn a_reopened_tab_has_its_results() {
+    let Some(mut r) = three_tabs() else { return };
+    let id = ids(&r);
+    r.key(NamedKey::Enter, M::CONTROL);
+    let run = r.start(id[0]);
+    run.select(&mut r, "n", &[1, 2, 3]);
+    run.done(&mut r);
+    r.chord("w", M::CONTROL);
+    assert_eq!(names(&r), ["customers", "items"], "the history holds its text: no question");
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(names(&r), ["orders", "customers", "items"]);
+    assert_eq!(r.tab().current_result().map(|x| x.set.rows()), Some(3));
+    assert_eq!(r.notice(), Some("Reopened orders (A) with its results, on a new session"));
+    // Paused on its first page when it closed.
+    r.chord("2", M::CONTROL);
+    r.key(NamedKey::Enter, M::CONTROL);
+    let run = r.start(id[1]);
+    first_page(&mut r, &run);
+    r.chord("w", M::CONTROL);
+    r.chord("T", M::CONTROL | M::SHIFT);
+    let res = r.tab().current_result().expect("its result");
+    assert_eq!((res.set.state(), res.note.as_deref()), (ResultState::Truncated, Some("the tab was closed before the rest was read")));
+    assert!(r.status().iter().any(|s| s == "truncated: the tab was closed before the rest was read"), "{:?}", r.status());
+
+    let settings = Settings { memory_budget_mb: 0, ..Settings::default() };
+    let Some(mut r) = Rig::builder().connections(&sqlite("a", "A")).settings(settings).scripted() else { return };
+    r.set_sql("SELECT * FROM orders");
+    r.key(NamedKey::Enter, M::CONTROL);
+    let run = r.start(r.tab().id());
+    run.select(&mut r, "n", &[1]);
+    run.done(&mut r);
+    r.chord("t", M::CONTROL);
+    r.chord("1", M::CONTROL);
+    r.chord("w", M::CONTROL);
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert!(r.tab().current_result().is_none(), "more than the budget");
+    assert_eq!(r.notice(), Some("Reopened orders (A) on a new session"));
+}
+
+/// An empty tab the user kept with Close others stays when the others come back; the empty tab
+/// the window got when its last tab closed gives way to them.
+#[test]
+fn a_kept_empty_tab_stays() {
+    let Some(mut r) = three_tabs() else { return };
+    r.chord("t", M::CONTROL);
+    tab_menu(&mut r, 1);
+    r.menu_pick("Close others");
+    assert_eq!(names(&r), ["untitled"]);
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(names(&r), ["orders", "untitled", "customers", "items"]);
+    assert_eq!(r.notice(), Some("Reopened 3 tabs on new sessions"));
+    tab_menu(&mut r, 1);
+    r.menu_pick("Close all");
+    assert_eq!(names(&r), ["untitled"], "the window's own");
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(names(&r), ["orders", "customers", "items"], "the kept empty tab was not worth keeping closed");
+}
+
+/// A tab closed with news not seen yet comes back with it and its results, beside the tab that
+/// still shows.
+#[test]
+fn news_comes_back_with_its_tab() {
+    let Some(mut r) = three_tabs() else { return };
+    let id = ids(&r);
+    r.chord("2", M::CONTROL);
+    r.key(NamedKey::Enter, M::CONTROL);
+    let run = r.start(id[1]);
+    r.chord("3", M::CONTROL);
+    run.select(&mut r, "n", &[1]);
+    run.done(&mut r);
+    tab_menu(&mut r, 2);
+    r.menu_pick("Close others");
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!((r.tab().editor().text(), r.strip_active()), ("SELECT * FROM items".to_string(), 2));
+    assert_eq!(r.tab_news(), [None, Some(Theme::default().ok), None]);
+}
+
+/// "Pin tab" puts a tab at the left and keeps it there: a middle click does not close it, Close
+/// all and Close others leave it, Ctrl+W closes it. It comes back pinned, its menu unpins it,
+/// and the session keeps it.
+#[test]
+fn a_pinned_tab() {
+    let Some(mut r) = three_tabs() else { return };
+    tab_menu(&mut r, 2);
+    r.menu_pick("Pin tab");
+    assert_eq!((names(&r), r.tab_pins()), (vec!["items".to_string(), "orders".into(), "customers".into()], vec![true, false, false]));
+    assert_eq!(r.tab().editor().text(), "SELECT * FROM orders", "the tab that showed still shows");
+    let (x, y) = middle(&r, 0);
+    r.click(x, y, MouseButton::Middle);
+    assert_eq!(r.tabs().len(), 3, "a middle click leaves it");
+    let tip = r.rest_on(x, y).unwrap_or_default();
+    assert!(tip.ends_with("Pinned: Close others and Close all leave it open"), "{tip}");
+    tab_menu(&mut r, 1);
+    r.menu_pick("Close all");
+    assert_eq!(names(&r), ["items"]);
+    tab_menu(&mut r, 0);
+    let reopen = r.menu_entries().into_iter().find(|e| e.label.starts_with("Reopen")).map(|e| e.label);
+    assert_eq!(reopen.as_deref(), Some("Reopen 2 closed tabs"));
+    r.key(NamedKey::Escape, NONE);
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(names(&r), ["items", "orders", "customers"], "both at once, after the pinned one");
+    assert_eq!(r.tab().editor().text(), "SELECT * FROM orders", "the one that showed shows");
+    assert!(r.notice().unwrap_or_default().starts_with("Reopened 2 tabs on new sessions"), "{:?}", r.notice());
+    // Ctrl+W closes it; it comes back pinned.
+    r.chord("1", M::CONTROL);
+    r.chord("w", M::CONTROL);
+    assert_eq!(names(&r), ["orders", "customers"]);
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(r.tab_pins(), [true, false, false]);
+    r.save_session();
+    assert_eq!(r.next_run().tab_pins(), [true, false, false], "the session keeps it");
+    tab_menu(&mut r, 0);
+    r.menu_pick("Unpin tab");
+    assert_eq!((names(&r)[0].as_str(), r.tab_pins()), ("items", vec![false, false, false]));
+}
+
+/// The closed tabs are kept in the session: after a restart one Ctrl+Shift+T brings back those
+/// closed at once, each where it was, and the tab that showed goes on showing, in the strip
+/// too, though the tabs come back before it.
+#[test]
+fn closed_tabs_outlive_a_restart() {
+    let Some(mut r) = three_tabs() else { return };
+    r.chord("3", M::CONTROL);
+    tab_menu(&mut r, 2);
+    r.menu_pick("Close others");
+    r.save_session();
+    let mut n = r.next_run();
+    assert_eq!(names(&n), ["items"]);
+    n.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(names(&n), ["orders", "customers", "items"]);
+    assert_eq!((n.tab().editor().text(), n.strip_active()), ("SELECT * FROM items".to_string(), 2));
+}
+
+/// Past the tabs a double click opens a tab and a right click the strip's menu; Shift+F10
+/// opens the menu of the tab that shows under it, its first item lit; Ctrl+Shift+O and "Find a
+/// tab…" find a tab by typing; Esc while a tab is dragged puts it back.
+#[test]
+fn the_strip_by_its_keys_and_past_its_tabs() {
+    let Some(mut r) = three_tabs() else { return };
+    let (x, y) = (r.layout().tabs.right() - 20, middle(&r, 0).1);
+    r.double_click(x, y, NONE);
+    assert_eq!((names(&r), r.tabs().active_index()), (vec!["orders".to_string(), "untitled".into(), "customers".into(), "items".into()], 1));
+    r.chord("w", M::CONTROL);
+    r.click(x, y, MouseButton::Right);
+    let labels: Vec<String> = r.menu_entries().into_iter().map(|e| e.label).collect();
+    assert_eq!(labels, ["New tab", "Reopen closed tab", "Find a tab…"]);
+    r.menu_pick("Find a tab…");
+    assert_eq!(r.modal::<TabFinder>().palette.results().count(), 3);
+    r.type_text("item");
+    r.key(NamedKey::Enter, NONE);
+    assert!(r.no_modal());
+    assert_eq!(r.tab().editor().text(), "SELECT * FROM items");
+    r.chord("O", M::CONTROL | M::SHIFT);
+    r.type_text("cust");
+    r.key(NamedKey::Enter, NONE);
+    assert_eq!(r.tab().editor().text(), "SELECT * FROM customers");
+    // The menu of the tab that shows, from the keyboard.
+    r.key(NamedKey::F10, M::SHIFT);
+    assert_eq!(r.menu_lit().as_deref(), Some("Rename…"));
+    assert_eq!(r.menu_rect().map(|m| m.y), Some(r.strip_tab(1).bottom()), "under the tab");
+    r.key(NamedKey::Escape, NONE);
+    // Dragged past both neighbours, then Esc.
+    let ((x0, y0), (x2, _)) = (middle(&r, 0), middle(&r, 2));
+    let (x0, y0, x2) = (f64::from(x0), f64::from(y0), f64::from(x2));
+    r.send(Input::PointerMove { x: x0, y: y0 });
+    r.send(Input::Press { x: x0, y: y0, button: MouseButton::Left, clicks: 1, mods: NONE });
+    r.send(Input::PointerMove { x: x2 + 5.0, y: y0 });
+    assert_eq!(names(&r), ["customers", "items", "orders"]);
+    r.key(NamedKey::Escape, NONE);
+    assert_eq!(names(&r), ["orders", "customers", "items"], "back where it was pressed");
+    assert!(!r.strip_holds());
+    r.send(Input::PointerMove { x: x2 + 30.0, y: y0 });
+    r.send(Input::Release { x: x2 + 30.0, y: y0, button: MouseButton::Left });
+    assert_eq!(names(&r), ["orders", "customers", "items"]);
+}
+
+/// A name being typed is kept when another tab comes to show by itself (a COMMIT that failed
+/// shows its tab), as a press elsewhere keeps it, and the strip marks the tab that shows.
+#[test]
+fn a_name_typed_is_kept_when_another_tab_shows() {
+    let Some(mut r) = three_tabs() else { return };
+    r.chord("t", M::CONTROL);
+    let tx = open_transaction(&mut r);
+    commit_and_close(&mut r);
+    r.chord("1", M::CONTROL);
+    r.key(NamedKey::F2, NONE);
+    r.type_text("Monthly orders");
+    let e = DbError::new(Stage::Query, "FOREIGN KEY constraint failed");
+    play_commit(&mut r, tx, Summary { error: Some(e), ..Summary::default() }, None);
+    assert!(r.no_modal(), "the field closed");
+    assert_eq!(names(&r)[0], "Monthly orders");
+    assert_eq!((r.tab_id(), r.strip_active()), (tx, 1));
+}
+
+/// Several closed at once, text in no file among them: no question, and the status bar says
+/// Ctrl+Shift+T brings them back. The finder says which tab shows and which are pinned.
+#[test]
+fn closing_several_says_how_to_get_them_back() {
+    let Some(mut r) = three_tabs() else { return };
+    tab_menu(&mut r, 0);
+    r.menu_pick("Pin tab");
+    tab_menu(&mut r, 1);
+    r.menu_pick("Close to the right");
+    assert!(r.no_modal());
+    assert_eq!(names(&r), ["orders", "customers"]);
+    assert_eq!(r.notice(), Some("Ctrl+Shift+T brings the closed tab back"));
+    r.chord("O", M::CONTROL | M::SHIFT);
+    let details: Vec<String> = r.modal::<TabFinder>().palette.results().map(|(i, _)| i.secondary.clone()).collect();
+    assert_eq!(details, ["A · shows · pinned", "A"]);
 }

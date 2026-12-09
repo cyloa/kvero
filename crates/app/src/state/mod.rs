@@ -73,6 +73,7 @@ mod transactions;
 mod upload;
 
 pub use modal::{Choice, Confirm, Modal, Modals};
+pub use tab_menu::TabFinder;
 pub use tabs::TabSet;
 #[cfg(feature = "testing")]
 pub use testing::MenuLine;
@@ -300,6 +301,7 @@ impl AppState {
                 s.conns.recent.iter().find_map(|id| s.conns.get(id)).or_else(|| s.conns.list().first().cloned()).unwrap_or_else(kvero_engine::local_connection);
             s.open_tab(TabKind::User { proposed: false }, first, tabs::Place::End);
         }
+        s.starting_filler();
         s.rebuild_sidebar();
         s.apply_font();
         s.settle();
@@ -605,12 +607,14 @@ impl AppState {
             Action::RunAll => self.run(host, true, now),
             Action::Escape => self.escape(host, now),
             Action::NewTab => self.new_tab(host),
-            Action::CloseTab => self.request_close(host, self.tabs.active().id()),
+            Action::CloseTab => self.request_close(host, self.tabs.active().id(), now),
             Action::ReopenTab => self.reopen_closed(host, now),
             Action::RenameTab => {
                 let tab = self.tabs.active().id();
                 self.start_rename(host, tab);
             }
+            Action::TabMenu => self.tab_menu_from_keys(),
+            Action::FindTab => self.open_tab_finder(host),
             Action::MoveTab { right } => {
                 let i = self.tabs.active_index();
                 let to = if right { i + 1 } else { i.wrapping_sub(1) };

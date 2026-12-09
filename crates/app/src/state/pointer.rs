@@ -197,9 +197,11 @@ impl AppState {
                 redraw |= self.range_hover_at(px, py);
                 // The result strip's controls light under the pointer, and say what they do
                 // once it rests on one.
+                // So do the tabs, with their whole name and what they are doing.
                 let controls = &mut self.tabs.active_mut().result_tabs_mut().controls;
                 redraw |= controls.pointer_move(px, py);
-                redraw |= if controls.tip(px, py).is_some() { self.tip.pointer_moved(px, py, now) } else { self.tip.hide() };
+                let tip = controls.tip(px, py).is_some() || self.strip.tab_at(px, py).is_some();
+                redraw |= if tip { self.tip.pointer_moved(px, py, now) } else { self.tip.hide() };
                 let mut ui = ui!(self, now);
                 redraw |= self.strip.handle(&mut ui, host, input).redraw();
                 redraw |= self.sidebar.handle(&mut ui, host, input, self.schemas.pane(self.tabs.active())).redraw();
@@ -280,12 +282,16 @@ impl AppState {
                         true
                     }
                     Reply::Action(TabsAction::Menu(i, at)) => {
-                        self.tab_strip_menu(i, at);
+                        self.tab_strip_menu(i, at, false);
+                        true
+                    }
+                    Reply::Action(TabsAction::StripMenu(at)) => {
+                        self.empty_strip_menu(at);
                         true
                     }
                     Reply::Action(TabsAction::Close(i)) => {
                         if let Some(tab) = self.tabs.id_at(i) {
-                            self.request_close(host, tab);
+                            self.request_close(host, tab, now);
                         }
                         true
                     }

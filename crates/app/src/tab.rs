@@ -96,6 +96,18 @@ impl Activity {
     }
 }
 
+/// What came in while a tab did not show, which its tab in the strip says until it shows:
+/// its run ended, or failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    Ended,
+    Failed,
+}
+
+/// The note of a result whose rest was still to be read when its tab closed, once the tab is
+/// reopened: the session that would have read it is gone.
+const REST_NOT_READ: &str = "the tab was closed before the rest was read";
+
 pub struct QueryTab {
     id: TabId,
     kind: TabKind,
@@ -125,6 +137,22 @@ pub struct QueryTab {
     /// results of the one that was zoomed, and its chart: that result shows when it comes,
     /// as that chart ([`QueryTab::show_when_run`]).
     show_run: Option<(RunId, usize, crate::results::chart::ChartSeed)>,
+    /// Kept at the left of the strip, out of the way of closing several tabs.
+    pinned: bool,
+    /// What came in since the tab last showed.
+    news: Option<News>,
+}
+
+/// What a closed tab showed of its runs (results, messages, charts, which of them showed),
+/// kept in memory for a while to come back with the tab ([`QueryTab::take_output`]), and the
+/// news of a run that ended while it did not show, as it was not seen yet.
+pub struct KeptOutput(TabOutput, Option<News>);
+
+impl KeptOutput {
+    /// The memory its results' rows take.
+    pub fn bytes(&self) -> u64 {
+        self.0.results.iter().map(|r| r.set.bytes()).sum()
+    }
 }
 
 /// What Ctrl+/ puts before a line in a tab on `engine`: its language's line comment, `//` in
@@ -313,6 +341,9 @@ struct RunState {
     paused: bool,
     /// A FetchMore was sent and its page has not come yet.
     fetch_pending: bool,
+    /// The last of the run's result sets that paused: a pause of it again is a page the user
+    /// asked for.
+    paused_set: Option<u32>,
     /// "Load the rest": every page of the paused result is fetched, not only near the end.
     load_all: bool,
     /// Its SQL as it was sent.
@@ -376,7 +407,65 @@ impl QueryTab {
             name: None,
             chart: Default::default(),
             show_run: None,
+            pinned: false,
+            news: None,
         }
+    }
+
+    /// Whether the tab is pinned at the left of the strip.
+    pub fn pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Pins the tab, or unpins it. Only the tab set calls it, which keeps pinned tabs first.
+    pub(crate) fn set_pinned(&mut self, on: bool) {
+        self.pinned = on && !self.is_mcp();
+    }
+
+    /// What came in since the tab last showed, if anything.
+    pub fn news(&self) -> Option<News> {
+        self.news
+    }
+
+    /// Whether result `set` of the run going on pauses for the first time, its first rows
+    /// waiting to be seen; a pause after that is a page the user asked for.
+    pub fn first_pause(&mut self, set: u32) -> bool {
+        let first = self.run.paused_set.is_none_or(|s| s < set);
+        if first {
+            self.run.paused_set = Some(set);
+        }
+        first
+    }
+
+    /// The tab's run ended, or failed, while another tab showed: the strip says so until the
+    /// tab shows. A failure stays news over a later run that ended well.
+    pub fn ran_unseen(&mut self, failed: bool) {
+        self.news = Some(if failed || self.news == Some(News::Failed) { News::Failed } else { News::Ended });
+    }
+
+    /// What the tab shows of its runs, taken out to come back with it once it is reopened;
+    /// `None` while a query runs (rows are still coming), and when there is nothing to show.
+    pub fn take_output(&mut self) -> Option<KeptOutput> {
+        if self.activity().running() || (self.output.results.is_empty() && self.output.messages.lines.is_empty()) {
+            return None;
+        }
+        Some(KeptOutput(std::mem::take(&mut self.output), self.news))
+    }
+
+    /// Shows `kept`, what a closed tab showed, in this tab, which reopened it on a new session,
+    /// with its news, if it was not seen. A result whose rest was still to be read stays as far
+    /// as it came, and says so: the session that would have read the rest is gone.
+    pub fn adopt_output(&mut self, kept: KeptOutput) {
+        let KeptOutput(mut out, news) = kept;
+        self.news = news;
+        out.drop_stale();
+        for r in &mut out.results {
+            if matches!(r.set.state(), ResultState::Paused | ResultState::Loading) {
+                r.set.set_state(ResultState::Truncated);
+                r.note = Some(REST_NOT_READ.to_string());
+            }
+        }
+        self.output = out;
     }
 
     /// The name the user gave the tab, if any.
@@ -427,11 +516,12 @@ impl QueryTab {
         self.kind == TabKind::User { proposed: true }
     }
 
-    /// The user looked at the tab: a proposed one is no longer marked.
+    /// The user looked at the tab: a proposed one is no longer marked, nor is what came in.
     pub fn seen(&mut self) {
         if let TabKind::User { proposed } = &mut self.kind {
             *proposed = false;
         }
+        self.news = None;
     }
 
     /// The connection the tab works on, as its profile is now (but where a change of the profile
@@ -659,19 +749,17 @@ impl QueryTab {
         false
     }
 
-    /// The tab as a question names it: the connection, after the name the user gave the tab or
-    /// else the file's, when there is one.
+    /// The tab by the name the user gave it, else its file's or "MCP", and its connection, as
+    /// sentences name tabs ("orders (ERP prod)"); an untitled tab by its connection alone. The
+    /// state's `tab_label` also names an untitled tab by the table its text reads.
     pub fn title(&self) -> String {
-        if let Some(name) = &self.name {
-            return format!("{name} · {}", self.connection.name);
-        }
-        if self.is_mcp() {
-            return format!("MCP · {}", self.connection.name);
-        }
-        match self.file().and_then(Path::file_name) {
-            Some(name) => format!("{} · {}", name.to_string_lossy(), self.connection.name),
-            None => self.connection.name.clone(),
-        }
+        let name = match (&self.name, self.is_mcp(), self.file().and_then(Path::file_name)) {
+            (Some(name), ..) => name.clone(),
+            (None, true, _) => "MCP".to_string(),
+            (None, false, Some(file)) => file.to_string_lossy().into_owned(),
+            (None, false, None) => return self.connection.name.clone(),
+        };
+        format!("{name} ({})", self.connection.name)
     }
 
     /// The connection's engine, which also says the language (and SQL dialect) the editor's

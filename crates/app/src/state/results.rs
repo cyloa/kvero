@@ -185,11 +185,21 @@ impl AppState {
                 if !self.run_ended(host, tab, *run, summary, now) {
                     return true;
                 }
+                // Ended where nobody looks: its tab in the strip says so until it shows. A
+                // cancel is the user's own doing.
+                if !summary.cancelled {
+                    self.news_elsewhere(tab, summary.error.is_some());
+                }
                 (false, true)
             }
-            TabEvent::Run { event: RunEvent::ResultState { .. }, .. } => {
+            TabEvent::Run { event: RunEvent::ResultState { set, state, .. }, .. } => {
                 self.settle_pending(tab, now);
-                (false, false)
+                // A result paused for the user to scroll is as far as the run goes unseen: its
+                // first rows are there to look at. Its later pauses are pages the user asked
+                // for, seen or not.
+                let first = *state == ResultState::Paused && self.tabs.get_mut(tab).is_some_and(|t| t.first_pause(*set));
+                let news = first && self.news_elsewhere(tab, false);
+                (false, news)
             }
             TabEvent::Transaction(TxState::Idle) | TabEvent::State(TabState::Disconnected) => {
                 self.session_freed(host, tab, now);
@@ -199,6 +209,17 @@ impl AppState {
         };
         let shows = self.tabs.active().id() == tab;
         matches!(ev, TabEvent::OpenFailed(_)) || (changed && (shows || started || ended))
+    }
+
+    /// Tab `tab`'s run ended, failed (`failed`) or paused while another tab showed: its tab
+    /// in the strip says so until it shows. Whether it does now.
+    fn news_elsewhere(&mut self, tab: TabId, failed: bool) -> bool {
+        if self.tabs.active().id() == tab {
+            return false;
+        }
+        let Some(t) = self.tabs.get_mut(tab) else { return false };
+        t.ran_unseen(failed);
+        true
     }
 
     /// Run `run` of tab `tab` ended with `summary`, and the tab has taken that in. What waited

@@ -7,7 +7,14 @@
 //! is there; it takes a click only where it shows.
 //!
 //! A badge the caller gives a tab (an open transaction's "TX") sits before the name on a chip
-//! of its colour, so it shows on every tab, not only the active one.
+//! of its colour, so it shows on every tab, not only the active one. News of a tab that does
+//! not show (its query ended, or failed) is a mark before the name: a mark, not a dot, as a dot
+//! before a name says its environment elsewhere.
+//!
+//! Pinned tabs come first and always show: they keep their width, carry their name without the
+//! connection, and a pin where the close button would be. A click on them does not close
+//! them, and a drag moves a pinned tab among the pinned ones only, and the others among the
+//! others.
 //!
 //! Tabs are as wide as their text, between a minimum and a maximum, and shrink to the minimum
 //! to fit. Past that, the ones that do not fit are counted on a "+N" button before the "+",
@@ -19,7 +26,9 @@
 //! with each neighbour whose middle the pointer crosses; the caller moves its own tab the same
 //! way ([`TabsAction::Move`]). Held past either end of overflowing tabs, it steps on into those
 //! that do not show. A double click asks for the tab's name to be typed ([`NameEdit`], over the
-//! tab), a right click for the tab's menu. A badge on a tab that does not fit tints "+N".
+//! tab), a right click for the tab's menu. A badge or news on a tab that does not fit tints
+//! "+N". Esc while a tab is dragged puts it back ([`Tabs::cancel_drag`]). On the strip past the
+//! tabs, a double click asks for a new tab and a right click for the strip's menu.
 
 use std::time::{Duration, Instant};
 
@@ -49,6 +58,11 @@ pub struct Tab {
     /// A short word before the name, in capitals on a chip of its colour, for what has to be
     /// seen on any tab, not only the active one (an open transaction). `None`: no chip.
     pub badge: Option<(String, u32)>,
+    /// Something came in since the tab last showed (its query ended, or failed): this icon in
+    /// this colour before the name. `None`: no mark.
+    pub news: Option<(Icon, u32)>,
+    /// Kept at the left, before the tabs that are not; the caller keeps those first.
+    pub pinned: bool,
 }
 
 impl Tab {
@@ -60,6 +74,16 @@ impl Tab {
     /// connects or waits has none).
     fn time(&self) -> Option<&str> {
         self.elapsed.as_deref().filter(|_| self.running)
+    }
+
+    /// Whether a dot goes before the name: a running query, a tab not looked at yet.
+    fn dotted(&self) -> bool {
+        self.running || self.fresh
+    }
+
+    /// The news mark before the name, if the tab has news and no dot.
+    fn news_mark(&self) -> Option<(Icon, u32)> {
+        self.news.filter(|_| !self.dotted())
     }
 }
 
@@ -76,6 +100,9 @@ pub enum TabsAction {
     Rename(usize),
     /// A right click on a tab: the caller shows the tab's menu at this point.
     Menu(usize, (i32, i32)),
+    /// A right click on the strip past the tabs: the caller shows the strip's menu (a new tab,
+    /// the closed one back) at this point.
+    StripMenu((i32, i32)),
     /// A tab dragged to another place: the strip moved its tab `from` to place `to`, and the
     /// caller moves its own the same way.
     Move {
@@ -87,8 +114,9 @@ pub enum TabsAction {
 /// A press on a tab that may become a drag: where it started, and where the tab is now.
 #[derive(Clone, Copy, Debug)]
 struct Drag {
-    /// The tab's place now.
+    /// The tab's place now, and where it was pressed, which Esc puts it back to.
     index: usize,
+    start: usize,
     /// Where the press was.
     from_x: f64,
     /// Where the pointer is now, and how far right of the tab's left edge it took the tab: the
@@ -109,12 +137,15 @@ const DRAG_STEP: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Hit {
+    /// Off the strip.
     #[default]
     None,
     Tab(usize),
     Close(usize),
     New,
     More,
+    /// On the strip, past the tabs and their buttons.
+    Empty,
 }
 
 /// Logical sizes, as the design has them: the new-tab button's width, a tab's padding at its
@@ -126,6 +157,12 @@ const PAD_RIGHT: f32 = 10.0;
 const MORE_PAD: f32 = 16.0;
 const CLOSE_HIT: f32 = 18.0;
 const STRIP_PAD: f32 = 4.0;
+/// The widest a pinned tab gets, the narrowest (a few letters of its name and the pin: the
+/// tooltip has the rest), the size of its pin, and of a news mark.
+const PINNED_MAX_WIDTH: f32 = 180.0;
+const PINNED_MIN_WIDTH: f32 = 72.0;
+const PIN_SIZE: f32 = 10.0;
+const NEWS_SIZE: f32 = 10.0;
 /// A badge's room either side of its word, and how much of its colour its chip takes over the
 /// tab's.
 const BADGE_PAD: f32 = 4.0;
@@ -137,6 +174,9 @@ pub struct Tabs {
     active: usize,
     /// The first tab shown when they overflow.
     first: usize,
+    /// How many tabs at the start the last layout kept in view: the pinned ones, or none when
+    /// even they did not fit and the strip scrolled over all its tabs.
+    fixed: usize,
     hover: Hit,
     rect: Rect,
     /// The active tab changed: the next layout scrolls it into view.
@@ -226,6 +266,35 @@ impl Tabs {
         self.drag = None;
     }
 
+    /// Esc while a tab is dragged: the tab goes back where it was pressed, and the strip lets
+    /// go of it. The move back (from its place now, to where it was), for the caller to make
+    /// too; `None` when it is there already or no tab is dragged.
+    pub fn cancel_drag(&mut self) -> Option<(usize, usize)> {
+        let d = self.drag.take().filter(|d| d.moving)?;
+        self.hover = Hit::None;
+        if d.index == d.start || d.index >= self.tabs.len() || d.start >= self.tabs.len() {
+            return None;
+        }
+        let tab = self.tabs.remove(d.index);
+        self.tabs.insert(d.start, tab);
+        self.active = d.start;
+        self.reveal = true;
+        Some((d.index, d.start))
+    }
+
+    /// The tab under (x, y) at the last draw, for its tooltip; none while a tab is held.
+    pub fn tab_at(&self, x: f64, y: f64) -> Option<usize> {
+        match self.hit(x, y) {
+            Hit::Tab(i) | Hit::Close(i) if self.drag.is_none() => Some(i),
+            _ => None,
+        }
+    }
+
+    /// How many tabs at the start are pinned.
+    fn pinned(&self) -> usize {
+        self.tabs.iter().take_while(|t| t.pinned).count()
+    }
+
     /// The strip's height for `ui`: 32 at the default font.
     pub fn height(ui: &Ui) -> i32 {
         TAB_BAR.height(ui)
@@ -241,22 +310,32 @@ impl Tabs {
     }
 
     /// Whether tab `i` shows its close button: under the pointer, and on the active tab unless
-    /// its time is at its end. The drawing and the pointer both go by it.
+    /// its time is at its end; never on a pinned tab, which shows its pin there. The drawing and
+    /// the pointer both go by it.
     fn shows_close(&self, i: usize) -> bool {
+        let Some(tab) = self.tabs.get(i).filter(|t| !t.pinned) else { return false };
         let hovered = matches!(self.hover, Hit::Tab(j) | Hit::Close(j) if j == i);
-        hovered || (i == self.active && self.tabs.get(i).is_some_and(|t| t.time().is_none()))
+        hovered || (i == self.active && tab.time().is_none())
     }
 
-    /// The width tab `i` would like: its text and marks, between the minimum and the maximum.
+    /// The width tab `i` would like: its text and marks, between the minimum and the maximum
+    /// (a pinned tab's, which has no connection after its name).
     fn natural_w(ui: &mut Ui, tab: &Tab, active: bool) -> i32 {
-        let mut mark = if tab.running || tab.fresh { ui.px(SMALL_DOT + GAP) } else { 0 };
+        let mut mark = if tab.dotted() {
+            ui.px(SMALL_DOT + GAP)
+        } else if tab.news_mark().is_some() {
+            ui.px(NEWS_SIZE + GAP)
+        } else {
+            0
+        };
         if let Some((word, _)) = &tab.badge {
             mark += Tabs::badge_w(ui, word) + ui.px(GAP);
         }
-        let detail = if tab.detail.is_empty() { 0 } else { ui.px(GAP) + ui.text.measure(&tab.detail, Tabs::detail_face(active)).ceil() as i32 };
+        let detail = if tab.detail.is_empty() || tab.pinned { 0 } else { ui.px(GAP) + ui.text.measure(&tab.detail, Tabs::detail_face(active)).ceil() as i32 };
         let w =
             ui.px(PANE_PAD) + mark + ui.text.measure(&tab.title, Face::Sans).ceil() as i32 + detail + ui.px(GAP) + Tabs::trailing_w(ui, tab) + ui.px(PAD_RIGHT);
-        w.clamp(ui.px(TAB_MIN_WIDTH), ui.px(TAB_MAX_WIDTH))
+        let max = if tab.pinned { PINNED_MAX_WIDTH } else { TAB_MAX_WIDTH };
+        w.clamp(ui.px(TAB_MIN_WIDTH), ui.px(max))
     }
 
     fn detail_face(active: bool) -> Face {
@@ -268,9 +347,13 @@ impl Tabs {
         ui.text.measure(word, Face::Caps).ceil() as i32 + 2 * ui.px(BADGE_PAD)
     }
 
+    /// Lays the strip out: the pinned tabs first, all of them, shrunk only to leave room for
+    /// one other; then the others as wide as they like, shrunk to fit, or past that as many as
+    /// fit at the minimum, the active one among them, and the rest counted on "+N".
     fn layout(&mut self, ui: &mut Ui) -> Layout {
         let r = self.rect;
         let n = self.tabs.len();
+        let p = self.pinned();
         let pad = ui.px(STRIP_PAD);
         let new_w = ui.px(NEW_W);
         let avail = (r.w - pad - new_w).max(0);
@@ -282,51 +365,56 @@ impl Tabs {
             let b = ui.px(CLOSE_HIT);
             Rect::new(t.right() - ui.px(PAD_RIGHT) - ui.px(CLOSE_SIZE) - (b - ui.px(CLOSE_SIZE)) / 2, t.y + (t.h - b) / 2, b, b)
         };
-        let total: i32 = want.iter().sum();
+        let more_w = ui.text.measure(&format!("+{n}"), Face::MonoTiny).ceil() as i32 + ui.px(MORE_PAD);
+        // Pinned tabs always show, leaving room for one other tab, and for "+N" when there are
+        // more; they get narrower than the others first. When even they do not fit at their
+        // narrowest, the strip scrolls over all its tabs as if none were pinned, rather than
+        // push the others and "+" off its end.
+        let room = (avail
+            - match n - p {
+                0 => 0,
+                1 => min_w,
+                _ => min_w + more_w,
+            })
+        .max(0);
+        let mut pinned_w = shrink(&want[..p], room, ui.px(PINNED_MIN_WIDTH));
+        let p = if pinned_w.iter().sum::<i32>() <= room {
+            p
+        } else {
+            pinned_w.clear();
+            0
+        };
+        self.fixed = p;
+        let avail = (avail - pinned_w.iter().sum::<i32>()).max(0);
+        let rest = &want[p..];
+        let total: i32 = rest.iter().sum();
         let (shown, widths): (Vec<usize>, Vec<i32>) = if total <= avail {
-            self.first = 0;
-            ((0..n).collect(), want)
-        } else if n as i32 * min_w <= avail {
+            self.first = p;
+            ((p..n).collect(), rest.to_vec())
+        } else if (n - p) as i32 * min_w <= avail {
             // Shrink: the widest give way first, none under the minimum.
-            self.first = 0;
-            let mut w = want.clone();
-            let mut over = total - avail;
-            while over > 0 {
-                let widest = *w.iter().max().unwrap_or(&min_w);
-                if widest <= min_w {
-                    break;
-                }
-                let count = w.iter().filter(|&&x| x == widest).count() as i32;
-                let next = w.iter().copied().filter(|&x| x < widest).max().unwrap_or(min_w).max(min_w);
-                let step = ((widest - next) * count).min(over);
-                let each = (step + count - 1) / count;
-                for x in w.iter_mut().filter(|x| **x == widest) {
-                    *x -= each.min(*x - min_w);
-                }
-                over -= step;
-            }
-            ((0..n).collect(), w)
+            self.first = p;
+            ((p..n).collect(), shrink(rest, avail, min_w))
         } else {
             // Overflow: as many as fit at the minimum, the active one among them, and the rest
             // counted on "+N".
-            let more_w = ui.text.measure(&format!("+{n}"), Face::MonoTiny).ceil() as i32 + ui.px(MORE_PAD);
-            let fit = (((avail - more_w) / min_w).max(1) as usize).min(n);
-            if std::mem::take(&mut self.reveal) {
+            let fit = (((avail - more_w) / min_w).max(1) as usize).min(n - p);
+            if std::mem::take(&mut self.reveal) && self.active >= p {
                 if self.active < self.first {
                     self.first = self.active;
                 } else if self.active >= self.first + fit {
                     self.first = self.active + 1 - fit;
                 }
             }
-            self.first = self.first.min(n - fit);
-            let w = ((avail - more_w) / fit as i32).min(ui.px(TAB_MAX_WIDTH));
+            self.first = self.first.clamp(p, n - fit);
+            let w = ((avail - more_w) / fit as i32).clamp(0, ui.px(TAB_MAX_WIDTH));
             ((self.first..self.first + fit).collect(), vec![w; fit])
         };
         let mut x = r.x + pad;
-        let mut tabs = Vec::with_capacity(shown.len());
-        for (i, w) in shown.iter().zip(&widths) {
+        let mut tabs = Vec::with_capacity(p + shown.len());
+        for (i, w) in (0..p).zip(&pinned_w).chain(shown.iter().copied().zip(&widths)) {
             let t = Rect::new(x, y, *w, h);
-            tabs.push((*i, t, close_of(t, ui)));
+            tabs.push((i, t, close_of(t, ui)));
             x += w;
         }
         let more = (tabs.len() < n).then(|| {
@@ -358,7 +446,7 @@ impl Tabs {
         if l.more.is_some_and(|m| m.contains(x, y)) {
             return Hit::More;
         }
-        Hit::None
+        Hit::Empty
     }
 
     pub fn draw(&mut self, c: &mut Canvas, ui: &mut Ui, r: Rect) {
@@ -381,12 +469,14 @@ impl Tabs {
             self.draw_tab(c, ui, i, Rect::new(tr.x, tr.y, tr.w, r.bottom() - rail - tr.y), close, was);
         }
         // The dragged tab over the others, under the pointer where it took the tab, within the
-        // strip's tabs; its place shows empty.
+        // tabs of its kind (pinned or not); its place shows empty.
         if let Some(d) = dragged
             && let Some(&(i, tr, close)) = l.tabs.iter().find(|(j, _, _)| *j == d.index)
         {
-            let lo = r.x + ui.px(STRIP_PAD);
-            let hi = (l.more.map_or(l.new.x, |m| m.x) - tr.w).max(lo);
+            let p = self.pinned();
+            let pinned_end = l.tabs.iter().take_while(|(j, _, _)| *j < p).last().map_or(r.x + ui.px(STRIP_PAD), |(_, t, _)| t.right());
+            let (lo, end) = if i < p { (r.x + ui.px(STRIP_PAD), pinned_end) } else { (pinned_end, l.more.map_or(l.new.x, |m| m.x)) };
+            let hi = (end - tr.w).max(lo);
             let x = ((d.x - d.grab).round() as i32).clamp(lo, hi);
             let (dx, h) = (x - tr.x, r.bottom() - rail - tr.y);
             let moved = Rect::new(x, tr.y, tr.w, h);
@@ -396,10 +486,11 @@ impl Tabs {
             c.fill(Rect::new(moved.right() - 1, moved.y, 1, h), t.line);
         }
         c.set_clip(r.intersect(&was));
-        // "+N", tinted by the badge of a tab it holds, and "+".
+        // "+N", tinted by the badge of a tab it holds, else by its news, and "+".
         if let Some(m) = l.more {
             let label = format!("+{}", self.tabs.len() - l.tabs.len());
-            let flag = (0..self.tabs.len()).filter(|i| !l.tabs.iter().any(|(j, _, _)| j == i)).find_map(|i| self.tabs[i].badge.as_ref().map(|b| b.1));
+            let hidden: Vec<&Tab> = (0..self.tabs.len()).filter(|i| !l.tabs.iter().any(|(j, _, _)| j == i)).map(|i| &self.tabs[i]).collect();
+            let flag = hidden.iter().find_map(|t| t.badge.as_ref().map(|b| b.1)).or_else(|| hidden.iter().find_map(|t| t.news.map(|n| n.1)));
             let chip = m.inset(ui.px(2.0), ui.px(5.0));
             if self.hover == Hit::More {
                 c.round_rect(chip, ROW_RADIUS * ui.scale, t.hover);
@@ -442,9 +533,14 @@ impl Tabs {
             }
             let mut x = tr.x + ui.px(PANE_PAD);
             let ty = ui.text_y(tr, Face::Sans);
-            if tab.running || tab.fresh {
+            // A running query's dot, a ring on a tab not looked at yet, else the news.
+            if tab.dotted() {
                 super::dot(c, ui, tr, x, SMALL_DOT, t.accent, tab.running);
                 x += ui.px(SMALL_DOT + GAP);
+            } else if let Some((icon, color)) = tab.news_mark() {
+                let s = ui.px(NEWS_SIZE);
+                icons::draw_sized(c, ui, icon, Rect::new(x, tr.y + (tr.h - s) / 2, s, s), NEWS_SIZE, color);
+                x += s + ui.px(GAP);
             }
             if let Some((word, color)) = &tab.badge {
                 let w = Tabs::badge_w(ui, word);
@@ -455,8 +551,8 @@ impl Tabs {
                 x += w + ui.px(GAP);
             }
             // The end: the close button under the pointer and on the active tab that shows no
-            // time ([`Tabs::shows_close`]); else a running tab's time, an unsaved tab's dot, or
-            // nothing.
+            // time ([`Tabs::shows_close`]); else a running tab's time, an unsaved tab's dot, a
+            // pinned tab's pin, or nothing.
             let end = tr.right() - ui.px(PAD_RIGHT);
             let trailing = if self.shows_close(i) {
                 let over = self.hover == Hit::Close(i);
@@ -474,6 +570,10 @@ impl Tabs {
                 let d = ui.px(SMALL_DOT);
                 super::dot(c, ui, tr, end - ui.px(CLOSE_SIZE) / 2 - d / 2, SMALL_DOT, t.fg_muted, true);
                 ui.px(CLOSE_SIZE)
+            } else if tab.pinned {
+                let b = ui.px(CLOSE_SIZE);
+                icons::draw_sized(c, ui, Icon::Pin, Rect::new(end - b, tr.y + (tr.h - b) / 2, b, b), PIN_SIZE, if active { t.fg_muted } else { t.fg_faint });
+                b
             } else {
                 0
             };
@@ -481,12 +581,14 @@ impl Tabs {
             // connection, then the name.
             let room = (end - if trailing > 0 { trailing + ui.px(GAP) } else { 0 } - x).max(0);
             let name_w = ui.text.measure(&tab.title, Face::Sans).ceil() as i32;
-            let name = ui.text.fit_middle(&tab.title, Face::Sans, room).into_owned();
+            // Cut in the middle, so a file keeps its end; a pinned tab, narrowed further, keeps
+            // the start of its name, which is what tells it from the others.
+            let name = if tab.pinned { tab.title.clone() } else { ui.text.fit_middle(&tab.title, Face::Sans, room).into_owned() };
             ui.text.draw(c, (x, ty), &name, Face::Sans, if active { t.fg } else { t.fg_muted }, room);
             let dx = x + name_w + ui.px(GAP);
             let face = Tabs::detail_face(active);
             let detail_room = x + room - dx;
-            if !tab.detail.is_empty() && detail_room > ui.px(24.0) {
+            if !tab.detail.is_empty() && !tab.pinned && detail_room > ui.px(24.0) {
                 let color = if active { t.fg_muted } else { t.fg_faint };
                 ui.text.draw(c, (dx, ui.text_y(tr, face)), &tab.detail, face, color, detail_room);
             }
@@ -518,13 +620,17 @@ impl Tabs {
                 let before = std::mem::replace(&mut self.pressed, if button == MouseButton::Left { h } else { Hit::None });
                 match (button, h) {
                     (_, Hit::None) => Reply::Ignored,
+                    // A pinned tab closes only on purpose: from its menu, or Ctrl+W.
+                    (MouseButton::Middle, Hit::Tab(i) | Hit::Close(i)) if self.tabs.get(i).is_some_and(|t| t.pinned) => Reply::Handled,
                     (MouseButton::Middle, Hit::Tab(i) | Hit::Close(i)) => Reply::Action(TabsAction::Close(i)),
                     (MouseButton::Right, Hit::Tab(i) | Hit::Close(i)) => Reply::Action(TabsAction::Menu(i, (x as i32, y as i32))),
+                    (MouseButton::Right, Hit::Empty) => Reply::Action(TabsAction::StripMenu((x as i32, y as i32))),
+                    (MouseButton::Left, Hit::Empty) if clicks >= 2 && before == h => Reply::Action(TabsAction::New),
                     (MouseButton::Left, Hit::Tab(i)) if clicks >= 2 && before == h => Reply::Action(TabsAction::Rename(i)),
                     (MouseButton::Left, Hit::Tab(i)) => {
                         self.active = i;
                         let grab = x - self.tab_rect(i).map_or(x, |r| f64::from(r.x));
-                        self.drag = Some(Drag { index: i, from_x: x, x, grab, moving: false, stepped: None });
+                        self.drag = Some(Drag { index: i, start: i, from_x: x, x, grab, moving: false, stepped: None });
                         Reply::Action(TabsAction::Select(i))
                     }
                     (MouseButton::Left, Hit::Close(i)) => Reply::Action(TabsAction::Close(i)),
@@ -566,19 +672,26 @@ impl Tabs {
             self.drag = None;
             return Reply::Handled;
         }
+        // A pinned tab moves among the pinned ones, the others among the others.
+        let p = self.pinned();
+        let (lo, hi) = if cur < p { (0, p) } else { (p, n) };
         let l = &self.laid;
         let mid = |r: &Rect| f64::from(r.x) + f64::from(r.w) / 2.0;
-        let right = l.tabs.iter().filter(|(j, r, _)| *j > cur && x > mid(r)).map(|(j, _, _)| *j).max();
-        let left = l.tabs.iter().filter(|(j, r, _)| *j < cur && x < mid(r)).map(|(j, _, _)| *j).min();
+        let group: Vec<&(usize, Rect, Rect)> = l.tabs.iter().filter(|(j, _, _)| (lo..hi).contains(j)).collect();
+        let right = group.iter().filter(|(j, r, _)| *j > cur && x > mid(r)).map(|(j, _, _)| *j).max();
+        let left = group.iter().filter(|(j, r, _)| *j < cur && x < mid(r)).map(|(j, _, _)| *j).min();
         let mut to = right.or(left);
+        // Pinned tabs show (unless even they do not fit): only the others step into those that
+        // do not.
         if to.is_none()
+            && cur >= self.fixed
             && l.more.is_some()
-            && let (Some((_, first, _)), Some((_, last, _))) = (l.tabs.first(), l.tabs.last())
+            && let (Some((_, first, _)), Some((_, last, _))) = (group.first(), group.last())
             && d.stepped.is_none_or(|at| ui.now.saturating_duration_since(at) >= DRAG_STEP)
         {
-            if x > f64::from(last.right()) && cur + 1 < n {
+            if x > f64::from(last.right()) && cur + 1 < hi {
                 to = Some(cur + 1);
-            } else if x < f64::from(first.x) && cur > 0 {
+            } else if x < f64::from(first.x) && cur > lo {
                 to = Some(cur - 1);
             }
             if to.is_some() {
@@ -601,15 +714,38 @@ impl Tabs {
         Reply::Action(TabsAction::Move { from: cur, to })
     }
 
-    /// Scrolls overflowing tabs by `by`: the next draw lays them out from there.
+    /// Scrolls overflowing tabs by `by`: the next draw lays them out from there. The pinned
+    /// ones stay.
     fn scroll_by(&mut self, by: isize) {
-        let n = self.tabs.len();
-        let fit = self.laid.tabs.len().max(1);
-        if self.laid.more.is_none() || fit >= n {
+        let (n, p) = (self.tabs.len(), self.fixed);
+        let fit = self.laid.tabs.iter().filter(|(i, _, _)| *i >= p).count().max(1);
+        if self.laid.more.is_none() || p + fit >= n {
             return;
         }
-        self.first = (self.first as isize + by).clamp(0, (n - fit) as isize) as usize;
+        self.first = (self.first as isize + by).clamp(p as isize, (n - fit) as isize) as usize;
     }
+}
+
+/// Widths `want` made to fit `avail` where they do not: the widest give way first, none under
+/// `min`, so they may still not fit.
+fn shrink(want: &[i32], avail: i32, min: i32) -> Vec<i32> {
+    let mut w = want.to_vec();
+    let mut over = w.iter().sum::<i32>() - avail;
+    while over > 0 {
+        let widest = *w.iter().max().unwrap_or(&min);
+        if widest <= min {
+            break;
+        }
+        let count = w.iter().filter(|&&x| x == widest).count() as i32;
+        let next = w.iter().copied().filter(|&x| x < widest).max().unwrap_or(min).max(min);
+        let step = ((widest - next) * count).min(over);
+        let each = (step + count - 1) / count;
+        for x in w.iter_mut().filter(|x| **x == widest) {
+            *x -= each.min(*x - min);
+        }
+        over -= step;
+    }
+    w
 }
 
 /// A tab's name typed in place: a field over the tab, with the name selected. Enter, or a
@@ -1006,5 +1142,139 @@ mod tests {
         let mut c = Canvas::new(&mut buf, 800, 40);
         tabs.draw(&mut c, &mut ui, Rect::new(0, 0, 800, 32));
         assert_eq!(tabs.laid.tabs[0].1.w, 260, "capped at the maximum");
+    }
+
+    /// Pinned tabs come first and all show while the others overflow: the wheel scrolls only
+    /// the others, a pinned tab has no close button and a middle click leaves it, and a drag
+    /// keeps each tab among its kind.
+    #[test]
+    fn pinned_tabs_stay_at_the_left() {
+        let (Some(mut text), theme, mut host) = (Text::for_test(13.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let mut tabs = Tabs::new();
+        let mut list: Vec<Tab> = (0..2).map(|i| Tab { pinned: true, detail: "ACME ERP prod".into(), ..Tab::new(&format!("Pinned {i}")) }).collect();
+        list.extend((0..20).map(|i| Tab::new(&format!("Query {i}"))));
+        tabs.set_tabs(list);
+        tabs.set_active(21);
+        let mut buf = vec![0u32; 800 * 40];
+        let r = Rect::new(0, 0, 800, 32);
+        tabs.draw(&mut Canvas::new(&mut buf, 800, 40), &mut ui, r);
+        let shown = |tabs: &Tabs| tabs.laid.tabs.iter().map(|(i, _, _)| *i).collect::<Vec<_>>();
+        let s = shown(&tabs);
+        assert_eq!((s[0], s[1], *s.last().unwrap()), (0, 1, 21), "{s:?}");
+        let p0 = tabs.tab_rect(0).unwrap();
+        assert!(p0.w >= 120 && p0.w <= 180, "no wider than a pinned tab gets, its connection left out: {p0:?}");
+        assert!(tabs.laid.more.is_some());
+        for _ in 0..30 {
+            tabs.handle(&mut ui, &mut host, &Input::WheelLines { x: 0.0, y: 1.0, mods: ModifiersState::empty() });
+        }
+        tabs.draw(&mut Canvas::new(&mut buf, 800, 40), &mut ui, r);
+        assert_eq!(shown(&tabs)[..3], [0, 1, 2], "scrolled back to the first of the others, the pinned ones still there");
+        assert_eq!(tabs.tab_at(f64::from(p0.x + 10), 10.0), Some(0));
+        // No close button, by the pointer or a middle click.
+        let (_, _, close) = tabs.laid.tabs[0];
+        let (cx, cy) = (close.x + close.w / 2, close.y + close.h / 2);
+        tabs.handle(&mut ui, &mut host, &Input::PointerMove { x: f64::from(cx), y: f64::from(cy) });
+        assert_eq!(tabs.handle(&mut ui, &mut host, &press(cx, cy, MouseButton::Middle)), Reply::Handled);
+        assert_eq!(tabs.handle(&mut ui, &mut host, &press(cx, cy, MouseButton::Left)), Reply::Action(TabsAction::Select(0)));
+        // Dragged right, the first pinned tab passes the second and stops there.
+        let at = |x: i32| Input::PointerMove { x: f64::from(x), y: 10.0 };
+        let p1 = tabs.tab_rect(1).unwrap();
+        tabs.handle(&mut ui, &mut host, &at(cx + 20));
+        assert_eq!(tabs.handle(&mut ui, &mut host, &at(p1.x + p1.w / 2 + 2)), Reply::Action(TabsAction::Move { from: 0, to: 1 }));
+        tabs.draw(&mut Canvas::new(&mut buf, 800, 40), &mut ui, r);
+        assert_eq!(tabs.handle(&mut ui, &mut host, &at(780)), Reply::Redraw, "not among the others");
+        tabs.handle(&mut ui, &mut host, &Input::Release { x: 780.0, y: 10.0, button: MouseButton::Left });
+        assert_eq!(tabs.tabs()[..3].iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["Pinned 1", "Pinned 0", "Query 0"]);
+        // Nor does another tab go among them.
+        tabs.draw(&mut Canvas::new(&mut buf, 800, 40), &mut ui, r);
+        let q = tabs.tab_rect(2).unwrap();
+        tabs.handle(&mut ui, &mut host, &press(q.x + 10, 10, MouseButton::Left));
+        tabs.handle(&mut ui, &mut host, &at(q.x + 30));
+        assert_eq!(tabs.handle(&mut ui, &mut host, &at(5)), Reply::Redraw);
+        tabs.handle(&mut ui, &mut host, &Input::Release { x: 5.0, y: 10.0, button: MouseButton::Left });
+        assert_eq!(tabs.tabs()[2].title, "Query 0");
+    }
+
+    /// More pinned tabs than fit: none of the strip goes past its end. The pinned ones leave
+    /// room for another tab and "+N" while they fit at the narrowest; past that the strip
+    /// scrolls over all its tabs.
+    #[test]
+    fn too_many_pinned_tabs() {
+        let (Some(mut text), theme) = (Text::for_test(13.0), Theme::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let mut buf = vec![0u32; 560 * 40];
+        let r = Rect::new(0, 0, 560, 32);
+        let mut tabs = Tabs::new();
+        for pinned in [2, 3, 5, 9] {
+            let mut list: Vec<Tab> = (0..pinned).map(|i| Tab { pinned: true, ..Tab::new(&format!("Pinned tab {i}")) }).collect();
+            list.extend((0..6).map(|i| Tab::new(&format!("Query {i}"))));
+            tabs.set_tabs(list);
+            tabs.set_active(pinned + 5);
+            tabs.draw(&mut Canvas::new(&mut buf, 560, 40), &mut ui, r);
+            let l = &tabs.laid;
+            assert!(l.tabs.iter().all(|(_, t, _)| t.w > 0 && t.right() <= r.right()), "{pinned} pinned: {:?}", l.tabs);
+            assert!(l.new.right() <= r.right() && l.more.is_some_and(|m| m.right() <= l.new.x), "{pinned} pinned: {l:?}");
+            assert!(l.tabs.iter().any(|(i, _, _)| *i == pinned + 5), "{pinned} pinned: the active tab shows");
+            let shown_pinned = l.tabs.iter().filter(|(i, _, _)| *i < pinned).count();
+            assert_eq!(shown_pinned == pinned, pinned <= 5, "{pinned} pinned: all shown while they fit, else scrolled");
+        }
+    }
+
+    /// On the strip past the tabs a double click asks for a new tab, and a right click for the
+    /// strip's menu; a double click whose first click was on a tab does not. Esc while a tab is
+    /// dragged puts it back where it was pressed.
+    #[test]
+    fn the_empty_strip_and_a_drag_called_off() {
+        let (Some(mut text), theme, mut host) = (Text::for_test(13.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let mut tabs = Tabs::new();
+        tabs.set_tabs(["a", "b", "c"].map(Tab::new).to_vec());
+        let mut buf = vec![0u32; 800 * 40];
+        let r = Rect::new(0, 0, 800, 32);
+        tabs.draw(&mut Canvas::new(&mut buf, 800, 40), &mut ui, r);
+        let x = tabs.laid.new.right() + 50;
+        let second = |x: i32| Input::Press { x: f64::from(x), y: 10.0, button: MouseButton::Left, clicks: 2, mods: ModifiersState::empty() };
+        assert_eq!(tabs.handle(&mut ui, &mut host, &press(x, 10, MouseButton::Left)), Reply::Handled);
+        assert_eq!(tabs.handle(&mut ui, &mut host, &second(x)), Reply::Action(TabsAction::New));
+        assert_eq!(tabs.handle(&mut ui, &mut host, &press(x, 10, MouseButton::Right)), Reply::Action(TabsAction::StripMenu((x, 10))));
+        let a = tabs.tab_rect(0).unwrap();
+        tabs.handle(&mut ui, &mut host, &press(a.x + 10, 10, MouseButton::Left));
+        tabs.handle(&mut ui, &mut host, &Input::Release { x: f64::from(a.x + 10), y: 10.0, button: MouseButton::Left });
+        assert_eq!(tabs.handle(&mut ui, &mut host, &second(x)), Reply::Handled, "its first click was on a tab");
+        // Dragged past b and c, then Esc.
+        let at = |x: i32| Input::PointerMove { x: f64::from(x), y: 10.0 };
+        tabs.handle(&mut ui, &mut host, &press(a.x + 10, 10, MouseButton::Left));
+        assert_eq!(tabs.cancel_drag(), None, "held, not dragged");
+        tabs.handle(&mut ui, &mut host, &press(a.x + 10, 10, MouseButton::Left));
+        tabs.handle(&mut ui, &mut host, &at(a.x + 30));
+        let c = tabs.tab_rect(2).unwrap();
+        assert!(matches!(tabs.handle(&mut ui, &mut host, &at(c.right() - 5)), Reply::Action(TabsAction::Move { from: 0, to: 2 })));
+        assert_eq!(tabs.cancel_drag(), Some((2, 0)));
+        assert_eq!(tabs.tabs().iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!((tabs.active(), tabs.holds()), (0, false));
+        assert_eq!(tabs.handle(&mut ui, &mut host, &Input::Release { x: f64::from(c.right() - 5), y: 10.0, button: MouseButton::Left }), Reply::Ignored);
+    }
+
+    /// News on a tab that does not fit tints "+N" in its colour; a badge there comes first.
+    #[test]
+    fn hidden_news_tints_the_more_button() {
+        let (Some(mut text), theme) = (Text::for_test(13.0), Theme::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let tinted = |news: Option<u32>, badge: bool, ui: &mut Ui| {
+            let mut tabs = Tabs::new();
+            let mut list: Vec<Tab> = (0..20).map(|i| Tab::new(&format!("Query {i}"))).collect();
+            list[0].news = news.map(|col| (Icon::Error, col));
+            list[1].badge = badge.then(|| ("TX".into(), theme.warn));
+            tabs.set_tabs(list);
+            tabs.set_active(19);
+            let mut buf = vec![0u32; 800 * 40];
+            tabs.draw(&mut Canvas::new(&mut buf, 800, 40), ui, Rect::new(0, 0, 800, 32));
+            let m = tabs.laid.more.expect("a +N button");
+            [theme.error, theme.warn].map(|col| (0..32).any(|y| (m.x..m.right()).any(|x| buf[(y * 800 + x) as usize] == lerp(theme.chrome, col, BADGE_TINT))))
+        };
+        assert_eq!(tinted(Some(theme.error), false, &mut ui), [true, false]);
+        assert_eq!(tinted(Some(theme.error), true, &mut ui), [false, true], "the badge first");
+        assert_eq!(tinted(None, false, &mut ui), [false, false]);
     }
 }

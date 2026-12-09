@@ -412,6 +412,11 @@ impl Hub {
     }
 
     /// MCP tab `tab` closed: what it was doing for the clients is cancelled, and they hear so.
+    /// Whether MCP tab `tab` does something for a client that closing it would cancel.
+    pub fn serving(&self, tab: TabId) -> bool {
+        self.lanes.get(&tab).is_some_and(McpLane::holds_calls)
+    }
+
     pub fn close_lane(&mut self, tab: TabId) {
         let Some(lane) = self.lanes.remove(&tab) else { return };
         for call in lane.close() {

@@ -171,6 +171,8 @@ pub enum Modal {
         tab: TabId,
         edit: Box<NameEdit>,
     },
+    /// A tab found by typing (Ctrl+Shift+O).
+    TabFinder(Box<super::tab_menu::TabFinder>),
 }
 
 impl Modal {
@@ -194,6 +196,7 @@ impl Modal {
             Modal::UploadPick(p) => p.palette.as_mut(),
             Modal::Upload(f) => f.as_mut(),
             Modal::Rename { edit, .. } => edit.as_mut(),
+            Modal::TabFinder(f) => f.palette.as_mut(),
         }
     }
 
@@ -208,6 +211,7 @@ impl Modal {
             Modal::Switcher { palette, .. } => palette.animating(),
             Modal::History(h) => h.palette.animating(),
             Modal::UploadPick(p) => p.palette.animating(),
+            Modal::TabFinder(f) => f.palette.animating(),
             _ => false,
         }
     }
@@ -372,6 +376,8 @@ enum Then {
     Upload(UploadButton),
     /// A tab's name, typed in place.
     Renamed(TabId, String),
+    /// A tab found by typing, to show.
+    GoToTab(TabId),
 }
 
 impl<A> ModalReply<A> {
@@ -419,6 +425,11 @@ impl AppState {
         let then = match top {
             Modal::Switcher { palette, ids } => match palette.handle(&mut ui, host, input) {
                 Reply::Action(PaletteAction::Chosen { index, alt }) => Then::Switch { id: ids[index].clone(), alt },
+                Reply::Action(PaletteAction::Closed) => Then::Close,
+                r => Then::Redraw(r.redraw()),
+            },
+            Modal::TabFinder(f) => match f.palette.handle(&mut ui, host, input) {
+                Reply::Action(PaletteAction::Chosen { index, .. }) => f.tab(index).map_or(Then::Close, Then::GoToTab),
                 Reply::Action(PaletteAction::Closed) => Then::Close,
                 r => Then::Redraw(r.redraw()),
             },
@@ -496,6 +507,10 @@ impl AppState {
             Then::Switch { id, alt } => {
                 self.pop_modal(host);
                 self.open_connection(host, &id, alt);
+            }
+            Then::GoToTab(tab) => {
+                self.pop_modal(host);
+                self.activate(host, tab);
             }
             Then::Conn(b) => self.conn_button(host, b, now),
             Then::Ssh(b) => self.ssh_button(host, b, now),

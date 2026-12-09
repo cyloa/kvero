@@ -746,3 +746,132 @@ fn switcher_snapshots() {
         r.key(NamedKey::Escape, NONE);
     }
 }
+
+/// The tab strip with two pinned tabs, news of a run that ended and of one that failed while
+/// another tab showed, a tab's tooltip, and the tab finder.
+#[test]
+#[ignore = "writes snapshot images to look at; see the file header"]
+fn tab_snapshots() {
+    for (variant, theme, scale) in variants() {
+        let Some(mut r) = Rig::builder().connections(SWITCHER_CONNS).theme(theme.clone(), scale).scripted() else { return };
+        let s = |r: &mut Rig, name: &str| r.snap(&format!("tabs-{name}-{variant}"));
+        let tabs = [
+            ("Billing PROD", "SELECT * FROM invoices"),
+            ("Webshop PROD", "SELECT * FROM orders"),
+            ("Bookings TEST", "SELECT * FROM shipments"),
+            ("geodata", "SELECT * FROM stock"),
+            ("crm-reporting", "SELECT * FROM visits"),
+        ];
+        for (i, (conn, sql)) in tabs.iter().enumerate() {
+            if i > 0 {
+                r.chord("t", M::CONTROL);
+            }
+            r.switch_to(conn);
+            r.set_sql(sql);
+        }
+        for i in [1, 2] {
+            r.chord(&i.to_string(), M::CONTROL);
+            let t = r.strip_tab(i - 1);
+            r.click(t.x + t.w / 2, t.y + t.h / 2, MouseButton::Right);
+            r.menu_pick("Pin tab");
+        }
+        // Shipments and stock run, and end while visits shows: one well, one failing.
+        let ids: Vec<_> = r.tabs().iter().map(|t| t.id()).collect();
+        for i in [3, 4] {
+            r.chord(&i.to_string(), M::CONTROL);
+            r.key(NamedKey::Enter, M::CONTROL);
+        }
+        let (ok, failing) = (r.start(ids[2]), r.start(ids[3]));
+        r.chord("5", M::CONTROL);
+        ok.select(&mut r, "n", &[1, 2, 3]);
+        ok.done(&mut r);
+        failing.failed(&mut r, DbError::new(Stage::Query, "no such table: stock"));
+        s(&mut r, "01-strip");
+        let t = r.strip_tab(3);
+        r.rest_on(t.x + t.w / 2, t.y + t.h / 2);
+        s(&mut r, "02-tooltip");
+        r.chord("O", M::CONTROL | M::SHIFT);
+        s(&mut r, "03-finder");
+        r.type_text("prod");
+        s(&mut r, "04-finder-filtered");
+        r.key(NamedKey::Escape, NONE);
+        // A pinned tab's menu, the shown tab's from the keyboard, the strip's past the tabs.
+        let t = r.strip_tab(0);
+        r.click(t.x + t.w / 2, t.y + t.h / 2, MouseButton::Right);
+        s(&mut r, "05-pinned-menu");
+        r.key(NamedKey::Escape, NONE);
+        r.key(NamedKey::F10, M::SHIFT);
+        s(&mut r, "06-menu-from-keys");
+        r.key(NamedKey::Escape, NONE);
+        let (x, y) = (r.layout().tabs.right() - 40, t.y + t.h / 2);
+        r.click(x, y, MouseButton::Right);
+        s(&mut r, "07-strip-menu");
+        r.key(NamedKey::Escape, NONE);
+        // Close others on the shown tab, then the menu offers them all back, and they come.
+        let t = r.strip_tab(4);
+        r.click(t.x + t.w / 2, t.y + t.h / 2, MouseButton::Right);
+        r.menu_pick("Close others");
+        if !r.no_modal() {
+            s(&mut r, "08-close-others-question");
+            r.key(NamedKey::Enter, NONE);
+        }
+        r.click(x, y, MouseButton::Right);
+        s(&mut r, "09-reopen-several");
+        r.key(NamedKey::Escape, NONE);
+        r.chord("T", M::CONTROL | M::SHIFT);
+        s(&mut r, "10-reopened");
+    }
+}
+
+/// The strip in a narrow window: two pinned tabs, and news on tabs hidden behind "+N".
+#[test]
+#[ignore = "writes snapshot images to look at; see the file header"]
+fn tab_overflow_snapshots() {
+    for (variant, theme, scale) in variants() {
+        let Some(mut r) = Rig::builder().connections(SWITCHER_CONNS).theme(theme.clone(), scale).window(820, 600).scripted() else { return };
+        let s = |r: &mut Rig, name: &str| r.snap(&format!("tabs-narrow-{name}-{variant}"));
+        let tabs = ["invoices", "orders", "shipments", "stock", "visits", "payments", "returns"];
+        for (i, table) in tabs.iter().enumerate() {
+            if i > 0 {
+                r.chord("t", M::CONTROL);
+            }
+            r.switch_to(if i < 2 { "Billing PROD" } else { "geodata" });
+            r.set_sql(&format!("SELECT * FROM {table}"));
+        }
+        for i in [1, 2] {
+            r.chord(&i.to_string(), M::CONTROL);
+            r.key(NamedKey::F10, M::SHIFT);
+            r.menu_pick("Pin tab");
+        }
+        let ids: Vec<_> = r.tabs().iter().map(|t| t.id()).collect();
+        r.chord("3", M::CONTROL);
+        r.key(NamedKey::Enter, M::CONTROL);
+        let run = r.start(ids[2]);
+        r.chord("9", M::CONTROL);
+        run.failed(&mut r, DbError::new(Stage::Query, "no such table: shipments"));
+        s(&mut r, "01-strip");
+        r.chord("1", M::CONTROL);
+        s(&mut r, "02-pinned-shown");
+        // The "+N" just left of the "+", its menu naming the failure.
+        let strip = r.layout().tabs;
+        r.click(strip.right() - (48.0 * scale) as i32, strip.y + strip.h / 2, MouseButton::Left);
+        s(&mut r, "03-more-menu");
+        r.key(NamedKey::Escape, NONE);
+        // Five pinned, narrower; then seven, more than leave room for the others: the strip
+        // scrolls over them all.
+        for i in [3, 4, 5] {
+            r.chord(&i.to_string(), M::CONTROL);
+            r.key(NamedKey::F10, M::SHIFT);
+            r.menu_pick("Pin tab");
+        }
+        r.chord("9", M::CONTROL);
+        s(&mut r, "04-five-pinned");
+        for i in [6, 7] {
+            r.chord(&i.to_string(), M::CONTROL);
+            r.key(NamedKey::F10, M::SHIFT);
+            r.menu_pick("Pin tab");
+        }
+        r.chord("9", M::CONTROL);
+        s(&mut r, "05-pinned-overflow");
+    }
+}

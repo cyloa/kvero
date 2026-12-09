@@ -1,15 +1,18 @@
 //! Session restore (PLAN section 10): the open tabs in their order with their text, connection,
-//! the name the user gave them, caret and file
+//! the name the user gave them, whether they are pinned, caret and file
 //! (with the file's modification time and size and the hash of its bytes as the tab last knew
 //! them, so a file changed on disk meanwhile is noticed), the kind of chart picked for their
 //! results and, on Azure Monitor Logs, their time range as chosen, the active tab, the sizes of the
-//! sidebar and the editor, the sidebar's folded headers, and the choices of the last export
-//! ([`ExportChoices`]), kept in `session` in the state directory. It is written on exit and a few seconds after an edit, and read on start; the
+//! sidebar and the editor, the sidebar's folded headers, the choices of the last export
+//! ([`ExportChoices`]), and the closed tabs kept to be reopened ([`ClosedTab`]), kept in
+//! `session` in the state directory. It is written on exit and a few seconds after an edit, and read on start; the
 //! tabs come back without connecting until one is used.
 //!
 //! The file holds what the editors held, which can be customer data, so it is private to the
 //! user (`kvero_platform::paths`). Its format is plain lines of `key value`; each tab's text is
-//! stored with its length in bytes, so any text comes back as it was.
+//! stored with its length in bytes, so any text comes back as it was. A closed tab's lines start
+//! with `closed-`, and its text is escaped onto its one line: a build from before closed tabs
+//! were kept skips every one of them, where lines of text would read as keys of an open tab.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -100,6 +103,19 @@ pub struct SavedTab {
     /// The tab's time range as chosen (Azure Monitor Logs), by its key ([`TimeRange::key`]): a
     /// tab restored without one, or with one that cannot be read, takes its profile's.
     pub range: Option<TimeRange>,
+    /// Kept at the left of the strip.
+    pub pinned: bool,
+}
+
+/// A closed tab kept to be reopened (Ctrl+Shift+T): the tab as it is saved, the place it was
+/// at, the close it went with (tabs closed at once come back at once), and whether it was the
+/// one that showed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClosedTab {
+    pub tab: SavedTab,
+    pub at: usize,
+    pub batch: u64,
+    pub shown: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -113,6 +129,8 @@ pub struct Session {
     pub folded: Vec<String>,
     /// What the next export dialog starts from; `None` in a file from before they were kept.
     pub export: Option<ExportChoices>,
+    /// The closed tabs kept to be reopened, the latest last.
+    pub closed: Vec<ClosedTab>,
 }
 
 impl Session {
@@ -131,33 +149,16 @@ impl Session {
             s.push_str(&format!("{key} {value}\n"));
         }
         for t in &self.tabs {
-            s.push_str(&format!("tab {}\n", t.connection.replace('\n', " ")));
-            if let Some(name) = &t.name {
-                s.push_str(&format!("name {}\n", name.replace('\n', " ")));
-            }
-            s.push_str(&format!("caret {} {}\n", t.caret.0, t.caret.1));
-            if let Some(f) = &t.file {
-                s.push_str(&format!("file {}\n", f.to_string_lossy().replace('\n', " ")));
-            }
-            if t.modified {
-                s.push_str("modified\n");
-            }
-            if let Some((time, len)) = t.stamp
-                && let Ok(d) = time.duration_since(SystemTime::UNIX_EPOCH)
-            {
-                s.push_str(&format!("stamp {} {} {len}\n", d.as_secs(), d.subsec_nanos()));
-            }
-            if let Some(digest) = t.digest {
-                s.push_str(&format!("digest {digest:016x}\n"));
-            }
-            if let Some(kind) = t.chart {
-                s.push_str(&format!("chart {}\n", kind.key()));
-            }
-            encode_columns(&mut s, &t.chart_columns);
-            if let Some(range) = t.range {
-                s.push_str(&format!("range {}\n", range.key()));
-            }
+            encode_tab(&mut s, "", t);
             s.push_str(&format!("text {}\n{}\n", t.text.len(), t.text));
+        }
+        for c in &self.closed {
+            encode_tab(&mut s, CLOSED, &c.tab);
+            s.push_str(&format!("{CLOSED}at {}\n{CLOSED}batch {}\n", c.at, c.batch));
+            if c.shown {
+                s.push_str(&format!("{CLOSED}shown\n"));
+            }
+            s.push_str(&format!("{CLOSED}text {}\n", escape(&c.tab.text)));
         }
         s
     }
@@ -173,7 +174,24 @@ impl Session {
             let line = &rest[at..end];
             at = (end + 1).min(rest.len());
             let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            // A closed tab's lines are an open tab's with `closed-` before them.
+            let (closed, key) = match key.strip_prefix(CLOSED) {
+                Some(k) => (true, k),
+                None => (false, key),
+            };
             match key {
+                "tab" if closed => s.closed.push(ClosedTab { tab: SavedTab { connection: value.to_string(), ..SavedTab::default() }, ..ClosedTab::default() }),
+                "at" | "batch" | "shown" | "text" if closed => {
+                    if let Some(c) = s.closed.last_mut() {
+                        match key {
+                            "at" => c.at = value.parse().unwrap_or(0),
+                            "batch" => c.batch = value.parse().unwrap_or(0),
+                            "shown" => c.shown = true,
+                            _ => c.tab.text = unescape(value),
+                        }
+                    }
+                }
+                _ if closed && !TAB_KEYS.contains(&key) => {}
                 "active" => s.active = value.parse().unwrap_or(0),
                 "sidebar" => s.sidebar = value.parse().ok().filter(|v: &f32| v.is_finite()),
                 "editor" => s.editor = value.parse().ok().filter(|v: &f32| v.is_finite()),
@@ -183,51 +201,56 @@ impl Session {
                 }
                 "tab" => s.tabs.push(SavedTab { connection: value.to_string(), ..SavedTab::default() }),
                 "name" => {
-                    if let Some(t) = s.tabs.last_mut() {
+                    if let Some(t) = tab_of(&mut s, closed) {
                         t.name = Some(value.to_string()).filter(|n| !n.trim().is_empty());
+                    }
+                }
+                "pinned" => {
+                    if let Some(t) = tab_of(&mut s, closed) {
+                        t.pinned = true;
                     }
                 }
                 "caret" => {
                     let mut it = value.split(' ').map(|v| v.parse::<usize>().unwrap_or(0));
-                    if let Some(t) = s.tabs.last_mut() {
+                    if let Some(t) = tab_of(&mut s, closed) {
                         t.caret = (it.next().unwrap_or(0), it.next().unwrap_or(0));
                     }
                 }
                 "file" => {
-                    if let Some(t) = s.tabs.last_mut() {
+                    if let Some(t) = tab_of(&mut s, closed) {
                         t.file = Some(PathBuf::from(value));
                     }
                 }
                 "modified" => {
-                    if let Some(t) = s.tabs.last_mut() {
+                    if let Some(t) = tab_of(&mut s, closed) {
                         t.modified = true;
                     }
                 }
                 "stamp" => {
                     let v: Vec<u64> = value.split(' ').filter_map(|v| v.parse().ok()).collect();
-                    if let (Some(t), [secs, nanos, len]) = (s.tabs.last_mut(), v.as_slice())
+                    if let (Some(t), [secs, nanos, len]) = (tab_of(&mut s, closed), v.as_slice())
                         && let Some(time) = SystemTime::UNIX_EPOCH.checked_add(Duration::new(*secs, (*nanos).min(999_999_999) as u32))
                     {
                         t.stamp = Some((time, *len));
                     }
                 }
                 "digest" => {
-                    if let (Some(t), Ok(d)) = (s.tabs.last_mut(), u64::from_str_radix(value, 16)) {
+                    if let (Some(t), Ok(d)) = (tab_of(&mut s, closed), u64::from_str_radix(value, 16)) {
                         t.digest = Some(d);
                     }
                 }
                 "chart" => {
-                    if let Some(t) = s.tabs.last_mut() {
+                    if let Some(t) = tab_of(&mut s, closed) {
                         t.chart = Kind::parse(value).filter(|k| *k != Kind::Table);
                     }
                 }
                 "chart-x" | "chart-y" | "chart-series" | "chart-no-series" | "chart-combine" | "chart-accumulate" => {
-                    if let Some(t) = s.tabs.last_mut() {
+                    if let Some(t) = tab_of(&mut s, closed) {
                         decode_column(&mut t.chart_columns, key, value);
                     }
                 }
                 "range" => {
-                    if let Some(t) = s.tabs.last_mut() {
+                    if let Some(t) = tab_of(&mut s, closed) {
                         t.range = TimeRange::parse(value);
                     }
                 }
@@ -277,26 +300,99 @@ impl Session {
     }
 }
 
-/// Writes the chart setup's picks of a tab, a line each; a name with a line break in it is
-/// left out, as no line holds it.
-fn encode_columns(s: &mut String, c: &Choice) {
+/// The tab the lines read last opened: the last closed one's or the last open one's.
+fn tab_of(s: &mut Session, closed: bool) -> Option<&mut SavedTab> {
+    if closed { s.closed.last_mut().map(|c| &mut c.tab) } else { s.tabs.last_mut() }
+}
+
+/// What a closed tab's lines start with.
+const CLOSED: &str = "closed-";
+
+/// The keys of a tab's lines but its text, which a closed tab's lines have too.
+const TAB_KEYS: [&str; 16] = [
+    "tab", "name", "pinned", "caret", "file", "modified", "stamp", "digest", "chart", "chart-x", "chart-y", "chart-series", "chart-no-series", "chart-combine",
+    "chart-accumulate", "range",
+];
+
+/// Writes tab `t` but its text, each key with `pre` before it.
+fn encode_tab(s: &mut String, pre: &str, t: &SavedTab) {
+    s.push_str(&format!("{pre}tab {}\n", t.connection.replace('\n', " ")));
+    if let Some(name) = &t.name {
+        s.push_str(&format!("{pre}name {}\n", name.replace('\n', " ")));
+    }
+    if t.pinned {
+        s.push_str(&format!("{pre}pinned\n"));
+    }
+    s.push_str(&format!("{pre}caret {} {}\n", t.caret.0, t.caret.1));
+    if let Some(f) = &t.file {
+        s.push_str(&format!("{pre}file {}\n", f.to_string_lossy().replace('\n', " ")));
+    }
+    if t.modified {
+        s.push_str(&format!("{pre}modified\n"));
+    }
+    if let Some((time, len)) = t.stamp
+        && let Ok(d) = time.duration_since(SystemTime::UNIX_EPOCH)
+    {
+        s.push_str(&format!("{pre}stamp {} {} {len}\n", d.as_secs(), d.subsec_nanos()));
+    }
+    if let Some(digest) = t.digest {
+        s.push_str(&format!("{pre}digest {digest:016x}\n"));
+    }
+    if let Some(kind) = t.chart {
+        s.push_str(&format!("{pre}chart {}\n", kind.key()));
+    }
+    encode_columns(s, pre, &t.chart_columns);
+    if let Some(range) = t.range {
+        s.push_str(&format!("{pre}range {}\n", range.key()));
+    }
+}
+
+/// `text` on one line: a backslash, a line break and a carriage return written as `\\`, `\n`
+/// and `\r`.
+fn escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r")
+}
+
+/// The text [`escape`] wrote; a backslash before anything else stays as it is.
+fn unescape(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => out.extend(['\\', other]),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Writes the chart setup's picks of a tab, a line each, each key with `pre` before it; a name
+/// with a line break in it is left out, as no line holds it.
+fn encode_columns(s: &mut String, pre: &str, c: &Choice) {
     let ok = |n: &&String| !n.contains('\n');
     if let Some(x) = c.x_column.as_ref().filter(ok) {
-        s.push_str(&format!("chart-x {x}\n"));
+        s.push_str(&format!("{pre}chart-x {x}\n"));
     }
     for y in c.y_columns.iter().flatten().filter(ok) {
-        s.push_str(&format!("chart-y {y}\n"));
+        s.push_str(&format!("{pre}chart-y {y}\n"));
     }
     match &c.series {
-        Some(v) if v.is_empty() => s.push_str("chart-no-series\n"),
-        Some(v) => v.iter().filter(ok).for_each(|n| s.push_str(&format!("chart-series {n}\n"))),
+        Some(v) if v.is_empty() => s.push_str(&format!("{pre}chart-no-series\n")),
+        Some(v) => v.iter().filter(ok).for_each(|n| s.push_str(&format!("{pre}chart-series {n}\n"))),
         None => {}
     }
     if let Some(how) = c.combine {
-        s.push_str(&format!("chart-combine {}\n", how.key()));
+        s.push_str(&format!("{pre}chart-combine {}\n", how.key()));
     }
     if let Some(on) = c.accumulate {
-        s.push_str(&format!("chart-accumulate {on}\n"));
+        s.push_str(&format!("{pre}chart-accumulate {on}\n"));
     }
 }
 
@@ -372,6 +468,7 @@ mod tests {
                         ..Choice::default()
                     },
                     range: Some(TimeRange::default()),
+                    pinned: true,
                 },
                 SavedTab {
                     connection: "local".into(),
@@ -385,6 +482,7 @@ mod tests {
                     chart: None,
                     chart_columns: Choice::default(),
                     range: TimeRange::parse("2026-12-01T00:00:00Z/2026-12-02T00:00:30Z"),
+                    pinned: false,
                 },
                 SavedTab {
                     connection: "b".into(),
@@ -398,6 +496,7 @@ mod tests {
                     chart: Some(Kind::Time),
                     chart_columns: Choice { series: Some(vec!["host".into(), "region".into()]), ..Choice::default() },
                     range: Some(TimeRange::Query),
+                    pinned: false,
                 },
             ],
             active: 1,
@@ -405,8 +504,41 @@ mod tests {
             editor: Some(200.0),
             folded: vec!["connections".into(), "group ACME prod".into(), "schema".into()],
             export: Some(ExportChoices { format: crate::export::Format::Tsv, delimiter: '\t', header: false, bom: true, csv_null: "\\N", tsv_null: "" }),
+            closed: vec![
+                ClosedTab {
+                    tab: SavedTab {
+                        connection: "a".into(),
+                        name: Some("orders".into()),
+                        text: "SELECT '\\n' AS a;\r\n\ntab b\nactive 7\n\\".into(),
+                        caret: (2, 1),
+                        file: Some("/tmp/orders.sql".into()),
+                        modified: true,
+                        stamp: Some((SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 5), 9)),
+                        digest: Some(7),
+                        chart: Some(Kind::Bar),
+                        chart_columns: Choice { x_column: Some("day".into()), ..Choice::default() },
+                        range: Some(TimeRange::Query),
+                        pinned: true,
+                    },
+                    at: 3,
+                    batch: 2,
+                    shown: true,
+                },
+                ClosedTab { tab: SavedTab { connection: "b".into(), text: "x".into(), ..SavedTab::default() }, at: 0, batch: 2, shown: false },
+            ],
         };
-        assert_eq!(Session::decode(&s.encode()), Some(s));
+        assert_eq!(Session::decode(&s.encode()), Some(s.clone()));
+        // A closed tab's lines all start with `closed-`, its text on its one line, so a build
+        // that does not know them skips each; what it reads is the session without them.
+        let text = s.encode();
+        let first = text.find("closed-").unwrap();
+        assert!(text[first..].lines().all(|l| l.starts_with("closed-")), "{text}");
+        let skipped: String = text.lines().filter(|l| !l.starts_with("closed-")).map(|l| format!("{l}\n")).collect();
+        assert_eq!(Session::decode(&skipped), Some(Session { closed: Vec::new(), ..s }));
+        // A closed tab's line that is not one of a tab's is not taken for the session's.
+        let odd = Session::decode("kvero session 1\nactive 0\nclosed-tab a\nclosed-active 5\nclosed-fold x\nclosed-text y\n").unwrap();
+        assert_eq!((odd.active, odd.folded.len(), odd.closed.len()), (0, 0, 1));
+        assert_eq!(unescape("a\\qb\\"), "a\\qb\\", "a backslash before anything else stays");
         assert_eq!(Session::decode("something else"), None);
         // A chart kind is read in any case; a table, or a kind Kvero does not draw, is none.
         let kinds = Session::decode("kvero session 1\ntab a\nchart BarChart\ntext 0\n\ntab b\nchart table\ntext 0\n\ntab c\nchart card\ntext 0\n\n").unwrap();

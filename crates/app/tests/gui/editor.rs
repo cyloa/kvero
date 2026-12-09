@@ -127,10 +127,11 @@ fn keys_that_did_the_wrong_thing() {
 
     r.chord("f", M::CONTROL);
     assert!(r.find_bar().is_some());
+    // The runs were only sent, so the history may not have the text (B72): closing says
+    // Ctrl+Shift+T brings it back.
+    assert!(r.text_only_here());
     r.chord("w", M::CONTROL);
-    // The runs were only sent, so the history may not have the text: closing asks (B72).
-    assert!(asks_to_close(&r));
-    r.confirm_with("Close");
+    assert!(r.notice().is_some_and(|n| n.ends_with("Ctrl+Shift+T brings it back with its text")), "{:?}", r.notice());
     assert_eq!(r.tabs().len(), 1);
     assert!(r.find_bar().is_none(), "the bar went with its editor");
 }

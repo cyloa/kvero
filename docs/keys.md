@@ -17,11 +17,13 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 | `Ctrl+Enter` | Run the selection, or the statement under the cursor (in the sidebar, opens the selected connection in a new tab instead). In KQL tabs (Azure Monitor Logs), a query is a block separated by blank lines: runs the block under the cursor (including its `let` statements), or each block in the selection in order |
 | `Ctrl+Shift+Enter` | Run the entire editor (each block in order in KQL tabs) |
 | `Esc` | In order: close completion popup, close find bar, leave cell viewer, switch from chart back to grid, clear grid filter, cancel running or paused query, cancel running export |
-| `Ctrl+T` / `Ctrl+W` | Open new tab on the same connection, right after the current one / close tab (prompts on unsaved text or open transaction; switching connection and quitting also prompt) |
-| `Ctrl+Shift+T` | Reopen the last closed tab where it was, with its text, file and name, on a new session (the last 20 closed tabs that held something, until Kvero quits) |
+| `Ctrl+T` / `Ctrl+W` | Open new tab on the same connection, right after the current one / close tab (asks about changes not saved to the tab's file and about an open transaction; text in no file closes without asking, as `Ctrl+Shift+T` brings it back; switching connection and quitting also ask about a transaction) |
+| `Ctrl+Shift+T` | Reopen the last closed tab where it was, with its text, file, name and the results it showed, on a new session. Tabs closed at once (Close others / to the right / all) come back at once. The last 20 closed tabs that held something are kept, also across a restart; their results only while Kvero runs, and only as many as fit the memory budget (`memory_budget_mb`) |
+| `Ctrl+Shift+O` | Find a tab by typing its name, connection or file |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1`..`Ctrl+8`, `Ctrl+9` | Next / previous tab, jump to tab 1–8, jump to last tab (in the order the tabs are in) |
 | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Move the current tab one place left / right |
 | `F2` | Outside the sidebar: rename the current tab |
+| `Shift+F10` / Menu key | Outside the sidebar: the current tab's menu |
 | `Ctrl+Space` | Autocomplete tables and columns (also opens automatically after `.`, `FROM `, `JOIN `, and while typing). In KQL tabs, also completes operators after `\|`, chart types after `render`, and functions (auto-opens after `.`, `\| `, `join `, `lookup `, `union ` in lowercase, since KQL keywords are case-sensitive) |
 | `Ctrl+R` / `Ctrl+Shift+R` | Search query history for this connection / all connections (`Enter` inserts, `Ctrl+Enter` opens a new tab on the original connection) |
 | `Ctrl+F` | Find in editor (`Enter` / `↓` next match, `Shift+Enter` / `↑` previous, `Esc` closes with match selected, `Ctrl+F` again selects the search text) |
@@ -57,14 +59,26 @@ on first connect (or earlier on click / `F5`; Local loads immediately), child le
 and the schema refreshes automatically after DDL statements (`CREATE`, `ALTER`, `DROP`). Tabs not
 backed by a file are titled using the connection name and the first table queried.
 
-Tabs can be dragged to another place; the session keeps their order. Double-click a tab (or press
-`F2`) to give it a name of your own, which the session keeps; an empty name goes back to the one
-worked out from its file or text. Right-click a tab for **Rename…**, **Duplicate** (a copy right
-after it, on a session of its own and without the file), **Change connection…**, **Close**,
-**Close others**, **Close to the right**, **Close all**, **Reopen closed tab** and **Copy file
-path**. Closing several tabs asks once, naming the tabs whose text would be lost, and leaves tabs
-with an open transaction open. A tab with an open transaction shows **TX** (**TX!** once it
-failed) whether it is the current tab or not.
+Tabs can be dragged to another place (`Esc` while dragging puts the tab back); the session keeps
+their order. Double-click a tab (or press `F2`) to give it a name of your own, which the session
+keeps; an empty name goes back to the one worked out from its file or text. Right-click a tab (or
+press `Shift+F10`) for **Rename…**, **Duplicate** (a copy right after it, on a session of its own
+and without the file), **Pin tab**, **Change connection…**, **Close**, **Close others**, **Close
+to the right**, **Close all**, **Reopen closed tab** and **Copy file path**. Closing several tabs
+asks once if any has changes not saved to its file, naming those, and leaves open the tabs with
+an open transaction and MCP tabs a client is using; one `Ctrl+Shift+T` brings the closed ones
+back. Rest the pointer on a tab for its whole name, its connection, its file and what it is
+doing; `Ctrl+Shift+O` lists the tabs, the current and the pinned ones marked.
+
+A pinned tab stays at the left, shows a pin instead of its close button and leaves out its
+connection; in a narrow window it gets narrower than the others, down to the start of its name. **Close others**, **Close to the right**, **Close all** and a middle click leave it
+open; `Ctrl+W` or **Close** in its menu close it. The session keeps it pinned.
+
+A tab with an open transaction shows **TX** (**TX!** once it failed) whether it is the current
+tab or not. A tab whose query ended while another tab showed has a check mark before its name, or
+a red mark if the query failed, until you look at it; a query that paused on its first page
+counts as ended. Double-click the strip past the tabs to open a new tab, or right-click it for
+**New tab**, **Reopen closed tab** and **Find a tab…**.
 
 ## Editor
 

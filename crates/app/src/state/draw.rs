@@ -7,6 +7,7 @@ use kvero_core::driver::Engine as Kind;
 use kvero_core::result::ResultState;
 use kvero_engine::{TabState, TxState};
 use kvero_ui::canvas::{Canvas, Rect};
+use kvero_ui::icons::Icon;
 use kvero_ui::metrics::{CHECKBOX_SIZE, GAP, MARK_GAP, PANE_PAD, SMALL_DOT};
 use kvero_ui::text::Face;
 use kvero_ui::theme::Theme;
@@ -21,7 +22,7 @@ use crate::keymap::Focus;
 use crate::layout;
 use crate::results::View;
 use crate::sidebar::SideContent;
-use crate::tab::{Activity, QueryTab};
+use crate::tab::{Activity, News, QueryTab};
 use crate::time_range;
 
 use super::pointer::StatusCmd;
@@ -297,7 +298,8 @@ impl AppState {
     }
 
     /// The tab strip's tabs as they show at `now`: each by its name and connection, whether it
-    /// runs (with its clock) or connects, and its marks.
+    /// runs (with its clock) or connects, is pinned, and its marks: what came in since it
+    /// showed is a check mark, or the error's mark for a run that failed.
     fn strip_tabs(&mut self, now: Instant) -> Vec<StripTab> {
         let labels = self.tabs.labels();
         self.tabs
@@ -317,14 +319,22 @@ impl AppState {
                     TxState::Failed => Some((TX_FAILED.to_string(), self.theme.error)),
                     TxState::Idle => None,
                 };
+                // A paused result's tab keeps the dot of a busy session, but news of its first
+                // rows comes first.
+                let paused = activity == Activity::Paused && t.news().is_none();
                 StripTab {
                     detail: connection,
                     env: look(&self.theme, t.connection()).colors,
-                    running: activity.busy() || activity == Activity::Connecting,
+                    running: activity.running() || paused || activity == Activity::Connecting,
                     elapsed,
                     modified: t.modified(),
                     fresh: t.is_proposed(),
                     badge,
+                    news: t.news().map(|n| match n {
+                        News::Ended => (Icon::Check, self.theme.ok),
+                        News::Failed => (Icon::Error, self.theme.error),
+                    }),
+                    pinned: t.pinned(),
                     ..StripTab::new(&name)
                 }
             })
@@ -403,6 +413,13 @@ impl AppState {
         self.sidebar.draw(c, &mut ui, l.sidebar, content, pane, wall);
         self.panes.side_split.draw(c, &mut ui, l.body);
         self.strip.set_tabs(strip_tabs);
+        // Tabs opened before the one that shows without showing (reopened at their places)
+        // move it along: the strip follows, here, so no way of opening a tab can miss it. Only
+        // a change scrolls it into view, so the strip still scrolls away from it.
+        let active = self.tabs.active_index();
+        if self.strip.active() != active {
+            self.strip.set_active(active);
+        }
         // The tab whose name is typed stays in view (a narrower window could push it onto
         // "+N"), so its field has a place.
         if let Some(i) = self.modals.iter().find_map(|m| if let Modal::Rename { tab, .. } = m { self.tabs.index_of(*tab) } else { None }) {

@@ -98,14 +98,15 @@ impl AppState {
     /// commit them first, or let the server roll them back. A transaction that failed, or one
     /// whose tab still runs a query, can only be rolled back.
     pub(super) fn ask_transaction(&mut self, host: &mut dyn Host, then: AfterTx) {
-        let open: Vec<&QueryTab> = match &then {
-            AfterTx::Close(tab) | AfterTx::Switch { tab, .. } => self.tabs.iter().filter(|t| t.id() == *tab).collect(),
-            AfterTx::Quit => self.tabs.iter().filter(|t| t.tx() != TxState::Idle && !t.is_mcp()).collect(),
+        let ids: Vec<TabId> = match &then {
+            AfterTx::Close(tab) | AfterTx::Switch { tab, .. } => self.tabs.iter().filter(|t| t.id() == *tab).map(QueryTab::id).collect(),
+            AfterTx::Quit => self.tabs.iter().filter(|t| t.tx() != TxState::Idle && !t.is_mcp()).map(QueryTab::id).collect(),
         };
-        if open.is_empty() {
+        if ids.is_empty() {
             return;
         }
-        let names: Vec<String> = open.iter().map(|t| t.title()).collect();
+        let names: Vec<String> = ids.iter().filter_map(|&id| self.tab_label(id)).collect();
+        let open: Vec<&QueryTab> = ids.iter().filter_map(|&id| self.tabs.get(id)).collect();
         let (subject, has) = if open.len() == 1 { (format!("The tab {}", names[0]), "has") } else { (names.join(", "), "have") };
         let running = open.iter().any(|t| t.activity().running());
         let failed = open.iter().all(|t| t.tx() == TxState::Failed);
@@ -135,7 +136,7 @@ impl AppState {
     /// end (the server rolls back).
     pub(super) fn transaction_chosen(&mut self, host: &mut dyn Host, then: AfterTx, commit: bool, now: Instant) {
         if !commit {
-            return self.after_transaction(host, then);
+            return self.after_transaction(host, then, now);
         }
         let tabs: Vec<TabId> = match &then {
             AfterTx::Close(tab) | AfterTx::Switch { tab, .. } => vec![*tab],
@@ -152,9 +153,9 @@ impl AppState {
 
     /// What waited for the transaction: the tab closes (its text may still be asked about),
     /// switches, or the window may close.
-    fn after_transaction(&mut self, host: &mut dyn Host, then: AfterTx) {
+    fn after_transaction(&mut self, host: &mut dyn Host, then: AfterTx, now: Instant) {
         match then {
-            AfterTx::Close(tab) => self.close_unless_text(host, tab),
+            AfterTx::Close(tab) => self.close_unless_unsaved(host, tab, now),
             AfterTx::Switch { tab, connection } => {
                 if let Some(conn) = self.conns.get(&connection) {
                     self.switch_now(host, tab, conn);
@@ -191,7 +192,7 @@ impl AppState {
         if self.commits.waits_for(&wait.then) {
             return;
         }
-        self.after_transaction(host, wait.then);
+        self.after_transaction(host, wait.then, now);
     }
 
     /// The window is asked to close: whether it may close now. Open transactions are asked

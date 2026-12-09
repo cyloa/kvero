@@ -18,7 +18,7 @@ use kvero_ui::widgets::{Host, Input, Reply, Ui};
 use crate::results::details::{self, At};
 use crate::results::{Messages, ResultKey, stale_note};
 use crate::sidebar::{Group, Row};
-use crate::tab::NoResult;
+use crate::tab::{News, NoResult};
 
 use super::AppState;
 use super::chart::ChartCmd;
@@ -107,16 +107,20 @@ pub(super) enum MenuCmd {
     SelectAllMessages,
     /// A tab from the "+N" menu of the tabs that do not fit the strip.
     ActivateTab(TabId),
-    /// The tab strip's menu of a tab: its name typed in place, a copy of it, another connection
-    /// for it (the switcher, over the tab), closing it or other tabs, the closed tab reopened,
-    /// the path of its file copied.
+    /// The tab strip's menu of a tab: its name typed in place, a copy of it, the tab pinned or
+    /// not, another connection for it (the switcher, over the tab), closing it or other tabs,
+    /// the closed tab reopened, the path of its file copied.
     RenameTab(TabId),
     DuplicateTab(TabId),
+    PinTab(TabId, bool),
     TabConnection(TabId),
     CloseTab(TabId),
     CloseTabs(TabId, Closing),
     ReopenTab,
     CopyTabPath(TabId),
+    /// The strip's own menu, past its tabs: a new tab, a tab found by its name.
+    NewTab,
+    FindTab,
     /// The chart of the result that shows: on or off, its kind, its stacking.
     Chart(ChartCmd),
     /// The tab runs with this range from now on (the list of time ranges).
@@ -309,16 +313,23 @@ impl AppState {
     }
 
     /// The menu of the tabs the strip has no room for, at `at`: each by its name and
-    /// connection, and an open transaction's mark, which the strip cannot show for them.
+    /// connection, an open transaction's mark and what came in since it showed, which the
+    /// strip cannot show for them.
     pub(super) fn tab_menu(&mut self, at: (i32, i32)) {
         let labels = self.tab_labels();
         let entry = |i: usize| {
             let (name, connection) = labels.get(i)?;
-            let hint = match self.tabs.get(self.tabs.id_at(i)?)?.tx() {
-                TxState::Open => format!("TX · {connection}"),
-                TxState::Failed => format!("TX! · {connection}"),
-                TxState::Idle => connection.clone(),
+            let t = self.tabs.get(self.tabs.id_at(i)?)?;
+            let tx = match t.tx() {
+                TxState::Open => Some("TX"),
+                TxState::Failed => Some("TX!"),
+                TxState::Idle => None,
             };
+            let news = t.news().map(|n| match n {
+                News::Ended => "done",
+                News::Failed => "failed",
+            });
+            let hint = tx.into_iter().chain(news).chain([connection.as_str()]).collect::<Vec<_>>().join(" · ");
             Some(item(name, &hint, MenuCmd::ActivateTab(self.tabs.id_at(i)?)))
         };
         let entries = self.strip.hidden().into_iter().filter_map(entry).collect();
@@ -595,11 +606,14 @@ impl AppState {
             MenuCmd::ActivateTab(to) => self.activate(host, to),
             MenuCmd::RenameTab(to) => self.start_rename(host, to),
             MenuCmd::DuplicateTab(of) => self.duplicate_tab(host, of, now),
+            MenuCmd::PinTab(of, on) => self.pin_tab(of, on),
+            MenuCmd::NewTab => self.new_tab(host),
+            MenuCmd::FindTab => self.open_tab_finder(host),
             MenuCmd::TabConnection(of) => {
                 self.activate(host, of);
                 self.open_switcher(host, now);
             }
-            MenuCmd::CloseTab(of) => self.request_close(host, of),
+            MenuCmd::CloseTab(of) => self.request_close(host, of, now),
             MenuCmd::CloseTabs(of, which) => self.close_tabs(host, of, which, now),
             MenuCmd::ReopenTab => self.reopen_closed(host, now),
             MenuCmd::CopyTabPath(of) => self.copy_tab_path(host, of, now),

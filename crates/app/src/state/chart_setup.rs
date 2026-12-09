@@ -335,8 +335,9 @@ impl AppState {
     }
 
     /// The tooltip for (x, y), where the pointer rests: a greyed chip of the setup, a greyed
-    /// item of a menu or one whose label does not say it all, a control of the result strip.
-    pub(super) fn tip_at(&self, x: f64, y: f64) -> Option<String> {
+    /// item of a menu or one whose label does not say it all, a tab, a control of the result
+    /// strip.
+    pub(super) fn tip_at(&mut self, x: f64, y: f64) -> Option<String> {
         if let Some(menu) = &self.menu {
             let line = menu.line_at(x, y)?;
             let Entry::Item(item, _) = menu.entries().get(line)? else { return None };
@@ -344,6 +345,9 @@ impl AppState {
         }
         if let Some(s) = &self.setup {
             return s.panel.tip(x, y);
+        }
+        if let Some(i) = self.strip.tab_at(x, y) {
+            return self.tab_tip(i);
         }
         self.tabs.active().result_tabs().controls.tip(x, y)
     }

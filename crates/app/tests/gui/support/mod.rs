@@ -748,6 +748,25 @@ impl Rig {
         self.app.strip().tabs().iter().map(|t| t.badge.clone()).collect()
     }
 
+    /// Each tab's news as the strip drew it at the last frame: the colour of its mark.
+    pub fn tab_news(&self) -> Vec<Option<u32>> {
+        self.app.strip().tabs().iter().map(|t| t.news.map(|n| n.1)).collect()
+    }
+
+    /// Which tabs the strip drew pinned at the last frame.
+    pub fn tab_pins(&self) -> Vec<bool> {
+        self.app.strip().tabs().iter().map(|t| t.pinned).collect()
+    }
+
+    /// The tooltip of what is at (x, y), once the pointer rested there.
+    pub fn rest_on(&mut self, x: i32, y: i32) -> Option<String> {
+        self.send(Input::PointerMove { x: f64::from(x), y: f64::from(y) });
+        let due = self.wake_deadline()?;
+        self.pass(std::time::Duration::from_millis(600));
+        self.wake(due.max(self.now()));
+        self.tooltip().map(str::to_string)
+    }
+
     /// Where the last frame drew the tab at place `i` of the strip.
     pub fn strip_tab(&self, i: usize) -> Rect {
         self.app.strip().tab_rect(i).unwrap_or_else(|| panic!("tab {i} shows in the strip"))

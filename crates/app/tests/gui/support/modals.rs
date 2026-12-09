@@ -9,7 +9,7 @@ use kvero::history::HistoryView;
 use kvero::pins::PinForm;
 use kvero::prompts::PromptDialog;
 use kvero::state::mcp::RequestCard;
-use kvero::state::{Choice, Confirm, Modal};
+use kvero::state::{Choice, Confirm, Modal, TabFinder};
 use kvero::time_range::RangeForm;
 use kvero::upload::{UploadForm, UploadPick};
 use kvero_ui::widgets::form_dialog::FormDialog;
@@ -139,6 +139,7 @@ modal_kinds! {
     UploadPick: Modal::UploadPick(x) => x,
     UploadForm: Modal::Upload(x) => x,
     NameEdit: Modal::Rename { edit: x, .. } => x,
+    TabFinder: Modal::TabFinder(x) => x,
 }
 
 /// A modal whose buttons take the focus in turn, so [`Rig::tab_to`] can find one by its name.
@@ -203,6 +204,7 @@ fn kind_name(m: &Modal) -> &'static str {
         Modal::UploadPick(_) => "the upload's picker",
         Modal::Upload(_) => "the upload dialog",
         Modal::Rename { .. } => "a tab's name typed in place",
+        Modal::TabFinder(_) => "the tab finder",
     }
 }
 

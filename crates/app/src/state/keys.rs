@@ -16,6 +16,14 @@ use super::AppState;
 impl AppState {
     pub(super) fn key(&mut self, host: &mut dyn Host, k: &KeyInput, now: Instant) -> bool {
         use kvero_ui::window::{Key, NamedKey};
+        // Esc while a tab is dragged puts it back where it was pressed.
+        if k.key == Key::Named(NamedKey::Escape) && self.strip.dragging() {
+            if let Some((from, to)) = self.strip.cancel_drag() {
+                self.move_tab(from, to);
+            }
+            self.let_go_of_tab();
+            return true;
+        }
         let focus = self.focus_in_use();
         // The find bar's own keys come before the application's (Enter steps, not runs).
         if focus == Focus::Find && !k.mods.control_key() && matches!(k.key, Key::Named(NamedKey::Enter | NamedKey::ArrowUp | NamedKey::ArrowDown)) {

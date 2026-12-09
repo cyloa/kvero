@@ -66,7 +66,7 @@ impl AppState {
             return self.note(why, true, now);
         }
         let source = UploadSource { tab: Some(t.id()), sql };
-        let label = format!("the result of {}", t.title());
+        let label = format!("the result of {}", self.tab_label(t.id()).unwrap_or_default());
         self.pick_target(host, source, &label, now);
     }
 
@@ -76,8 +76,9 @@ impl AppState {
         let mut items = Vec::new();
         let mut options = Vec::new();
         let option = |target| PickOption { source: source.clone(), source_label: label.to_string(), target };
-        for t in self.tabs.iter().filter(|t| target_refusal(t).is_none()) {
-            items.push(PaletteItem::new(&t.title(), &format!("{} · open tab", t.connection().name)));
+        let labels = self.tabs.labels();
+        for (t, (name, connection)) in self.tabs.iter().zip(labels).filter(|(t, _)| target_refusal(t).is_none()) {
+            items.push(PaletteItem::new(&name, &format!("{connection} · open tab")));
             options.push(option(Target::Tab(t.id())));
         }
         for c in self.conns.list().iter().filter(|c| c.engine != Engine::AzureLogs) {
@@ -100,30 +101,32 @@ impl AppState {
             return self.note(why, false, now);
         }
         let target = Target::Tab(t.id());
+        let into = self.tab_label(t.id()).unwrap_or_default();
+        let labels = self.tabs.labels();
         let mut items = Vec::new();
         let mut options = Vec::new();
         for p in self.pins.list() {
             items.push(PaletteItem::new(&p.name, &format!("pin · {} rows from {}", thousands(p.rows), p.connection_name)));
             options.push(PickOption { source: UploadSource { tab: None, sql: pin_sql(&p.name) }, source_label: pin_label(&p.name), target: target.clone() });
         }
-        for l in self.tabs.iter().filter(|l| l.connection().id == LOCAL_CONNECTION_ID && !l.is_mcp()) {
+        for (l, (name, connection)) in self.tabs.iter().zip(labels).filter(|(l, _)| l.connection().id == LOCAL_CONNECTION_ID && !l.is_mcp()) {
             let Some(r) = l.shown_or_last_result() else { continue };
             let sql = r.rerun_sql().to_string();
             if source_statement(&sql).is_err() {
                 continue;
             }
             let line = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-            items.push(PaletteItem::new(&l.title(), &format!("Local tab · {line}")));
+            items.push(PaletteItem::new(&name, &format!("Local tab · {line}")));
             options.push(PickOption {
                 source: UploadSource { tab: Some(l.id()), sql },
-                source_label: format!("the result of {}", l.title()),
+                source_label: format!("the result of {name} ({connection})"),
                 target: target.clone(),
             });
         }
         if options.is_empty() {
             return self.note("Nothing in Local to upload: pin a result, or run a query in a Local tab", false, now);
         }
-        let palette = Palette::new(items, &format!("Upload into {} from…", t.title()));
+        let palette = Palette::new(items, &format!("Upload into {into} from…"));
         self.push_modal(host, Modal::UploadPick(Box::new(UploadPick { palette: Box::new(palette), options })));
     }
 

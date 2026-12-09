@@ -94,7 +94,7 @@ fn files_and_the_modified_mark() {
     assert!(r.no_modal(), "{:?}", r.notice());
     assert_eq!(r.tabs().len(), 1, "the empty tab takes the file");
     assert_eq!(r.tab().editor().text(), "SELECT 2026;\n");
-    assert_eq!(r.tab().title(), "report_2026.sql · Orders DB");
+    assert_eq!(r.tab().title(), "report_2026.sql (Orders DB)");
     assert!(!r.tab().modified());
     assert_eq!(r.tab().editor().field().cursor(), kvero_ui::widgets::textfield::Pos::new(0, 0), "a file opens at its start");
 
@@ -261,7 +261,7 @@ fn a_kql_tab_saves_as_kql() {
         set_path(&mut r, &d.join(file).display().to_string());
         r.key(NamedKey::Enter, NONE);
         assert!(r.no_modal(), "{:?}", r.notice());
-        assert_eq!((r.tab().editor().text(), r.tab().title()), (text.to_string(), format!("{file} · Shop telemetry")));
+        assert_eq!((r.tab().editor().text(), r.tab().title()), (text.to_string(), format!("{file} (Shop telemetry)")));
     }
 
     r.chord("S", M::CONTROL | M::SHIFT);

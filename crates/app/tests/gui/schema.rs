@@ -207,20 +207,23 @@ fn review_fixes() {
     s.draw();
     assert_eq!(details(&s), ["database · current", "database"], "USE archive moved the mark");
 
-    // Closing an untitled tab with text that never ran asks; once run, it does not.
+    // Closing an untitled tab with text that never ran says Ctrl+Shift+T brings it back, which
+    // it does; once run, the history holds the text.
     let Some(mut r) = Rig::builder().connections(&sqlite_conn("shop", "Shop", "shop.sqlite", "")).start() else { return };
     sqlite_file(r.dir.path(), "shop.sqlite");
     r.chord("t", M::CONTROL);
     r.chord("w", M::CONTROL);
-    assert!(r.no_modal(), "an empty tab closes at once");
+    assert!(r.no_modal() && r.notice().is_none(), "an empty tab closes at once");
     r.chord("t", M::CONTROL);
     r.type_text("SELECT 'keep me'");
     r.chord("w", M::CONTROL);
-    assert!(matches!(r.top::<Confirm>(), Some(Confirm::CloseTab(_))));
-    r.key(NamedKey::Escape, NONE);
-    assert_eq!(r.tabs().len(), 2);
+    assert!(r.no_modal());
+    assert_eq!((r.tabs().len(), r.notice()), (1, Some("Closed untitled (Shop). Ctrl+Shift+T brings it back with its text")));
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!((r.tabs().len(), r.tab().editor().text()), (2, "SELECT 'keep me'".to_string()));
     r.key(NamedKey::Enter, M::CONTROL | M::SHIFT);
     r.wait_run();
+    assert!(!r.text_only_here());
     r.chord("w", M::CONTROL);
     assert!(r.no_modal());
     assert_eq!(r.tabs().len(), 1);

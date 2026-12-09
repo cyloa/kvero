@@ -209,7 +209,7 @@ grid_size = 9.75                # points (6 to 72)
 
 [results]
 row_page = 1000                 # rows loaded before pausing (10 to 1,000,000)
-memory_budget_mb = 256          # max memory per result set in MB (16 to 65,536)
+memory_budget_mb = 256          # max memory per result set in MB (16 to 65,536), and for closed tabs' results together
 cell_viewer_mb = 32             # max value size shown in full in the cell viewer in MB (1 to 1,024)
 paused_timeout_minutes = 10     # cancel paused results after N minutes (0 to 1,440; 0 = never)
 
