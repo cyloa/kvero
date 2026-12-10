@@ -26,7 +26,10 @@ kvero-ui = { path = "crates/ui" }
 kvero-testkit = { path = "crates/testkit" }
 tokio = { version = "1", default-features = false }
 # No client-side decoration theme (adwaita) and no GPU: just a window and a CPU framebuffer.
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+# The version is that of the patched copy in vendor/softbuffer (see `[patch.crates-io]` below). A
+# version that copy does not have leaves the patch unused, which cargo only warns about, and then
+# softbuffer comes from crates.io without our changes.
 softbuffer = { version = "0.4.8", default-features = false }
 libc = "0.2"
 # The MCP bridge and the app's control socket speak newline-delimited JSON; already in the tree
@@ -34,7 +37,8 @@ libc = "0.2"
 serde_json = "1"
 # The SSH client; the engine's tests also run its server. `aws-lc-rs` as the only crypto provider,
 # as everywhere in the project. These are russh's default features today, named so that a later
-# russh cannot bring in another provider by default.
+# russh cannot bring in another provider by default. The version is that of the patched copy in
+# vendor/russh, as with softbuffer.
 russh = { version = "0.65.4", default-features = false, features = ["aws-lc-rs", "rsa", "flate2"] }
 
 [profile.release]

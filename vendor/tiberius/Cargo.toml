@@ -218,7 +218,8 @@ features = [
 optional = true
 
 [dependencies.openssl]
-version = "0.10.70"
+# Kvero: any 0.10, as in kvero-engine; the application's Cargo.lock holds the version.
+version = "0.10"
 optional = true
 
 [dependencies.tokio-openssl]
