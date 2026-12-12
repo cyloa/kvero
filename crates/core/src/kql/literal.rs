@@ -115,6 +115,27 @@ impl<'s> StringToken<'s> {
     }
 }
 
+/// `text` as a KQL string literal, for KQL that Kvero writes itself (a list of values, a
+/// filter on a value of the grid, the id of an operation): in single quotes, with `\` and `'` escaped by a `\`, and the
+/// line breaks and the tab written as `\n`, `\r` and `\t`, so the literal stays on its line
+/// and the server reads back exactly `text` ([`escape`]).
+pub fn string_literal(text: &str) -> String {
+    let mut v = String::with_capacity(text.len() + 2);
+    v.push('\'');
+    for c in text.chars() {
+        match c {
+            '\\' => v.push_str("\\\\"),
+            '\'' => v.push_str("\\'"),
+            '\n' => v.push_str("\\n"),
+            '\r' => v.push_str("\\r"),
+            '\t' => v.push_str("\\t"),
+            c => v.push(c),
+        }
+    }
+    v.push('\'');
+    v
+}
+
 /// The character an escape stands for, and how many bytes after its `\` it takes: `rest` is
 /// the text after the `\`. As the server reads them (Kusto.Language's `KustoFacts.DecodeEscapes`):
 /// `\'`, `\"`, `\\`, `\a`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`, `\u` with four hex digits, `\U`
@@ -199,6 +220,22 @@ mod tests {
         let escapes = |text: &str| StringToken::parse(text).unwrap().has_escapes();
         assert!(escapes("'a\\x62'") && escapes("\"a\\\"\""));
         assert!(!escapes("'a'") && !escapes("@'a\\b'") && !escapes("```a\\b```") && !escapes("h'a'"));
+    }
+
+    /// A literal Kvero writes is one string token, closed on its line, that says the text back.
+    #[test]
+    fn a_written_literal_reads_back() {
+        for text in ["abc", "it's", "C:\\x\\'", "two\nlines\r\n", "tab\there", "", "ä😀", "\"q\""] {
+            let lit = string_literal(text);
+            assert!(!lit.contains('\n') && !lit.contains('\r'), "{lit:?}");
+            let toks = crate::kql::tokenize(&lit);
+            assert_eq!(toks.len(), 1, "{lit:?}");
+            assert_eq!(toks[0].kind, crate::sql::TokenKind::String, "{lit:?}");
+            let s = StringToken::parse(&lit).unwrap();
+            assert!(s.closed && !s.hidden, "{lit:?}");
+            assert_eq!(s.value(), text);
+        }
+        assert_eq!(string_literal("o'b\\"), "'o\\'b\\\\'");
     }
 
     #[test]

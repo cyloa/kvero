@@ -134,11 +134,13 @@ enum Gesture {
 type Alone = (usize, Vec<bool>);
 
 /// The run before, as drawn under this one: per series of this run, the one of the same name
-/// with its x put on this run's scale, sorted by x.
+/// with its x put on this run's scale, sorted by x; and what that run is called where it is not
+/// simply the run before ("a day before"), which its series are named with.
 #[derive(Clone, Debug, Default)]
 struct Previous {
     data: Option<ChartData>,
     series: Vec<Option<SeriesData>>,
+    name: Option<String>,
 }
 
 /// What is made of the data when it comes, and again when the kind or a scale changes, which
@@ -508,8 +510,40 @@ impl Chart {
     /// each with this run's series of the same name, in its colour, on a line or area chart.
     /// None takes it away.
     pub fn set_previous(&mut self, previous: Option<ChartData>) {
+        self.set_previous_named(previous, None);
+    }
+
+    /// As [`Chart::set_previous`], for another run than the run before, called `name` ("a day
+    /// before"): its series are named with it, "web-6 (a day before)", in the tooltip and in
+    /// the line above the chart. Its x is put on this run's as given: a run of other times is
+    /// handed over moved onto them.
+    pub fn set_previous_named(&mut self, previous: Option<ChartData>, name: Option<&str>) {
         self.model.previous.data = previous;
+        self.model.previous.name = name.map(str::to_string);
         self.match_previous();
+    }
+
+    /// What the run drawn under this one is called, where it was given a name.
+    pub fn previous_name(&self) -> Option<&str> {
+        self.model.previous.name.as_deref()
+    }
+
+    /// The names of the series of the run before that are drawn under this run's: each one's
+    /// own, and with the run's name after it where it has one ("web-6 (a day before)"). Empty
+    /// while none is drawn.
+    pub fn previous_series(&self) -> Vec<String> {
+        if !self.previous_shown() {
+            return Vec::new();
+        }
+        self.model.previous.series.iter().flatten().map(|p| self.previous_label(&p.label)).collect()
+    }
+
+    /// Series `label` of the run before as the chart names it.
+    fn previous_label(&self, label: &str) -> String {
+        match &self.model.previous.name {
+            Some(name) => format!("{label} ({name})"),
+            None => label.to_string(),
+        }
     }
 
     /// Whether a run before is set.

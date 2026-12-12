@@ -35,6 +35,7 @@ mod body;
 mod data;
 pub mod pane;
 pub mod setup;
+pub mod shifted;
 #[cfg(test)]
 mod tests;
 mod tsv;
@@ -55,6 +56,7 @@ use crate::fmt::thousands;
 use crate::latest::{Latest, Threads};
 use crate::layout::ChartPane;
 use pane::{Empty, Pane, PaneHit, Picked};
+use shifted::Shift;
 
 pub use data::data_of;
 pub use tsv::{TSV_CELLS, TooLarge, chart_tsv};
@@ -131,6 +133,10 @@ pub struct ChartView {
     before: Option<Before>,
     /// The run before is drawn under the chart.
     compare: bool,
+    /// The chart of the same block run over the range a day or a week before, drawn under this
+    /// one in place of the run before ([`ChartView::set_shifted`]); its times are moved
+    /// forward onto this one's.
+    shifted: Option<(Shift, Before)>,
     /// The pane's size as last drawn, in logical pixels, which decides how many categories fit
     /// ([`fold_top`]); (0, 0) before it was drawn.
     room: (i32, i32),
@@ -438,17 +444,58 @@ impl ChartView {
     }
 
     /// "Compare with the run before": its chart, of the same columns, is drawn under this one,
-    /// or no longer. Whether it is now.
+    /// or no longer; in place of a comparison with the day or the week before. Whether it is
+    /// now.
     pub fn toggle_compare(&mut self) -> bool {
         self.compare = !self.compare && self.can_compare();
+        if self.compare {
+            self.shifted = None;
+        }
         self.compare_again();
         self.compare
+    }
+
+    /// The comparison with the day or the week before that is drawn, or would be where its
+    /// chart is of the columns drawn now.
+    pub fn shifted(&self) -> Option<Shift> {
+        self.shifted.as_ref().map(|(shift, _)| *shift)
+    }
+
+    /// Draws under this chart the result `set` of its block run over the range `shift`
+    /// before, `secs` back ([`Shift::secs_from`]): grouped as this chart was, its times moved
+    /// forward by as much onto this one's, in place of the run before. Whether its series show;
+    /// why not where it gives no chart.
+    pub fn set_shifted(&mut self, shift: Shift, secs: i64, set: &ResultSet) -> Result<bool, String> {
+        let g = self.grouped.as_ref().ok_or("the chart is not drawn")?;
+        let mut chart = group(set, None, &g.key.choice, g.key.preferred.as_ref())?;
+        if chart.x_kind != XKind::Time {
+            return Err("its x holds no times".into());
+        }
+        chart.time_base = chart.time_base.saturating_add(secs * TICKS_PER_SECOND);
+        let columns = set.columns().iter().map(|c| c.name.clone()).collect();
+        self.shifted = Some((shift, Before { chart, columns }));
+        self.compare = false;
+        self.compare_again();
+        Ok(!self.widget.previous_series().is_empty())
+    }
+
+    /// The comparison with the day or the week before is no longer drawn.
+    pub fn clear_shifted(&mut self) {
+        if self.shifted.take().is_some() {
+            self.compare_again();
+        }
     }
 
     /// The chart of the run before as the widget draws it under this one, where it was drawn of
     /// the same x, y and series columns, combined and summed up alike.
     fn before_data(&self) -> Option<ChartData> {
-        let (b, c, g) = (self.before.as_ref()?, self.drawn_chart()?, self.grouped.as_ref()?);
+        self.like_drawn(self.before.as_ref()?)
+    }
+
+    /// The chart of another run `b` as the widget draws it under this one, where it was drawn
+    /// of the same x, y and series columns, combined and summed up alike.
+    fn like_drawn(&self, b: &Before) -> Option<ChartData> {
+        let (c, g) = (self.drawn_chart()?, self.grouped.as_ref()?);
         let before = |cols: &[usize]| cols.iter().map(|i| b.columns.get(*i).cloned().unwrap_or_default()).collect::<Vec<_>>();
         let now = |cols: &[usize]| cols.iter().map(|i| g.column_name(*i)).collect::<Vec<_>>();
         let alike = b.chart.x_name == c.x_name
@@ -461,8 +508,13 @@ impl ChartView {
         alike.then(|| data_of(&b.chart, &[], &[]))
     }
 
-    /// Hands the widget the chart of the run before, or none.
+    /// Hands the widget the chart of the run before, or of the day or the week before, or
+    /// none.
     fn compare_again(&mut self) {
+        if let Some((shift, b)) = &self.shifted {
+            let data = self.like_drawn(b);
+            return self.widget.set_previous_named(data, Some(shift.name()));
+        }
         let previous = if self.compare { self.before_data() } else { None };
         self.widget.set_previous(previous);
     }
@@ -823,7 +875,7 @@ impl ChartView {
         if show {
             self.show_built();
         }
-        if self.compare {
+        if self.compare || self.shifted.is_some() {
             self.compare_again();
         }
     }
@@ -872,7 +924,7 @@ impl ChartView {
         g.folded_to = top;
         g.chart = Ok(c);
         self.show_built();
-        if self.compare {
+        if self.compare || self.shifted.is_some() {
             self.compare_again();
         }
     }

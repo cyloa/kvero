@@ -1,16 +1,18 @@
 //! The schema of each connection: its tree in the sidebar, loading and refreshing it, and
-//! completion in the editor from it.
+//! completion in the editor from it, and what a KQL error that names no place may have meant.
 
 use std::time::Instant;
 
-use kvero_core::driver::DbError;
+use kvero_core::driver::{DbError, Language};
+use kvero_core::result::ResultState;
 use kvero_core::schema::{SchemaPart, SchemaPath, SchemaRequest};
-use kvero_engine::{Command, LOCAL_CONNECTION_ID};
+use kvero_engine::{Command, LOCAL_CONNECTION_ID, RunId, TabId};
 use kvero_ui::widgets::Host;
 use kvero_ui::widgets::tree::{Tree, TreeAction};
 
 use crate::complete;
 use crate::keymap::Focus;
+use crate::results::ResultKey;
 use crate::schema::{CompletionWait, Item, Schemas};
 use crate::sidebar::SchemaPane;
 use crate::tab::QueryTab;
@@ -108,24 +110,34 @@ impl AppState {
                     let connection = conn.id.clone();
                     return self.temporary_menu(&connection, id, table, *gone, at);
                 }
-                // "Select first rows" for what a FROM takes without arguments.
-                let is_table = matches!(&item, Some(Item::Table { info, .. }) if info.kind != kvero_core::schema::TableKind::Function);
+                // The first rows (KQL's latest) of what a FROM takes without arguments.
+                let first_rows = self.schemas.of(conn).first_rows(id).map(|(label, _)| label);
                 // A heading (Tables, Views) or a note has no name to insert: only the refresh.
                 let named = !matches!(item, Some(Item::Kind { .. } | Item::Note { .. }));
                 let connection = conn.id.clone();
-                self.schema_menu(&connection, id, is_table, named, at);
+                self.schema_menu(&connection, id, first_rows, named, at);
             }
         }
     }
 
-    /// "SELECT first 100 rows" on table `id` of the tree: in a new tab on the same connection,
-    /// run at once, as it only reads.
+    /// "SELECT first 100 rows" (KQL's latest or first 100) on table `id` of the tree: in a new
+    /// tab on the same connection, run at once, as it only reads.
     pub(super) fn select_first_rows(&mut self, host: &mut dyn Host, id: u64, now: Instant) {
         let conn = self.tabs.active().connection();
-        let Some(sql) = self.schemas.of(conn).select_first_rows(id) else { return };
+        let Some((_, sql)) = self.schemas.of(conn).first_rows(id) else { return };
         self.new_tab(host);
         self.tabs.active_mut().editor.set_text(&sql);
         self.run(host, true, now);
+    }
+
+    /// What the schema tree says on hover at (x, y): the description of the table or column
+    /// there, where the server gives one.
+    pub(super) fn schema_tip(&self, x: f64, y: f64) -> Option<String> {
+        if !self.sidebar.over_tree(x, y) {
+            return None;
+        }
+        let s = self.schemas.get(&self.tabs.active().connection().id)?;
+        s.tip(s.tree.node_id_at(x, y)?)
     }
 
     /// "Copy the name" on node `id` of the tree: copied as Enter inserts it, for the editor of
@@ -149,6 +161,19 @@ impl AppState {
         self.set_focus(host, Focus::Editor);
     }
 
+    /// Result `set` of run `run` of tab `tab` is now `state`: once a KQL result has loaded, the
+    /// keys of its `dynamic` columns join its connection's for completion, read off the
+    /// window's thread ([`complete::DynamicKeys`]).
+    pub(super) fn learn_keys(&self, tab: TabId, run: RunId, set: u32, state: ResultState) {
+        if !matches!(state, ResultState::Complete | ResultState::Truncated) {
+            return;
+        }
+        let Some(t) = self.tabs.get(tab).filter(|t| t.engine().language() == Language::Kql) else { return };
+        if let Some(r) = t.results().iter().find(|r| r.key() == ResultKey { run, set }) {
+            self.dynamic_keys.learn(&t.connection().id, &r.set);
+        }
+    }
+
     /// Offers completion at the active editor's caret: Ctrl+Space (`explicit`), or by itself
     /// while typing. What the schema cache lacks is asked for; the popup fills in when it comes.
     pub(super) fn complete(&mut self, explicit: bool, now: Instant) {
@@ -168,7 +193,7 @@ impl AppState {
         cs.cache.set_default_database(here.database);
         cs.cache.set_default_schema(here.schema);
         cs.cache.set_temporary(temporary);
-        let offer = complete::offer(cs.cache.engine(), &text, caret, &cs.cache);
+        let offer = self.dynamic_keys.with(&conn.id, |keys| complete::offer(cs.cache.engine(), &text, caret, &cs.cache, keys));
         // After the schema session failed to connect, typing does not dial the server again;
         // nor does it ask again for a level that failed a moment ago.
         let held = cs.held_back(now);
@@ -189,6 +214,9 @@ impl AppState {
             Some(format!("The schema of {} could not be loaded a moment ago: F5 tries again", conn.name))
         } else if !held && !failed.is_empty() {
             Some(format!("Part of the schema of {} could not be loaded a moment ago: F5 tries again", conn.name))
+        } else if let Some(of) = offer.keys_of.as_ref().filter(|_| empty) {
+            // The keys come from results, which the server is not asked for.
+            Some(format!("No keys of {of} yet: they come from this connection's results that hold it"))
         } else if empty && !offer.nothing_here && !held {
             let what = if self.schemas.completion.is_some() { "Loading names from the schema…" } else { "Nothing to complete here" };
             Some(what.to_string())
@@ -220,7 +248,32 @@ impl AppState {
         if a.completion_ready {
             self.completion_came_back();
         }
+        let waiting: Vec<TabId> = self.tabs.iter().filter(|t| t.connection().id == connection && t.waits_to_explain()).map(QueryTab::id).collect();
+        for tab in waiting {
+            self.explain_unresolved(tab, now);
+        }
         a.taken
+    }
+
+    /// A KQL semantic error of tab `tab` that names no place ([`QueryTab::explain_unresolved`]):
+    /// read with what the schema cache holds of its connection. What that lacks (the table
+    /// list, the columns of the tables the block reads) is asked for as completion asks, and
+    /// the error is explained again as it comes ([`AppState::schema_arrived`]).
+    pub(super) fn explain_unresolved(&mut self, tab: TabId, now: Instant) {
+        let Some(t) = self.tabs.get(tab) else { return };
+        let Some((block, message)) = t.unresolved_error() else { return };
+        let (conn, naming) = (t.connection(), t.naming());
+        let cs = self.schemas.of(conn);
+        let found = kvero_core::schema::kql_error_help(block, message, &cs.cache, naming);
+        let held = cs.held_back(now);
+        let missing: Vec<SchemaRequest> = found.missing.into_iter().filter(|r| !cs.failed_lately(r, now)).collect();
+        let waiting = !held && !missing.is_empty();
+        let send = if held { Vec::new() } else { cs.want_for_completion(missing) };
+        let connection = conn.id.clone();
+        self.send_schema(&connection, send);
+        if let Some(t) = self.tabs.get_mut(tab) {
+            t.explain_unresolved(found.help.as_ref(), waiting);
+        }
     }
 
     /// Offers completion again in the tab that waited for levels of the schema, once they have

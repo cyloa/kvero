@@ -128,6 +128,9 @@ impl AppState {
         if self.strip.dragging() {
             return CursorIcon::Grabbing;
         }
+        if region == Region::Editor && self.panes.capture.is_none() && self.starters.hit(x, y).is_some() {
+            return CursorIcon::Pointer;
+        }
         if matches!(region, Region::Editor | Region::Find(_)) || self.panes.capture == Some(Capture::Editor) {
             return t.editor.cursor_icon();
         }
@@ -195,12 +198,15 @@ impl AppState {
             Input::PointerMove { .. } | Input::PointerLeft => {
                 let (px, py) = if matches!(input, Input::PointerLeft) { (-1.0, -1.0) } else { (x, y) };
                 redraw |= self.range_hover_at(px, py);
+                redraw |= self.starters.pointer_move(px, py);
                 // The result strip's controls light under the pointer, and say what they do
                 // once it rests on one.
-                // So do the tabs, with their whole name and what they are doing.
+                // So do the tabs, with their whole name and what they are doing, and a table or
+                // column of the schema tree, with what it holds.
+                let schema_tip = self.schema_tip(px, py).is_some();
                 let controls = &mut self.tabs.active_mut().result_tabs_mut().controls;
                 redraw |= controls.pointer_move(px, py);
-                let tip = controls.tip(px, py).is_some() || self.strip.tab_at(px, py).is_some();
+                let tip = schema_tip || controls.tip(px, py).is_some() || self.strip.tab_at(px, py).is_some();
                 redraw |= if tip { self.tip.pointer_moved(px, py, now) } else { self.tip.hide() };
                 let mut ui = ui!(self, now);
                 redraw |= self.strip.handle(&mut ui, host, input).redraw();
@@ -334,6 +340,17 @@ impl AppState {
                     }
                 }
                 true
+            }
+            // A line of the empty editor's starter queries puts its query in; a right click
+            // opens the editor's menu of them, where the tab offers some, with the caret moved
+            // to the place clicked, where the one picked goes in.
+            Region::Editor if button == MouseButton::Left && self.starters.hit(x, y).is_some() => self.starter_clicked(host, x, y),
+            Region::Editor if button == MouseButton::Right && !self.offered_starters().is_empty() => {
+                if self.focus != Focus::Editor {
+                    self.set_focus(host, Focus::Editor);
+                }
+                self.tabs.active_mut().editor.field_mut().caret_to_point(&mut self.text, x, y);
+                self.editor_menu((x as i32, y as i32))
             }
             // Other buttons go through the find bar to the editor under it.
             Region::Find(_) | Region::Editor => {

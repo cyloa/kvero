@@ -75,7 +75,14 @@ impl Catalog for MysqlSession {
             .filter_map(|r| {
                 let type_name = cell(&r, 1);
                 let kind = ColumnKind::from_type_name(Engine::Mysql, &type_name);
-                Some(ColumnInfo { name: opt_cell(&r, 0)?, kind, type_name, nullable: cell(&r, 2) == "YES", key: KeyKind::from_code(&cell(&r, 3)) })
+                Some(ColumnInfo {
+                    name: opt_cell(&r, 0)?,
+                    kind,
+                    type_name,
+                    nullable: cell(&r, 2) == "YES",
+                    key: KeyKind::from_code(&cell(&r, 3)),
+                    description: None,
+                })
             })
             .collect())
     }

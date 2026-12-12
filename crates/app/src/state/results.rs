@@ -19,7 +19,7 @@ use crate::fmt::thousands;
 use crate::keymap::Focus;
 use crate::results::{Asked, ResultKey};
 use crate::safety::{env_strip, verdict};
-use crate::tab::{Activity, QueryTab, ResultAt, RunText};
+use crate::tab::{Activity, QueryTab, ResultAt, Rewritten, RunText, target_words};
 use crate::viewer::{ViewerAction, ViewerKey};
 
 use super::modal::{Choice, confirmation};
@@ -125,8 +125,8 @@ impl AppState {
         self.tabs.get(tab)?;
         self.clear_loading_note(tab);
         let run = self.new_id();
-        let range = self.tabs.get(tab)?.time_range();
-        self.send(Command::Run { tab, run, sql: text.sql.clone(), delivery: Delivery::Grid, split: text.split.clone(), range });
+        let range = self.tabs.get(tab)?.range_for_run(text.range);
+        self.send(Command::Run { tab, run, sql: text.sql.clone(), delivery: Delivery::Grid, split: text.split.clone(), range, history: true });
         self.tabs.get_mut(tab)?.sent(run, text);
         Some(run)
     }
@@ -175,6 +175,13 @@ impl AppState {
             _ => {}
         }
         let Some(t) = self.tabs.get_mut(tab) else { return false };
+        // A chart's comparison is a run of its own: what follows the tab's runs does not follow
+        // it.
+        if let TabEvent::Run { run, .. } = ev
+            && t.is_compare(*run)
+        {
+            return self.compare_event(host, tab, ev, now);
+        }
         let changed = t.apply(ev, now);
         let (started, ended) = match ev {
             TabEvent::Run { event: RunEvent::Started, .. } => {
@@ -192,8 +199,9 @@ impl AppState {
                 }
                 (false, true)
             }
-            TabEvent::Run { event: RunEvent::ResultState { set, state, .. }, .. } => {
+            TabEvent::Run { run, event: RunEvent::ResultState { set, state, .. } } => {
                 self.settle_pending(tab, now);
+                self.learn_keys(tab, *run, *set, *state);
                 // A result paused for the user to scroll is as far as the run goes unseen: its
                 // first rows are there to look at. Its later pauses are pages the user asked
                 // for, seen or not.
@@ -247,6 +255,9 @@ impl AppState {
             let connection = t.connection().id.clone();
             self.schema_changed(&connection);
         }
+        // A KQL error that names no place: the name it quotes is placed, and explained with
+        // the schema.
+        self.explain_unresolved(tab, now);
         if let Some(e) = &summary.error {
             self.hard_error(host, e);
         }
@@ -257,7 +268,7 @@ impl AppState {
     /// ended, or the session was lost. A change of the profile that waited for it applies now,
     /// with a new session as the profile is now. On an MCP tab an open card is made again: a
     /// session opened on prod kept the grants away, and the new one may not.
-    fn session_freed(&mut self, host: &mut dyn Host, tab: TabId, now: Instant) {
+    pub(super) fn session_freed(&mut self, host: &mut dyn Host, tab: TabId, now: Instant) {
         if self.apply_pending_profile(tab) && self.tabs.get(tab).is_some_and(QueryTab::is_mcp) {
             self.refresh_card(host, now);
         }
@@ -267,6 +278,9 @@ impl AppState {
     /// sends it again once the tab is free (an MCP run refused as busy), which the user is not
     /// told of ([`AppState::event`] has the hub hear it first). Whether a new frame is wanted.
     pub(super) fn run_refused(&mut self, host: &mut dyn Host, tab: TabId, run: RunId, why: Refusal, retried: bool, now: Instant) -> bool {
+        if self.compare_refused(host, tab, run, &why, now) {
+            return true;
+        }
         // Its text goes, or the next run's results would carry it. A run sent to a session the
         // tab no longer has is nothing of the tab's now.
         let Some(t) = self.tabs.get_mut(tab) else { return false };
@@ -377,6 +391,20 @@ impl AppState {
             return true;
         }
         self.text_pane_copied(reply, if selected { "Copied the selected text" } else { "Copied the messages" }, now)
+    }
+
+    /// Rewrites the block whose KQL error named something in App Insights' other naming in the
+    /// target's names ([`QueryTab::rewrite_names`]); the editor takes the keyboard, to run it.
+    pub(super) fn rewrite_names(&mut self, host: &mut dyn Host, now: Instant) {
+        match self.tabs.active_mut().rewrite_names() {
+            Rewritten::Done(naming) => {
+                self.touched();
+                self.set_focus(host, Focus::Editor);
+                let note = format!("Rewrote the block in this {}'s names: Ctrl+Z undoes it", target_words(naming));
+                self.note(note, false, now);
+            }
+            Rewritten::Stale => self.note("The text changed since it ran: nothing was rewritten", false, now),
+        }
     }
 
     /// Input for the cell viewer. Ctrl+C copies the selected text, else the value, and the

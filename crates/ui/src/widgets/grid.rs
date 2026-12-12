@@ -93,6 +93,12 @@ pub trait GridSource {
     fn generation(&self) -> u64 {
         0
     }
+    /// Changes whenever cells or headers read differently while the columns stay what they
+    /// were (times shown in another zone): their runs are shaped again, and the widths, the
+    /// cursor and the scroll stay.
+    fn look(&self) -> u64 {
+        0
+    }
     /// The column the rows are sorted by shows an arrow in its header: `Some(false)` ascending,
     /// `Some(true)` descending.
     fn column_sort(&self, _col: usize) -> Option<bool> {
@@ -231,6 +237,10 @@ pub struct Grid {
     /// it was measured: the first draw with rows measures it again. A width the user sets is
     /// no longer waiting.
     from_name: Vec<bool>,
+    /// Per column, whether the user dragged its width: values that come to read longer
+    /// ([`Grid::widen_to_fit`]) leave it as the user made it. Fitting it to its values
+    /// ([`Grid::autosize`]) gives it back to them.
+    dragged: Vec<bool>,
     /// The rows and columns, scrolled both ways (see the module).
     scroll: ScrollView,
     cursor: Cell,
@@ -251,8 +261,9 @@ pub struct Grid {
     /// The columns' types, shaped with the headers.
     types: Vec<Run>,
     null_run: Option<Run>,
-    /// (source generation, text generation, columns) the runs and widths were made for.
-    made_for: Option<(u64, u64, usize)>,
+    /// (source generation, text generation, columns, source look) the runs and widths were
+    /// made for.
+    made_for: Option<(u64, u64, usize, u64)>,
     /// Scratch for cell text.
     raw: String,
     line: String,
@@ -290,6 +301,7 @@ impl Grid {
             widths: Vec::new(),
             offsets: vec![0],
             from_name: Vec::new(),
+            dragged: Vec::new(),
             scroll: ScrollView::new(true, true),
             cursor: Cell::default(),
             anchor: Cell::default(),
@@ -475,10 +487,10 @@ impl Grid {
         self.head_h = self.px(GRID_HEADER_HEIGHT).max(text.metrics(Face::SmallBold).height + self.px(8.0));
         self.rows = src.row_count();
         let ncols = src.column_count();
-        let key = (src.generation(), text.generation(), ncols);
+        let key = (src.generation(), text.generation(), ncols, src.look());
         let mut new_columns = false;
         if self.made_for != Some(key) {
-            new_columns = self.made_for.is_none_or(|(g, _, n)| g != key.0 || n != ncols) || self.widths.len() != ncols;
+            new_columns = self.made_for.is_none_or(|(g, _, n, _)| g != key.0 || n != ncols) || self.widths.len() != ncols;
             self.cache.map.clear();
             self.headers = (0..ncols).map(|c| text.shape(src.column_name(c), Face::SmallBold)).collect();
             self.types = (0..ncols).map(|c| text.shape(src.column_type(c), Face::MonoTiny)).collect();
@@ -486,6 +498,7 @@ impl Grid {
             if new_columns {
                 self.widths = vec![0; ncols];
                 self.from_name = vec![true; ncols];
+                self.dragged = vec![false; ncols];
                 self.cursor = Cell::default();
                 self.anchor = Cell::default();
                 self.mode = SelectionMode::Cells;
@@ -843,6 +856,7 @@ impl Grid {
                 let w = (w0 + (x - x0).round() as i32).max(self.px(MIN_COL));
                 if self.widths.get(col).is_some_and(|&old| old != w) {
                     self.resized(col, w);
+                    self.dragged[col] = true;
                     changed = true;
                 }
             }
@@ -1032,10 +1046,42 @@ impl Grid {
 
     /// Sizes column `col` to its widest visible value and its name. Whether it changed.
     pub fn autosize(&mut self, col: usize, src: &dyn GridSource, text: &mut Text) -> bool {
-        if col >= self.widths.len() {
+        let Some(w) = self.fitted_width(col, src, text) else { return false };
+        self.dragged[col] = false;
+        if self.widths[col] == w {
             return false;
         }
+        self.resized(col, w);
+        true
+    }
+
+    /// Widens column `col` to its widest visible value and its name where they no longer fit,
+    /// as [`Grid::autosize`] does, but never narrows it: for values that came to read longer
+    /// than when the column was sized (times shown in another zone, or with more digits), so
+    /// that they are not cut. A column whose width the user dragged keeps it. Whether it
+    /// changed.
+    pub fn widen_to_fit(&mut self, col: usize, src: &dyn GridSource, text: &mut Text) -> bool {
+        if self.dragged.get(col).copied().unwrap_or(false) {
+            return false;
+        }
+        let Some(w) = self.fitted_width(col, src, text) else { return false };
+        if self.widths[col] >= w {
+            return false;
+        }
+        self.resized(col, w);
+        true
+    }
+
+    /// The width that fits column `col`'s widest visible value and its name; None past the
+    /// columns, and before the grid has any (it was never drawn).
+    fn fitted_width(&mut self, col: usize, src: &dyn GridSource, text: &mut Text) -> Option<i32> {
+        if col >= self.widths.len() {
+            return None;
+        }
         self.sync(src, text);
+        if col >= self.widths.len() {
+            return None;
+        }
         let (rows, _) = self.visible();
         let mut w = 0.0f32;
         for row in rows {
@@ -1044,12 +1090,7 @@ impl Grid {
             w = w.max(rw);
         }
         let w = self.with_header(col, w);
-        let w = ((w.ceil() as i32) + 2 * self.pad() + 1).clamp(self.px(MIN_COL), self.px(AUTOSIZE_MAX));
-        if self.widths[col] == w {
-            return false;
-        }
-        self.resized(col, w);
-        true
+        Some(((w.ceil() as i32) + 2 * self.pad() + 1).clamp(self.px(MIN_COL), self.px(AUTOSIZE_MAX)))
     }
 
     /// Scrolls to pixel offsets at once (tests, session restore).

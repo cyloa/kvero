@@ -34,7 +34,9 @@ impl AppState {
     /// The list of ranges for the active tab, hanging from the bar's box or from the status
     /// line's range, its current range ticked and lit: the presets (with the tab's own duration
     /// among them when it is none of them), "Set in query", and "Custom…", which opens the form
-    /// for two times. A tab of another engine has none, and says so.
+    /// for two times. A tab of another engine has none, and says so. While the query under the
+    /// caret sets its own range (the bar says "Set in query" and why), the range chosen is the
+    /// one ticked, and a pick changes it, for the queries that do not.
     pub(super) fn range_list(&mut self, from: ListFrom, now: Instant) {
         let t = self.tabs.active();
         let Some(current) = t.time_range() else {
@@ -111,7 +113,14 @@ impl AppState {
     /// one recorded before ranges were kept) changes nothing, nor does one in a tab that has no
     /// time range.
     pub(super) fn range_from_history(&mut self, tab: TabId, range: Option<RunRange>, now: Instant) {
-        let Some(chosen) = range.map(|r| r.chosen) else { return };
+        let Some(range) = range else { return };
+        // A query sent with no range, as it filtered on its own time, did not use the tab's: the
+        // list says "set in query", and the tab keeps the range it has. Unless "Set in query"
+        // was what the tab had chosen.
+        if range.sent.is_none() && range.chosen != TimeRange::Query {
+            return;
+        }
+        let chosen = range.chosen;
         let Some(t) = self.tabs.get_mut(tab) else { return };
         if t.time_range().is_none_or(|r| r == chosen) {
             return;
@@ -120,6 +129,13 @@ impl AppState {
         self.touched();
         self.range_lit = Some((tab, now + LIT));
         self.note(format!("Time range: {}, as the statement ran", chosen.label()), false, now);
+    }
+
+    /// What the bar over the active tab's editor says, if it has one: the box's label, and why
+    /// the query sets the range when it does ([`time_range::bar_text`]).
+    pub(super) fn range_bar_text(&self) -> Option<time_range::BarText> {
+        let t = self.tabs.active();
+        Some(time_range::bar_text(t.time_range()?, t.time_filter_here()))
     }
 
     /// How the box in the active tab's bar shows at `now`. It is lit only while the tab still

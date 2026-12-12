@@ -438,6 +438,31 @@ fn recorded_metadata_is_one_group() {
     assert_eq!(groups(&m), [("kvero-logs", 35)]);
 }
 
+/// Each table keeps its time column, and what has a description keeps it: the workspace's
+/// columns have theirs (A1: none of the App Insights resource's has one, nor any table).
+#[test]
+fn time_columns_and_descriptions_are_kept() {
+    let m = Metadata::read(&json("meta-ai.json"));
+    let requests = m.groups[0].1.iter().find(|e| e.name == "requests").unwrap();
+    assert_eq!((requests.time_column.as_deref(), requests.columns[0].description.as_deref()), (Some("timestamp"), None));
+    let m = Metadata::read(&json("meta-la-cut.json"));
+    let requests = m.groups[0].1.iter().find(|e| e.name == "AppRequests").unwrap();
+    assert_eq!(requests.time_column.as_deref(), Some("TimeGenerated"));
+    let time = requests.columns.iter().find(|c| c.name == "TimeGenerated").unwrap();
+    assert_eq!(time.description.as_deref(), Some("Date and time when request processing started."));
+    let tenant = requests.columns.iter().find(|c| c.name == "TenantId").unwrap();
+    assert_eq!(tenant.description, None);
+    let meta = json!({
+        "tables": [{"id": "t/A", "name": "A", "description": " What A holds. ", "columns": [{"name": "x", "type": "long", "description": ""}]}],
+        "functions": [{"id": "f/F", "name": "F", "description": "Recent failures"}],
+        "workspaces": [{"id": "w", "name": "ws"}]
+    });
+    let m = Metadata::read(&meta);
+    let [a, f] = &m.groups[0].1[..] else { panic!("{m:?}") };
+    assert_eq!((a.description.as_deref(), a.time_column.as_deref(), a.columns[0].description.as_deref()), (Some("What A holds."), None, None));
+    assert_eq!(f.description.as_deref(), Some("Recent failures"));
+}
+
 /// Categories group where the metadata has them, a table in each of its categories; what
 /// none names goes last. Without them, table groups of a useful size group, with the
 /// functions in a group of their own.

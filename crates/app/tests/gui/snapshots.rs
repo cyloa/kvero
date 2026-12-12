@@ -487,6 +487,8 @@ fn time_range_snapshots() {
         let s = |r: &mut Rig, name: &str| r.snap(&format!("{name}-{variant}"));
         let kql = "AppRequests\n| where Success == false\n| summarize failed = count() by bin(TimeGenerated, 1h)\n| order by TimeGenerated asc";
         r.focus(Focus::Editor);
+        // The empty editor: the starter queries over the keys.
+        s(&mut r, "52-kql-starters");
         r.set_sql(kql);
         s(&mut r, "45-time-range-bar");
         r.chord("D", M::CONTROL | M::SHIFT);

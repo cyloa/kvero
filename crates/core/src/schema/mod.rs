@@ -3,7 +3,7 @@
 //! `describe`. Beside them, the per-connection cache of what is loaded ([`cache`]), turning a
 //! completion context into candidates from it ([`complete`]), and the text written for an
 //! object of it: its name from a session ([`sql_name`]) and the query of a table's first rows
-//! ([`select_first_rows`]).
+//! ([`select_first_rows`]), or in KQL its latest ([`latest_rows`]).
 //!
 //! The levels are the databases, the schemas, the tables and views of a schema, the columns of
 //! a table, and for the sidebar's tree a schema's routines and a table's indexes and triggers.
@@ -19,8 +19,8 @@ mod complete;
 mod statement;
 
 pub use cache::{Arrival, Lookup, SchemaCache, TemporaryTable};
-pub use complete::{Candidate, CandidateKind, Completions, KqlCompletions, candidates, kql_candidates};
-pub use statement::{select_first_rows, sql_name};
+pub use complete::{Candidate, CandidateKind, Completions, KqlCompletions, KqlErrorHelp, candidates, kql_candidates, kql_error_help};
+pub use statement::{latest_rows, select_first_rows, sql_name};
 
 use crate::driver::{ColumnKind, Engine};
 
@@ -73,11 +73,18 @@ pub struct TableInfo {
     /// `Usage`, PLAN-APPINSIGHTS section 6, "Tables with data"); the tree puts those with data
     /// first.
     pub recent: Recent,
+    /// The column that holds each row's time, where the server names one (Azure Monitor Logs'
+    /// `timespanColumn`: `TimeGenerated`, or `timestamp` on an App Insights resource): the
+    /// tree's "Latest 100 rows" sorts by it.
+    pub time_column: Option<String>,
+    /// What the table holds, in the server's words, where it says (Azure Monitor Logs'
+    /// metadata): the tree shows it on hover.
+    pub description: Option<String>,
 }
 
 impl TableInfo {
     pub fn new(name: impl Into<String>, kind: TableKind) -> TableInfo {
-        TableInfo { name: name.into(), kind, estimated_rows: None, recent: Recent::Unknown }
+        TableInfo { name: name.into(), kind, estimated_rows: None, recent: Recent::Unknown, time_column: None, description: None }
     }
 }
 
@@ -149,6 +156,9 @@ pub struct ColumnInfo {
     pub kind: ColumnKind,
     pub nullable: bool,
     pub key: KeyKind,
+    /// What the column holds, in the server's words, where it says (Azure Monitor Logs'
+    /// metadata): the tree shows it on hover.
+    pub description: Option<String>,
 }
 
 /// A foreign key: `columns` of the table refer to `target_columns` of the target table.

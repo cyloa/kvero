@@ -3,17 +3,20 @@
 //! the status line's range open its list, which picks a preset, "set in query", or two times
 //! typed into a form that says what will not do; the next run is sent with it, and its result's
 //! status line shows the two times it covers; an entry of the history brings its own range back,
-//! and the bar lights up for it; the session keeps it. A tab of another engine shows none.
+//! and the bar lights up for it; the session keeps it. A tab of another engine shows none. A
+//! query that filters on its own time goes without the tab's range ("Set in query"), which the
+//! bar says, and a range given for one run (the chart's zoom) goes with it all the same.
 //!
-//! On a scripted engine: nothing reaches Azure or runs `az`. `azure_logs` sends a range to a
-//! fake query API through the real engine.
+//! On a scripted engine: nothing reaches Azure or runs `az`. `azure_logs`, and the tests here of
+//! a query that filters on its own time, send a range to a fake query API through the real
+//! engine, with a fake `az` (Unix only: it is a shell script).
 
 use std::time::UNIX_EPOCH;
 
 use kvero::session::{SavedTab, Session};
 use kvero::state::MenuLine;
 use kvero::time_range::RangeForm;
-use kvero_core::driver::{AbsoluteRange, RunRange, TimeRange, UtcTime};
+use kvero_core::driver::{AbsoluteRange, RangeAsk, RunRange, TimeRange, UtcTime};
 use kvero_engine::TabId;
 
 use super::*;
@@ -35,8 +38,8 @@ fn at(s: &str) -> UtcTime {
     UtcTime::parse_iso(s).unwrap_or_else(|| panic!("{s}"))
 }
 
-/// The range of every `Run` sent to tab `tab`, in order.
-fn sent_ranges(r: &Rig, tab: TabId) -> Vec<Option<TimeRange>> {
+/// The range every `Run` sent to tab `tab` asked for, in order.
+fn sent_ranges(r: &Rig, tab: TabId) -> Vec<Option<RangeAsk>> {
     r.rec
         .0
         .lock()
@@ -99,7 +102,7 @@ fn the_list_opens_from_the_bar_the_key_and_the_status_line() {
     assert!(r.status().contains(&"last 12 hours".to_string()), "{:?}", r.status());
     assert_eq!(r.session().tabs[0].range, Some(last(12 * 3600)), "the session keeps it");
     run_block(&mut r, "AppRequests | take 5");
-    assert_eq!(sent_ranges(&r, tab), [Some(last(12 * 3600))]);
+    assert_eq!(sent_ranges(&r, tab), [Some(RangeAsk::Tab(last(12 * 3600)))]);
 
     // The key: the same list; End is "Custom…", one up "Set in query", which sends none.
     r.chord("D", M::CONTROL | M::SHIFT);
@@ -110,7 +113,7 @@ fn the_list_opens_from_the_bar_the_key_and_the_status_line() {
     assert_eq!(r.tab().time_range(), Some(TimeRange::Query));
     assert!(r.status().contains(&"set in query".to_string()), "{:?}", r.status());
     run_block(&mut r, "AppRequests | where TimeGenerated > ago(2h) | take 5");
-    assert_eq!(sent_ranges(&r, tab)[1], Some(TimeRange::Query));
+    assert_eq!(sent_ranges(&r, tab)[1], Some(RangeAsk::Tab(TimeRange::Query)));
 
     // The status line's range: the list over the status line; Esc closes it, picking nothing.
     let seg = r.status_rect("set in query").expect("the range in the status line");
@@ -184,7 +187,7 @@ fn custom_times_and_what_will_not_do() {
     assert_eq!(r.tab().time_range(), Some(TimeRange::Between(fixed)));
     assert!(r.status().contains(&"2026-12-01 00:00 – 2026-12-02 11:30 UTC".to_string()), "{:?}", r.status());
     run_block(&mut r, "AppRequests | take 5");
-    assert_eq!(sent_ranges(&r, tab), [Some(TimeRange::Between(fixed))]);
+    assert_eq!(sent_ranges(&r, tab), [Some(RangeAsk::Tab(TimeRange::Between(fixed)))]);
 
     // The list ticks "Custom…"; the form starts from the two times. Esc changes nothing.
     r.chord("D", M::CONTROL | M::SHIFT);
@@ -206,7 +209,7 @@ fn the_result_shows_the_times_it_covers() {
     let tab = r.tab_id();
     r.set_time_range(last(3600));
     run_block(&mut r, "AppRequests | summarize count() by Name");
-    assert_eq!(sent_ranges(&r, tab), [Some(last(3600))]);
+    assert_eq!(sent_ranges(&r, tab), [Some(RangeAsk::Tab(last(3600)))]);
     let run = r.start(tab);
     let now = UNIX_EPOCH + Duration::from_secs(at("2026-12-03T10:00:00Z").0 as u64);
     let ran = RunRange::at(last(3600), now);
@@ -236,7 +239,9 @@ fn the_result_shows_the_times_it_covers() {
 /// An entry of the history keeps the range it ran with: the history list says it, and opening
 /// or inserting it (Ctrl+R's list, the sidebar's) makes it the tab's range again, as chosen;
 /// the bar's box is lit for a moment and the status line says why. An entry whose range the tab
-/// has already changes nothing, and a SQL tab takes no range from one.
+/// has already changes nothing, and a SQL tab takes no range from one. Nor does an entry sent
+/// with no range because its query filtered on its own time: it says "set in query", and the
+/// tab's range played no part in it.
 #[test]
 fn history_brings_the_range_back() {
     let dir = Arc::new(tempfile::tempdir().unwrap());
@@ -257,6 +262,11 @@ fn history_brings_the_range_back() {
     let in_query = h.record(&entry("AppTraces | where TimeGenerated > ago(1h)", TimeRange::Query)).unwrap();
     h.record(&entry("AppExceptions | take 1", TimeRange::Between(fixed))).unwrap();
     h.record(&entry("AppPageViews | take 24", TimeRange::default())).unwrap();
+    let own_time = NewHistoryEntry {
+        range: Some(RunRange { chosen: last(7 * 86_400), sent: None }),
+        ..entry("AppRequests | where TimeGenerated > ago(2h)", TimeRange::Query)
+    };
+    let own = h.record(&own_time).unwrap();
     drop(h);
     let conns = format!("{LOGS}{}", sqlite_conn("lite", "Lite", "lite.sqlite", ""));
     let Some(mut r) = Rig::builder().folder(dir).connections(&conns).scripted() else { return };
@@ -269,6 +279,7 @@ fn history_brings_the_range_back() {
     assert!(says("AppDependencies | take 4", "last 4 hours"), "{items:?}");
     assert!(says("AppTraces | where TimeGenerated > ago(1h)", "set in query"), "{items:?}");
     assert!(says("AppExceptions | take 1", "2026-12-02 09:00 – 2026-12-02 13:00 UTC"), "{items:?}");
+    assert!(says("AppRequests | where TimeGenerated > ago(2h)", "set in query"), "{items:?}");
     // Inserted: its range is the tab's, the box lit, the status line says why.
     r.type_text("AppDependencies");
     r.key(NamedKey::Enter, NONE);
@@ -305,6 +316,9 @@ fn history_brings_the_range_back() {
     r.key(NamedKey::Enter, NONE);
     assert_eq!(r.tab().time_range(), Some(TimeRange::Query));
     assert_eq!(r.notice(), Some("Time range: set in query, as the statement ran"));
+    r.sidebar_select(kvero::sidebar::Row::History(own));
+    r.key(NamedKey::Enter, NONE);
+    assert_eq!(r.tab().time_range(), Some(TimeRange::Query), "not the 7 days the tab had then");
     r.sidebar_select(kvero::sidebar::Row::History(four));
     r.key(NamedKey::Enter, M::CONTROL);
     assert_eq!((r.tabs().len(), r.tab().time_range()), (3, Some(last(4 * 3600))));
@@ -379,4 +393,159 @@ fn a_sql_tab_shows_no_time_range() {
     r.switch_to("Lite");
     assert!(r.layout().range_bar.is_empty());
     assert_eq!(r.tab().time_range(), None);
+}
+
+/// The app with one workspace of a fake query API (Unix only: the fake `az` is a shell
+/// script), an hour by default, its queries answered with `answer`; the API and the folder of
+/// the fake `az` live as long as the rig.
+#[cfg(unix)]
+fn fake_logs(answer: impl Fn() -> kvero_testkit::Answer + Send + Sync + 'static) -> Option<(Rig, kvero_testkit::FakeHttps, tempfile::TempDir)> {
+    use super::azure_logs::{WS, fake_az, recorded};
+    let fake = kvero_testkit::FakeHttps::start(move |req| if req.method == "GET" { recorded("meta-la-cut.json") } else { answer() });
+    let az_dir = tempfile::tempdir().unwrap();
+    let logs = format!(
+        "[[connection]]\nid = \"logs\"\nname = \"Shop telemetry\"\nengine = \"azure-logs\"\nworkspace = \"{WS}\"\nendpoint = \"{}\"\ntls_ca = \"{}\"\ntimespan = \"PT1H\"\n",
+        fake.url(),
+        fake.ca_file().display()
+    );
+    let settings = Settings { azure_cli: Some(fake_az(az_dir.path())), ..Settings::default() };
+    let r = Rig::builder().connections(&logs).settings(settings).start()?;
+    Some((r, fake, az_dir))
+}
+
+/// The bar's box label and its reason, owned, as [`Rig::range_bar`] gives them.
+fn bar(label: &str, why: Option<&str>) -> Option<(String, Option<String>)> {
+    Some((label.to_string(), why.map(str::to_string)))
+}
+
+/// On the fake query API: a query that filters on its own time (a `where` on `TimeGenerated`)
+/// is sent without the tab's range, as the portal's "Set in query"; the bar says so and why
+/// while it is under the caret, and the tab's range as chosen again once the filter is gone. The
+/// range chosen stays the tab's, a pick changes it meanwhile, and a name in a string or a
+/// comment does not count. The history says the run went set in query and leaves the tab's
+/// range as it is, as it played no part in that run. A selection of blocks of which only some
+/// filter on their own time shows the range chosen, and how many go without it. Run all sends
+/// each block as it filters, and each result keeps the range it was sent with.
+#[cfg(unix)]
+#[test]
+fn a_query_that_filters_on_time_runs_set_in_query() {
+    use super::azure_logs::timespan;
+    let Some((mut r, fake, _az)) = fake_logs(|| super::azure_logs::recorded("q-data.json")) else { return };
+    let hour = last(3600);
+    r.focus(Focus::Editor);
+    assert_eq!(r.range_bar(), bar("Last hour", None));
+
+    let filtered = "AppRequests | where TimeGenerated > ago(7d) | summarize count() by Name";
+    r.set_sql(filtered);
+    assert_eq!(r.range_bar(), bar("Set in query", Some("the query filters on TimeGenerated · chosen: last hour")));
+    assert!(r.status().contains(&"set in query".to_string()), "{:?}", r.status());
+    r.run_to_end(filtered);
+    assert_eq!(timespan(&fake, 0), None, "sent without the tab's range");
+    assert_eq!(r.tab().current_result().and_then(|x| x.range), Some(RunRange { chosen: hour, sent: None }));
+    assert!(r.status().contains(&"set in query".to_string()), "{:?}", r.status());
+    assert_eq!(r.tab().time_range(), Some(hour), "the range chosen stays the tab's");
+
+    // The filter gone: the range chosen shows again, and goes with the run.
+    let plain = "AppRequests | summarize count() by Name";
+    r.set_sql(plain);
+    assert_eq!(r.range_bar(), bar("Last hour", None));
+    r.run_to_end(plain);
+    let sent = r.tab().current_result().and_then(|x| x.range).and_then(|x| x.sent).expect("sent with the hour");
+    assert_eq!(timespan(&fake, 1), Some(sent.iso()));
+
+    // The history: the run that sent none says so, and leaves the tab's range as it is.
+    r.set_time_range(last(30 * 86_400));
+    r.set_sql("");
+    r.chord("r", M::CONTROL);
+    let items: Vec<(String, String)> = r.modal::<HistoryView>().palette.results().map(|(it, _)| (it.text.clone(), it.secondary.clone())).collect();
+    let line = items.iter().find(|(t, _)| t == filtered).map(|(_, s)| s.clone()).unwrap_or_default();
+    assert!(line.contains(" · set in query · "), "{line:?} in {items:?}");
+    r.type_text("TimeGenerated");
+    r.key(NamedKey::Enter, NONE);
+    assert_eq!(r.tab().time_range(), Some(last(30 * 86_400)), "not the range chosen when it ran");
+    assert_eq!(r.range_bar(), bar("Set in query", Some("the query filters on TimeGenerated · chosen: last 30 days")));
+    r.set_time_range(hour);
+
+    // A pick while the query sets the range: the range chosen changes, the bar names it, and
+    // it is the bar's again without the filter. A bracketed name and `between` count too.
+    r.set_sql("AppRequests\n| where ['TimeGenerated'] between (ago(2d) .. now())");
+    r.chord("D", M::CONTROL | M::SHIFT);
+    assert_eq!(list(&r).1.as_deref(), Some("Last hour"), "the range chosen is ticked");
+    r.key(NamedKey::ArrowDown, NONE);
+    r.key(NamedKey::Enter, NONE);
+    assert_eq!(r.tab().time_range(), Some(last(4 * 3600)));
+    assert_eq!(r.range_bar(), bar("Set in query", Some("the query filters on TimeGenerated · chosen: last 4 hours")));
+    r.set_sql("AppRequests // | where TimeGenerated > ago(7d)\n| where Name == 'TimeGenerated > ago(7d)'");
+    assert_eq!(r.range_bar(), bar("Last 4 hours", None), "not in a comment or a string");
+    r.set_sql(&format!("{filtered}\n\n{plain}"));
+    r.active_editor_mut().field_mut().select_all();
+    assert_eq!(r.range_bar(), bar("Last 4 hours", Some("1 of 2 blocks filter on TimeGenerated and go without this range")));
+
+    // Run all: the first block without a range, the second with the tab's.
+    r.run_to_end(&format!("{filtered}\n\n{plain}"));
+    assert_eq!(timespan(&fake, 2), None);
+    let sent = timespan(&fake, 3).expect("the second block goes with the tab's range");
+    let kept: Vec<Option<String>> = r.tab().results().iter().map(|x| x.range.and_then(|g| g.sent).map(|s| s.iso())).collect();
+    assert_eq!(kept, [None, Some(sent)], "each result keeps its own");
+}
+
+/// The chart's run over its zoom (Alt+Enter) sends the zoom, though the block filters on its
+/// own time: a range given for one run is sent as it is. The tab takes the zoom as its range,
+/// and the bar still says the block under the caret sets its own.
+#[cfg(unix)]
+#[test]
+fn a_run_over_a_zoom_keeps_its_range() {
+    use super::azure_logs::timespan;
+    let Some((mut r, fake, _az)) = fake_logs(|| super::azure_logs::recorded("render-la.json")) else { return };
+    r.focus(Focus::Editor);
+    r.run_to_end("range timestamp from datetime(2026-01-01) to datetime(2026-01-02) step 6h\n| where timestamp >= datetime(2026-01-01)\n| render timechart");
+    assert_eq!(timespan(&fake, 0), None, "the block filters on its own time");
+    assert!(r.tab().current_result().expect("a result shows").chart.shown(), "the render hint opens the chart");
+
+    r.focus(Focus::Results);
+    let p = r.tab().current_result().unwrap().chart.widget().plot();
+    let (y, x0, x1) = (f64::from(p.y + p.h / 2), f64::from(p.x + p.w / 4), f64::from(p.x + 3 * p.w / 4));
+    r.send(Input::PointerMove { x: x0, y });
+    r.send(Input::Press { x: x0, y, button: MouseButton::Left, clicks: 1, mods: NONE });
+    r.send(Input::PointerMove { x: x1, y });
+    r.send(Input::Release { x: x1, y, button: MouseButton::Left });
+    let zoom = r.tab().current_result().unwrap().chart.zoomed_range().expect("zoomed over times");
+    let before = r.tab().run_id();
+    r.key(NamedKey::Enter, M::ALT);
+    r.pump_until("the run again", move |r| r.tab().run_id() != before);
+    r.wait_run();
+    assert_eq!(timespan(&fake, 1), Some(zoom.iso()), "the zoom is sent");
+    let zoomed = TimeRange::Between(zoom);
+    assert_eq!(r.tab().current_result().and_then(|x| x.range), Some(RunRange { chosen: zoomed, sent: Some(zoom) }));
+    assert_eq!(r.tab().time_range(), Some(zoomed));
+    r.focus(Focus::Editor);
+    assert_eq!(r.range_bar().map(|(label, _)| label).as_deref(), Some("Set in query"));
+}
+
+/// "Add | where" on a time value in a result writes a filter on the time column into the
+/// query, which then runs as Run runs it: set in query, without the tab's range.
+#[cfg(unix)]
+#[test]
+fn a_where_added_on_a_time_value_runs_set_in_query() {
+    use super::azure_logs::timespan;
+    const ROWS: &str = r#"{"tables":[{"name":"PrimaryResult","columns":[{"name":"TimeGenerated","type":"datetime"},{"name":"Name","type":"string"}],"rows":[["2026-12-01T10:00:00Z","GET /"]]}]}"#;
+    let Some((mut r, fake, _az)) = fake_logs(|| kvero_testkit::Answer::json(200, ROWS)) else { return };
+    r.focus(Focus::Editor);
+    r.run_to_end("AppRequests | take 1");
+    assert!(timespan(&fake, 0).is_some(), "sent with the tab's range");
+
+    // The row opened under itself, the menu of its time.
+    r.focus(Focus::Results);
+    r.key(NamedKey::Space, NONE);
+    let rect = r.tab().current_result().unwrap().grid.line_rect(0, 0).expect("the line of TimeGenerated");
+    r.click(rect.x + rect.w / 2, rect.y + rect.h / 2, MouseButton::Right);
+    let labels: Vec<String> = r.menu_entries().into_iter().map(|e| e.label).collect();
+    let add = labels.iter().find(|l| l.starts_with("Add | where TimeGenerated == ")).cloned().unwrap_or_else(|| panic!("{labels:?}"));
+    let before = r.tab().run_id();
+    r.menu_pick(&add);
+    r.pump_until("the run to start", move |r| r.tab().run_id() != before);
+    r.wait_run();
+    assert!(r.tab().editor().text().contains("| where TimeGenerated == "), "{}", r.tab().editor().text());
+    assert_eq!(timespan(&fake, 1), None, "sent without the tab's range");
+    assert_eq!(r.tab().current_result().and_then(|x| x.range), Some(RunRange { chosen: last(3600), sent: None }));
 }

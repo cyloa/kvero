@@ -10,7 +10,8 @@
 //! tables with data first in the tree, and errors marked in place), `azure_mcp` (the MCP
 //! client's requests on Azure Monitor Logs: its checks, refusals, time range and errors), `results` (runs, the grid, the cell viewer and the messages, and runs paired with
 //! their start and the engine's refusals), `row_details` (a row opened under itself, and the filters its
-//! lines' menus write into the query and run), `chart` (a result as a chart, F4, and the controls around it), `viewer` (the cell viewer with values of megabytes),
+//! lines' menus write into the query and run), `chart` (a result as a chart, F4, and the controls around it), `grid_times` (times with an
+//! offset in the grid: their fractions lined up, and local time), `viewer` (the cell viewer with values of megabytes),
 //! `schema` (the tree and completion), `history`,
 //! `legacy_tls` (the question about outdated TLS and where its answer is saved), `windows_login`
 //! (SQL Server's Windows login in the connection form), `named_instance`
@@ -19,7 +20,11 @@
 //! `confirmations` (the questions asked before something is done), `menus` (a context menu
 //! chosen from after the tab or result it was for stopped showing), `editor` (tabs, keys, find,
 //! sizes and the status bar), `kql_tabs` (a tab on Azure Monitor Logs: its blocks),
-//! `kql_completion` (completion in a KQL tab, through the pipes), `ssh` (SSH logins and a jump chain), `ssh_prompts` (the way an
+//! `kql_completion` (completion in a KQL tab, through the pipes), `kql_errors` (a KQL error
+//! that names no place: the name marked, what was meant, classic names rewritten), `kql_tree`
+//! (a workspace's tree: a table's latest rows, a column's description), `operation` ("Show this
+//! operation" on a row of a result on Azure Monitor Logs), `starters` (the starter queries of a
+//! tab on Azure Monitor Logs), `ssh` (SSH logins and a jump chain), `ssh_prompts` (the way an
 //! SSH question shows, and when a changed key was trusted), `stale_result` (the result of the
 //! run before, kept dimmed while a run has none yet, and nothing acting on it or on the result
 //! that took the place of the one a dialog was opened on), `tabs` (the tab strip: tabs
@@ -86,14 +91,18 @@ mod entra_login;
 mod export;
 mod files;
 mod forms;
+mod grid_times;
 mod history;
 mod kql_completion;
+mod kql_errors;
 mod kql_tabs;
+mod kql_tree;
 mod legacy_tls;
 mod mcp;
 mod mcp_requests;
 mod menus;
 mod named_instance;
+mod operation;
 mod pins;
 mod profiles;
 mod results;
@@ -104,6 +113,7 @@ mod snapshots;
 mod ssh;
 mod ssh_prompts;
 mod stale_result;
+mod starters;
 mod tabs;
 mod time_range;
 mod transactions;

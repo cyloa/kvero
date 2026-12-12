@@ -7,6 +7,7 @@
 use std::time::SystemTime;
 
 use kvero_core::driver::{AbsoluteRange, TimeRange, UtcTime};
+use kvero_core::kql::InQuery;
 use kvero_engine::TabId;
 use kvero_ui::canvas::{Canvas, Rect};
 use kvero_ui::icons::{self, Dir, Icon};
@@ -202,9 +203,42 @@ pub fn box_rect(ui: &mut Ui, bar: Rect, label: &str) -> Rect {
     Rect::new(x, bar.y + inset, w, (bar.h - 2 * inset).max(0))
 }
 
+/// What the bar over the editor says ([`bar_text`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BarText {
+    /// The box's label.
+    pub label: String,
+    /// Why the range is not, or not for every block, the one chosen.
+    pub why: Option<String>,
+    /// The label is read off the query, not picked: it is drawn muted.
+    pub from_query: bool,
+}
+
+/// What the bar shows for a tab whose range is `chosen`, while the blocks of the text Run would
+/// send filter on their own time as `filtered` says (if any does). A query that filters on its
+/// own time runs "set in query" whatever the tab's range ([`kvero_core::driver::RangeAsk`]); the
+/// bar says so, and the range chosen, which comes back once the filter is gone. Where only some
+/// of the blocks do, the others go with the range chosen, and the bar says how many go without.
+pub fn bar_text(chosen: TimeRange, filtered: Option<InQuery>) -> BarText {
+    match filtered {
+        Some(q) if q.every() => {
+            BarText { label: title(&TimeRange::Query), why: Some(format!("the query filters on {} · chosen: {}", q.column, chosen.label())), from_query: true }
+        }
+        Some(q) => BarText {
+            label: title(&chosen),
+            why: Some(format!("{} of {} blocks filter on {} and go without this range", q.blocks, q.of, q.column)),
+            from_query: false,
+        },
+        None => BarText { label: title(&chosen), why: None, from_query: false },
+    }
+}
+
 /// The bar over the editor of a tab with a time range: "Time range", the box with the range as
 /// chosen and a chevron, which opens the list, and at the right the key that opens it too.
-pub fn draw_bar(c: &mut Canvas, ui: &mut Ui, bar: Rect, boxed: Rect, label: &str, look: BoxLook) {
+/// `text.why`, when the query sets the range rather than the user ([`bar_text`]), follows the
+/// box: the box's label is drawn muted where it is read off the query, not picked.
+pub fn draw_bar(c: &mut Canvas, ui: &mut Ui, bar: Rect, boxed: Rect, text: &BarText, look: BoxLook) {
+    let (label, why) = (text.label.as_str(), text.why.as_deref());
     let t = ui.theme;
     let was = c.narrow_clip(bar);
     c.fill(bar, t.chrome);
@@ -220,16 +254,25 @@ pub fn draw_bar(c: &mut Canvas, ui: &mut Ui, bar: Rect, boxed: Rect, label: &str
     control_box(c, ui, boxed, edge, fill);
     let inset = ui.px(TEXT_INSET);
     let room = boxed.w - 2 * inset - ui.px(CHEVRON_ROOM);
-    ui.text.draw(c, (boxed.x + inset, ui.text_y(boxed, Face::Sans)), label, Face::Sans, t.fg, room.max(0));
+    let fg = if text.from_query { t.fg_muted } else { t.fg };
+    ui.text.draw(c, (boxed.x + inset, ui.text_y(boxed, Face::Sans)), label, Face::Sans, fg, room.max(0));
     let at = Rect::new(boxed.right() - inset - ui.px(CHEVRON_ROOM) / 2, boxed.y, 0, boxed.h);
     icons::draw_sized(c, ui, Icon::Chevron(Dir::Down), at, CHEVRON, t.fg_muted);
-    // The key, at the right, where there is room for it beside the box.
+    // The key, at the right, where there is room for it beside the box and the reason, which
+    // goes first.
     let what = "picks";
     let ww = ui.text.measure(what, Face::Small).ceil() as i32;
     let kx = bar.right() - pad - ww - ui.px(MARK_GAP) - keycap_width(ui, KEY);
-    if kx > boxed.right() + ui.px(GAP) {
+    let why_w = why.map_or(0, |w| ui.px(GAP) + ui.text.measure(w, Face::Small).ceil() as i32);
+    let mut free = bar.right() - pad;
+    if kx > boxed.right() + why_w + ui.px(GAP) {
         keycap(c, ui, bar, kx, KEY);
         ui.text.draw(c, (bar.right() - pad - ww, ui.text_y(bar, Face::Small)), what, Face::Small, t.fg_muted, ww + 1);
+        free = kx - ui.px(GAP);
+    }
+    if let Some(why) = why {
+        let x = boxed.right() + ui.px(GAP);
+        ui.text.draw(c, (x, ui.text_y(bar, Face::Small)), why, Face::Small, t.fg_muted, (free - x).max(0));
     }
     c.set_clip(was);
 }

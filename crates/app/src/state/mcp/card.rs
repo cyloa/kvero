@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use kvero_core::assist::check;
 use kvero_core::assist::{Response, UserText, refusal};
 use kvero_core::config::{Connection, Env};
-use kvero_core::driver::Language;
+use kvero_core::driver::{Language, TimeRange};
 use kvero_core::query::outline;
 use kvero_engine::{Command, Estimate, HistorySource};
 use kvero_ui::theme::Theme;
@@ -298,10 +298,16 @@ fn request_card(
     if let Some(e) = estimate {
         card.facts.push(estimate_fact(e));
     }
-    // The rows a KQL query reads depend on its time range as much as on its text.
+    // The rows a KQL query reads depend on its time range as much as on its text. The tab's
+    // gives way to a query that filters on its own time, which then runs set in query. A
+    // client's run holds one block (more are refused before a card), so the text is the block.
     if let Some(r) = p.range {
-        let whose = if p.range_asked { "asked by the client" } else { "the tab's" };
-        card.facts.push(Fact { label: "Time range".into(), value: format!("{} ({whose})", r.label()), pill: None });
+        let value = match kvero_core::kql::time_filter(&p.sql).filter(|_| !p.range_asked && r != TimeRange::Query) {
+            Some(column) => format!("{} (the query filters on {column}; the tab's is {})", TimeRange::Query.label(), r.label()),
+            None if p.range_asked => format!("{} (asked by the client)", r.label()),
+            None => format!("{} (the tab's)", r.label()),
+        };
+        card.facts.push(Fact { label: "Time range".into(), value, pill: None });
     }
     let batches = check::check(dialect, &p.sql, p.ask.purpose()).unwrap_or_default();
     card.code = crate::highlight::card_lines(dialect, &p.sql, &batches);

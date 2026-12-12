@@ -2,11 +2,13 @@
 //! ID in place of a server, the hint where the ID is found, the Azure CLI's sign-in, the time
 //! range and timeout of new tabs, and the Azure cloud, account, tenant, endpoint and CA file
 //! under "Advanced"; what it refuses, what it writes into the file (whose comments stay), and the
-//! steps of a connection test. The engine is played by hand: no test here reaches Azure or
-//! runs `az`.
+//! steps of a connection test; "Find…", which fills in a target picked from a list. The engine
+//! is played by hand: no test here reaches Azure or runs `az`.
 
-use kvero_core::config::{AzureTarget, Cloud, Connection, ConnectionsFile};
+use kvero::connections::TargetFinder;
+use kvero_core::config::{AzureTarget, AzureTargetKind, Cloud, Connection, ConnectionsFile};
 use kvero_core::driver::{Engine, TimeRange};
+use kvero_engine::{AzureResource, AzureResources, SignedIn};
 
 use super::*;
 
@@ -117,7 +119,7 @@ fn the_fields_follow_the_target() {
     assert_eq!(
         tab_stops(&mut r),
         [
-            "Environment", "Name", "Group", "Target", "Sign-in", "Application ID", "Time range of new tabs", "Server timeout in seconds", "SSH",
+            "Environment", "Name", "Group", "Target", "Sign-in", "Application ID", "Find…", "Time range of new tabs", "Server timeout in seconds", "SSH",
             "SSH profile…", "MCP", "Azure cloud", "Account", "Tenant", "Test"
         ]
     );
@@ -487,4 +489,213 @@ fn a_test_gets_the_token_then_queries_the_target() {
     let f = r.modal::<ConnForm>();
     assert_eq!((f.steps()[0].state, f.steps()[0].detail.as_deref()), (StepState::Failed, Some(why)));
     assert!(f.steps()[1..].iter().all(|s| s.state == StepState::NotReached));
+}
+
+// ---------------------------------------------------------------------------------------------
+// "Find…": the target picked from what the account can read
+
+/// Presses "Find…" beside the ID field from the keyboard: Tab to it, then Space.
+fn press_find(r: &mut Rig) {
+    for _ in 0..40 {
+        let f = r.modal::<ConnForm>();
+        if f.focused_field().or(f.focused_button()) == Some("Find…") {
+            return r.key(NamedKey::Space, NONE);
+        }
+        r.key(NamedKey::Tab, NONE);
+    }
+    panic!("Tab never reaches Find…");
+}
+
+/// The last find the form sent: its number and the profile it went with.
+fn last_find(rec: &Recorder) -> (u64, Connection) {
+    rec.0
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Command::FindAzureTargets { find, connection, .. } => Some((*find, (**connection).clone())),
+            _ => None,
+        })
+        .expect("a find was sent")
+}
+
+fn target(name: &str, kind: AzureTargetKind, id: &str, group: &str) -> AzureResource {
+    AzureResource {
+        name: name.into(),
+        kind,
+        id: id.into(),
+        resource_group: group.into(),
+        subscription: "11111111-0000-4000-8000-000000000001".into(),
+        location: "westeurope".into(),
+    }
+}
+
+fn signed_in() -> SignedIn {
+    SignedIn { account: Some("ann@contoso.com".into()), tenant: Some("72f988bf-86f1-41af-91ab-2d7cd011db47".into()) }
+}
+
+/// Three targets the account can read: two App Insights resources and a workspace.
+fn listed() -> AzureResources {
+    AzureResources {
+        resources: vec![
+            target("checkout-ai", AzureTargetKind::App, APP_ID, "shop"),
+            target("shop-logs", AzureTargetKind::Workspace, WORKSPACE, "shop"),
+            target("billing-ai", AzureTargetKind::App, "cccccccc-3333-4333-8333-cccccccccccc", "billing"),
+        ],
+        cut: false,
+        total: Some(3),
+        signed_in: signed_in(),
+    }
+}
+
+/// The lines of the list, as name, kind and what is dim after them.
+fn lines(r: &Rig) -> Vec<(String, String, String)> {
+    r.modal::<TargetFinder>().palette.results().map(|(i, _)| (i.text.clone(), i.kind.clone(), i.secondary.clone())).collect()
+}
+
+/// "Find…" beside the ID asks the engine with the form's profile as it is (no ID or name yet,
+/// its tenant), and the list waits for the answer; then it shows each target's name, kind,
+/// resource group, subscription and location, and is narrowed by typing. Enter fills in the
+/// target, its ID and, as the form has none, its name; the ID field has the keyboard. Nothing
+/// is saved until Save. A second pick keeps the name the form has.
+#[test]
+fn find_fills_in_the_target_chosen() {
+    let Some(mut r) = Rig::builder().scripted() else { return };
+    let rec = r.rec.clone();
+    new_form(&mut r);
+    type_into(&mut r, "Tenant", "contoso.onmicrosoft.com");
+    press_find(&mut r);
+    let (find, c) = last_find(&rec);
+    assert_eq!((c.engine, c.tenant.as_deref(), c.app_id.as_deref(), c.name.as_str()), (Engine::AzureLogs, Some("contoso.onmicrosoft.com"), None, ""));
+    assert!(r.modal::<TargetFinder>().waiting());
+    assert!(lines(&r).is_empty());
+
+    r.event(Event::AzureTargets { find, result: Ok(listed()) });
+    let sub = "11111111-0000-4000-8000-000000000001";
+    assert_eq!(
+        lines(&r),
+        [
+            ("checkout-ai".to_string(), "App Insights".to_string(), format!("shop · {sub} · westeurope")),
+            ("shop-logs".into(), "Log Analytics".into(), format!("shop · {sub} · westeurope")),
+            ("billing-ai".into(), "App Insights".into(), format!("billing · {sub} · westeurope")),
+        ]
+    );
+    assert_eq!(r.modal::<TargetFinder>().heading(), "Find among 3 App Insights resources and workspaces…");
+    r.type_text("shop logs");
+    assert_eq!(lines(&r)[0].0, "shop-logs");
+    r.key(NamedKey::Enter, NONE);
+
+    assert_eq!(shown(&r, "Target").0, "Log Analytics workspace");
+    assert_eq!(shown(&r, "Workspace ID"), (WORKSPACE.to_string(), None), "no hint: the ID is there");
+    assert_eq!(shown(&r, "Name").0, "shop-logs", "the form had no name");
+    assert_eq!(r.modal::<ConnForm>().focused_field(), Some("Workspace ID"));
+    assert!(r.conns().list().iter().all(|c| c.engine != Engine::AzureLogs), "nothing saved yet");
+
+    // Another pick: an App Insights resource by its resource group; the name typed stays.
+    press_find(&mut r);
+    let (find, _) = last_find(&rec);
+    r.event(Event::AzureTargets { find, result: Ok(listed()) });
+    r.type_text("billing");
+    r.key(NamedKey::Enter, NONE);
+    assert_eq!(shown(&r, "Target").0, "App Insights resource");
+    assert_eq!(shown(&r, "Application ID").0, "cccccccc-3333-4333-8333-cccccccccccc");
+    assert_eq!(shown(&r, "Name").0, "shop-logs", "a name the form has is kept");
+    save(&mut r);
+    assert!(r.no_modal(), "{:?}", r.notice());
+    let c = r.conns().list().last().unwrap().clone();
+    assert_eq!((c.name.as_str(), c.azure_target()), ("shop-logs", Some(AzureTarget::App("cccccccc-3333-4333-8333-cccccccccccc".into()))));
+    assert!(commands(&rec, "CancelFindAzureTargets").is_empty(), "both lists were answered");
+}
+
+/// Esc goes back to the form as it was: while the list waits, it drops the engine's work (a
+/// cancel), and its late answer changes nothing; once the list is there, nothing is sent.
+#[test]
+fn esc_goes_back_to_the_form_as_it_was() {
+    let Some(mut r) = Rig::builder().connections(COMMENTED).scripted() else { return };
+    let rec = r.rec.clone();
+    edit(&mut r, "logs");
+    press_find(&mut r);
+    let (find, c) = last_find(&rec);
+    assert_eq!(c.app_id.as_deref(), Some(APP_ID), "the profile as the form has it");
+    r.key(NamedKey::Escape, NONE);
+    assert_eq!(shown(&r, "Application ID"), (APP_ID.to_string(), None));
+    assert_eq!(commands(&rec, "CancelFindAzureTargets"), [format!("CancelFindAzureTargets {{ find: {find} }}")]);
+    r.event(Event::AzureTargets { find, result: Ok(listed()) });
+    assert!(r.top::<TargetFinder>().is_none() && r.top::<ConnForm>().is_some(), "a late answer opens nothing");
+
+    press_find(&mut r);
+    let (find, _) = last_find(&rec);
+    r.event(Event::AzureTargets { find, result: Ok(listed()) });
+    r.type_text("shop-logs");
+    r.key(NamedKey::Escape, NONE);
+    let f = r.modal::<ConnForm>();
+    let fields = ["Target", "Application ID", "Name"].map(|l| f.field(l).unwrap().0);
+    assert_eq!(fields, ["App Insights resource".to_string(), APP_ID.into(), "Shop telemetry".into()]);
+    assert_eq!(commands(&rec, "CancelFindAzureTargets").len(), 1, "an answered list has nothing to drop");
+    r.key(NamedKey::Escape, NONE);
+    assert!(r.no_modal());
+    assert!(on_disk(&r).contains(&format!("app_id = \"{APP_ID}\"")), "the file as it was");
+}
+
+/// When there is nothing to pick, the list closes and the form says why under the ID field:
+/// nothing listed (Resource Graph lists only what the account has Reader on; the ID can still
+/// be typed) or the engine's error. Typing an ID takes the message away. A cut list says so in
+/// its field.
+#[test]
+fn nothing_to_pick_is_said_under_the_id() {
+    let Some(mut r) = Rig::builder().scripted() else { return };
+    let rec = r.rec.clone();
+    new_form(&mut r);
+    press_find(&mut r);
+    let (find, _) = last_find(&rec);
+    let none = AzureResources { resources: Vec::new(), cut: false, total: Some(0), signed_in: signed_in() };
+    r.event(Event::AzureTargets { find, result: Ok(none) });
+    assert!(r.top::<ConnForm>().is_some(), "the list closed");
+    let said = shown(&r, "Application ID").1.unwrap();
+    assert_eq!(
+        said,
+        "Azure Resource Graph lists no App Insights resource or Log Analytics workspace for ann@contoso.com in tenant \
+         72f988bf-86f1-41af-91ab-2d7cd011db47: it lists only those the account has at least Reader on. The ID can still be typed here."
+    );
+    type_into(&mut r, "Application ID", APP_ID);
+    assert_eq!(shown(&r, "Application ID").1, None, "an ID typed takes it away");
+
+    press_find(&mut r);
+    let (find, _) = last_find(&rec);
+    let why = "The Azure CLI is not signed in: run `az login`";
+    r.event(Event::AzureTargets { find, result: Err(DbError::new(Stage::Token, why)) });
+    assert_eq!(shown(&r, "Application ID"), (APP_ID.to_string(), Some(why.to_string())));
+
+    press_find(&mut r);
+    let (find, _) = last_find(&rec);
+    let cut = AzureResources { cut: true, total: Some(12_345), ..listed() };
+    r.event(Event::AzureTargets { find, result: Ok(cut) });
+    assert_eq!(r.modal::<TargetFinder>().heading(), "Find among the first 3 of 12,345 (the list was cut; the others' IDs can be typed)…");
+    r.key(NamedKey::Escape, NONE);
+    assert!(r.top::<ConnForm>().is_some());
+}
+
+/// What the form gets wrong that "Find…" goes by (an endpoint the token may not go to) is shown
+/// at its field, which takes the keyboard, and no find goes. The ID, name and server timeout it
+/// does not need: an ID that is no GUID or a timeout out of range stops no find.
+#[test]
+fn find_goes_by_what_it_needs_only() {
+    let Some(mut r) = Rig::builder().connections(COMMENTED).scripted() else { return };
+    let rec = r.rec.clone();
+    edit(&mut r, "logs");
+    type_into(&mut r, "Name", "");
+    type_into(&mut r, "Application ID", "not yet");
+    type_into(&mut r, "Server timeout in seconds", "0");
+    press_find(&mut r);
+    assert!(r.top::<TargetFinder>().is_some(), "a list for a profile without a name, an ID or a timeout");
+    r.key(NamedKey::Escape, NONE);
+
+    let finds = commands(&rec, "FindAzureTargets").len();
+    type_into(&mut r, "API endpoint", "https://elsewhere.example");
+    press_find(&mut r);
+    assert!(r.top::<TargetFinder>().is_none(), "no list");
+    assert_eq!(commands(&rec, "FindAzureTargets").len(), finds, "no find");
+    assert!(shown(&r, "API endpoint").1.is_some(), "the endpoint's problem is shown");
+    assert_eq!(r.modal::<ConnForm>().focused_field(), Some("API endpoint"));
 }

@@ -517,9 +517,26 @@ impl Rig {
         self.app.range_lit(self.now())
     }
 
+    /// What the bar of the time range says, if it shows: the box's label, and why the query
+    /// sets the range when it does.
+    pub fn range_bar(&self) -> Option<(String, Option<String>)> {
+        self.app.range_bar()
+    }
+
+    /// The keys completion knows of the `dynamic` column `column` on connection `connection`.
+    pub fn dynamic_keys(&self, connection: &str, column: &str) -> Vec<String> {
+        self.app.dynamic_keys(connection, column)
+    }
+
     /// The items of the menu that shows.
     pub fn menu_items(&self) -> Option<Vec<kvero::state::MenuLine>> {
         self.app.menu_items()
+    }
+
+    /// The starter queries the active tab's empty editor lists, by their titles, and where the
+    /// last frame drew the line of each that shows.
+    pub fn starter_lines(&self) -> (Vec<&'static str>, Vec<Rect>) {
+        self.app.starter_lines()
     }
 
     /// Where the menu that shows was drawn last.

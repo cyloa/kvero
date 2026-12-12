@@ -39,6 +39,8 @@ pub mod testing;
 mod tls;
 mod watch;
 
+/// What the connection form's "Find…" lists ([`Command::FindAzureTargets`]).
+pub use azure_logs::{AzureResource, AzureResources};
 pub use history::{History, HistoryEntry, HistoryLimits, HistoryRun, NewHistoryEntry, Source as HistorySource};
 /// The proxy settings of [`EngineOptions::proxy`].
 pub use http::ProxyEnv;

@@ -2,7 +2,7 @@
 //! holds which, so the tests never match them; and its buttons, found by their names.
 
 use kvero::card::Card;
-use kvero::connections::{ConnForm, ScriptForm, SshForm};
+use kvero::connections::{ConnForm, ScriptForm, SshForm, TargetFinder};
 use kvero::export::ExportForm;
 use kvero::files::PathPrompt;
 use kvero::history::HistoryView;
@@ -140,6 +140,7 @@ modal_kinds! {
     UploadForm: Modal::Upload(x) => x,
     NameEdit: Modal::Rename { edit: x, .. } => x,
     TabFinder: Modal::TabFinder(x) => x,
+    TargetFinder: Modal::FindTarget(x) => x,
 }
 
 /// A modal whose buttons take the focus in turn, so [`Rig::tab_to`] can find one by its name.
@@ -205,6 +206,7 @@ fn kind_name(m: &Modal) -> &'static str {
         Modal::Upload(_) => "the upload dialog",
         Modal::Rename { .. } => "a tab's name typed in place",
         Modal::TabFinder(_) => "the tab finder",
+        Modal::FindTarget(_) => "the list of Azure Monitor Logs targets",
     }
 }
 

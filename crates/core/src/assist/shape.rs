@@ -513,13 +513,21 @@ mod tests {
             path: SchemaPath::new(None, Some("crm")),
             info: TableInfo { estimated_rows: Some(1200), ..TableInfo::new("orders", TableKind::Table) },
             columns: Some(vec![
-                ColumnInfo { name: "id".into(), type_name: "integer".into(), kind: crate::driver::ColumnKind::Integer, nullable: false, key: KeyKind::Primary },
+                ColumnInfo {
+                    name: "id".into(),
+                    type_name: "integer".into(),
+                    kind: crate::driver::ColumnKind::Integer,
+                    nullable: false,
+                    key: KeyKind::Primary,
+                    description: None,
+                },
                 ColumnInfo {
                     name: "state".into(),
                     type_name: "enum('open','acme_special')".into(),
                     kind: crate::driver::ColumnKind::Text,
                     nullable: true,
                     key: KeyKind::None,
+                    description: None,
                 },
             ]),
             details: Some(TableDetails {

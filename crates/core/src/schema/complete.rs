@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::{ColumnInfo, KeyKind, Lookup, SchemaCache, SchemaPath, SchemaRequest, TableInfo, TableKind};
 use crate::driver::Engine;
-use crate::kql::{self, Catalog, TableColumns, Want};
+use crate::kql::{self, Catalog, KeyIndex, TableColumns, Want};
 use crate::sql::{CompletionContext, CompletionKind, TableRef, keywords};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -30,6 +30,8 @@ pub enum CandidateKind {
     Builtin,
     /// A name a KQL `let` of the query binds.
     Let,
+    /// A key of a KQL `dynamic` column, from the results loaded ([`kql::KeyIndex`]).
+    Key,
 }
 
 /// One completion item, not yet ranked.
@@ -248,6 +250,9 @@ pub struct KqlCompletions {
     /// The cursor is where nothing completes: a string, a comment, after a `.`.
     pub nothing_here: bool,
     pub found: Completions,
+    /// After `X.` on a `dynamic` column: the column whose keys are wanted, for the caller to say
+    /// why there are none.
+    pub keys_of: Option<String>,
 }
 
 /// The schema cache as KQL completion sees it: the tables of the whole target, by their exact
@@ -341,12 +346,14 @@ impl Catalog for CacheCatalog<'_> {
 /// and the saved functions (and the words that start a statement, where one starts); after a
 /// `|` the operators; after `render` the chart kinds; elsewhere the columns at that point of the
 /// pipes, the `let` names, `$left` and `$right` in a join's condition, then the functions and
-/// the words of an expression (`and`, `has`, `by` …).
-pub fn kql_candidates(text: &str, cursor: usize, cache: &SchemaCache) -> KqlCompletions {
+/// the words of an expression (`and`, `has`, `by` …); after `X.` on a `dynamic` column the keys
+/// `keys` has of it, which the results loaded showed.
+pub fn kql_candidates(text: &str, cursor: usize, cache: &SchemaCache, keys: &KeyIndex) -> KqlCompletions {
     let catalog = CacheCatalog::new(cache);
     let at = kql::complete(text, cursor, &catalog);
     let mut c = Collector { engine: cache.engine(), cache, out: Completions::default() };
     let nothing_here = at.want == Want::Nothing;
+    let mut keys_of = None;
     match &at.want {
         Want::Nothing => {}
         Want::Sources { statement } => {
@@ -405,9 +412,34 @@ pub fn kql_candidates(text: &str, cursor: usize, cache: &SchemaCache) -> KqlComp
                 }
             }
         }
+        Want::Keys { column, path } => {
+            let of = std::iter::once(column).chain(path).map(String::as_str).collect::<Vec<_>>().join(".");
+            for k in keys.keys(column, path) {
+                let insert = kql::key_insert(k);
+                c.out.items.push(Candidate { label: k.clone(), insert, kind: CandidateKind::Key, of: Some(of.clone()), ty: None, primary: false });
+            }
+            keys_of = Some(of);
+        }
     }
     c.out.missing = catalog.missing.into_inner();
-    KqlCompletions { prefix: at.prefix, replace: at.replace, nothing_here, found: c.out }
+    KqlCompletions { prefix: at.prefix, replace: at.replace, nothing_here, found: c.out, keys_of }
+}
+
+/// What a KQL semantic error says of the block that ran, read with what the schema cache holds
+/// ([`kql::unresolved::help`]), and the requests for what it still lacks: the caller sends them
+/// and asks again when they arrive, as completion does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KqlErrorHelp {
+    pub help: Option<kql::unresolved::Help>,
+    pub missing: Vec<SchemaRequest>,
+}
+
+/// [`kql::unresolved::help`] for `block` and the error's `message`, from the tables and columns
+/// `cache` holds, on a target with `naming`'s names.
+pub fn kql_error_help(block: &str, message: &str, cache: &SchemaCache, naming: Option<kql::classic::Naming>) -> KqlErrorHelp {
+    let catalog = CacheCatalog::new(cache);
+    let help = kql::unresolved::help(block, message, &catalog, naming);
+    KqlErrorHelp { help, missing: catalog.missing.into_inner() }
 }
 
 #[cfg(test)]
@@ -422,7 +454,7 @@ mod tests {
     }
 
     fn column(name: &str) -> ColumnInfo {
-        ColumnInfo { name: name.to_string(), type_name: "int".into(), kind: ColumnKind::Integer, nullable: false, key: KeyKind::None }
+        ColumnInfo { name: name.to_string(), type_name: "int".into(), kind: ColumnKind::Integer, nullable: false, key: KeyKind::None, description: None }
     }
 
     fn at(d: Dialect, marked: &str, cache: &SchemaCache) -> Completions {
@@ -498,7 +530,7 @@ mod tests {
 
     fn kql_at(marked: &str, cache: &SchemaCache) -> KqlCompletions {
         let cursor = marked.find('‸').unwrap();
-        kql_candidates(&marked.replace('‸', ""), cursor, cache)
+        kql_candidates(&marked.replace('‸', ""), cursor, cache, &KeyIndex::default())
     }
 
     fn kql_labels(c: &KqlCompletions, kind: CandidateKind) -> Vec<&str> {
@@ -536,7 +568,14 @@ App‸", &cache,
         let requests = SchemaRequest::Columns { path: all.clone(), table: "AppRequests".into() };
         let c = kql_at("AppRequests | where ‸", &cache);
         assert_eq!(c.found.missing, std::slice::from_ref(&requests));
-        let col = |n: &str, t: &str| ColumnInfo { name: n.into(), type_name: t.into(), kind: ColumnKind::Text, nullable: true, key: KeyKind::None };
+        let col = |n: &str, t: &str| ColumnInfo {
+            name: n.into(),
+            type_name: t.into(),
+            kind: ColumnKind::Text,
+            nullable: true,
+            key: KeyKind::None,
+            description: None,
+        };
         load(&mut cache, requests, SchemaPart::Columns(vec![col("Name", "string"), col("Duration Ms", "real")]));
         let c = kql_at("AppRequests | summarize n = count() by Name, ['Duration Ms'] | where ‸", &cache);
         assert!(c.found.missing.is_empty());
@@ -559,6 +598,48 @@ App‸", &cache,
         assert!(kql_labels(&c, CandidateKind::Builtin).is_empty());
     }
 
+    /// After `X.` on a `dynamic` column, the keys the results showed of a column of that name,
+    /// most rows first, each to insert after the `.` or in brackets.
+    #[test]
+    fn kql_offers_the_keys_results_showed() {
+        let mut cache = SchemaCache::new(Engine::AzureLogs);
+        let all = cache.default_path();
+        load(&mut cache, SchemaRequest::Tables { path: all.clone() }, SchemaPart::Tables(vec![TableInfo::new("requests", TableKind::Table)]));
+        let col = |n: &str, t: &str| ColumnInfo {
+            name: n.into(),
+            type_name: t.into(),
+            kind: ColumnKind::Text,
+            nullable: true,
+            key: KeyKind::None,
+            description: None,
+        };
+        let columns = SchemaPart::Columns(vec![col("name", "string"), col("customDimensions", "dynamic")]);
+        load(&mut cache, SchemaRequest::Columns { path: all, table: "requests".into() }, columns);
+
+        let mut sample = kql::KeySample::default();
+        sample.add("customDimensions", &serde_json::json!({"Region": "eu", "Request-Id": "1"}));
+        sample.add("customDimensions", &serde_json::json!({"Region": "us", "nested": {"a": 1}}));
+        let mut keys = KeyIndex::default();
+        keys.merge(sample);
+
+        let at = |marked: &str| {
+            let cursor = marked.find('‸').unwrap();
+            kql_candidates(&marked.replace('‸', ""), cursor, &cache, &keys)
+        };
+        let c = at("requests | where customDimensions.‸");
+        assert!(!c.nothing_here);
+        assert_eq!(c.keys_of.as_deref(), Some("customDimensions"));
+        assert_eq!(kql_labels(&c, CandidateKind::Key), ["Region", "Request-Id", "nested"]);
+        let inserts: Vec<&str> = c.found.items.iter().map(|i| i.insert.as_str()).collect();
+        assert_eq!(inserts, [".Region", "['Request-Id']", ".nested"]);
+        assert_eq!(c.replace, 33..34);
+        let c = at("requests | where customDimensions.nested.‸");
+        assert_eq!((kql_labels(&c, CandidateKind::Key), c.found.items[0].of.as_deref()), (vec!["a"], Some("customDimensions.nested")));
+        // None seen of another column: none offered, and the caller can say why.
+        let c = at("requests | where name.‸");
+        assert!(c.nothing_here && c.keys_of.is_none());
+    }
+
     /// After `SET search_path = sales`, `FROM` offers the tables of `sales` (B31).
     #[test]
     fn completion_looks_in_the_session_schema() {
@@ -577,7 +658,14 @@ App‸", &cache,
     fn completion_offers_the_sessions_temporary_tables() {
         use crate::schema::TemporaryTable;
         let mut cache = SchemaCache::new(Engine::Mssql);
-        let column = |name: &str, ty: &str| ColumnInfo { name: name.into(), type_name: ty.into(), kind: ColumnKind::Text, nullable: true, key: KeyKind::None };
+        let column = |name: &str, ty: &str| ColumnInfo {
+            name: name.into(),
+            type_name: ty.into(),
+            kind: ColumnKind::Text,
+            nullable: true,
+            key: KeyKind::None,
+            description: None,
+        };
         cache.set_temporary(vec![TemporaryTable { name: "#fixes".into(), columns: vec![column("id", "bigint"), column("new_price", "decimal(10,2)")] }]);
         let c = at(Dialect::Mssql, "select * from |", &cache);
         assert!(labels(&c, CandidateKind::Table).contains(&"#fixes"), "{c:?}");
@@ -585,5 +673,45 @@ App‸", &cache,
         assert_eq!(labels(&c, CandidateKind::Column), ["id", "new_price"]);
         assert!(c.missing.is_empty(), "{c:?}");
         assert_eq!(c.items[1].ty.as_deref(), Some("decimal(10,2)"));
+    }
+}
+
+#[cfg(test)]
+mod kql_error_tests {
+    use super::*;
+    use crate::driver::ColumnKind;
+    use crate::kql::classic::Naming;
+    use crate::kql::unresolved::Hint;
+    use crate::schema::{Arrival, SchemaPart};
+
+    /// A semantic error's help asks for what it reads that the cache lacks, the table list,
+    /// then the columns of the table the block starts from, and gives its hint once they are
+    /// here.
+    #[test]
+    fn an_error_asks_for_what_it_reads() {
+        let mut cache = SchemaCache::new(Engine::AzureLogs);
+        let all = cache.default_path();
+        let block = "AppRequests\n| where timegenerated > ago(1h)";
+        let message = "Semantic error: 'where' operator: Failed to resolve column or scalar expression named 'timegenerated'";
+        let tables = SchemaRequest::Tables { path: all.clone() };
+        let h = kql_error_help(block, message, &cache, Some(Naming::Workspace));
+        assert_eq!(h.missing, std::slice::from_ref(&tables));
+        let help = h.help.unwrap();
+        assert_eq!((help.place, help.hint), (Some(20..33), None), "placed, nothing to say yet");
+        assert_eq!(cache.apply(&tables, SchemaPart::Tables(vec![TableInfo::new("AppRequests", TableKind::Table)])), Arrival::Taken);
+        let columns = SchemaRequest::Columns { path: all, table: "AppRequests".into() };
+        assert_eq!(kql_error_help(block, message, &cache, Some(Naming::Workspace)).missing, std::slice::from_ref(&columns));
+        let col = |n: &str| ColumnInfo {
+            name: n.into(),
+            type_name: "datetime".into(),
+            kind: ColumnKind::Text,
+            nullable: true,
+            key: KeyKind::None,
+            description: None,
+        };
+        assert_eq!(cache.apply(&columns, SchemaPart::Columns(vec![col("TimeGenerated"), col("Name")])), Arrival::Taken);
+        let h = kql_error_help(block, message, &cache, Some(Naming::Workspace));
+        assert!(h.missing.is_empty());
+        assert_eq!(h.help.unwrap().hint, Some(Hint::DidYouMean("TimeGenerated".into())));
     }
 }

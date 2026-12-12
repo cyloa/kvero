@@ -201,10 +201,11 @@ pub fn main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // A query of Azure Monitor Logs is sent with the profile's time range, as a new tab would.
-    let range = file.connection(&id).filter(|c| c.engine == Kind::AzureLogs).map(|c| c.timespan());
+    // A query of Azure Monitor Logs is sent with the profile's time range, as a new tab's
+    // would: each block that filters on its own time with none.
+    let range = file.connection(&id).filter(|c| c.engine == Kind::AzureLogs).map(|c| kvero_core::driver::RangeAsk::Tab(c.timespan()));
     engine.send(Command::Open { tab: TAB, session: 0, connection: id, connect: false });
-    engine.send(Command::Run { tab: TAB, run: RUN, sql: sql.clone(), delivery: Delivery::Stream, split: Split::Batches, range });
+    engine.send(Command::Run { tab: TAB, run: RUN, sql: sql.clone(), delivery: Delivery::Stream, split: Split::Batches, range, history: true });
 
     let mut out = ExportSink::new(BufWriter::new(io::stdout().lock()), RowFormat::Tsv(TsvOptions::default()));
     let mut status = 0;

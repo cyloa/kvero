@@ -49,7 +49,7 @@ fn levels_fill_from_the_cache_and_requests() {
     s.apply(&SchemaRequest::Routines { path: path.clone() }, &Ok(SchemaPart::Routines(vec![])));
     let lines = s.items.iter().find(|(_, it)| matches!(it, Item::Table { info, .. } if info.name == "Order Lines")).map(|(id, _)| *id).unwrap();
     assert_eq!(s.insert_text(lines, &in_db(None)).as_deref(), Some("[Order Lines]"));
-    assert_eq!(s.select_first_rows(lines).as_deref(), Some("SELECT TOP 100 *\nFROM [Order Lines];"));
+    assert_eq!(s.first_rows(lines).map(|f| f.1).as_deref(), Some("SELECT TOP 100 *\nFROM [Order Lines];"));
     // B33: completion in a tab after `USE archive` does not change how the tree names tables:
     // a path's `None` is the profile's database, and each name goes by the session that runs
     // it. The qualification rules themselves are core's (`kvero_core::schema::sql_name`).
@@ -67,13 +67,29 @@ fn levels_fill_from_the_cache_and_requests() {
     s.tree.expand(lines);
     let reqs = s.expand(lines);
     assert_eq!(reqs.len(), 2, "columns, then indexes and triggers");
-    let col = |n: &str, key| ColumnInfo { name: n.into(), type_name: "int".into(), kind: ColumnKind::Integer, nullable: key == KeyKind::None, key };
-    s.apply(&reqs[0], &Ok(SchemaPart::Columns(vec![col("id", KeyKind::Primary), col("note", KeyKind::None)])));
+    let col = |n: &str, key| ColumnInfo {
+        name: n.into(),
+        type_name: "int".into(),
+        kind: ColumnKind::Integer,
+        nullable: key == KeyKind::None,
+        key,
+        description: None,
+    };
+    let note = ColumnInfo {
+        description: Some("What the clerk wrote about the line, if anything; it is printed on the invoice.".into()),
+        ..col("note", KeyKind::None)
+    };
+    s.apply(&reqs[0], &Ok(SchemaPart::Columns(vec![col("id", KeyKind::Primary), note])));
     // The table's second level failed (no permission, say): the columns show without headings.
     s.apply(&reqs[1], &Err(DbError::new(Stage::Schema, "permission denied")));
     let id_node = s.items.iter().find(|(_, it)| matches!(it, Item::Column { info, .. } if info.name == "id")).map(|(id, _)| *id).unwrap();
     let id_col = s.tree.node(id_node).unwrap();
     assert_eq!((id_col.detail.as_str(), id_col.icon), ("int", Some(Icon::Key)));
+    // A column's description shows on hover, under its name and type, folded into lines a
+    // tooltip has room for; a column without one has no tooltip.
+    let note_node = s.items.iter().find(|(_, it)| matches!(it, Item::Column { info, .. } if info.name == "note")).map(|(id, _)| *id).unwrap();
+    assert_eq!(s.tip(note_node).as_deref(), Some("note · int\nWhat the clerk wrote about the line, if anything; it is printed\non the invoice."));
+    assert_eq!(s.tip(id_node), None);
 
     // Switching the session database only changes the root marks: expanded children,
     // failed loads and the selected column all stay in place.
@@ -138,7 +154,7 @@ fn completion_loads_fill_the_tree() {
     assert_eq!(s.tree.shown(), [(0, "Tables".into()), (1, "orders".into())]);
     assert_eq!(s.load_roots(), None);
     let orders = s.items.iter().find(|(_, it)| matches!(it, Item::Table { info, .. } if info.name == "orders")).map(|(id, _)| *id).unwrap();
-    assert_eq!(s.select_first_rows(orders).as_deref(), Some("SELECT *\nFROM orders\nLIMIT 100;"));
+    assert_eq!(s.first_rows(orders).map(|f| f.1).as_deref(), Some("SELECT *\nFROM orders\nLIMIT 100;"));
 }
 
 fn routine(name: &str, kind: RoutineKind, arguments: Option<&str>) -> RoutineInfo {
@@ -174,7 +190,7 @@ fn routines_indexes_and_triggers_get_headings() {
     let shown: Vec<String> = s.tree.shown().into_iter().map(|(_, l)| l).collect();
     assert_eq!(shown, ["erp", "dbo", "Tables", "orders", "Procedures", "usp_close_month", "Functions", "open_orders", "vat"]);
     let open_orders = s.items.iter().find(|(_, it)| matches!(it, Item::Table { info, .. } if info.name == "open_orders")).map(|(id, _)| *id).unwrap();
-    assert_eq!(s.select_first_rows(open_orders), None, "a function takes arguments");
+    assert_eq!(s.first_rows(open_orders), None, "a function takes arguments");
     let close = s.items.iter().find(|(_, it)| matches!(it, Item::Routine { .. })).map(|(id, _)| *id).unwrap();
     assert!(s.insert_text(close, &in_db(None)).is_some());
 
@@ -182,7 +198,7 @@ fn routines_indexes_and_triggers_get_headings() {
     let orders = s.items.iter().find(|(_, it)| matches!(it, Item::Table { info, .. } if info.name == "orders")).map(|(id, _)| *id).unwrap();
     s.tree.expand(orders);
     let reqs = s.expand(orders);
-    let col = ColumnInfo { name: "id".into(), type_name: "int".into(), kind: ColumnKind::Integer, nullable: false, key: KeyKind::Primary };
+    let col = ColumnInfo { name: "id".into(), type_name: "int".into(), kind: ColumnKind::Integer, nullable: false, key: KeyKind::Primary, description: None };
     s.apply(&reqs[0], &Ok(SchemaPart::Columns(vec![col])));
     let ix = |name: &str, cols: &[&str], clustered| IndexInfo {
         name: name.into(),
@@ -276,7 +292,11 @@ fn a_workspace_group_puts_the_tables_with_data_first() {
     let mb = |m: f64| Recent::Bytes((m * 1e6) as u64);
     let s = group(vec![
         t("AppDependencies", mb(1.428756)),
-        t("AppRequests", mb(1.436945)),
+        TableInfo {
+            time_column: Some("TimeGenerated".into()),
+            description: Some("Requests received by the application, one for each HTTP request.".into()),
+            ..t("AppRequests", mb(1.436945))
+        },
         t("AppTraces", mb(0.359679)),
         t("Heartbeat", Recent::Nothing),
         TableInfo::new("my_function", TableKind::Function),
@@ -300,7 +320,13 @@ fn a_workspace_group_puts_the_tables_with_data_first() {
     assert_eq!((heads[1].detail.as_str(), heads[1].expanded), ("4", false), "every table, folded");
     let app_requests = with[0].id;
     assert_eq!(s.insert_text(app_requests, &SchemaPath::default()).as_deref(), Some("AppRequests"));
-    assert_eq!(s.select_first_rows(app_requests).as_deref(), Some("AppRequests\n| take 100"));
+    // The latest rows of a table with a time column, the first of one without.
+    let (label, query) = s.first_rows(app_requests).unwrap();
+    assert_eq!((label, query.as_str()), ("Latest 100 rows", "AppRequests\n| top 100 by TimeGenerated desc"));
+    assert_eq!(s.first_rows(with[1].id), Some(("First 100 rows", "AppDependencies\n| take 100".to_string())));
+    // The description on hover, under the name, folded; none for a table without one.
+    assert_eq!(s.tip(app_requests).as_deref(), Some("AppRequests\nRequests received by the application, one for each HTTP request."));
+    assert_eq!(s.tip(with[1].id), None);
 
     // Usage answered, but none of the group's tables had data: all of them, open, after a note.
     let s = group(vec![t("Heartbeat", Recent::Nothing), t("Usage", Recent::Nothing)]);
@@ -324,7 +350,7 @@ fn a_workspace_group_puts_the_tables_with_data_first() {
 /// another schema's table of the same name, whichever table's level comes back first.
 #[test]
 fn f5_puts_the_cursor_back_in_its_own_table() {
-    let col = ColumnInfo { name: "id".into(), type_name: "int".into(), kind: ColumnKind::Integer, nullable: false, key: KeyKind::Primary };
+    let col = ColumnInfo { name: "id".into(), type_name: "int".into(), kind: ColumnKind::Integer, nullable: false, key: KeyKind::Primary, description: None };
     let ix = IndexInfo {
         name: "orders_pkey".into(),
         parts: vec![IndexPart::Column("id".into())],

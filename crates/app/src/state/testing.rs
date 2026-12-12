@@ -82,6 +82,18 @@ impl AppState {
         self.range_box_look(now).lit
     }
 
+    /// What the bar of the time range over the active editor says, if it shows: the box's
+    /// label, and why the query sets the range when it does.
+    pub fn range_bar(&self) -> Option<(String, Option<String>)> {
+        self.range_bar_text().map(|t| (t.label, t.why))
+    }
+
+    /// The keys completion knows of the `dynamic` column `column` in the results of connection
+    /// `connection`, most rows first: none until a result's have been read.
+    pub fn dynamic_keys(&self, connection: &str, column: &str) -> Vec<String> {
+        self.dynamic_keys.with(connection, |k| k.keys(column, &[]).to_vec())
+    }
+
     /// The items of the context menu or list that shows, separators left out.
     pub fn menu_items(&self) -> Option<Vec<MenuLine>> {
         let m = self.menu.as_ref()?;
@@ -90,6 +102,12 @@ impl AppState {
             Entry::Separator | Entry::Title(_) => None,
         });
         Some(lines.collect())
+    }
+
+    /// The starter queries the active tab's empty editor lists, by their titles, and where the
+    /// last frame drew the line of each that shows.
+    pub fn starter_lines(&self) -> (Vec<&'static str>, Vec<Rect>) {
+        (self.listed_starters().iter().map(|s| s.title).collect(), self.starters.rows().to_vec())
     }
 
     /// Where the menu that shows was drawn last.

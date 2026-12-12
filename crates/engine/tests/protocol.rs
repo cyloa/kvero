@@ -89,7 +89,7 @@ impl Rig {
     fn run(&mut self, tab: TabId, sql: &str) -> RunId {
         self.next_run += 1;
         let run = self.next_run;
-        self.send(Command::Run { tab, run, sql: sql.into(), delivery: Delivery::Grid, split: Split::Batches, range: None });
+        self.send(Command::Run { tab, run, sql: sql.into(), delivery: Delivery::Grid, split: Split::Batches, range: None, history: true });
         run
     }
 

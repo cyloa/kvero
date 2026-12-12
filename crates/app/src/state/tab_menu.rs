@@ -56,7 +56,9 @@ impl TabFinder {
 impl AppState {
     /// The menu of the tab at place `i` of the strip, at `at`; with `keys`, opened from the
     /// keyboard, its first item lit. Its items act on that tab while it is open, whether it
-    /// shows or not; "Reopen closed tab" on the window.
+    /// shows or not; "Reopen closed tab" on the window. The tab that shows starts it with
+    /// rewriting its block in the target's names when its KQL error offers that
+    /// ([`AppState::rewrite_item`]), which acts while it shows.
     pub(super) fn tab_strip_menu(&mut self, i: usize, at: (i32, i32), keys: bool) {
         let Some(tab) = self.tabs.id_at(i) else { return };
         let active = i == self.tabs.active_index();
@@ -71,7 +73,9 @@ impl AppState {
             let it = MenuItem::new(label, hint);
             Entry::Item(if on { it } else { it.disabled() }, cmd)
         };
-        let mut entries = vec![
+        let rewrite = if active { Self::rewrite_item(&self.tabs[i]) } else { None };
+        let mut entries: Vec<Entry<MenuCmd>> = rewrite.into_iter().flatten().collect();
+        entries.extend([
             item("Rename…", key("F2"), !mcp, MenuCmd::RenameTab(tab)),
             item("Duplicate", "", true, MenuCmd::DuplicateTab(tab)),
             item(if pinned { "Unpin tab" } else { "Pin tab" }, "", !mcp, MenuCmd::PinTab(tab, !pinned)),
@@ -83,12 +87,13 @@ impl AppState {
             item("Close all", "", all, MenuCmd::CloseTabs(tab, Closing::All)),
             Entry::Separator,
             self.reopen_item(),
-        ];
+        ]);
         if has_file {
             entries.extend([Entry::Separator, item("Copy file path", "", true, MenuCmd::CopyTabPath(tab))]);
         }
         let scope = |cmd: &MenuCmd| match cmd {
             MenuCmd::ReopenTab => Scope::Window,
+            MenuCmd::RewriteNames => Scope::Tab(tab),
             _ => Scope::Open(tab),
         };
         let menu = Menu::new(scoped(entries, scope), at);

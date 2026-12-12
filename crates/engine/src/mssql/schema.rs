@@ -126,7 +126,14 @@ impl Catalog for MssqlSession {
                 let base = declared_type(if alias_of.is_empty() { &named } else { &alias_of }, num(2), num(3), num(4));
                 let kind = ColumnKind::from_type_name(Engine::Mssql, &base);
                 let type_name = if alias_of.is_empty() { base } else { format!("{named} ({base})") };
-                Some(ColumnInfo { name: opt_cell(&r, 0)?, kind, type_name, nullable: cell(&r, 5) == "1", key: KeyKind::from_code(&cell(&r, 6)) })
+                Some(ColumnInfo {
+                    name: opt_cell(&r, 0)?,
+                    kind,
+                    type_name,
+                    nullable: cell(&r, 5) == "1",
+                    key: KeyKind::from_code(&cell(&r, 6)),
+                    description: None,
+                })
             })
             .collect())
     }

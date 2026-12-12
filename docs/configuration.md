@@ -145,7 +145,19 @@ env = "prod"
   a `start/end` pair, or `query` (omit the API timespan so the query's own `where` clause controls
   it). Defaults to `P1D`. All times are UTC. Each tab can override its range from the toolbar above
   the editor, the status bar, or `Ctrl+Shift+D` (presets, "Set in query", or "Custom..."). Tab
-  ranges are saved with the session, and loading a query from history restores its original range.
+  ranges are saved with the session, and loading a query from history restores its original range
+  (unless the query set its own times; see below).
+- **Queries that filter on time:** As in the Azure portal, a query block whose `where` (or
+  `filter`) compares `TimeGenerated` or `timestamp` with `>`, `>=`, `<`, `<=`, `==`, `between`
+  or `!between` runs as "Set in query" whatever the tab's range, since Azure would otherwise apply
+  the tab's range on top of the query's own filter (`where timestamp > ago(7d)` under "Last 24
+  hours" would return one day). This counts in `let` statements and subqueries too, not in strings
+  or comments. While such a block is under the cursor, the toolbar shows "Set in query" in grey with
+  the column it filters on and the range you chose; picking a range still sets the tab's range,
+  which applies again once the filter is gone. Run all and a selection of several blocks decide
+  block by block; where only some blocks filter on time, the toolbar keeps your range and says how
+  many go without it. History lists such runs as "set in query", and loading one keeps the tab's
+  range as it is. The chart's `Alt+Enter` always sends the zoomed range.
 - **`wait`:** Server-side timeout in seconds (default `180`, maximum `600`, matching Azure's cap).
 - **`endpoint`:** Overrides the API host. Because the bearer token is sent with every request, only
   the Azure Monitor query API hosts of the profile's `cloud` (global: `api.loganalytics.azure.com`,
@@ -159,12 +171,39 @@ env = "prod"
 - **Connection form:** Shows a "Target" selector and ID field instead of host/port, plus time range
   and timeout fields. The Azure cloud, account and tenant are under "Advanced"; `endpoint` and
   `tls_ca` only appear there if already set in the profile. Certificate verification is always enabled.
+- **Finding the target:** **Find…** beside the ID field lists the Application Insights resources and
+  Log Analytics workspaces the Azure CLI's account can read, by name, kind, resource group,
+  subscription ID and location; type to narrow the list. Enter fills in the target, its ID and, if
+  the form has none yet, the name; nothing is saved until **Save**, and `Esc` goes back to the form
+  unchanged. The list comes from Azure Resource Graph, with a token `az` gets for Azure Resource
+  Manager (`https://management.azure.com/`, or `https://management.chinacloudapi.cn` for
+  `cloud = "china"`) using the form's tenant and account. That token is sent only to the cloud's
+  Resource Manager, through the profile's `ssh` host or proxy like queries; only a profile without
+  `ssh` sends it to a loopback `endpoint` instead, for local testing. Resource Graph lists only
+  resources the account has at least **Reader** on, up to 5,000 (the list says when it was cut).
+  If it finds nothing, the ID can still be typed.
 - **Testing:** **Test** acquires the token, connects (directly or over SSH), runs `print 1`, and
   reports the signed-in account, tenant, and target.
 - **Schema tree:** For workspaces, tables that ingested data in the last 30 days are listed first
   under "Tables with data", ordered by size in MB (fetched from the `Usage` table; refresh with
   `F5`), with the full list under "All tables". Application Insights targets list their tables
-  directly without querying `Usage`.
+  directly without querying `Usage`. A table's context menu offers **Latest 100 rows**
+  (`T | top 100 by TimeGenerated desc`, by the time column the metadata names for the table), or
+  **First 100 rows** (`T | take 100`) for a table without one. Hovering a table or column shows the
+  description the metadata gives for it.
+- **Errors:** Syntax errors are marked in the editor where the server says. A semantic error such
+  as `SEM0100` (a name that could not be resolved) has no position: Kvero marks the name it quotes
+  in the block that ran (inside the operator the message names, never in a string or comment), and
+  Messages shows its line and column. Once the schema is loaded, a line after the error names what
+  was probably meant when one name is clearly closest: a column or table differing in case or by a
+  typo (`Did you mean TimeGenerated?`), or, for an App Insights classic name on a workspace
+  (`requests`, `timestamp`, `customDimensions`), the workspace's name (`AppRequests`,
+  `TimeGenerated`, `Properties`), and the reverse on an App Insights target. Then the tab's menu
+  (`Shift+F10` or the Menu key, outside the sidebar) and the messages' context menu (right-click)
+  start with **Rewrite the block in this workspace's names** (or this App Insights resource's):
+  table and column names are replaced by their tokens, never inside strings or comments, columns
+  according to the block's tables, leaving names the block assigns itself. It is one edit that
+  `Ctrl+Z` undoes, and the query is not run. The entry is gone once the text changes.
 - **MCP:** Clients write KQL; see [`mcp.md`](mcp.md) for restrictions and timespan handling.
 
 ### Azure clouds other than global Azure

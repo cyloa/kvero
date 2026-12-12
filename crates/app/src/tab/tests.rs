@@ -108,7 +108,7 @@ fn run_event(t: &mut QueryTab, run: RunId, event: RunEvent) {
 
 /// Run `run` starts, sent with `sql`.
 fn start_run(t: &mut QueryTab, run: RunId, sql: &str) {
-    t.sent(run, RunText { sql: sql.to_string(), offset: 0, version: Some(0), split: Split::Batches });
+    t.sent(run, RunText { sql: sql.to_string(), offset: 0, version: Some(0), split: Split::Batches, range: None });
     run_event(t, run, RunEvent::Started);
 }
 
@@ -422,4 +422,36 @@ fn a_run_keeps_its_statements_hints_not_their_tokens() {
     assert_eq!(t.run.hints.as_ref().map(HashMap::len), Some(50), "and not kept");
     end_run(&mut t, 1, Summary { result_sets: 2, ..Summary::default() });
     assert!(t.run.hints.is_none(), "dropped at the run's end");
+}
+
+/// A semantic error explained again with nothing more to say of the name (the schema says
+/// otherwise now) takes back the hint and the rewrite said before.
+#[test]
+fn explained_again_without_a_hint_the_one_before_goes() {
+    use kvero_core::kql::classic::Naming;
+    use kvero_core::kql::unresolved::{Help, Hint};
+    let mut t = QueryTab::new(1, TabKind::User { proposed: false }, Connection::new(Engine::AzureLogs));
+    let sql = "requests | take 1";
+    t.editor.set_text(sql);
+    let version = Some(t.editor.field().version());
+    t.sent(1, RunText { sql: sql.to_string(), offset: 0, version, split: Split::Batches, range: None });
+    run_event(&mut t, 1, RunEvent::Started);
+    let message = "Semantic error: 'take' operator: Failed to resolve table or column expression named 'requests'";
+    let error = DbError::new(kvero_core::driver::Stage::Query, message);
+    end_run(&mut t, 1, Summary { error: Some(error), ..Summary::default() });
+    let lines = |t: &QueryTab| t.output.messages.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
+    assert_eq!(lines(&t).len(), 1, "{:?}", lines(&t));
+
+    let hint = Hint::Called { name: "AppRequests".into(), naming: Naming::Workspace };
+    let help = Help { name: "requests".into(), place: Some(0..8), hint: Some(hint), rewrite: Some((0..8, "AppRequests".into())) };
+    t.explain_unresolved(Some(&help), true);
+    assert_eq!(lines(&t).len(), 2, "the hint: {:?}", lines(&t));
+    assert_eq!(t.rewrite_offered(), Some(Naming::Workspace));
+
+    let help = Help { hint: None, rewrite: None, ..help };
+    t.explain_unresolved(Some(&help), false);
+    assert_eq!(lines(&t).len(), 1, "the hint went: {:?}", lines(&t));
+    assert_eq!(t.rewrite_offered(), None);
+    t.explain_unresolved(None, false);
+    assert_eq!(lines(&t).len(), 1, "nothing more goes: {:?}", lines(&t));
 }

@@ -26,7 +26,7 @@ const SHOP: &str = "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NO
 fn shop(dir: &Path, engine: &Engine, events: &Receiver<Event>) {
     std::fs::write(dir.join("shop.sqlite"), b"").unwrap();
     engine.send(Command::Open { tab: 999, session: 0, connection: "dev".into(), connect: false });
-    engine.send(Command::Run { tab: 999, run: 1, sql: SHOP.into(), delivery: Delivery::Grid, split: Split::Batches, range: None });
+    engine.send(Command::Run { tab: 999, run: 1, sql: SHOP.into(), delivery: Delivery::Grid, split: Split::Batches, range: None, history: true });
     loop {
         let e = events.recv_timeout(T).expect("the shop is made");
         if let Some((999, _, RunEvent::Done { summary, .. })) = e.run() {

@@ -47,6 +47,7 @@ macro_rules! ui {
 
 mod chart;
 mod chart_setup;
+mod compare;
 mod config;
 mod draw;
 mod export;
@@ -56,6 +57,7 @@ mod keys;
 pub mod mcp;
 mod menu;
 mod modal;
+mod operation;
 mod panes;
 mod pins;
 mod pointer;
@@ -65,6 +67,7 @@ mod schema;
 mod scripts;
 pub use scripts::OUTPUT_LINES as SCRIPT_OUTPUT_LINES;
 mod sidebar;
+mod starters;
 mod tab_menu;
 mod tabs;
 #[cfg(feature = "testing")]
@@ -186,6 +189,9 @@ pub struct AppState {
     notice: Option<Notice>,
     status: StatusBar<StatusCmd>,
     next_test: u64,
+    /// The "Find…" of the connection form whose list waits for the engine's answer: closing the
+    /// list any way drops it ([`AppState::sync_find`]).
+    finding: Option<u64>,
     /// The last run of each script before connecting, and those asked to run now.
     scripts: scripts::ScriptRuns,
     /// Steps glide (the default; off in tests), as every `Ui` the state makes says.
@@ -197,6 +203,9 @@ pub struct AppState {
     fixed_time: Option<SystemTime>,
     /// The schema of each connection used so far, and completion waiting for their levels.
     schemas: Schemas,
+    /// The keys the results of each KQL connection showed in their `dynamic` columns, for
+    /// completion; apart from the schemas, which MCP answers read.
+    dynamic_keys: crate::complete::DynamicKeys,
     /// `history.db`, which the engine records into, as the window reads it.
     history: HistoryFile,
     /// The sidebar's last statements.
@@ -235,6 +244,9 @@ pub struct AppState {
     range_lit: Option<(kvero_engine::TabId, Instant)>,
     /// The pointer is over the box in the bar of the time range.
     range_hover: bool,
+    /// The starter queries an empty editor on Azure Monitor Logs lists, as the last frame drew
+    /// them.
+    starters: crate::starters::StarterList,
 }
 
 impl AppState {
@@ -268,11 +280,13 @@ impl AppState {
             notice: None,
             status: StatusBar::default(),
             next_test: 1,
+            finding: None,
             scripts: scripts::ScriptRuns::default(),
             glide: true,
             focused: None,
             fixed_time: None,
             schemas: Schemas::default(),
+            dynamic_keys: crate::complete::DynamicKeys::default(),
             history: HistoryFile::new(opts.history),
             side_history: SideHistory::default(),
             session_file: SessionFile::new(opts.session),
@@ -291,6 +305,7 @@ impl AppState {
             window_focused: true,
             range_lit: None,
             range_hover: false,
+            starters: Default::default(),
         };
         s.send_config();
         if let Some(e) = s.conns.load_error.clone() {
@@ -528,6 +543,7 @@ impl AppState {
                 self.test_done(host, *test, result);
                 true
             }
+            Event::AzureTargets { find, result } => self.targets_found(host, *find, result),
             Event::Prompt { prompt, kind } => {
                 let d = PromptDialog::new(*prompt, kind.clone(), &self.secrets.status());
                 self.push_modal(host, Modal::Prompt(Box::new(d)));
@@ -671,7 +687,8 @@ impl AppState {
     /// that waited for the schema in the tab that shows is offered, the chart of
     /// the result that shows is grouped, the cell viewer shows the cell under the grid's cursor
     /// (or the chart's crosshair), the editor marks the statement the result that shows came
-    /// from, and a paused result near its end asks for more.
+    /// from, and a paused result near its end asks for more (a chart's comparison, in any tab,
+    /// for all of it).
     fn settle(&mut self) {
         // A tab held in the strip is let go where it is once a menu, a panel or a dialog takes
         // the pointer (its release too), or once it is no longer where the strip holds it (a
@@ -684,6 +701,7 @@ impl AppState {
         }
         self.ensure_active_schema();
         self.sync_temporary();
+        self.sync_find();
         self.completion_came_back();
         self.ensure_side_history();
         self.sync_chart();
@@ -699,12 +717,18 @@ impl AppState {
         self.maintain();
     }
 
-    /// Loads more of a paused result once the grid comes near its end.
+    /// Loads more of a paused result once the grid comes near its end, and of a chart's
+    /// comparison in any tab, which needs every row.
     fn maintain(&mut self) {
         let t = self.tabs.active_mut();
         if t.take_fetch() {
             let tab = t.id();
             self.link.send(Command::FetchMore { tab });
+        }
+        for t in self.tabs.iter_mut() {
+            if t.take_compare_fetch() {
+                self.link.send(Command::FetchMore { tab: t.id() });
+            }
         }
     }
 }

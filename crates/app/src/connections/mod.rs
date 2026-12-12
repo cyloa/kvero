@@ -2,11 +2,12 @@
 //! [`ConnectionsFile`], reloaded when it changes on disk, and the recent list the switcher ranks
 //! by. The forms that edit the profiles are in the modules below: the connection form (engine
 //! first, port prefilled, SSH profile or `~/.ssh/config` alias), the lines of its staged
-//! "Test", and the SSH profile form.
+//! "Test", the SSH profile form, and the list of Azure Monitor Logs targets its "Find…" opens.
 
 mod conn_form;
 mod script_form;
 mod ssh_form;
+mod target_finder;
 mod test_view;
 
 use std::io::Write as _;
@@ -26,6 +27,7 @@ use crate::files::Seen;
 pub use conn_form::{ConnForm, FormButton, MCP_SETUP_NOTE, SshChoice};
 pub use script_form::{ScriptButton, ScriptForm};
 pub use ssh_form::{SshButton, SshForm};
+pub use target_finder::TargetFinder;
 pub use test_view::TestView;
 
 /// How many connections the recent list keeps.

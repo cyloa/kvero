@@ -361,6 +361,19 @@ impl Cloud {
             Cloud::China => "Azure in China (21Vianet)",
         }
     }
+
+    /// Azure Resource Manager in this cloud: where Azure Resource Graph lists the targets an
+    /// account can read (the connection form's "Find…"), and the resource `az` is asked a token
+    /// for to list them. It is the Azure CLI's own `resource_manager` endpoint of the cloud, as
+    /// written there (`cloud.py` in `Azure/azure-cli`, `dev` branch, read 2026-12-10): global
+    /// Azure's with a `/` at its end, Azure in China's without. Its scheme and host are where the
+    /// requests go ([`resource_graph_base`](super::resource_graph_base)).
+    pub const fn resource_manager(self) -> &'static str {
+        match self {
+            Cloud::Global => "https://management.azure.com/",
+            Cloud::China => "https://management.chinacloudapi.cn",
+        }
+    }
 }
 
 /// How a connection uses TLS to the database server. A profile that names no mode gets

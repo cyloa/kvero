@@ -159,7 +159,8 @@ fn a_workspace_lists_its_tables_with_data_first() {
 
 /// The server's errors in place: a syntax error is marked in the editor where the server says
 /// it is (its line and column counted in UTF-16, an emoji as two), and Messages says where; a
-/// semantic error has no place, and shows its code and the server's message.
+/// semantic error has no place, but the name it quotes is marked where it stands (`kql_errors`
+/// has more), and Messages shows its code and the server's message.
 #[test]
 fn errors_are_marked_where_the_server_says() {
     let fake = FakeHttps::start(|req| match query_of(req) {
@@ -190,9 +191,15 @@ fn errors_are_marked_where_the_server_says() {
     let m = messages(&r);
     assert!(m.iter().any(|l| l.starts_with("Error at line 1, column 18: ")), "{m:?}");
 
-    // No place: nothing marked, the code and the message.
+    // No place: the name it quotes, the code and the message.
     r.run_to_end("AppRequests\n| where NoSuchColumn > 1");
-    assert!(r.tab().editor().error().is_none(), "a semantic error marks no place");
+    let (from, to, _) = r.tab().editor().error().expect("the name is marked in the editor");
+    assert_eq!((from.line, from.index, to.line, to.index), (1, 8, 1, 20), "`NoSuchColumn`");
     let m = messages(&r);
-    assert!(m.iter().any(|l| l.contains("Failed to resolve column or scalar expression named 'NoSuchColumn'") && l.contains("(SEM0100)")), "{m:?}");
+    assert!(
+        m.iter().any(|l| l.starts_with("Error at line 2, column 9: ")
+            && l.contains("Failed to resolve column or scalar expression named 'NoSuchColumn'")
+            && l.contains("(SEM0100)")),
+        "{m:?}"
+    );
 }

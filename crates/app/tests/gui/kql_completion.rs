@@ -116,6 +116,80 @@ fn a_bracketed_name() {
     assert_eq!(r.tab().editor().text(), "Heartbeat");
 }
 
+/// The rows of a query on Application Insights' `requests`: its `customDimensions` holds
+/// `Region` in both rows, the others in one, `cart` a string of JSON as App Insights keeps an
+/// object there.
+#[cfg(unix)]
+const REQUESTS: &str = r#"{"tables":[{"name":"PrimaryResult","columns":[
+    {"name":"name","type":"string"},
+    {"name":"customDimensions","type":"dynamic"}],
+  "rows":[
+    ["GET /", "{\"Region\":\"west\",\"Tier\":\"gold\",\"Request-Id\":\"r1\",\"cart\":\"{\\\"items\\\": 2}\",\"client\":{\"os\":\"linux\"}}"],
+    ["GET /a", "{\"Region\":\"east\"}"]]}]}"#;
+
+/// After `customDimensions.` the keys the loaded results showed in that column, most rows
+/// first, without a query sent for them: a plain one goes after the `.`, any other in
+/// brackets, also after `['`; a nested object's keys one level down, none inside a string of
+/// JSON.
+#[test]
+#[cfg(unix)]
+fn the_keys_of_a_dynamic_column() {
+    use kvero_testkit::Answer;
+    let fake = FakeHttps::start(|req| if req.method == "GET" { recorded("meta-ai.json") } else { Answer::json(200, REQUESTS) });
+    let az_dir = tempfile::tempdir().unwrap();
+    let app = format!(
+        "[[connection]]\nid = \"logs\"\nname = \"Shop telemetry\"\nengine = \"azure-logs\"\napp_id = \"aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa\"\nendpoint = \"{}\"\ntls_ca = \"{}\"\n",
+        fake.url(),
+        fake.ca_file().display()
+    );
+    let settings = Settings { azure_cli: Some(fake_az(az_dir.path())), ..Settings::default() };
+    let Some(mut r) = Rig::builder().connections(&app).settings(settings).start() else { return };
+    let posts = |fake: &FakeHttps| fake.requests().iter().filter(|q| q.method == "POST").count();
+    r.focus(Focus::Editor);
+    r.run_to_end("requests | take 10");
+    r.pump_until("the keys read", |r| !r.dynamic_keys("logs", "customDimensions").is_empty());
+    let ran = posts(&fake);
+
+    // The popup opens by itself after the `.`, the keys under the column, most rows first.
+    r.set_sql("requests | where customDimensions");
+    let end = r.tab().editor().field().end();
+    r.active_editor_mut().field_mut().set_cursor(end);
+    r.type_text(".");
+    r.pump_until("the keys", |a| a.tabs()[0].editor().completion_open());
+    assert_eq!(completion_labels(&r), ["Region", "Request-Id", "Tier", "cart", "client"]);
+    assert_eq!(r.tab().editor().completion().unwrap().0[0].detail, "key · customDimensions");
+    r.type_text("Ti");
+    assert_eq!(completion_labels(&r)[0], "Tier");
+    r.key(NamedKey::Tab, NONE);
+    assert_eq!(r.tab().editor().text(), "requests | where customDimensions.Tier");
+
+    // Another name goes in brackets, in place of the `.`; after `['` too.
+    r.set_sql("requests | where customDimensions");
+    let end = r.tab().editor().field().end();
+    r.active_editor_mut().field_mut().set_cursor(end);
+    r.type_text(".Req");
+    r.pump_until("the keys", |a| a.tabs()[0].editor().completion_open());
+    r.key(NamedKey::Enter, NONE);
+    assert_eq!(r.tab().editor().text(), "requests | where customDimensions['Request-Id']");
+    ask_at_end(&mut r, "requests | where customDimensions['Req");
+    assert_eq!(completion_labels(&r)[0], "Request-Id");
+    r.key(NamedKey::Enter, NONE);
+    assert_eq!(r.tab().editor().text(), "requests | where customDimensions['Request-Id']");
+
+    // One level down in an object; none inside a string of JSON.
+    ask_at_end(&mut r, "requests | where customDimensions.client.");
+    assert_eq!(completion_labels(&r), ["os"]);
+    r.key(NamedKey::Escape, NONE);
+    r.set_sql("requests | where customDimensions.cart.");
+    let end = r.tab().editor().field().end();
+    r.active_editor_mut().field_mut().set_cursor(end);
+    r.key(NamedKey::Space, M::CONTROL);
+    r.pump_now();
+    assert!(!r.tab().editor().completion_open());
+    assert!(r.notice().is_some_and(|n| n.contains("No keys of customDimensions.cart")), "{:?}", r.notice());
+    assert_eq!(posts(&fake), ran, "completion sent no query");
+}
+
 /// An Application Insights resource, for the tests on scripted events.
 const INSIGHTS: &str = "[[connection]]\nid = \"logs\"\nname = \"Shop telemetry\"\nengine = \"azure-logs\"\napp_id = \"aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa\"\n";
 
@@ -123,7 +197,8 @@ const INSIGHTS: &str = "[[connection]]\nid = \"logs\"\nname = \"Shop telemetry\"
 /// every Log Analytics table has and 22 of its own, every three tables sharing theirs (`Col0`
 /// … `Col5103`), whose first is a `long` in the even tables and a `string` in the odd ones.
 fn big_workspace() -> Vec<(String, Vec<ColumnInfo>)> {
-    let column = |name: String, ty: &str| ColumnInfo { name, type_name: ty.into(), kind: ColumnKind::Text, nullable: true, key: KeyKind::None };
+    let column =
+        |name: String, ty: &str| ColumnInfo { name, type_name: ty.into(), kind: ColumnKind::Text, nullable: true, key: KeyKind::None, description: None };
     (0..695)
         .map(|i| {
             let common = ["TenantId", "TimeGenerated", "SourceSystem", "Type", "_ResourceId", "_SubscriptionId", "_BilledSize", "_IsBillable"];
@@ -183,7 +258,14 @@ fn union_star_waits_for_every_tables_columns() {
 /// `Col7_0`, `Col7_1` and `Col7_2` in `Table07`.
 fn small_workspace(table: &str) -> Vec<ColumnInfo> {
     let i: usize = table["Table".len()..].parse().unwrap();
-    let column = |k: usize| ColumnInfo { name: format!("Col{i}_{k}"), type_name: "string".into(), kind: ColumnKind::Text, nullable: true, key: KeyKind::None };
+    let column = |k: usize| ColumnInfo {
+        name: format!("Col{i}_{k}"),
+        type_name: "string".into(),
+        kind: ColumnKind::Text,
+        nullable: true,
+        key: KeyKind::None,
+        description: None,
+    };
     (0..3).map(column).collect()
 }
 
@@ -327,7 +409,14 @@ fn an_answer_from_the_old_workspace_is_dropped() {
 
     r.rewrite_config(&WORKSPACE.replace("bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb", "11111111-2222-3333-4444-555555555555"));
     r.focus(Focus::Editor);
-    let column = |name: &str| ColumnInfo { name: name.into(), type_name: "string".into(), kind: ColumnKind::Text, nullable: true, key: KeyKind::None };
+    let column = |name: &str| ColumnInfo {
+        name: name.into(),
+        type_name: "string".into(),
+        kind: ColumnKind::Text,
+        nullable: true,
+        key: KeyKind::None,
+        description: None,
+    };
     r.schema_part("logs", columns.clone(), SchemaPart::Columns(vec![column("OldWorkspaceOnly")]));
     assert!(!completion_labels(&r).contains(&"OldWorkspaceOnly".to_string()));
 

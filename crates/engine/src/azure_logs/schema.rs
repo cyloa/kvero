@@ -45,6 +45,10 @@ pub(super) struct Entry {
     pub name: String,
     pub kind: TableKind,
     pub columns: Vec<ColumnInfo>,
+    /// A table's `timespanColumn`, the column of each row's time.
+    pub time_column: Option<String>,
+    /// What the metadata says the entry holds, where it says.
+    pub description: Option<String>,
 }
 
 /// The metadata as the tree shows it: the groups, in order, each with its entries.
@@ -65,13 +69,15 @@ impl Metadata {
             let Some(name) = str_of(t, "name") else { continue };
             let id = str_of(t, "id").unwrap_or_else(|| name.clone());
             let columns = t.get("columns").and_then(Value::as_array).map(|cs| cs.iter().filter_map(column).collect()).unwrap_or_default();
-            tables.push((id, Entry { name, kind: TableKind::Table, columns }, related(t, "categories")));
+            let entry = Entry { name, kind: TableKind::Table, columns, time_column: str_of(t, "timespanColumn"), description: description(t) };
+            tables.push((id, entry, related(t, "categories")));
         }
         let mut functions: Vec<(String, Entry, Vec<String>)> = Vec::new();
         for f in list("functions") {
             let Some(name) = str_of(f, "name") else { continue };
             let id = str_of(f, "id").unwrap_or_else(|| name.clone());
-            functions.push((id, Entry { name, kind: TableKind::Function, columns: Vec::new() }, related(f, "categories")));
+            let entry = Entry { name, kind: TableKind::Function, columns: Vec::new(), time_column: None, description: description(f) };
+            functions.push((id, entry, related(f, "categories")));
         }
         let categories = list("categories");
         let groups = if !categories.is_empty() {
@@ -124,12 +130,17 @@ pub(super) fn read_usage(v: &Value) -> Option<HashMap<String, u64>> {
     Some(out)
 }
 
-/// A column of the metadata: its name and type.
+/// A column of the metadata: its name, type and description.
 fn column(c: &Value) -> Option<ColumnInfo> {
     let name = c.get("name")?.as_str()?.to_string();
     let type_name = c.get("type").and_then(Value::as_str).unwrap_or("").to_string();
     let kind = ColumnKind::from_type_name(Engine::AzureLogs, &type_name);
-    Some(ColumnInfo { name, type_name, kind, nullable: true, key: KeyKind::None })
+    Some(ColumnInfo { name, type_name, kind, nullable: true, key: KeyKind::None, description: description(c) })
+}
+
+/// An entry's `description`, unless it is blank.
+fn description(e: &Value) -> Option<String> {
+    e.get("description").and_then(Value::as_str).map(str::trim).filter(|d| !d.is_empty()).map(str::to_string)
 }
 
 /// The ids an entry names under `related.<what>`.
@@ -256,7 +267,11 @@ impl Catalog for AzureLogsSession {
         // A table in two categories is listed in each, but once in a group.
         let mut seen = BTreeMap::new();
         for e in m.entries(at.as_deref()) {
-            seen.entry((e.kind == TableKind::Function, e.name.clone())).or_insert_with(|| TableInfo::new(&e.name, e.kind));
+            seen.entry((e.kind == TableKind::Function, e.name.clone())).or_insert_with(|| TableInfo {
+                time_column: e.time_column.clone(),
+                description: e.description.clone(),
+                ..TableInfo::new(&e.name, e.kind)
+            });
         }
         let mut out: Vec<TableInfo> = seen.into_values().collect();
         out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.name.cmp(&b.name)));

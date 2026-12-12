@@ -141,6 +141,9 @@ struct Typed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormButton {
     Test,
+    /// Azure Monitor Logs: the list of the targets the Azure CLI's account can read, beside the
+    /// ID field.
+    Find,
     Ssh,
     /// The script form, for the script chosen before connecting or a new one.
     Script,
@@ -168,6 +171,9 @@ pub struct ConnForm {
     mcp_problem: Option<String>,
     /// The Azure Monitor Logs target chosen, also while no ID is typed for it.
     target: AzureTargetKind,
+    /// What the answer of "Find…" said under the ID field (nothing found, or why not), while
+    /// it is there: typing an ID takes it away.
+    find_said: Option<String>,
 }
 
 impl ConnForm {
@@ -198,7 +204,7 @@ impl ConnForm {
         if editing.is_some() {
             dialog.subtitle = c.name.clone();
         }
-        let mut f = ConnForm { dialog, draft: c, editing, fields, ssh_choices, scripts, test: None, mcp_before, mcp_problem: None, target };
+        let mut f = ConnForm { dialog, draft: c, editing, fields, ssh_choices, scripts, test: None, mcp_before, mcp_problem: None, target, find_said: None };
         f.notes_follow();
         f
     }
@@ -252,6 +258,8 @@ impl ConnForm {
                 let id = form.add_text(id_label(target), target.id(c).unwrap_or(""));
                 form.set_placeholder(id, "a GUID, like 1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d");
                 form.wide(id);
+                // The targets the Azure CLI's account can read, to pick from instead of typing.
+                form.add_side_button(id, "Find…", FormButton::Find);
                 shown.extend([(ConnField::AppId, id), (ConnField::Workspace, id)]);
                 let ranges = time_ranges(c);
                 let options: Vec<(TimeRange, &str)> = ranges.iter().map(|(r, l)| (*r, l.as_str())).collect();
@@ -422,6 +430,7 @@ impl ConnForm {
         let (form, fields) = Self::layout(&self.draft, self.editing.is_some(), &self.ssh_choices, &self.scripts, typed, self.target);
         self.dialog.form = form;
         self.fields = fields;
+        self.find_said = None;
         self.notes_follow();
     }
 
@@ -632,10 +641,61 @@ impl ConnForm {
         let hint = cap(id_where(self.target));
         let empty = self.dialog.form.value(i).trim().is_empty();
         let shown = self.dialog.form.message(i);
-        if empty && shown.is_none() {
+        if !empty && shown.is_some() && shown == self.find_said.as_deref() {
+            self.find_said = None;
+            self.dialog.form.set_message(i, None, false);
+        } else if empty && shown.is_none() {
             self.dialog.form.set_message(i, Some(&hint), false);
         } else if !empty && shown == Some(hint.as_str()) {
             self.dialog.form.set_message(i, None, false);
+        }
+    }
+
+    /// Says `message` under the ID field: what "Find…" found when it found nothing to choose
+    /// from, or (`error`) why it could not list anything. Typing an ID takes it away.
+    pub fn find_said(&mut self, message: &str, error: bool) {
+        let Some(i) = self.fields.at(ConnField::AppId) else { return };
+        self.dialog.form.set_message(i, Some(message), error);
+        self.find_said = Some(message.to_string());
+    }
+
+    /// What "Find…" goes by is fine to go: the cloud, the account and tenant, the SSH profile,
+    /// the endpoint and CA file. What is wrong there is shown at its field, as Save shows it;
+    /// the rest of the profile (the ID it is to find, the name, the wait) need not be right yet.
+    pub fn validate_find(&mut self, file: &ConnectionsFile) -> bool {
+        const USED: [ConnField; 6] = [ConnField::Cloud, ConnField::Account, ConnField::Tenant, ConnField::Ssh, ConnField::Endpoint, ConnField::TlsCa];
+        let c = self.profile();
+        let alias = matches!(self.ssh_choice(), SshChoice::Alias(_));
+        // What the last "Find…" said goes with the other messages.
+        self.find_said = None;
+        let problems: Vec<Problem> = file
+            .validate_connection(&c)
+            .into_iter()
+            .filter(|p| p.conn_field().is_some_and(|f| USED.contains(&f)) && !(alias && p.conn_field() == Some(ConnField::Ssh)))
+            .collect();
+        !self.show_problems_of(&problems, false)
+    }
+
+    /// Fills in the target chosen from the list of "Find…": its kind, its ID, and its name when
+    /// the form has none yet. A test's steps go when the target is another, as they were of the
+    /// one before. The ID field takes the keyboard.
+    pub fn fill_target(&mut self, host: &mut dyn Host, kind: AzureTargetKind, id: &str, name: &str) {
+        let mut c = self.read();
+        if self.target != kind || kind.id(&c).map(str::trim) != Some(id) {
+            self.test = None;
+        }
+        self.target = kind;
+        (c.app_id, c.workspace) = match kind {
+            AzureTargetKind::App => (Some(id.to_string()), None),
+            AzureTargetKind::Workspace => (None, Some(id.to_string())),
+        };
+        if c.name.trim().is_empty() {
+            c.name = name.to_string();
+        }
+        self.draft = c;
+        self.build();
+        if let Some(i) = self.fields.at(ConnField::AppId) {
+            self.refocus(host, i);
         }
     }
 
@@ -827,6 +887,12 @@ impl ConnForm {
     /// Shows `problems` at their fields and returns whether any stops saving. Every field shown
     /// for the profile loses what an earlier check said there.
     pub fn show_problems(&mut self, problems: &[Problem]) -> bool {
+        self.show_problems_of(problems, true)
+    }
+
+    /// [`ConnForm::show_problems`], with the check of the wait (Azure Monitor Logs) only where
+    /// `wait` says: "Find…" does not use it.
+    fn show_problems_of(&mut self, problems: &[Problem], wait: bool) -> bool {
         let fl = &self.fields;
         let cleared: Vec<usize> = fl.shown.iter().map(|&(_, i)| i).collect();
         let at = |p: &Problem| p.conn_field().and_then(|field| fl.at(field));
@@ -845,7 +911,7 @@ impl ConnForm {
             })
             .collect();
         let mut stops = show_problems(&mut self.dialog, "", &cleared, fl.at(ConnField::Port), &problems, at);
-        if let Some(i) = fl.at(ConnField::Wait)
+        if let Some(i) = fl.at(ConnField::Wait).filter(|_| wait)
             && let Some(m) = wait_problem(&self.dialog.form, i)
         {
             self.dialog.form.set_message(i, Some(&m), true);

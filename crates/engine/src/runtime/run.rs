@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use kvero_core::assist::check::{self, Purpose};
 use kvero_core::assist::refusal;
 use kvero_core::config::{Connection, Env};
-use kvero_core::driver::{DbError, Engine, Message, RunRange, Sink, SqlPosition, Stage, Summary, TimeRange};
+use kvero_core::driver::{DbError, Engine, Message, RangeAsk, RunRange, Sink, SqlPosition, Stage, Summary};
 use kvero_core::sql::{Batch, ClientCommand};
 
 use super::core::Core;
@@ -35,8 +35,10 @@ pub(super) struct UserRun {
     pub sql: String,
     pub delivery: Delivery,
     pub split: Split,
-    /// The tab's time range as chosen, made fixed when the run starts.
-    pub range: Option<TimeRange>,
+    /// The tab's time range as chosen, or one given for this run, made fixed when the run starts.
+    pub range: Option<RangeAsk>,
+    /// Whether the history keeps the run.
+    pub history: bool,
 }
 
 /// A run of the MCP client's handed to the tab's task ([`super::Command::McpRun`]).
@@ -45,8 +47,8 @@ pub(super) struct McpRun {
     pub sql: String,
     pub purpose: Purpose,
     pub source: Source,
-    /// The time range as the client or the tab chose it (Azure Monitor Logs only).
-    pub range: Option<TimeRange>,
+    /// The time range as the client named it or the tab has it (Azure Monitor Logs only).
+    pub range: Option<RangeAsk>,
 }
 
 /// How long an MCP tab's result may wait paused on a production connection.
@@ -63,7 +65,30 @@ pub(super) struct RunPlan {
     /// Who the run is from, for the history.
     pub source: Source,
     /// The time range its queries are sent with (Azure Monitor Logs).
-    pub range: Option<RunRange>,
+    pub range: Option<PlanRange>,
+    /// Whether the history keeps the run: not a run the application makes on the side of the
+    /// user's ([`super::Command::Run`]).
+    pub history: bool,
+}
+
+/// The time range of a run's queries (Azure Monitor Logs): where it comes from, and the time
+/// the run started, at which a relative range is made fixed for each of its blocks alike.
+#[derive(Clone, Copy)]
+pub(super) struct PlanRange {
+    pub ask: RangeAsk,
+    pub at: SystemTime,
+}
+
+impl PlanRange {
+    /// The range for `ask` of a run that starts now.
+    fn now(ask: RangeAsk) -> PlanRange {
+        PlanRange { ask, at: SystemTime::now() }
+    }
+
+    /// What `block`, a query of the run, is sent with ([`RangeAsk::for_block`]).
+    fn of(&self, block: &str) -> RunRange {
+        self.ask.for_block(block, self.at)
+    }
 }
 
 /// How a run's statements go to the server.
@@ -116,6 +141,17 @@ impl<'a> RunRecord<'a> {
     pub(super) fn with_range(mut self, range: Option<RunRange>) -> RunRecord<'a> {
         self.range = range;
         self
+    }
+
+    /// A block of the run was sent with `range`: where the run had sent none so far, it now
+    /// has (a Run all whose first blocks filter on their own time), so the history says the
+    /// range its queries went with. The range as chosen is the same for every block.
+    fn sent_with(&mut self, range: RunRange) {
+        match &mut self.range {
+            Some(r) if r.sent.is_none() => r.sent = range.sent,
+            Some(_) => {}
+            None => self.range = Some(range),
+        }
     }
 
     /// Adds a statement's counts to the run's.
@@ -228,12 +264,9 @@ impl Core {
             Split::Batches => kvero_core::query::batches(tab.connection.borrow().engine, &order.sql),
         };
         // A relative range becomes fixed now, as the run starts, and the run's results keep it.
-        let range = order.range.map(|chosen| RunRange::at(chosen, SystemTime::now()));
-        if let Some(r) = range {
-            tab.run_event(order.run, RunEvent::Range(r));
-        }
+        let range = order.range.map(PlanRange::now);
         let kind = Kind::User { delivery: order.delivery };
-        let plan = RunPlan { run: order.run, sql: order.sql, statements: Ok(statements), kind, source: Source::User, range };
+        let plan = RunPlan { run: order.run, sql: order.sql, statements: Ok(statements), kind, source: Source::User, range, history: order.history };
         self.run_statements(ctx, seat, plan).await;
     }
 
@@ -247,19 +280,24 @@ impl Core {
         let statements = check::check_batches(dialect, &order.sql, order.purpose);
         // As for the user's runs: fixed now, and told, so the client learns what it ran with.
         // Only an engine with time ranges takes one, and only for what is to run.
-        let range = order.range.filter(|_| dialect.has_time_range() && statements.is_ok()).map(|chosen| RunRange::at(chosen, SystemTime::now()));
-        if let Some(r) = range {
-            tab.run_event(order.run, RunEvent::Range(r));
-        }
+        let range = order.range.filter(|_| dialect.has_time_range() && statements.is_ok()).map(PlanRange::now);
         let kind = Kind::Client { explain: order.purpose == Purpose::Explain };
-        let plan = RunPlan { run: order.run, sql: order.sql, statements, kind, source: order.source, range };
+        let plan = RunPlan { run: order.run, sql: order.sql, statements, kind, source: order.source, range, history: true };
         self.run_statements(ctx, seat, plan).await;
     }
 
     /// Carries out `plan` in the tab, from connecting its session to the run's end.
     pub(super) async fn run_statements(self: &Rc<Self>, ctx: Ctx<'_>, seat: &mut Seat, plan: RunPlan) {
         let Ctx { tab, ticket } = ctx;
-        let mut record = RunRecord::start(&tab.connection.borrow(), &plan.sql, plan.source).with_range(plan.range);
+        // The history keeps the range of the run's text as a whole until its blocks are sent,
+        // so a run that fails to connect keeps one too.
+        let whole = plan.range.map(|r| r.of(&plan.sql));
+        let mut record = RunRecord::start(&tab.connection.borrow(), &plan.sql, plan.source).with_range(whole);
+        // Told before connecting, so a run that fails to connect, or is cancelled meanwhile,
+        // still says what it would have been sent with; each block tells its own if it differs.
+        if let Some(r) = whole {
+            tab.run_event(plan.run, RunEvent::Range(r));
+        }
         let r = match &plan.statements {
             Err(why) => Err(Stop::Refused(why)),
             Ok(statements) => match self
@@ -272,7 +310,9 @@ impl Core {
                     if let Some(text) = state.lost_note() {
                         tab.run_event(plan.run, RunEvent::Message(Message::warning(text)));
                     }
-                    s.set_timespan(plan.range.and_then(|r| r.sent));
+                    // Each block sets its own range ([`statements_of`]); a run without one sends
+                    // none, whatever the session's last run sent.
+                    s.set_timespan(None);
                     // A grid asks the schema for its columns' orders and type names; `--exec` only writes rows.
                     let schema = (!matches!(plan.kind, Kind::User { delivery: Delivery::Stream })).then(|| self.clone());
                     let mut sink = GridSink::new(tab.clone(), plan.run, ticket.clone(), self.limits(tab, &plan.kind), schema);
@@ -303,7 +343,7 @@ impl Core {
                 if let Err(Stop::Failed(e)) = r {
                     record.total.error = Some(e);
                 }
-                record.record(&self.history)
+                if plan.history { record.record(&self.history) } else { (record.end(), false) }
             }
         };
         tab.run_event(plan.run, RunEvent::Done { summary, recorded });
@@ -361,6 +401,9 @@ async fn statements_of(
 ) -> Result<(), DbError> {
     let count = steps(&plan.sql, statements).filter(|s| matches!(s, Step::Send { .. })).count();
     let mut index = 0;
+    // The range told last, at first the run's as a whole ([`Core::run_statements`]): a block
+    // sent with another one tells its own first.
+    let mut told_range = plan.range.map(|p| p.of(&plan.sql));
     for step in steps(&plan.sql, statements) {
         if ctx.ticket.cancelled() {
             record.total.cancelled = true;
@@ -373,6 +416,17 @@ async fn statements_of(
                 continue;
             }
         };
+        // Each block of the run takes its own time range: none for one that filters on its own
+        // time under the tab's range, the tab's or the given one for the others.
+        if let Some(p) = &plan.range {
+            let r = p.of(&text);
+            s.set_timespan(r.sent);
+            record.sent_with(r);
+            if told_range != Some(r) {
+                ctx.tab.run_event(plan.run, RunEvent::Range(r));
+                told_range = Some(r);
+            }
+        }
         let range = &batch.sql;
         ctx.tab.run_event(plan.run, RunEvent::StatementStarted { index, range: range.clone() });
         let last = index + 1 == count;

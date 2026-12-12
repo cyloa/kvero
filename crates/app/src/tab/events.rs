@@ -76,6 +76,10 @@ impl QueryTab {
 
     /// An event of run `run` of this tab's session. Whether anything shows differently.
     fn apply_run(&mut self, run: RunId, ev: &RunEvent, now: Instant) -> bool {
+        // A chart's comparison is a run of its own, which changes none of the tab's results.
+        if self.is_compare(run) {
+            return self.compare_event(ev);
+        }
         let engine = self.engine();
         let out = &mut self.output;
         match ev {
@@ -190,10 +194,12 @@ impl QueryTab {
                 }
                 let sql = self.run.text.as_ref().map_or("", |c| c.sql.as_str()).to_string();
                 if let Some(e) = &summary.error {
+                    let line = out.messages.lines.len();
                     out.messages.push_line(error_message(e, &sql, engine));
                     out.messages.extend(script_output(e));
                     out.view = View::Messages;
                     self.mark_error(e);
+                    self.keep_unresolved(e, line);
                 } else if summary.cancelled {
                     out.messages.push(MessageLevel::Warning, "Cancelled.");
                 } else {
@@ -246,9 +252,9 @@ impl QueryTab {
     }
 
     /// Marks the error in the editor, unless the text changed since the run was sent. An error
-    /// of SQL without a place marks the statement it came from; one of KQL marks nothing, since
-    /// the server names no place for what it could not resolve (PLAN-APPINSIGHTS section 3)
-    /// and Messages says what it was.
+    /// of SQL without a place marks the statement it came from; one of KQL marks nothing here,
+    /// since the server names no place for what it could not resolve (PLAN-APPINSIGHTS section
+    /// 3): the name it quotes is marked once the state has read it ([`super::unresolved`]).
     fn mark_error(&mut self, e: &DbError) {
         let Some(cur) = &self.run.text else { return };
         if Some(self.editor.field().version()) != cur.version {

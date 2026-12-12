@@ -696,7 +696,7 @@ pub fn cancel_while_rows_stream_counts_the_rows_delivered(t: &Target) {
     let mut h = t.harness(vec![t.direct("direct")], |o| o.settings.row_page = u32::MAX);
     h.open(1, "direct");
     let run = h.run_id();
-    h.send(Command::Run { tab: 1, run, sql: t.big(5_000_000), delivery: Delivery::Stream, split: Split::Batches, range: None });
+    h.send(Command::Run { tab: 1, run, sql: t.big(5_000_000), delivery: Delivery::Stream, split: Split::Batches, range: None, history: true });
     let first = h.wait_for(T, |e| matches!(e.run(), Some((1, _, RunEvent::Rows { .. }))));
     h.seen.push(first);
     h.send(Command::Cancel { tab: 1 });

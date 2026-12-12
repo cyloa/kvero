@@ -29,6 +29,13 @@ impl AppState {
         if focus == Focus::Find && !k.mods.control_key() && matches!(k.key, Key::Named(NamedKey::Enter | NamedKey::ArrowUp | NamedKey::ArrowDown)) {
             return self.find_input(host, &Input::Key(k.clone()), now);
         }
+        // Alt+1 … in the editor of a tab on Azure Monitor Logs: a starter query.
+        if focus == Focus::Editor
+            && let Some(i) = crate::starters::key_index(k)
+            && self.starter_key(host, i)
+        {
+            return true;
+        }
         // Ctrl+C in the messages is theirs: they copy their selection, as the cell viewer does.
         let messages = focus == Focus::Results && self.tabs.active().view() == View::Messages;
         if let Some(a) = keymap::action(k, focus).filter(|a| !(messages && matches!(a, Action::Copy { .. }))) {

@@ -211,6 +211,44 @@ fn a_run_shows_its_range_and_answers_shapes_only() {
     nothing_of_the_server(&r);
 }
 
+/// A query that filters on its own time runs set in query when the client names no range, as
+/// in the user's tabs: the card says so and why, the request goes without a `timespan`, and
+/// the answer says `query`. A range the client names is sent as it is, filter or not.
+#[test]
+fn a_query_that_filters_on_time_runs_set_in_query() {
+    let fake = fake_api();
+    let az_dir = tempfile::tempdir().unwrap();
+    let Some(mut r) = logs_rig(&fake, az_dir.path()) else { return };
+    let kql = "AppRequests | where TimeGenerated > ago(7d) | summarize count() by Name";
+    let posts = |fake: &FakeHttps| -> Vec<Value> {
+        fake.requests().into_iter().filter(|r| query_of(r).is_some_and(|q| q == kql)).map(|r| serde_json::from_slice(&r.body).unwrap()).collect()
+    };
+    let time_range = |r: &Rig| r.card().unwrap().card.facts.iter().find(|f| f.label == "Time range").map(|f| f.value.clone());
+
+    let c = r.request(Request::Run { connection: LOGS.into(), sql: kql.into(), note: String::new(), timespan: None });
+    r.pump_until("the request to wait for the user", |r| r.mcp_waiting() == 1);
+    r.open_card();
+    assert_eq!(time_range(&r).as_deref(), Some("set in query (the query filters on TimeGenerated; the tab's is last hour)"));
+    r.wait_armed();
+    r.press("Run");
+    assert_eq!(r.answer(c)["timespan"], "query");
+    let sent = posts(&fake);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].get("timespan").is_none(), "{}", sent[0]);
+
+    // Named by the client: sent, though the query filters on its own time.
+    let day = TimeRange::Last(Duration::from_secs(86_400));
+    let c = r.request(Request::Run { connection: LOGS.into(), sql: kql.into(), note: String::new(), timespan: Some(day) });
+    r.open_card();
+    assert_eq!(time_range(&r), Some(format!("{} (asked by the client)", day.label())));
+    r.wait_armed();
+    r.press("Run");
+    let v = r.answer(c);
+    let timespan = posts(&fake)[1]["timespan"].as_str().map(str::to_string).expect("sent with the client's range");
+    assert_eq!(v["timespan"], timespan.as_str());
+    nothing_of_the_server(&r);
+}
+
 /// The review of 2026-12-03 found that a KQL query can name its columns after values of the
 /// data (`evaluate pivot()`), and `getschema` and a run handed those names on. The check
 /// refuses the plugins that do, and anything that is not a table, KQL's own function or the

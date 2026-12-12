@@ -424,7 +424,7 @@ impl AppState {
             };
             let run = self.new_id();
             let active = Active::new(RunSpec::new(&next, run, &conn, batches));
-            let range = next.pending.range;
+            let range = next.pending.range_ask();
             self.clear_loading_note(tab);
             self.send(Command::McpRun { tab, run, sql: next.sql.clone(), purpose, source: next.source, range });
             if let Some(t) = self.tabs.get_mut(tab) {

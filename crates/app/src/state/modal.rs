@@ -17,7 +17,7 @@ use kvero_ui::widgets::{ButtonKind, Host, Input, Overlay, Reply, Ui};
 use kvero_ui::window::MouseButton;
 
 use crate::card::{Card, CardAction};
-use crate::connections::{ConnForm, FormButton, ScriptForm, SshButton, SshForm};
+use crate::connections::{ConnForm, FormButton, ScriptForm, SshButton, SshForm, TargetFinder};
 use crate::export::{ExportForm, Plan};
 use crate::files::PathPrompt;
 use crate::history::HistoryView;
@@ -173,6 +173,9 @@ pub enum Modal {
     },
     /// A tab found by typing (Ctrl+Shift+O).
     TabFinder(Box<super::tab_menu::TabFinder>),
+    /// The Azure Monitor Logs targets the account can read, over the connection form that
+    /// opened it ("Find…").
+    FindTarget(Box<TargetFinder>),
 }
 
 impl Modal {
@@ -197,6 +200,7 @@ impl Modal {
             Modal::Upload(f) => f.as_mut(),
             Modal::Rename { edit, .. } => edit.as_mut(),
             Modal::TabFinder(f) => f.palette.as_mut(),
+            Modal::FindTarget(f) => f.palette.as_mut(),
         }
     }
 
@@ -212,6 +216,7 @@ impl Modal {
             Modal::History(h) => h.palette.animating(),
             Modal::UploadPick(p) => p.palette.animating(),
             Modal::TabFinder(f) => f.palette.animating(),
+            Modal::FindTarget(f) => f.palette.animating(),
             _ => false,
         }
     }
@@ -378,6 +383,8 @@ enum Then {
     Renamed(TabId, String),
     /// A tab found by typing, to show.
     GoToTab(TabId),
+    /// An Azure Monitor Logs target chosen from the list of "Find…", for the form under it.
+    TargetChosen(Box<kvero_engine::AzureResource>),
 }
 
 impl<A> ModalReply<A> {
@@ -430,6 +437,13 @@ impl AppState {
             },
             Modal::TabFinder(f) => match f.palette.handle(&mut ui, host, input) {
                 Reply::Action(PaletteAction::Chosen { index, .. }) => f.tab(index).map_or(Then::Close, Then::GoToTab),
+                Reply::Action(PaletteAction::Closed) => Then::Close,
+                r => Then::Redraw(r.redraw()),
+            },
+            Modal::FindTarget(f) => match f.palette.handle(&mut ui, host, input) {
+                Reply::Action(PaletteAction::Chosen { index, .. }) => f.chosen(index).map_or(Then::Close, |r| Then::TargetChosen(Box::new(r.clone()))),
+                // Esc goes back to the form as it was; what the engine still does for the list
+                // is dropped with it ([`AppState::sync_find`]).
                 Reply::Action(PaletteAction::Closed) => Then::Close,
                 r => Then::Redraw(r.redraw()),
             },
@@ -511,6 +525,10 @@ impl AppState {
             Then::GoToTab(tab) => {
                 self.pop_modal(host);
                 self.activate(host, tab);
+            }
+            Then::TargetChosen(r) => {
+                self.pop_modal(host);
+                self.target_chosen(host, &r);
             }
             Then::Conn(b) => self.conn_button(host, b, now),
             Then::Ssh(b) => self.ssh_button(host, b, now),

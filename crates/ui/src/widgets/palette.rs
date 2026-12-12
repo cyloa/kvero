@@ -232,6 +232,11 @@ impl Palette {
         }
     }
 
+    /// What the empty field says (items that arrived late, and how many).
+    pub fn set_placeholder(&mut self, s: &str) {
+        self.field.set_placeholder(s);
+    }
+
     /// What shows when nothing matches.
     pub fn set_empty_text(&mut self, s: &str) {
         self.empty_text = s.to_string();

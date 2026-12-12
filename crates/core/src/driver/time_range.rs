@@ -244,9 +244,14 @@ impl RunRange {
         RunRange { chosen, sent: chosen.absolute(now) }
     }
 
-    /// The same range as chosen, made fixed afresh at `now`: what a refresh sends.
+    /// The same range as chosen, made fixed afresh at `now`: what a refresh sends. A run that
+    /// sent none (set in query, or a block that filters on its own time, [`RangeAsk::Tab`])
+    /// sends none again: the query is the same, and so is what decided it.
     pub fn renewed(&self, now: SystemTime) -> RunRange {
-        RunRange::at(self.chosen, now)
+        match self.sent {
+            Some(_) => RunRange::at(self.chosen, now),
+            None => *self,
+        }
     }
 
     /// What a status line shows: the two times sent, or "set in query".
@@ -254,6 +259,42 @@ impl RunRange {
         match &self.sent {
             Some(r) => r.label(),
             None => TimeRange::Query.label(),
+        }
+    }
+}
+
+/// Where the range of a run comes from, before it starts: the tab, whose range gives way to a
+/// block's own filter on time, or the run itself. [`RangeAsk::for_block`] is the one place
+/// where a run's block gets its range: the user's runs and Run all, the MCP client's, a pin's
+/// refresh and the history all take what it gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RangeAsk {
+    /// The tab's range as chosen. A block that filters on its own time
+    /// ([`crate::kql::time_filter`]) is sent with none, as the portal's "Set in query": the
+    /// server applies a range on top of the query's filters, so `where timestamp > ago(7d)`
+    /// under "last 24 hours" would return one day, and nothing would say so.
+    Tab(TimeRange),
+    /// A range given for this one run, sent as it is whatever the block filters on: the
+    /// chart's "Run again over the zoomed range", a run over a shifted range, the `timespan` an
+    /// MCP client names.
+    Given(TimeRange),
+}
+
+impl RangeAsk {
+    /// The range as chosen: the tab's, or the one given.
+    pub fn chosen(&self) -> TimeRange {
+        match self {
+            RangeAsk::Tab(r) | RangeAsk::Given(r) => *r,
+        }
+    }
+
+    /// The range `block`, a query of a run that starts at `now`, is sent with: the range as
+    /// chosen, made fixed at `now`; none for a block of the tab's range that filters on its own
+    /// time, which keeps the tab's range as chosen (the history gives it back to the tab).
+    pub fn for_block(&self, block: &str, now: SystemTime) -> RunRange {
+        match *self {
+            RangeAsk::Tab(chosen) if crate::kql::time_filter(block).is_some() => RunRange { chosen, sent: None },
+            RangeAsk::Tab(chosen) | RangeAsk::Given(chosen) => RunRange::at(chosen, now),
         }
     }
 }
@@ -651,6 +692,28 @@ mod tests {
         assert_eq!((r.start.iso(), r.end), ("9999-12-30T23:59:59Z".to_string(), UtcTime::MAX));
         let made = AbsoluteRange { start: UtcTime(i64::MIN), end: UtcTime(i64::MAX) };
         assert_eq!(TimeRange::Between(made).absolute(now), Some(AbsoluteRange { start: UtcTime::MIN, end: UtcTime::MAX }));
+    }
+
+    /// The tab's range gives way to a block's own filter on time and keeps the range as chosen;
+    /// a range given for the run is sent whatever the block filters on. A refresh renews what
+    /// the run sent, and sends none again where it sent none.
+    #[test]
+    fn a_block_that_filters_on_time_sends_no_range_of_the_tabs() {
+        let now = UNIX_EPOCH + Duration::from_secs(at("2026-12-03T10:00:00Z").0 as u64);
+        let day = TimeRange::default();
+        let filtered = "requests | where timestamp > ago(7d) | count";
+        let plain = "requests | count";
+        assert_eq!(RangeAsk::Tab(day).for_block(filtered, now), RunRange { chosen: day, sent: None });
+        assert_eq!(RangeAsk::Tab(day).for_block(plain, now), RunRange::at(day, now));
+        assert_eq!(RangeAsk::Given(day).for_block(filtered, now), RunRange::at(day, now));
+        assert_eq!(RangeAsk::Tab(TimeRange::Query).for_block(plain, now), RunRange { chosen: TimeRange::Query, sent: None });
+        assert_eq!((RangeAsk::Tab(day).chosen(), RangeAsk::Given(last(HOUR)).chosen()), (day, last(HOUR)));
+
+        let later = now + Duration::from_secs(DAY);
+        assert_eq!(RunRange::at(day, now).renewed(later), RunRange::at(day, later));
+        let none = RangeAsk::Tab(day).for_block(filtered, now);
+        assert_eq!(none.renewed(later), none);
+        assert_eq!(none.label(), "set in query");
     }
 
     /// Random bytes of the characters these texts are made of never panic the parsers.

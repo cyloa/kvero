@@ -10,8 +10,8 @@
 //! columns ([`Column`], [`ColumnKind`]), what a server's collation ignores ([`TextRules`]),
 //! failures ([`DbError`]), the sink with what steers a run ([`Flow`], [`pause`], [`Summary`],
 //! [`CancelHandle`]) and what a driver notes besides its rows ([`RunNote`]), the time range a
-//! query of Azure Monitor Logs is sent with ([`TimeRange`], [`AbsoluteRange`], [`RunRange`]), and
-//! what its server says the query cost ([`QueryStats`]).
+//! query of Azure Monitor Logs is sent with ([`TimeRange`], [`AbsoluteRange`], [`RunRange`],
+//! [`RangeAsk`]), and what its server says the query cost ([`QueryStats`]).
 
 mod column;
 mod engine;
@@ -30,4 +30,4 @@ pub use self::error::{Blocked, DbError, ErrorCode, HostKeyFailure, KqlCode, Scri
 pub use self::sink::{CancelHandle, Flow, Message, MessageLevel, PauseGate, Resume, Resumed, RunNote, Sink, Summary, pause};
 pub use self::stats::QueryStats;
 pub use self::text::{Alphabet, Forms, TextRules};
-pub use self::time_range::{AbsoluteRange, RunRange, TimeRange, UtcTime};
+pub use self::time_range::{AbsoluteRange, RangeAsk, RunRange, TimeRange, UtcTime};

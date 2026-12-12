@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 
 use kvero_core::config::Connection;
-use kvero_core::driver::{DbError, Engine};
+use kvero_core::driver::{DbError, Engine, Language};
 use kvero_core::schema::{
     Arrival, ColumnInfo, IndexInfo, IndexPart, KeyKind, Lookup, Recent, RoutineInfo, RoutineKind, SchemaCache, SchemaPart, SchemaPath, SchemaRequest,
     TableInfo, TableKind, TriggerInfo,
@@ -901,22 +901,63 @@ impl ConnSchema {
         }
     }
 
-    /// "SELECT first 100 rows" of a table, in the dialect's own syntax
-    /// ([`kvero_core::schema::select_first_rows`]). It runs in a new tab, whose session starts
-    /// in the profile's database and the engine's default schema.
-    pub fn select_first_rows(&self, id: u64) -> Option<String> {
+    /// The first entry of a table's menu: what it is called and the query it runs in a new
+    /// tab, whose session starts in the profile's database and the engine's default schema. A
+    /// SQL dialect's "SELECT first 100 rows" in its own syntax
+    /// ([`kvero_core::schema::select_first_rows`]); in KQL the latest 100 rows by the table's
+    /// time column ([`kvero_core::schema::latest_rows`]), as `take` would give any 100 of a log,
+    /// or the first 100 of a table without one. `None` for what takes arguments.
+    pub fn first_rows(&self, id: u64) -> Option<(&'static str, String)> {
         let Item::Table { path, info } = self.items.get(&id)? else { return None };
         // A table-valued function takes arguments the tree does not know.
         if info.kind == TableKind::Function {
             return None;
         }
         let name = self.sql_name(path, &info.name, &SchemaPath::default());
-        Some(kvero_core::schema::select_first_rows(self.cache.engine(), &name, FIRST_ROWS))
+        let engine = self.cache.engine();
+        Some(match (engine.language(), &info.time_column) {
+            (Language::Kql, Some(time)) => ("Latest 100 rows", kvero_core::schema::latest_rows(&name, time, FIRST_ROWS)),
+            (Language::Kql, None) => ("First 100 rows", kvero_core::schema::select_first_rows(engine, &name, FIRST_ROWS)),
+            _ => ("SELECT first 100 rows", kvero_core::schema::select_first_rows(engine, &name, FIRST_ROWS)),
+        })
+    }
+
+    /// What the tree says on hover over node `id`: a table's or column's description, where the
+    /// server gives one (Azure Monitor Logs' metadata), under its name, the lines folded to
+    /// [`TIP_WIDTH`] characters.
+    pub fn tip(&self, id: u64) -> Option<String> {
+        let (head, about) = match self.items.get(&id)? {
+            Item::Table { info, .. } => (info.name.clone(), info.description.as_deref()?),
+            Item::Column { info, .. } => (format!("{} · {}", info.name, info.type_name), info.description.as_deref()?),
+            _ => return None,
+        };
+        Some(std::iter::once(head).chain(fold(about, TIP_WIDTH)).collect::<Vec<_>>().join("\n"))
     }
 }
 
-/// How many rows "SELECT first 100 rows" shows.
+/// How many rows the first entry of a table's menu shows.
 const FIRST_ROWS: usize = 100;
+
+/// The characters a line of a description's tooltip holds at most: a tooltip does not wrap.
+const TIP_WIDTH: usize = 64;
+
+/// `text` in lines of at most `width` characters, broken between words; a word longer than a
+/// line stands on one of its own.
+fn fold(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    lines.extend((!line.is_empty()).then_some(line));
+    lines
+}
 
 #[cfg(test)]
 mod tests;

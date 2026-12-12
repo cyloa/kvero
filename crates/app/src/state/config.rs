@@ -6,11 +6,11 @@ use std::time::Instant;
 use kvero_core::config::{ConnField, Connection, Problem, Script, SshProfile, jump_chain};
 use kvero_core::driver::{DbError, Engine as Kind, Stage};
 use kvero_core::secrets::{Secret, SecretKey, SecretOp};
-use kvero_engine::{Command, LOCAL_CONNECTION_ID, SessionInfo, TabId};
+use kvero_engine::{AzureResource, AzureResources, Command, LOCAL_CONNECTION_ID, SessionInfo, TabId};
 use kvero_ui::widgets::palette::Palette;
 use kvero_ui::widgets::{ButtonKind, Host};
 
-use crate::connections::{ConnForm, Connections, EditError, FormButton, ScriptForm, SshButton, SshChoice, SshForm, TestView};
+use crate::connections::{ConnForm, Connections, EditError, FormButton, ScriptForm, SshButton, SshChoice, SshForm, TargetFinder, TestView, cap};
 use crate::sidebar::Row;
 use crate::tab::QueryTab;
 
@@ -124,6 +124,7 @@ impl AppState {
         // Schemas of a connection that moved or went are of somewhere else now, and a login
         // the engine found can write may be another one.
         self.schemas.moved(self.conns.list(), |id| id == LOCAL_CONNECTION_ID || stays(id));
+        self.dynamic_keys.keep(stays);
         self.mcp.keep_refusals(stays);
         let (mut reopened, mut kept) = (0, 0);
         let tabs: Vec<TabId> = self.tabs.iter().map(QueryTab::id).collect();
@@ -351,10 +352,7 @@ impl AppState {
                     return f.focus_problem(host);
                 }
                 let c = f.profile();
-                let mut ssh = self.conns.file.ssh_profiles().to_vec();
-                if let SshChoice::Alias(a) = f.ssh_choice() {
-                    ssh.push(SshProfile { name: a.clone(), host: a, ..SshProfile::default() });
-                }
+                let ssh = form_ssh_profiles(&self.conns, f);
                 let id = self.next_test;
                 self.next_test += 1;
                 f.test = Some(TestView::new(id, &c, &ssh));
@@ -366,6 +364,20 @@ impl AppState {
                 let password = f.test_secret().map(Secret::new);
                 let scripts = self.conns.file.scripts().to_vec();
                 self.link.send(Command::Test { test: id, connection: Box::new(c), ssh, scripts, password });
+            }
+            FormButton::Find => {
+                let Some(Modal::Conn(f)) = self.modals.last_mut() else { return };
+                if !f.validate_find(&self.conns.file) {
+                    return f.focus_problem(host);
+                }
+                let connection = Box::new(f.profile());
+                let ssh = form_ssh_profiles(&self.conns, f);
+                let scripts = self.conns.file.scripts().to_vec();
+                let find = self.next_test;
+                self.next_test += 1;
+                self.link.send(Command::FindAzureTargets { find, connection, ssh, scripts });
+                self.finding = Some(find);
+                self.push_modal(host, Modal::FindTarget(Box::new(TargetFinder::new(find))));
             }
             FormButton::Script => {
                 let Some(Modal::Conn(f)) = self.modals.last() else { return };
@@ -387,6 +399,56 @@ impl AppState {
                 self.push_modal(host, Modal::Ssh(Box::new(form)));
             }
             FormButton::Save => self.save_connection(host, now),
+        }
+    }
+
+    /// The engine's answer to find `find` ("Find…" of the connection form): the list offers what
+    /// it found. When there is nothing to choose from, the list closes, and the form says under
+    /// its ID field why (an error of `az` or of Resource Graph), or that nothing was found.
+    /// The answer to a list closed meanwhile is dropped. Whether there is anything to draw.
+    pub(super) fn targets_found(&mut self, host: &mut dyn Host, find: u64, result: &Result<AzureResources, kvero_core::driver::DbError>) -> bool {
+        if self.finding != Some(find) {
+            return false;
+        }
+        self.finding = None;
+        let Some(at) = self.modals.iter().position(|m| matches!(m, Modal::FindTarget(f) if f.find == find)) else { return false };
+        let said = match result {
+            Ok(list) if !list.resources.is_empty() => {
+                if let Some(Modal::FindTarget(f)) = self.modals.get_mut(at) {
+                    f.listed(list);
+                }
+                return true;
+            }
+            Ok(list) => (nothing_found(list), false),
+            Err(e) => (cap(&e.message), true),
+        };
+        self.remove_modal(host, at);
+        let form = self.modals.iter_mut().rev().find_map(|m| match m {
+            Modal::Conn(f) => Some(f),
+            _ => None,
+        });
+        if let Some(f) = form {
+            f.find_said(&said.0, said.1);
+        }
+        true
+    }
+
+    /// A target chosen from the list of "Find…": the form under it takes its kind, ID and, if
+    /// it has none, name. Nothing is saved until the form is.
+    pub(super) fn target_chosen(&mut self, host: &mut dyn Host, r: &AzureResource) {
+        if let Some(Modal::Conn(f)) = self.modals.last_mut() {
+            f.fill_target(host, r.kind, &r.id, &r.name);
+        }
+    }
+
+    /// A list of "Find…" that is gone while the engine still works for it (Esc, a click
+    /// outside it, the form closed under it) drops that work: `az` and the request end, and no
+    /// answer comes.
+    pub(super) fn sync_find(&mut self) {
+        let Some(find) = self.finding else { return };
+        if !self.modals.iter().any(|m| matches!(m, Modal::FindTarget(f) if f.find == find)) {
+            self.finding = None;
+            self.send(Command::CancelFindAzureTargets { find });
         }
     }
 
@@ -578,6 +640,28 @@ fn target_changed(a: &Connection, b: &Connection, ssh_a: &[SshProfile], ssh_b: &
 fn unwritable_connections(problems: &[Problem]) -> String {
     let why = problems.first().map(ToString::to_string).unwrap_or_default();
     format!("connections.toml is left as it is until its connections can be read: {why}")
+}
+
+/// The SSH profiles a test or "Find…" of the form `f` goes through: the file's, and a
+/// `~/.ssh/config` alias chosen in the form as a profile of its own name, which saving would
+/// make.
+fn form_ssh_profiles(conns: &Connections, f: &ConnForm) -> Vec<SshProfile> {
+    let mut ssh = conns.file.ssh_profiles().to_vec();
+    if let SshChoice::Alias(a) = f.ssh_choice() {
+        ssh.push(SshProfile { name: a.clone(), host: a, ..SshProfile::default() });
+    }
+    ssh
+}
+
+/// What the form says under its ID field when Resource Graph listed no target: whom it asked
+/// for, what it lists, and that the ID can still be typed.
+fn nothing_found(list: &AzureResources) -> String {
+    let who = list.signed_in.account.as_deref().unwrap_or("the account the Azure CLI signs in as");
+    let tenant = list.signed_in.tenant.as_deref().map(|t| format!(" in tenant {t}")).unwrap_or_default();
+    format!(
+        "Azure Resource Graph lists no App Insights resource or Log Analytics workspace for {who}{tenant}: it lists only those the account \
+         has at least Reader on. The ID can still be typed here."
+    )
 }
 
 #[cfg(test)]

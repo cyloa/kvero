@@ -7,7 +7,7 @@ use std::sync::Arc;
 use kvero_core::assist::check::Purpose;
 use kvero_core::assist::shape::{Described, PlanStep};
 use kvero_core::config::{self, Connection, Settings};
-use kvero_core::driver::{Column, DbError, Engine, FromSchema, Message, QueryStats, RunRange, Stage, Summary, TimeRange};
+use kvero_core::driver::{Column, DbError, Engine, FromSchema, Message, QueryStats, RangeAsk, RunRange, Stage, Summary};
 use kvero_core::export::{ExportFile, RowFormat};
 use kvero_core::result::chart::Render;
 use kvero_core::result::{Chunk, ResultSet, ResultState};
@@ -16,6 +16,7 @@ use kvero_core::secrets::{Secret, SecretOp};
 use kvero_core::sql::Batch;
 use kvero_core::upload::{Measure, UploadColumn};
 
+use crate::azure_logs::AzureResources;
 use crate::history::Source;
 #[cfg(doc)]
 use crate::local::LOCAL_CONNECTION_ID;
@@ -288,6 +289,18 @@ pub enum Command {
     /// been yet. Its run is told in [`Event::Script`], and so is why it could not run
     /// ([`ScriptEvent::Refused`](crate::ScriptEvent::Refused)).
     RunScript { connection: String, script: String },
+    /// Lists the App Insights resources and Log Analytics workspaces the Azure CLI's account can
+    /// read, for the connection form's "Find…": `connection` is the form's Azure Monitor Logs
+    /// profile, which need not name a target or be saved, with the form's SSH profiles and
+    /// scripts as for [`Command::Test`]. Azure Resource Graph is asked with a token for Azure
+    /// Resource Manager of the profile's cloud, which goes there only (or, for a profile without
+    /// SSH, to a test's endpoint on this computer), the way the profile's queries go. [`Event::AzureTargets`]
+    /// answers, unless [`Command::CancelFindAzureTargets`] came first. For the user's form only:
+    /// nothing of an MCP client's asks for it.
+    FindAzureTargets { find: u64, connection: Box<Connection>, ssh: Vec<config::SshProfile>, scripts: Vec<config::Script> },
+    /// Drops find `find` wherever it is (`az`, the SSH host, the request): its list was closed.
+    /// No event of it comes after.
+    CancelFindAzureTargets { find: u64 },
     /// Opens a query tab on a connection (or [`LOCAL_CONNECTION_ID`]) as session `session`.
     /// Without `connect` the session is opened by the first run, so restored tabs cost nothing
     /// until used. On a tab that is open it replaces the tab's session: what runs there is
@@ -301,10 +314,16 @@ pub enum Command {
     /// `sql`. A paused result in the tab is cancelled first; a tab that still works on
     /// something refuses the run ([`Event::RunRefused`]).
     ///
-    /// `range` is the tab's time range as chosen, for a connection that has one (Azure Monitor
-    /// Logs; `None` elsewhere). It is made fixed when the run starts, sent with each of its
-    /// queries, told in [`RunEvent::Range`] and kept in the history.
-    Run { tab: TabId, run: RunId, sql: String, delivery: Delivery, split: Split, range: Option<TimeRange> },
+    /// `range` is the time range for a connection that has one (Azure Monitor Logs; `None`
+    /// elsewhere): the tab's as chosen, or one given for this run alone ([`RangeAsk`]). It is
+    /// made fixed when the run starts; each query of the run is sent with what
+    /// [`RangeAsk::for_block`] gives it (none for a block that filters on its own time, under
+    /// the tab's range), told in [`RunEvent::Range`] before it and kept in the history.
+    ///
+    /// `history` says whether the history keeps the run: not a run the application makes on
+    /// the side of the user's, such as a chart's comparison with the day before, which the user
+    /// did not write and which would put a range moved back into the tab when picked there.
+    Run { tab: TabId, run: RunId, sql: String, delivery: Delivery, split: Split, range: Option<RangeAsk>, history: bool },
     /// Cancels what the tab is doing: connecting, running, or a paused result.
     Cancel { tab: TabId },
     /// Loads the next page of the tab's paused result.
@@ -353,9 +372,10 @@ pub enum Command {
     /// rolled back. For [`Purpose::Explain`] each statement's estimated plan is fetched instead
     /// of running it ([`RunEvent::Explained`]). Earlier statements' results stop after their
     /// first page, so the later ones can run; the last one's pauses as usual. `source` goes into
-    /// the history. `range` is the time range of an Azure Monitor Logs query, made fixed as the
-    /// run starts and told as [`RunEvent::Range`]; the other engines take none.
-    McpRun { tab: TabId, run: RunId, sql: String, purpose: Purpose, source: Source, range: Option<TimeRange> },
+    /// the history. `range` is the time range of an Azure Monitor Logs query, the tab's or the
+    /// one the client named ([`RangeAsk`]), made fixed as the run starts and told as
+    /// [`RunEvent::Range`]; the other engines take none.
+    McpRun { tab: TabId, run: RunId, sql: String, purpose: Purpose, source: Source, range: Option<RangeAsk> },
     /// The MCP client gave up on run `run`. One that has not started yet ends cancelled when
     /// its turn comes, before anything reaches the server; one that runs or pauses is cancelled
     /// as by [`Command::Cancel`]. Whatever else the tab does (the result before it, being
@@ -519,6 +539,11 @@ pub enum Event {
         job: u64,
         result: Result<Option<Estimate>, DbError>,
     },
+    /// The answer to [`Command::FindAzureTargets`].
+    AzureTargets {
+        find: u64,
+        result: Result<AzureResources, DbError>,
+    },
     Stopped,
 }
 
@@ -577,9 +602,11 @@ pub enum TabEvent {
 pub enum RunEvent {
     /// The tab's task took the run up.
     Started,
-    /// The time range the run's queries are sent with, made fixed as it started from the range
-    /// [`Command::Run`] chose; after [`RunEvent::Started`], for a run that has one. Its results
-    /// keep it: a pin made from one, or its full export, sends the same.
+    /// The time range the run's next queries are sent with, made fixed as it started from the
+    /// range [`Command::Run`] asked for; before the first query of a run that has one, and again
+    /// before a block that is sent with another (Run all, where a block that filters on its own
+    /// time is sent with none). Its results keep it: a pin made from one, or its full export,
+    /// sends the same.
     Range(RunRange),
     /// A batch of the run starts; `range` is its place in the run's SQL.
     StatementStarted {

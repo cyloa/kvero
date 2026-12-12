@@ -120,7 +120,7 @@ impl Catalog for PgSession {
                 let typmod = r.try_get::<_, Option<i32>>(5).ok().flatten().unwrap_or(-1);
                 let nullable = r.try_get::<_, Option<bool>>(2).ok().flatten().unwrap_or(true);
                 let (_, kind) = self.type_of(oid, typmod);
-                ColumnInfo { name: text(r, 0), type_name: text(r, 1), kind, nullable, key: KeyKind::from_code(&text(r, 3)) }
+                ColumnInfo { name: text(r, 0), type_name: text(r, 1), kind, nullable, key: KeyKind::from_code(&text(r, 3)), description: None }
             })
             .collect())
     }
