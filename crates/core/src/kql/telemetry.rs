@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use super::literal::string_literal;
 use crate::config::AzureTargetKind;
-use crate::driver::{AbsoluteRange, TimeRange, UtcTime};
+use crate::driver::{AbsoluteRange, RunRange, TimeRange, UtcTime};
 
 /// A day in seconds: how far either side of a row's own time its operation is looked for.
 const DAY: i64 = 24 * 60 * 60;
@@ -118,16 +118,22 @@ pub fn time_column(kind: AzureTargetKind) -> &'static str {
 
 /// Where in time the items of an operation are looked for: a day either side of the row's own
 /// time (`row_time`, as the result has it) when it has one; else the range its result was sent
-/// with (`result`); else the tab's range (`tab`) made absolute at `now`. `None` when there is
-/// none of them (the tab's range is "set in query"): the query then looks through all the data
-/// the target keeps, which finds the operation wherever it is.
-pub fn operation_window(row_time: Option<&str>, result: Option<AbsoluteRange>, tab: Option<TimeRange>, now: SystemTime) -> Option<AbsoluteRange> {
+/// with (`result`, the range of the result's run), which is none when its run sent none ("set
+/// in query", or a query that filters on its own time); only where the result's run range is
+/// not known, the tab's range (`tab`) made absolute at `now`. `None` when there is none: the
+/// query then looks through all the data the target keeps, which finds the operation wherever
+/// it is. The tab's range does not stand in for a run that sent none, as its rows may be from
+/// any time.
+pub fn operation_window(row_time: Option<&str>, result: Option<RunRange>, tab: Option<TimeRange>, now: SystemTime) -> Option<AbsoluteRange> {
     if let Some(t) = row_time.and_then(UtcTime::parse_iso) {
         let start = UtcTime(t.0.saturating_sub(DAY)).max(UtcTime::MIN);
         let end = UtcTime(t.0.saturating_add(DAY)).min(UtcTime::MAX);
         return Some(AbsoluteRange { start, end });
     }
-    result.or_else(|| tab?.absolute(now))
+    match result {
+        Some(run) => run.sent,
+        None => tab?.absolute(now),
+    }
 }
 
 /// The query that lists every telemetry item of operation `id` in time order, in the names of a
@@ -425,23 +431,31 @@ mod tests {
         assert!(operation_query(AzureTargetKind::App, "o'b", None).contains("| where operation_Id == 'o\\'b'\n"));
     }
 
-    /// The window: a day either side of the row's time, else the result's range, else the
-    /// tab's range made absolute now, else none.
+    /// The window: a day either side of the row's time, else the range the result was sent
+    /// with, which may be none; only without a run range of the result, the tab's range made
+    /// absolute now; else none.
     #[test]
     fn the_window_of_an_operation() {
         let at = |s: &str| UtcTime::parse_iso(s).unwrap();
         let range = |a: &str, b: &str| AbsoluteRange { start: at(a), end: at(b) };
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_292_000); // 2026-12-03 10:00 UTC
-        let result = range("2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z");
+        let day = TimeRange::Last(Duration::from_secs(86_400));
+        let sent = range("2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z");
+        let result = RunRange { chosen: day, sent: Some(sent) };
         let hour = TimeRange::Last(Duration::from_secs(3600));
 
         // The row's time, as Azure writes it, its fraction dropped.
         let w = operation_window(Some("2026-12-03T09:14:03.1253102Z"), Some(result), Some(hour), now);
         assert_eq!(w, Some(range("2026-12-02T09:14:03Z", "2026-12-04T09:14:03Z")));
         // A time that is no time, or none: the result's range.
-        assert_eq!(operation_window(Some("yesterday"), Some(result), Some(hour), now), Some(result));
-        assert_eq!(operation_window(None, Some(result), Some(hour), now), Some(result));
-        // No result range ("set in query" when it ran): the tab's, made absolute now.
+        assert_eq!(operation_window(Some("yesterday"), Some(result), Some(hour), now), Some(sent));
+        assert_eq!(operation_window(None, Some(result), Some(hour), now), Some(sent));
+        // A run that sent no range (its query filters on its own time, or "set in query"): none,
+        // not the tab's range, which its rows need not be in.
+        let own = RunRange { chosen: day, sent: None };
+        assert_eq!(operation_window(None, Some(own), Some(hour), now), None);
+        assert_eq!(operation_window(None, Some(RunRange { chosen: TimeRange::Query, sent: None }), Some(hour), now), None);
+        // A result whose run range is not known: the tab's, made absolute now.
         assert_eq!(operation_window(None, None, Some(hour), now), Some(range("2026-12-03T09:00:00Z", "2026-12-03T10:00:00Z")));
         let fixed = range("2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z");
         assert_eq!(operation_window(None, None, Some(TimeRange::Between(fixed)), now), Some(fixed));

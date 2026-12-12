@@ -429,3 +429,46 @@ fn an_answer_from_the_old_workspace_is_dropped() {
     let labels = completion_labels(&r);
     assert!(labels.contains(&"NewWorkspaceOnly".to_string()) && !labels.contains(&"OldWorkspaceOnly".to_string()), "{labels:?}");
 }
+
+/// A run under way when the profile is pointed at another resource gives its result from the
+/// old one, though it loads after the change: its keys do not join the connection's, which are
+/// the new resource's from then on. The next run's, on the new resource, do.
+#[test]
+fn keys_of_a_result_from_before_the_profile_moved() {
+    use kvero_core::driver::Column;
+    use kvero_core::result::ChunkBuilder;
+
+    const APP: &str = "[[connection]]\nid = \"logs\"\nname = \"Shop telemetry\"\nengine = \"azure-logs\"\napp_id = \"aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa\"\n";
+    let Some(mut r) = Rig::builder().connections(APP).scripted() else { return };
+    let columns = |run: &Run, r: &mut Rig| {
+        run.statement(r, 0, 0..run.sql.len());
+        run.send(r, RunEvent::Columns { set: 0, columns: vec![Column::new("customDimensions", "dynamic", ColumnKind::Json)].into() });
+    };
+    // A row whose `customDimensions` has the one key `key`, and the result's end.
+    let row = |run: &Run, r: &mut Rig, key: &str| {
+        let mut b = ChunkBuilder::new(1);
+        b.push_text(&format!("{{\"{key}\":1}}"));
+        b.end_row();
+        run.send(r, RunEvent::Rows { set: 0, chunk: Arc::new(b.take().unwrap()) });
+        run.result(r, 0, ResultState::Complete);
+        run.statement_done(r, 0, Summary { result_sets: 1, rows: 1, ..Summary::default() });
+        run.done(r);
+    };
+    r.focus(Focus::Editor);
+    r.set_sql("requests | project customDimensions");
+    let tab = r.tab_id();
+    r.key(NamedKey::Enter, M::CONTROL);
+    let run = r.start(tab);
+    columns(&run, &mut r);
+    r.rewrite_config(&APP.replace("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"));
+    row(&run, &mut r, "previousCustomer");
+
+    r.focus(Focus::Editor);
+    r.key(NamedKey::Enter, M::CONTROL);
+    let run = r.start(tab);
+    columns(&run, &mut r);
+    row(&run, &mut r, "currentCustomer");
+    r.pump_until("the new resource's keys", |r| !r.dynamic_keys("logs", "customDimensions").is_empty());
+    r.settle(Duration::from_millis(200));
+    assert_eq!(r.dynamic_keys("logs", "customDimensions"), ["currentCustomer"]);
+}

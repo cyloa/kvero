@@ -1,9 +1,10 @@
 //! "Show this operation", the grid's item on a row of a result on Azure Monitor Logs, on the
 //! real engine against a fake query API and a fake Azure CLI (never Azure, never the user's own
 //! `az`): offered on a row with an operation id and on that line of the row opened under itself,
-//! not without the column, on a row whose id is empty, on another line, or in an MCP tab;
-//! chosen, a new tab runs the query of the operation's items, its time filter in the text and
-//! no range sent with it.
+//! not without the column, on a row whose id is empty, on another line, in an MCP tab, or on a
+//! result from before the profile was pointed at another resource; chosen, a new tab runs the
+//! query of the operation's items, its time filter in the text and no range sent with it, and
+//! none in the text either for a row without a time whose run sent no range.
 //!
 //! Unix only: the fake `az` is a shell script.
 #![cfg(unix)]
@@ -45,8 +46,9 @@ fn table(columns: &[(&str, &str)], rows: Value) -> Answer {
 }
 
 /// The fake API of an Application Insights resource: its metadata; the items of an operation;
-/// `getschema` and the rows of requests, one of them without an operation id, for a query that
-/// projects the id; rows of names and counts for everything else.
+/// `getschema`; for a query that projects the id alone, a row of it without a time; the rows of
+/// requests, one of them without an operation id, for another query that projects the id; rows
+/// of names and counts for everything else.
 fn fake_api() -> FakeHttps {
     FakeHttps::start(|req| {
         let Some(q) = query_of(req) else { return recorded("meta-ai.json") };
@@ -64,6 +66,8 @@ fn fake_api() -> FakeHttps {
                     ["operation_Id", 2, "System.String", "string"]
                 ]),
             )
+        } else if q.trim_end().ends_with("| project operation_Id") {
+            table(&[("operation_Id", "string")], serde_json::json!([[ID]]))
         } else if q.contains("operation_Id") {
             table(
                 &[("timestamp", "datetime"), ("name", "string"), ("operation_Id", "string")],
@@ -179,4 +183,47 @@ fn an_mcp_tab_offers_no_operation() {
     assert_eq!(r.tab().current_result().map(|res| res.set.rows()), Some(2));
     let labels = grid_menu(&mut r, 0);
     assert!(labels.iter().any(|l| l == "Copy column name") && !labels.iter().any(|l| l == ITEM), "{labels:?}");
+}
+
+/// A result whose run sent no range, as its query filters on its own time, and whose rows have
+/// no time: the operation's query looks through all the data the resource keeps, not through
+/// the tab's range, which those rows need not be in.
+#[test]
+fn an_operation_of_a_query_that_sets_its_own_times() {
+    let fake = fake_api();
+    let az_dir = tempfile::tempdir().unwrap();
+    let Some(mut r) = app_rig(&fake, az_dir.path(), false) else { return };
+    r.focus(Focus::Editor);
+    r.run_to_end("requests\n| where timestamp between (ago(7d) .. ago(6d))\n| project operation_Id");
+    let range = r.tab().current_result().and_then(|res| res.range);
+    assert!(range.is_some_and(|x| x.sent.is_none()), "no range sent: {range:?}");
+    let first = r.tab().id();
+    assert!(grid_menu(&mut r, 0).iter().any(|l| l == ITEM));
+    r.menu_pick(ITEM);
+    r.pump_until("the new tab's run to start", |r| r.tab().id() != first && r.tab().run_id().is_some());
+    r.wait_run();
+    let text = r.tab().editor().text();
+    assert!(!text.contains("between"), "no time filter: {text}");
+    assert!(text.contains(&format!("| where operation_Id == '{ID}'")), "{text}");
+}
+
+/// A result from where the profile connected before it was pointed at another resource: its
+/// operation ids are of the old resource's data, and the new tab would query the new one, so
+/// the item is not offered; chosen from a menu that opened before the change, no tab opens.
+#[test]
+fn no_operation_from_before_the_profile_moved() {
+    let fake = fake_api();
+    let az_dir = tempfile::tempdir().unwrap();
+    let Some(mut r) = app_rig(&fake, az_dir.path(), false) else { return };
+    r.focus(Focus::Editor);
+    r.run_to_end("requests\n| project timestamp, name, operation_Id");
+    assert!(grid_menu(&mut r, 0).iter().any(|l| l == ITEM));
+    let text = std::fs::read_to_string(connections_path(r.dir.path())).unwrap();
+    r.rewrite_config(&text.replace(APP, "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"));
+    assert!(r.tab().current_result().is_some_and(|res| res.profile.changed()));
+    let tabs = r.tabs().len();
+    r.menu_pick(ITEM);
+    assert_eq!(r.tabs().len(), tabs, "no new tab");
+    assert!(r.notice().is_some_and(|n| n.starts_with("This result came from where the connection's profile connected before")), "{:?}", r.notice());
+    assert!(!grid_menu(&mut r, 0).iter().any(|l| l == ITEM), "no longer offered");
 }

@@ -428,3 +428,34 @@ fn a_profile_change_lets_the_run_sent_after_a_paused_result_go_first() {
     assert_eq!(r.opens(tab), opens + 1);
     assert_eq!(r.results(tab), ["SELECT 2 AS two"]);
 }
+
+/// A tab closed with its results and reopened after its profile was renamed has them as they
+/// were. Reopened after the profile moved to another database, it has them to be read, marked
+/// as from before: pinning them or exporting them in full, which runs their SQL again, would
+/// read the new database, so both wait for the query to run again.
+#[test]
+fn a_tab_reopened_after_its_profile_moved() {
+    let Some(mut r) = Rig::builder().connections(&sqlite_conn("lite", "Lite", "old.sqlite", "")).start() else { return };
+    sqlite_file(r.dir.path(), "old.sqlite");
+    sqlite_file(r.dir.path(), "new.sqlite");
+    r.run_to_end("SELECT 1 AS marker");
+    let changed = |r: &Rig| r.tab().results()[0].profile.changed();
+
+    r.chord("w", M::CONTROL);
+    r.rewrite_config(&sqlite_conn("lite", "Renamed", "old.sqlite", ""));
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(r.tab().results().len(), 1, "it came back with its result");
+    assert!(!changed(&r), "a new name moves nothing");
+    assert_eq!(r.notice(), Some("Reopened untitled (Renamed) with its results, on a new session"));
+
+    r.chord("w", M::CONTROL);
+    r.rewrite_config(&sqlite_conn("lite", "Renamed", "new.sqlite", ""));
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(r.tab().results().len(), 1, "the rows stay to be read");
+    assert!(changed(&r));
+    assert!(r.notice().is_some_and(|n| n.contains("its results came from where its connection pointed before it changed")), "{:?}", r.notice());
+    assert!(r.tab().messages().lines.iter().any(|l| l.text.contains("came from where it connected before")));
+    r.chord("e", M::CONTROL);
+    let f = r.modal::<ExportForm>();
+    assert!(!f.full_offered() && f.message().contains("before it changed"), "{}", f.message());
+}

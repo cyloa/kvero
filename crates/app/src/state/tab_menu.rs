@@ -3,6 +3,7 @@
 //! typed in place over it, a copy of the tab, the path of its file, and closing several tabs
 //! at once with one question; and a tab found by typing (Ctrl+Shift+O).
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use kvero_engine::{TabId, TxState};
@@ -16,7 +17,7 @@ use crate::tab::{News, QueryTab, TabKind};
 
 use super::menu::{MenuCmd, Scope, scoped};
 use super::modal::confirmation_paragraphs;
-use super::tabs::{Place, worth_reopening};
+use super::tabs::{CLOSED_KEPT, Place, worth_reopening};
 use super::{AppState, Confirm, Modal};
 
 /// Which tabs "Close others", "Close to the right" and "Close all" close, beside or after the
@@ -264,14 +265,15 @@ impl AppState {
     /// Closes the tabs `which` names, from tab `anchor` (Close others, to the right, all) but
     /// pinned ones, as one close, which one Ctrl+Shift+T undoes. A single question comes first
     /// when any would lose what Ctrl+Shift+T cannot bring back as it was: changes not saved to
-    /// a file, which other programs read, and an MCP tab's text in no history, which is not
-    /// kept. Some stay open: tabs with a transaction open, as closing several never decides a
-    /// commit or a rollback, which Ctrl+W on the tab asks about, and MCP tabs that do something
-    /// for a client, which closing would cancel. The answer closes the tabs the question was
-    /// about, no more.
+    /// a file, which other programs read, an MCP tab's text in no history, which is not kept,
+    /// and the unsaved text of tabs past the [`CLOSED_KEPT`] that Ctrl+Shift+T brings back.
+    /// Some stay open: tabs with a transaction open, as closing several never decides a commit
+    /// or a rollback, which Ctrl+W on the tab asks about, and MCP tabs that do something for a
+    /// client, which closing would cancel. The answer closes the tabs the question was about,
+    /// no more.
     pub(super) fn close_tabs(&mut self, host: &mut dyn Host, anchor: TabId, which: Closing, now: Instant) {
         let Some(at) = self.tabs.index_of(anchor) else { return };
-        let picked: Vec<TabId> = self
+        let mut picked: Vec<TabId> = self
             .tabs
             .iter()
             .enumerate()
@@ -285,11 +287,27 @@ impl AppState {
             })
             .map(|(_, t)| t.id())
             .collect();
+        // Ctrl+Shift+T keeps CLOSED_KEPT closed tabs, the latest: past them, the first tabs this
+        // close keeps are pushed out by its own later ones. Those whose text is nowhere else
+        // close last, to be among the ones kept; any pushed out all the same lose their text.
+        let reopenable = |s: &AppState, id: TabId| s.stays_open(id).is_none() && s.tabs.get(id).is_some_and(worth_reopening);
+        let over = picked.iter().filter(|&&id| reopenable(self, id)).count().saturating_sub(CLOSED_KEPT);
+        let mut pushed_out = Vec::new();
+        if over > 0 {
+            let mut only_here = HashSet::new();
+            for &id in &picked {
+                if self.text_only_in_tab(id) {
+                    only_here.insert(id);
+                }
+            }
+            picked.sort_by_key(|id| only_here.contains(id));
+            pushed_out = picked.iter().copied().filter(|&id| reopenable(self, id)).take(over).collect();
+        }
         let show = (which != Closing::All).then_some(anchor);
         let closing: Vec<TabId> = picked.iter().copied().filter(|&id| self.stays_open(id).is_none()).collect();
         let mut asked = Vec::new();
         for &id in &closing {
-            let kept_whole = self.tabs.get(id).is_some_and(|t| t.file().is_none() && worth_reopening(t));
+            let kept_whole = !pushed_out.contains(&id) && self.tabs.get(id).is_some_and(|t| t.file().is_none() && worth_reopening(t));
             if !kept_whole && self.text_only_in_tab(id) {
                 asked.push(id);
             }
@@ -299,6 +317,7 @@ impl AppState {
         }
         let n = closing.len();
         let title = if n == 1 { format!("Close {}?", self.tab_names(&closing)) } else { format!("Close {n} tabs?") };
+        let (lost, asked): (Vec<TabId>, Vec<TabId>) = asked.iter().partition(|id| pushed_out.contains(id));
         let (filed, unfiled): (Vec<TabId>, Vec<TabId>) = asked.iter().partition(|&&id| self.tabs.get(id).is_some_and(|t| t.file().is_some()));
         let mut paragraphs = Vec::new();
         if !filed.is_empty() {
@@ -307,6 +326,9 @@ impl AppState {
         }
         if !unfiled.is_empty() {
             paragraphs.push(format!("Text in neither a file nor the history: {}.", self.tab_names(&unfiled)));
+        }
+        if !lost.is_empty() {
+            paragraphs.push(format!("Unsaved text lost, as Ctrl+Shift+T brings back {CLOSED_KEPT} closed tabs at most: {}.", self.tab_names(&lost)));
         }
         let staying: Vec<(TabId, Staying)> = picked.iter().filter_map(|&id| self.stays_open(id).map(|s| (id, s))).collect();
         let of = |why: Staying| staying.iter().filter(|(_, s)| *s == why).map(|(id, _)| *id).collect::<Vec<_>>();
@@ -372,6 +394,7 @@ impl AppState {
         match back {
             0 => {}
             1 => said.push("Ctrl+Shift+T brings the closed tab back".to_string()),
+            k if k > CLOSED_KEPT => said.push(format!("Ctrl+Shift+T brings back {CLOSED_KEPT} of the {k} closed tabs")),
             k => said.push(format!("Ctrl+Shift+T brings the {k} closed tabs back")),
         }
         if !said.is_empty() {

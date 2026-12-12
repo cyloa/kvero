@@ -702,9 +702,10 @@ impl AppState {
             entries.push(Entry::Item(MenuItem::new("Compare with the run before", "").checked(r.chart.comparing()), cmd(ChartCmd::Compare)));
         }
         // The block over its range a day or a week before: for a chart over time whose run sent
-        // a range (not "Set in query", whose times the query sets).
+        // a range (not "Set in query", whose times the query sets), from where the profile
+        // connects now.
         let running = t.comparing().filter(|(k, _)| *k == key).map(|(_, s)| s);
-        let sent = r.range.is_some_and(|x| x.sent.is_some()) && !t.is_mcp();
+        let sent = r.range.is_some_and(|x| x.sent.is_some()) && !t.is_mcp() && !r.profile.changed();
         if (sent && built.is_some_and(|c| c.x_kind == XKind::Time)) || r.chart.shifted().is_some() || running.is_some() {
             for shift in Shift::ALL {
                 let on = r.chart.shifted() == Some(shift) || running == Some(shift);

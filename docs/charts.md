@@ -78,6 +78,8 @@ more or less, so the same hours of the day line up.
 - It is drawn for line and area charts shown unstacked in one plot, like the run before.
 - It is not offered for results whose query sets its own times (**Set in query**): their range is
   not sent, so the run would return the same rows.
+- It is not offered for a result from before its connection was changed to point at another
+  target (another workspace or resource): the run would read the new one. Run the query again.
 - The comparison runs on the tab's session like any query, but it is not kept in the history.
 
 ## Log scale

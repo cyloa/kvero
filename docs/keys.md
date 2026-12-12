@@ -18,7 +18,7 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 | `Ctrl+Shift+Enter` | Run the entire editor (each block in order in KQL tabs) |
 | `Esc` | In order: close completion popup, close find bar, leave cell viewer, switch from chart back to grid, clear grid filter, cancel running or paused query, cancel running export |
 | `Ctrl+T` / `Ctrl+W` | Open new tab on the same connection, right after the current one / close tab (asks about changes not saved to the tab's file and about an open transaction; text in no file closes without asking, as `Ctrl+Shift+T` brings it back; switching connection and quitting also ask about a transaction) |
-| `Ctrl+Shift+T` | Reopen the last closed tab where it was, with its text, file, name and the results it showed, on a new session. Tabs closed at once (Close others / to the right / all) come back at once. The last 20 closed tabs that held something are kept, also across a restart; their results only while Kvero runs, and only as many as fit the memory budget (`memory_budget_mb`) |
+| `Ctrl+Shift+T` | Reopen the last closed tab where it was, with its text, file, name and the results it showed, on a new session. Tabs closed at once (Close others / to the right / all) come back at once. The last 20 closed tabs that held something are kept, also across a restart; their results only while Kvero runs, and only as many as fit the memory budget (`memory_budget_mb`). Results from before the tab's connection was changed to point elsewhere come back marked so: pinning them or exporting them in full waits for the query to run again |
 | `Ctrl+Shift+O` | Find a tab by typing its name, connection or file |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1`..`Ctrl+8`, `Ctrl+9` | Next / previous tab, jump to tab 1–8, jump to last tab (in the order the tabs are in) |
 | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Move the current tab one place left / right |
@@ -66,9 +66,10 @@ keeps; an empty name goes back to the one worked out from its file or text. Righ
 press `Shift+F10`) for **Rename…**, **Duplicate** (a copy right after it, on a session of its own
 and without the file), **Pin tab**, **Change connection…**, **Close**, **Close others**, **Close
 to the right**, **Close all**, **Reopen closed tab** and **Copy file path**. Closing several tabs
-asks once if any has changes not saved to its file, naming those, and leaves open the tabs with
-an open transaction and MCP tabs a client is using; one `Ctrl+Shift+T` brings the closed ones
-back. Rest the pointer on a tab for its whole name, its connection, its file and what it is
+asks once if any has changes not saved to its file, naming those, and also when more than 20
+close and some with text in no file or history do not fit among the 20 that `Ctrl+Shift+T`
+keeps (tabs whose text is kept elsewhere make room first). It leaves open the tabs with an open
+transaction and MCP tabs a client is using; one `Ctrl+Shift+T` brings the closed ones back. Rest the pointer on a tab for its whole name, its connection, its file and what it is
 doing; `Ctrl+Shift+O` lists the tabs, the current and the pinned ones marked.
 
 A pinned tab stays at the left, shows a pin instead of its close button and leaves out its
@@ -162,7 +163,9 @@ offers:
   of that operation in time order. The query filters on time itself, so the tab's range is "Set
   in query": one day either side of the row's time (`timestamp` or `TimeGenerated`), or, without
   that column, the range the result was run with. If neither is known (a result run with "Set in
-  query"), the query has no time filter and searches the whole retention period.
+  query", or whose query filters on its own time), the query has no time filter and searches the
+  whole retention period. Not offered for a result from before its connection was changed to
+  point at another target: run the query again.
 - **Cell viewer**, **Show as chart** ([`charts.md`](charts.md)), **Export**, and (in Local tabs)
   **Upload to...**
 - **Times in local time** (results with times that carry an offset: KQL `datetime`, SQL

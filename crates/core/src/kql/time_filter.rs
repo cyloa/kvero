@@ -25,11 +25,17 @@ const COMPARISONS: [&str; 5] = [">", ">=", "<", "<=", "=="];
 /// The comparisons that bound a time, written after the column: `between (a .. b)`.
 const RANGES: [&str; 2] = ["between", "!between"];
 
+/// How deep groups and subqueries are looked into: far beyond what a query is written with,
+/// short of the stack's end. The bar over the editor reads the text as it is drawn, so text
+/// pasted with thousands of brackets must not overflow the stack; a filter deeper than this is
+/// not seen.
+const MAX_DEPTH: usize = 200;
+
 /// The time column `block` filters on (the first one found), if it does by the rule above:
 /// `TimeGenerated` or `timestamp`. The bar says it ("the query filters on TimeGenerated").
 pub fn time_filter(block: &str) -> Option<&'static str> {
     let buf = CodeBuf::new(block);
-    in_query(buf.code())
+    in_query(buf.code(), 0)
 }
 
 /// What the blocks of one run filter on ([`time_filters`]): a Run all, or a selection, may
@@ -73,10 +79,14 @@ fn cuts(src: &str, t: &crate::sql::Token) -> bool {
 /// In a query, or a group that may hold one: each operator that is a `where` or `filter` has
 /// its condition read; the groups of every other one are read as queries in turn, since a
 /// subquery stands in one (a `join`'s right side, a `let` function's body, `toscalar(…)`).
-fn in_query(code: Code) -> Option<&'static str> {
+/// `depth`: how many groups it is in, against [`MAX_DEPTH`].
+fn in_query(code: Code, depth: usize) -> Option<&'static str> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
     for part in code.split(|t| cuts(code.src, t)) {
         if part.word(0, &["where", "filter"]) {
-            if let Some(c) = in_condition(part.from(1)) {
+            if let Some(c) = in_condition(part.from(1), depth) {
                 return Some(c);
             }
             continue;
@@ -84,7 +94,7 @@ fn in_query(code: Code) -> Option<&'static str> {
         let mut i = 0;
         while i < part.len() {
             if part.opens(i) {
-                if let Some(c) = in_query(part.from(i).group().0) {
+                if let Some(c) = in_query(part.from(i).group().0, depth + 1) {
                     return Some(c);
                 }
                 i = part.past(i);
@@ -98,13 +108,17 @@ fn in_query(code: Code) -> Option<&'static str> {
 
 /// In the condition of a `where`: a time column compared at its top level, or in a group of
 /// it. A group that holds a pipe or a `;` is a subquery (`x in (T | project x)`), read as one.
-fn in_condition(code: Code) -> Option<&'static str> {
+/// `depth` as for [`in_query`].
+fn in_condition(code: Code, depth: usize) -> Option<&'static str> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
     let mut i = 0;
     while i < code.len() {
         if code.opens(i) && !bracketed_name(code, i) {
             let (inner, after) = code.from(i).group();
             let subquery = inner.find(|t| cuts(code.src, t)).is_some();
-            let found = if subquery { in_query(inner) } else { in_condition(inner) };
+            let found = if subquery { in_query(inner, depth + 1) } else { in_condition(inner, depth + 1) };
             if found.is_some() {
                 return found;
             }
@@ -220,5 +234,20 @@ mod tests {
         ] {
             assert_eq!(time_filter(kql), None, "{kql}");
         }
+    }
+
+    /// Text nested past [`MAX_DEPTH`], its groups closed or still open as while typing, is read
+    /// without overflowing the stack (a test's thread has less of it than the window's), and a
+    /// filter that deep is not seen; one nested as deep as queries are is.
+    #[test]
+    fn deep_nesting_does_not_overflow_the_stack() {
+        let nested =
+            |n: usize, close: bool| format!("requests | where {}timestamp > ago(1h){}", "(".repeat(n), if close { ")".repeat(n) } else { String::new() });
+        for close in [true, false] {
+            assert_eq!(time_filter(&nested(50_000, close)), None, "closed: {close}");
+            assert_eq!(time_filter(&nested(20, close)), Some("timestamp"), "closed: {close}");
+        }
+        let subqueries = format!("requests | where name in {}pageViews | where timestamp > ago(1h){}", "(".repeat(50_000), ")".repeat(50_000));
+        assert_eq!(time_filter(&subqueries), None);
     }
 }

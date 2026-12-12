@@ -33,6 +33,11 @@ impl SeenProfiles {
     fn connection(&self, id: &str) -> Option<&Connection> {
         self.connections.iter().find(|c| c.id == id)
     }
+
+    /// The SSH profiles.
+    pub(super) fn ssh(&self) -> &[SshProfile] {
+        &self.ssh
+    }
 }
 
 impl AppState {
@@ -625,7 +630,7 @@ impl AppState {
 
 /// Whether profile `b` connects somewhere else than `a` did ([`Connection::place`]), or through
 /// an SSH profile that changed (`ssh_a` before, `ssh_b` now).
-fn target_changed(a: &Connection, b: &Connection, ssh_a: &[SshProfile], ssh_b: &[SshProfile]) -> bool {
+pub(super) fn target_changed(a: &Connection, b: &Connection, ssh_a: &[SshProfile], ssh_b: &[SshProfile]) -> bool {
     // Every hop counts, but for its script before connecting, which only runs before the next
     // connect. A chain broken the same way as before is no change: it still connects nowhere,
     // and the next run says why again.

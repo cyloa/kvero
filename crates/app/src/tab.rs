@@ -21,7 +21,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
-use kvero_core::config::Connection;
+use kvero_core::config::{Connection, SshProfile};
 use kvero_core::driver::{Engine, RangeAsk, RunRange, Summary, TimeRange};
 use kvero_core::kql::InQuery;
 use kvero_core::query::{self, Kept};
@@ -167,12 +167,29 @@ pub struct QueryTab {
 /// What a closed tab showed of its runs (results, messages, charts, which of them showed),
 /// kept in memory for a while to come back with the tab ([`QueryTab::take_output`]), and the
 /// news of a run that ended while it did not show, as it was not seen yet.
-pub struct KeptOutput(TabOutput, Option<News>);
+pub struct KeptOutput {
+    output: TabOutput,
+    news: Option<News>,
+    /// The editor's text version when the tab closed: the places of the results' statements
+    /// that were good for that version are good for the text the tab closed with. The editor
+    /// of the reopened tab counts its versions anew, so they mean nothing to it.
+    version: u64,
+    /// Where the results came from: where the tab's session connected, and the SSH profiles
+    /// it went through. Reopened after the profile changed where it connects, they are marked
+    /// as from before ([`QueryTab::mark_results_from_before`]).
+    from: (Connection, Vec<SshProfile>),
+}
 
 impl KeptOutput {
     /// The memory its results' rows take.
     pub fn bytes(&self) -> u64 {
-        self.0.results.iter().map(|r| r.set.bytes()).sum()
+        self.output.results.iter().map(|r| r.set.bytes()).sum()
+    }
+
+    /// Where the results came from: the place the tab's session connected to, and the SSH
+    /// profiles it went through.
+    pub fn from(&self) -> (&Connection, &[SshProfile]) {
+        (&self.from.0, &self.from.1)
     }
 }
 
@@ -476,25 +493,41 @@ impl QueryTab {
 
     /// What the tab shows of its runs, taken out to come back with it once it is reopened;
     /// `None` while a query runs (rows are still coming), and when there is nothing to show.
-    pub fn take_output(&mut self) -> Option<KeptOutput> {
+    /// `ssh` are the SSH profiles as they are now, which the session went through unless a
+    /// change of the profile waits for it.
+    pub fn take_output(&mut self, ssh: &[SshProfile]) -> Option<KeptOutput> {
         if self.activity().running() || (self.output.results.is_empty() && self.output.messages.lines.is_empty()) {
             return None;
         }
-        Some(KeptOutput(std::mem::take(&mut self.output), self.news))
+        // While a change waits, `connection` still holds where the session connects.
+        let from = (self.connection.clone(), self.session_ssh().unwrap_or(ssh).to_vec());
+        Some(KeptOutput { output: std::mem::take(&mut self.output), news: self.news, version: self.editor.field().version(), from })
     }
 
     /// Shows `kept`, what a closed tab showed, in this tab, which reopened it on a new session,
     /// with its news, if it was not seen. A result whose rest was still to be read stays as far
     /// as it came, and says so: the session that would have read the rest is gone.
-    pub fn adopt_output(&mut self, kept: KeptOutput) {
-        let KeptOutput(mut out, news) = kept;
+    ///
+    /// `closed_text` is the text the tab closed with. Where the editor holds it again, a
+    /// result's place in it that was good when the tab closed is good now; any other is looked
+    /// for among the text's own statements, and the result has none where it is not found. A
+    /// place is never taken on trust by its version alone: the new editor counts its versions
+    /// from the start, so an old version can name other text.
+    pub fn adopt_output(&mut self, kept: KeptOutput, closed_text: &str) {
+        let KeptOutput { output: mut out, news, version, .. } = kept;
         self.news = news;
         out.drop_stale();
+        let (engine, text, now) = (self.engine(), self.editor.text(), self.editor.field().version());
+        let same = text == closed_text;
         for r in &mut out.results {
             if matches!(r.set.state(), ResultState::Paused | ResultState::Loading) {
                 r.set.set_state(ResultState::Truncated);
                 r.note = Some(REST_NOT_READ.to_string());
             }
+            r.source = r.source.take().and_then(|(at, v)| {
+                let at = if same && v == version { Some(at) } else { query::find_statement(engine, &text, &r.sql, Some(at)) };
+                at.map(|at| (at, now))
+            });
         }
         self.output = out;
     }

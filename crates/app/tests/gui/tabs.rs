@@ -714,3 +714,62 @@ fn closing_several_says_how_to_get_them_back() {
     let details: Vec<String> = r.modal::<TabFinder>().palette.results().map(|(i, _)| i.secondary.clone()).collect();
     assert_eq!(details, ["A · shows · pinned", "A"]);
 }
+
+/// Close all over more tabs than Ctrl+Shift+T brings back (twenty): twenty untitled tabs whose
+/// text is in no file or history close unasked and all come back. With a twenty-first, the
+/// question names the one the closed tabs have no room for, whose text is lost, and the status
+/// bar says how many come back. A tab whose text the history holds makes room for the others:
+/// it closes first, and it is the one left out, without a question.
+#[test]
+fn closing_more_tabs_than_ctrl_shift_t_brings_back() {
+    // Tab `i` reads table `t{i}`, by which it is named.
+    let drafts = |n: usize| -> Option<Rig> {
+        let mut r = Rig::builder().connections(&sqlite("a", "A")).scripted()?;
+        r.set_sql("SELECT * FROM t0");
+        for i in 1..n {
+            r.chord("t", M::CONTROL);
+            r.set_sql(&format!("SELECT * FROM t{i}"));
+        }
+        Some(r)
+    };
+    let tables = |range: std::ops::Range<usize>| range.map(|i| format!("t{i}")).collect::<Vec<_>>();
+    // From the first tab's menu, which shows once that tab does.
+    let close_all = |r: &mut Rig| {
+        r.chord("1", M::CONTROL);
+        tab_menu(r, 0);
+        r.menu_pick("Close all");
+    };
+
+    let Some(mut r) = drafts(20) else { return };
+    close_all(&mut r);
+    assert!(r.no_modal(), "all twenty come back");
+    assert_eq!(r.notice(), Some("Ctrl+Shift+T brings the 20 closed tabs back"));
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(names(&r), tables(0..20));
+
+    let Some(mut r) = drafts(21) else { return };
+    close_all(&mut r);
+    assert!(matches!(r.top::<Confirm>(), Some(Confirm::CloseTabs { .. })), "a question");
+    assert_eq!(r.confirm_dialog().body.plain(), "Unsaved text lost, as Ctrl+Shift+T brings back 20 closed tabs at most: t0 (A).");
+    r.confirm_with("Close 21 tabs");
+    assert_eq!(names(&r), ["untitled"]);
+    assert_eq!(r.notice(), Some("Ctrl+Shift+T brings back 20 of the 21 closed tabs"));
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(names(&r), tables(1..21));
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(r.notice(), Some("No closed tab to reopen"));
+
+    // Twenty drafts and, at the right, a tab whose text ran.
+    let Some(mut r) = drafts(20) else { return };
+    r.chord("t", M::CONTROL);
+    r.set_sql("SELECT * FROM ran");
+    r.key(NamedKey::Enter, M::CONTROL);
+    let run = r.start(r.tab_id());
+    run.select(&mut r, "n", &[1]);
+    run.done(&mut r);
+    close_all(&mut r);
+    assert!(r.no_modal(), "the history holds the text of the one left out");
+    assert_eq!(r.notice(), Some("Ctrl+Shift+T brings back 20 of the 21 closed tabs"));
+    r.chord("T", M::CONTROL | M::SHIFT);
+    assert_eq!(names(&r), tables(0..20));
+}

@@ -19,6 +19,7 @@ use crate::keymap::Focus;
 use crate::session::{ClosedTab, SavedTab, Session};
 use crate::tab::{KeptOutput, QueryTab, TabKind};
 
+use super::config::target_changed;
 use super::modal::confirmation;
 use super::transactions::AfterTx;
 use super::{AppState, Confirm, Modal};
@@ -29,7 +30,7 @@ use super::{AppState, Confirm, Modal};
 const HISTORY_LOOKED_AT: usize = 2000;
 
 /// How many closed tabs are kept to be reopened (Ctrl+Shift+T), the latest first.
-const CLOSED_KEPT: usize = 20;
+pub(super) const CLOSED_KEPT: usize = 20;
 
 /// A closed tab kept to be reopened: as the session keeps it, the place it was at, the close it
 /// went with (tabs closed at once share one, and come back at once), whether it showed, and,
@@ -661,7 +662,7 @@ impl AppState {
         let Some(mut t) = self.tabs.remove(tab) else { return };
         if worth_reopening(&t) {
             let saved = saved_tab(&t);
-            let output = t.take_output();
+            let output = t.take_output(self.seen.ssh());
             self.tabs.keep_closed(saved, at, was_active, output, self.settings.memory_budget_bytes());
         }
         self.send(Command::Close { tab });
@@ -779,10 +780,18 @@ impl AppState {
         }
         let (tab, found) = self.restore_tab(&st, Place::At(at));
         let results = output.is_some() && !found.lost;
+        let mut moved = false;
         if let (Some(out), false) = (output, found.lost)
             && let Some(t) = self.tabs.get_mut(tab)
         {
-            t.adopt_output(out);
+            // The profile may connect elsewhere since the tab closed: its results stay to be
+            // read, but their SQL run again (a pin, a full export) would read the new place.
+            let (from, from_ssh) = out.from();
+            moved = target_changed(from, t.connection(), from_ssh, self.seen.ssh());
+            t.adopt_output(out, &st.text);
+            if moved {
+                t.mark_results_from_before();
+            }
         }
         let title = self.tab_label(tab).unwrap_or_default();
         let what = if found.lost {
@@ -791,6 +800,13 @@ impl AppState {
             Some((format!("Reopened {title} without its file: {f} is open in another tab"), true))
         } else if let Some(f) = found.changed {
             Some((format!("Reopened {title}: {f} changed on disk since, and Ctrl+S asks before replacing it"), true))
+        } else if moved {
+            Some((
+                format!(
+                    "Reopened {title}: its results came from where its connection pointed before it changed, so pinning them or exporting them in full waits for its query to run again"
+                ),
+                true,
+            ))
         } else {
             found.reread.map(|f| (format!("Reopened {title}: {f} changed on disk since and was read again"), false))
         };

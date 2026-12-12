@@ -881,6 +881,84 @@ fn compare_with_the_day_or_the_week_before() {
     assert_eq!(menu_item(&r, "Compare with the week before"), None);
 }
 
+/// A chart from where the profile connected before it was pointed at another workspace does
+/// not compare with the day or the week before: its block run again would read the new
+/// workspace and draw its data under the old one's. Not offered, and chosen from a menu that
+/// opened before the change, nothing is sent.
+#[cfg(unix)]
+#[test]
+fn no_comparison_from_before_the_profile_moved() {
+    use super::azure_logs::{WS, fake_az};
+    use kvero_testkit::FakeHttps;
+
+    let fake = FakeHttps::start(|req| rows_in_timespan(req, false));
+    let az_dir = tempfile::tempdir().unwrap();
+    let logs = format!(
+        "[[connection]]\nid = \"logs\"\nname = \"Shop telemetry\"\nengine = \"azure-logs\"\nworkspace = \"{WS}\"\nendpoint = \"{}\"\ntls_ca = \"{}\"\ntimespan = \"P1D\"\n",
+        fake.url(),
+        fake.ca_file().display()
+    );
+    let settings = Settings { azure_cli: Some(fake_az(az_dir.path())), ..Settings::default() };
+    let Some(mut r) = Rig::builder().connections(&logs).settings(settings).start() else { return };
+    r.focus(Focus::Editor);
+    r.run_to_end("AppRequests | summarize v = count() by bin(TimeGenerated, 6h), s");
+    r.focus(Focus::Results);
+    r.key(NamedKey::F4, NONE);
+    let queries = |fake: &FakeHttps| fake.requests().iter().filter(|q| q.method == "POST" && !String::from_utf8_lossy(&q.body).contains("Usage |")).count();
+    more_menu(&mut r);
+    assert_eq!(menu_item(&r, "Compare with the day before"), Some((true, Some(false))));
+
+    let text = std::fs::read_to_string(connections_path(r.dir.path())).unwrap();
+    r.rewrite_config(&text.replace(WS, "11111111-2222-4333-8444-555555555555"));
+    assert!(res(&r).profile.changed());
+    r.menu_pick("Compare with the day before");
+    assert!(r.tab().comparing().is_none() && !r.tab().busy());
+    assert!(r.notice().is_some_and(|n| n.starts_with("This result came from where the connection's profile connected before")), "{:?}", r.notice());
+    r.settle(Duration::from_millis(200));
+    assert_eq!(queries(&fake), 1, "nothing sent");
+    more_menu(&mut r);
+    assert_eq!(menu_item(&r, "Compare with the day before"), None);
+    assert_eq!(menu_item(&r, "Compare with the week before"), None);
+}
+
+/// A tab reopened with its chart writes it into the statement it ran from. Reopened after its
+/// text changed since, the chart is not written into the statement that took the old one's
+/// place (the reopened editor counts its text's versions from the start, so a version the
+/// result was good for can name the new text): the result's statement is nowhere in the text,
+/// so the menu does not offer to write it.
+#[test]
+fn a_reopened_tab_writes_its_chart_only_into_its_statement() {
+    let Some(mut r) = hits() else { return };
+    // A tab of its own, whose editor's versions start where the reopened one's do.
+    r.chord("t", M::CONTROL);
+    r.focus(Focus::Editor);
+    r.run_to_end("SELECT ts, n FROM hits;");
+    r.focus(Focus::Results);
+    r.key(NamedKey::F4, NONE);
+    let reopen = |r: &mut Rig| {
+        r.focus(Focus::Editor);
+        r.chord("w", M::CONTROL);
+        r.chord("T", M::CONTROL | M::SHIFT);
+        assert!(r.tab().current_result().is_some(), "it came back with its result");
+        r.focus(Focus::Results);
+        assert!(res(r).chart.shown());
+    };
+
+    reopen(&mut r);
+    more_menu(&mut r);
+    r.menu_pick("Write the chart into the query");
+    let written = r.active_editor_mut().text();
+    assert!(written.starts_with("SELECT ts, n FROM hits;\n-- render "), "{written}");
+
+    let other = "SELECT host, n FROM hits WHERE n > 2;";
+    r.set_sql(other);
+    reopen(&mut r);
+    assert!(res(&r).source.is_none(), "its statement is not in the text");
+    more_menu(&mut r);
+    assert_eq!(menu_item(&r, "Write the chart into the query"), None);
+    assert_eq!(r.active_editor_mut().text(), other);
+}
+
 /// After Run all over two blocks, Alt+Enter on the zoomed chart of the second block's result
 /// runs that block alone over the zoom, not the whole text; its new result shows, as the chart
 /// it was (the kind picked for it from the menu, over its render hint).

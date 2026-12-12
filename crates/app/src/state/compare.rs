@@ -46,6 +46,11 @@ impl AppState {
             return self.note("Only a tab with a time range (Azure Monitor Logs) compares with the day or the week before", false, now);
         }
         let r = &t.results()[set];
+        // Its block, run again, would read where the profile connects now, and draw another
+        // target's data under this one's.
+        if r.profile.changed() {
+            return self.note("This result came from where the connection's profile connected before it changed: run its query again to compare it", true, now);
+        }
         if !r.chart.drawn_chart().is_some_and(|c| c.x_kind == XKind::Time) {
             return self.note("Only a chart over time compares with the day or the week before", false, now);
         }

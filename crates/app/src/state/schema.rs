@@ -163,13 +163,15 @@ impl AppState {
 
     /// Result `set` of run `run` of tab `tab` is now `state`: once a KQL result has loaded, the
     /// keys of its `dynamic` columns join its connection's for completion, read off the
-    /// window's thread ([`complete::DynamicKeys`]).
+    /// window's thread ([`complete::DynamicKeys`]). Not those of a result from where the
+    /// profile connected before it changed, as one a run under way when it changed gives: its
+    /// keys are of the old target's data, and the connection's keys are the new target's now.
     pub(super) fn learn_keys(&self, tab: TabId, run: RunId, set: u32, state: ResultState) {
         if !matches!(state, ResultState::Complete | ResultState::Truncated) {
             return;
         }
         let Some(t) = self.tabs.get(tab).filter(|t| t.engine().language() == Language::Kql) else { return };
-        if let Some(r) = t.results().iter().find(|r| r.key() == ResultKey { run, set }) {
+        if let Some(r) = t.results().iter().find(|r| r.key() == ResultKey { run, set } && !r.profile.changed()) {
             self.dynamic_keys.learn(&t.connection().id, &r.set);
         }
     }
