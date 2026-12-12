@@ -83,22 +83,29 @@ fn confirmations_start_on_cancel() {
     starts_on_cancel(&mut r, "Load the rest");
     assert!(!r.tab().loading_rest());
 
-    // Closing a tab whose text would be lost: Tab goes to Close. The run key answers nothing,
-    // and a click outside cancels.
+    // Closing a tab with changes not saved to its file: Tab goes to Close without saving. The
+    // run key answers nothing, and a click outside cancels.
     r.focus(Focus::Editor);
     r.editor_mut(0).set_text("DELETE FROM t");
+    r.chord("s", M::CONTROL);
+    set_path(&mut r, &format!("{}/t.sql", d.display()));
+    r.key(NamedKey::Enter, NONE);
+    r.type_text("-- changed\n");
+    let text = r.tabs()[0].editor().text();
+    assert!(r.tabs()[0].modified(), "{text:?}");
     r.chord("w", M::CONTROL);
     assert!(asks_to_close(&r));
+    assert_eq!(r.confirm_dialog().title, "Close t.sql without saving?");
     assert_eq!(r.confirm_dialog().focused_button(), Some("Cancel"));
     r.key(NamedKey::Tab, NONE);
-    assert_eq!(r.confirm_dialog().focused_button(), Some("Close"));
+    assert_eq!(r.confirm_dialog().focused_button(), Some("Close without saving"));
     r.key(NamedKey::Enter, M::CONTROL);
     assert!(asks_to_close(&r), "the run key answers nothing");
     r.click(4, 4, MouseButton::Left);
     assert!(r.no_modal(), "a click outside cancels");
-    assert_eq!(r.tabs()[0].editor().text(), "DELETE FROM t", "the tab stays");
+    assert_eq!(r.tabs()[0].editor().text(), text, "the tab stays");
     r.chord("w", M::CONTROL);
-    r.confirm_with("Close");
+    r.confirm_with("Close without saving");
     assert_eq!(r.tabs()[0].editor().text(), "", "closed: a fresh tab in its place");
 }
 

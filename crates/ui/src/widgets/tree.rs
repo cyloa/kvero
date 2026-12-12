@@ -303,6 +303,12 @@ impl Tree {
         self.id_at(self.rows.cursor?)
     }
 
+    /// The node drawn at (x, y) as of the last draw, for what the caller says about it on
+    /// hover; `None` off the rows and on a note.
+    pub fn node_id_at(&self, x: f64, y: f64) -> Option<u64> {
+        self.id_at(self.rows.row_at(x, y)?)
+    }
+
     /// The node on row `row`; `None` for a note.
     fn id_at(&self, row: usize) -> Option<u64> {
         match self.flat.get(row)? {
@@ -672,6 +678,8 @@ mod tests {
         let (x, y) = ((row.x + 120) as f64, (row.y + row.h / 2) as f64);
         let r2 = tree.handle(&mut ui, &mut host, &Input::Press { x, y, button: MouseButton::Left, clicks: 2, mods: ModifiersState::empty() });
         assert_eq!(r2, Reply::Action(TreeAction::Activate(20)));
+        // The node under the pointer, for its tooltip; none past the rows.
+        assert_eq!((tree.node_id_at(x, y), tree.node_id_at(x, 299.0)), (Some(20), None));
         // An activating branch: Enter and a double click activate, Right still expands; a right
         // click asks for the menu.
         tree.set_roots(vec![Node::lazy(30, "orders", "table").activating()]);

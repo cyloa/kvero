@@ -547,6 +547,7 @@ mod tests {
                     kind: crate::driver::ColumnKind::Text,
                     nullable: true,
                     key: KeyKind::None,
+                    description: None,
                 })
                 .collect();
             let _ = cache.apply(&SchemaRequest::Columns { path: path.clone(), table: t.to_string() }, crate::schema::SchemaPart::Columns(cols));

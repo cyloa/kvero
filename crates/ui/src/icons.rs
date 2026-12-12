@@ -83,6 +83,8 @@ pub enum Icon {
     Maximize,
     /// More: three dots in a row, a menu of what does not fit.
     More,
+    /// A pinned tab: a push pin, its head on top and its point down.
+    Pin,
 }
 
 /// How an icon is drawn.
@@ -228,6 +230,7 @@ impl Icon {
                 Fill(11.0, 8.0, 1.0, 4.0),
             ],
             Icon::More => &[Disc(2.0, 6.0, 1.2), Disc(6.0, 6.0, 1.2), Disc(10.0, 6.0, 1.2)],
+            Icon::Pin => &[Fill(3.0, 0.0, 6.0, 2.0), Fill(4.0, 2.0, 4.0, 4.0), Fill(2.0, 6.0, 8.0, 2.0), Fill(5.5, 8.0, 1.0, 4.0)],
             Icon::Close | Icon::Plus | Icon::NewTab | Icon::Check | Icon::Chevron(_) => &[],
         }
     }
@@ -473,6 +476,7 @@ mod tests {
             Icon::Picture,
             Icon::Maximize,
             Icon::More,
+            Icon::Pin,
         ] {
             for side in [12, 24] {
                 let cov = coverage(icon.shapes(), side);

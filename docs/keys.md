@@ -17,9 +17,14 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 | `Ctrl+Enter` | Run the selection, or the statement under the cursor (in the sidebar, opens the selected connection in a new tab instead). In KQL tabs (Azure Monitor Logs), a query is a block separated by blank lines: runs the block under the cursor (including its `let` statements), or each block in the selection in order |
 | `Ctrl+Shift+Enter` | Run the entire editor (each block in order in KQL tabs) |
 | `Esc` | In order: close completion popup, close find bar, leave cell viewer, switch from chart back to grid, clear grid filter, cancel running or paused query, cancel running export |
-| `Ctrl+T` / `Ctrl+W` | Open new tab on the same connection / close tab (prompts on unsaved text or open transaction; switching connection and quitting also prompt) |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1`..`Ctrl+8`, `Ctrl+9` | Next / previous tab, jump to tab 1–8, jump to last tab |
-| `Ctrl+Space` | Autocomplete tables and columns (also opens automatically after `.`, `FROM `, `JOIN `, and while typing). In KQL tabs, also completes operators after `\|`, chart types after `render`, and functions (auto-opens after `.`, `\| `, `join `, `lookup `, `union ` in lowercase, since KQL keywords are case-sensitive) |
+| `Ctrl+T` / `Ctrl+W` | Open new tab on the same connection, right after the current one / close tab (asks about changes not saved to the tab's file and about an open transaction; text in no file closes without asking, as `Ctrl+Shift+T` brings it back; switching connection and quitting also ask about a transaction) |
+| `Ctrl+Shift+T` | Reopen the last closed tab where it was, with its text, file, name and the results it showed, on a new session. Tabs closed at once (Close others / to the right / all) come back at once. The last 20 closed tabs that held something are kept, also across a restart; their results only while Kvero runs, and only as many as fit the memory budget (`memory_budget_mb`). Results from before the tab's connection was changed to point elsewhere come back marked so: pinning them or exporting them in full waits for the query to run again |
+| `Ctrl+Shift+O` | Find a tab by typing its name, connection or file |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1`..`Ctrl+8`, `Ctrl+9` | Next / previous tab, jump to tab 1–8, jump to last tab (in the order the tabs are in) |
+| `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Move the current tab one place left / right |
+| `F2` | Outside the sidebar: rename the current tab |
+| `Shift+F10` / Menu key | Outside the sidebar: the current tab's menu (after a KQL error naming a table or column in App Insights' other naming, it starts with rewriting the block in the target's names, see [Azure Monitor Logs](configuration.md#azure-monitor-logs)) |
+| `Ctrl+Space` | Autocomplete tables and columns (also opens automatically after `.`, `FROM `, `JOIN `, and while typing). In KQL tabs, also completes operators after `\|`, chart types after `render`, and functions (auto-opens after `.`, `\| `, `join `, `lookup `, `union ` in lowercase, since KQL keywords are case-sensitive). After `.` or `['` on a `dynamic` column (`customDimensions.`, also a level deeper), it offers the keys that column held in results already loaded on the connection this session, the most common first; it sends no query, and the keys are kept in memory only, never shown to MCP clients |
 | `Ctrl+R` / `Ctrl+Shift+R` | Search query history for this connection / all connections (`Enter` inserts, `Ctrl+Enter` opens a new tab on the original connection) |
 | `Ctrl+F` | Find in editor (`Enter` / `↓` next match, `Shift+Enter` / `↑` previous, `Esc` closes with match selected, `Ctrl+F` again selects the search text) |
 | `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` | Open / save / save as (`Tab` completes paths). Saving without an extension appends `.sql` (`.kql` in KQL tabs). Opening accepts any extension (such as `.kql` or `.csl`) as text on the current tab |
@@ -37,8 +42,9 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font size |
 | `Ctrl+N` / `Ctrl+D` | In connection list: new connection / duplicate selected connection |
 | `Ctrl+Shift+A` | Open the first pending MCP approval card (or click the status bar badge) |
-| `Ctrl+Shift+T` | On Azure Monitor Logs: open time range picker (or click the toolbar/status bar range) |
-| `Enter`, `Ctrl+Enter`, `F2`, `Delete`, Menu key | In connection list: open, open in new tab, edit, delete (with confirmation), context menu |
+| `Ctrl+Shift+D` | On Azure Monitor Logs: open time range picker (or click the toolbar/status bar range) |
+| `Alt+1`..`Alt+7` | In the editor on Azure Monitor Logs: insert a [starter query](#starter-queries) without running it |
+| `Enter`, `Ctrl+Enter`, `F2`, `Delete`, Menu key | In connection list: open, open in new tab, edit, delete (with confirmation), context menu. Double-click opens in a new tab, `Ctrl`+double-click in the current tab |
 | `Tab` | In sidebar: switch focus between connection list and schema tree |
 | `Enter` / `→` / `←` | In schema tree: insert table or column name at cursor / expand or collapse node |
 
@@ -54,6 +60,28 @@ on first connect (or earlier on click / `F5`; Local loads immediately), child le
 and the schema refreshes automatically after DDL statements (`CREATE`, `ALTER`, `DROP`). Tabs not
 backed by a file are titled using the connection name and the first table queried.
 
+Tabs can be dragged to another place (`Esc` while dragging puts the tab back); the session keeps
+their order. Double-click a tab (or press `F2`) to give it a name of your own, which the session
+keeps; an empty name goes back to the one worked out from its file or text. Right-click a tab (or
+press `Shift+F10`) for **Rename…**, **Duplicate** (a copy right after it, on a session of its own
+and without the file), **Pin tab**, **Change connection…**, **Close**, **Close others**, **Close
+to the right**, **Close all**, **Reopen closed tab** and **Copy file path**. Closing several tabs
+asks once if any has changes not saved to its file, naming those, and also when more than 20
+close and some with text in no file or history do not fit among the 20 that `Ctrl+Shift+T`
+keeps (tabs whose text is kept elsewhere make room first). It leaves open the tabs with an open
+transaction and MCP tabs a client is using; one `Ctrl+Shift+T` brings the closed ones back. Rest the pointer on a tab for its whole name, its connection, its file and what it is
+doing; `Ctrl+Shift+O` lists the tabs, the current and the pinned ones marked.
+
+A pinned tab stays at the left, shows a pin instead of its close button and leaves out its
+connection; in a narrow window it gets narrower than the others, down to the start of its name. **Close others**, **Close to the right**, **Close all** and a middle click leave it
+open; `Ctrl+W` or **Close** in its menu close it. The session keeps it pinned.
+
+A tab with an open transaction shows **TX** (**TX!** once it failed) whether it is the current
+tab or not. A tab whose query ended while another tab showed has a check mark before its name, or
+a red mark if the query failed, until you look at it; a query that paused on its first page
+counts as ended. Double-click the strip past the tabs to open a new tab, or right-click it for
+**New tab**, **Reopen closed tab** and **Find a tab…**.
+
 ## Editor
 
 Standard editing shortcuts: `Ctrl+Z` undo, `Ctrl+Shift+Z` or `Ctrl+Y` redo, `Ctrl+/` toggle line
@@ -62,6 +90,21 @@ comments, and `Tab` / `Shift+Tab` indent and unindent selected lines.
 Clipboard copy and paste use `wl-copy`/`wl-paste` (Wayland) or `xclip` (X11) on Linux, and the
 native Win32 clipboard on Windows. Pasting ignores clipboard payloads larger than 16 MiB or
 containing invalid UTF-8.
+
+### Starter queries
+
+On Azure Monitor Logs, an empty editor lists starter queries above the key reference: failed
+requests by name and result code, slowest requests by name (percentiles and count), exceptions by
+type and message, failing dependencies by target, type, and result code, requests and failures over
+time (as a time chart), and traces by severity. They use the target's table names (`requests` for
+Application Insights, `AppRequests` for workspaces). Workspaces also offer data volume by table
+(from `Usage`) and, once the schema's table list has loaded, only the starters whose tables exist.
+None of them filter on time; the tab's time range applies.
+
+Click a starter, or press its key (`Alt+1`, `Alt+2`, ...), to put it in the editor. It is not run.
+When the editor already has text, the same keys, or right-clicking the editor and choosing from
+**Insert a starter query**, insert it as a separate query, separated by blank lines: after the query
+the cursor is in, or at the cursor between queries.
 
 ### MySQL client commands
 
@@ -113,8 +156,29 @@ offers:
 - **Open the row** / **Close the row:** Shows or hides the selected rows' details (`Space`).
 - **Add ...:** With one cell selected, adds the cell's value to the query as a filter and runs it
   (see [Filters from values](#filters-from-values)).
+- **Show this operation** (Azure Monitor Logs, not in MCP tabs): offered when the result has the
+  operation ID column (`operation_Id` for Application Insights, `OperationId` for workspaces) and
+  the cursor's row has a value in it. Opens a new tab on the same connection and runs a query
+  listing every request, dependency, exception, trace, event, page view, and availability result
+  of that operation in time order. The query filters on time itself, so the tab's range is "Set
+  in query": one day either side of the row's time (`timestamp` or `TimeGenerated`), or, without
+  that column, the range the result was run with. If neither is known (a result run with "Set in
+  query", or whose query filters on its own time), the query has no time filter and searches the
+  whole retention period. Not offered for a result from before its connection was changed to
+  point at another target: run the query again.
 - **Cell viewer**, **Show as chart** ([`charts.md`](charts.md)), **Export**, and (in Local tabs)
   **Upload to...**
+- **Times in local time** (results with times that carry an offset: KQL `datetime`, SQL
+  `timestamptz` or `datetimeoffset`): shows them on this computer's clock, each with the offset of
+  its own moment after it (`2018-02-01T18:33:09.788+01:00`; summer and winter times get theirs).
+  The time columns' headers say `(local)` and the status bar says "times in local time" while it
+  is on. It is the result's choice, shared with its chart, and a new run starts again with the
+  times as sent. Only the grid's cells change: copy, export, sorting, the cell viewer, the row
+  details and the **Add ...** filters keep each value as the server sent it.
+
+Times with an offset line up in their column: the fraction of a second is padded with zeros to
+the most digits among the column's loaded values (KQL sends `06:59:59Z` beside `17:33:09.788Z`,
+shown as `06:59:59.000Z`). This too is in the grid's cells only.
 
 ## Row details and filters from values
 
@@ -136,7 +200,9 @@ not expanded.
 Clicking a line moves the cell cursor to its column, so `F3`, `Ctrl+C` and the cell viewer show its
 value. Right-clicking a line offers **Copy the value**, **Copy the column's name** (for a member:
 **Copy the path**, written as the tab's server reads it: `customDimensions.Region` in KQL,
-`json_extract(doc, '$.region')` on SQLite), the filter items below, and **Close the row**. Sorting, filtering the grid, or a new run closes the open rows.
+`json_extract(doc, '$.region')` on SQLite), the filter items below, **Show this operation** on
+the operation ID line of a row on Azure Monitor Logs (see [Context menu](#context-menu)), and
+**Close the row**. Sorting, filtering the grid, or a new run closes the open rows.
 
 ### Filters from values
 

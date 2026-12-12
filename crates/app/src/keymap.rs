@@ -49,8 +49,22 @@ pub enum Action {
     Escape,
     NewTab,
     CloseTab,
+    /// Ctrl+Shift+T: the tab closed last, open again.
+    ReopenTab,
+    /// F2 outside the sidebar (where F2 edits the row): the name of the tab that shows, typed
+    /// in place.
+    RenameTab,
+    /// Shift+F10 or the Menu key outside the sidebar (where they open the row's menu): the menu
+    /// of the tab that shows.
+    TabMenu,
+    /// Ctrl+Shift+O: a tab found by typing its name, connection or file.
+    FindTab,
     NextTab,
     PrevTab,
+    /// Ctrl+Shift+PageUp / PageDown: the active tab one place left or right in the strip.
+    MoveTab {
+        right: bool,
+    },
     /// Ctrl+1…8 the tab by number, Ctrl+9 the last one.
     Tab(usize),
     LastTab,
@@ -101,8 +115,8 @@ pub enum Action {
     },
     /// Ctrl+Shift+A: the card of the first request an MCP client waits on (PLAN-MCP section 6).
     McpRequests,
-    /// Ctrl+Shift+T: the list of time ranges of a tab on Azure Monitor Logs (PLAN-APPINSIGHTS
-    /// section 3).
+    /// Ctrl+Shift+D: the list of time ranges (dates) of a tab on Azure Monitor Logs
+    /// (PLAN-APPINSIGHTS section 3). Not Ctrl+Shift+T, which reopens a closed tab as browsers do.
     TimeRange,
 }
 
@@ -121,8 +135,13 @@ pub fn action(k: &KeyInput, focus: Focus) -> Option<Action> {
         Key::Named(NamedKey::Enter) if ctrl => Some(Action::RunCurrent),
         Key::Named(NamedKey::Escape) if !ctrl && !shift => Some(Action::Escape),
         Key::Named(NamedKey::Tab) if ctrl => Some(if shift { Action::PrevTab } else { Action::NextTab }),
+        Key::Named(NamedKey::PageUp) if ctrl && shift => Some(Action::MoveTab { right: false }),
+        Key::Named(NamedKey::PageDown) if ctrl && shift => Some(Action::MoveTab { right: true }),
         Key::Named(NamedKey::Space) if ctrl && !shift && focus == Focus::Editor => Some(Action::Completion),
         Key::Named(NamedKey::F6) if !ctrl => Some(Action::Focus { back: shift }),
+        Key::Named(NamedKey::F2) if !ctrl && !shift && focus != Focus::Sidebar => Some(Action::RenameTab),
+        Key::Named(NamedKey::F10) if !ctrl && shift && focus != Focus::Sidebar => Some(Action::TabMenu),
+        Key::Named(NamedKey::ContextMenu) if !ctrl && !shift && focus != Focus::Sidebar => Some(Action::TabMenu),
         Key::Named(NamedKey::F3) if !ctrl && !shift => Some(Action::CellViewer),
         Key::Named(NamedKey::F4) if !ctrl => Some(if shift { Action::ChartMenu } else { Action::Chart }),
         Key::Named(NamedKey::F5) if !ctrl && !shift => Some(Action::RefreshSchema),
@@ -133,11 +152,13 @@ pub fn action(k: &KeyInput, focus: Focus) -> Option<Action> {
                 "l" if shift => Some(Action::Upload),
                 "a" if shift => Some(Action::McpRequests),
                 "p" | "k" => Some(Action::Switcher),
-                "t" if shift => Some(Action::TimeRange),
+                "t" if shift => Some(Action::ReopenTab),
+                "d" if shift => Some(Action::TimeRange),
                 "t" => Some(Action::NewTab),
                 "w" if !shift => Some(Action::CloseTab),
                 "r" => Some(Action::History { all: shift }),
-                "o" if !shift => Some(Action::OpenFile),
+                "o" if shift => Some(Action::FindTab),
+                "o" => Some(Action::OpenFile),
                 "s" => Some(Action::SaveFile { as_new: shift }),
                 "e" if !shift => Some(Action::Export),
                 "f" if !shift && matches!(focus, Focus::Editor | Focus::Find) => Some(Action::Find),
@@ -196,6 +217,16 @@ mod tests {
             (Input::chord("R", cs), e, Some(Action::History { all: true })),
             (Input::named(NamedKey::F6, M::empty()), e, Some(Action::Focus { back: false })),
             (Input::named(NamedKey::F6, M::SHIFT), e, Some(Action::Focus { back: true })),
+            (Input::named(NamedKey::F2, M::empty()), e, Some(Action::RenameTab)),
+            (Input::named(NamedKey::F2, M::empty()), Focus::Results, Some(Action::RenameTab)),
+            (Input::named(NamedKey::F10, M::SHIFT), e, Some(Action::TabMenu)),
+            (Input::named(NamedKey::ContextMenu, M::empty()), Focus::Results, Some(Action::TabMenu)),
+            (Input::named(NamedKey::ContextMenu, M::empty()), Focus::Sidebar, None),
+            (Input::named(NamedKey::F10, M::SHIFT), Focus::Sidebar, None),
+            (Input::named(NamedKey::F10, M::empty()), e, None),
+            (Input::chord("O", cs), e, Some(Action::FindTab)),
+            (Input::chord("o", ctrl), e, Some(Action::OpenFile)),
+            (Input::named(NamedKey::F2, M::empty()), Focus::Sidebar, None),
             (Input::named(NamedKey::F3, M::empty()), Focus::Results, Some(Action::CellViewer)),
             (Input::named(NamedKey::F4, M::empty()), Focus::Results, Some(Action::Chart)),
             (Input::named(NamedKey::F4, M::empty()), e, Some(Action::Chart)),
@@ -210,8 +241,15 @@ mod tests {
             (Input::chord("L", cs), e, Some(Action::Upload)),
             (Input::chord("L", cs), Focus::Results, Some(Action::Upload)),
             (Input::chord("l", ctrl), e, None),
-            (Input::chord("T", cs), e, Some(Action::TimeRange)),
-            (Input::chord("T", cs), Focus::Results, Some(Action::TimeRange)),
+            (Input::chord("T", cs), e, Some(Action::ReopenTab)),
+            (Input::chord("T", cs), Focus::Sidebar, Some(Action::ReopenTab)),
+            (Input::named(NamedKey::PageUp, cs), e, Some(Action::MoveTab { right: false })),
+            (Input::named(NamedKey::PageDown, cs), Focus::Results, Some(Action::MoveTab { right: true })),
+            // Without Shift, PageUp and PageDown are the focused widget's.
+            (Input::named(NamedKey::PageUp, ctrl), e, None),
+            (Input::chord("D", cs), e, Some(Action::TimeRange)),
+            (Input::chord("D", cs), Focus::Results, Some(Action::TimeRange)),
+            (Input::chord("D", cs), Focus::Sidebar, Some(Action::TimeRange)),
             (Input::chord("n", ctrl), Focus::Sidebar, Some(Action::NewConnection)),
             (Input::chord("d", ctrl), Focus::Sidebar, Some(Action::DuplicateConnection)),
             // Ctrl+N and Ctrl+D belong to the connection list only.

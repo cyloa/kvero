@@ -6,6 +6,12 @@
 //! Enter chooses the highlighted item, Ctrl+Enter chooses it the other way (a new tab), a click
 //! chooses, Esc or a click outside closes. Up, Down, Page Up and Page Down move; every other key
 //! goes to the text field.
+//!
+//! Items with a kind (the switcher's connections) are laid out in columns, each starting at the
+//! same place on every row so the eye runs down them: the dot, the text, the tag, the kind and
+//! the secondary text, which is cut in the middle so both of its ends show. Their widths come
+//! from all the items, so they stay put while the query narrows the list. Other items show
+//! their secondary text at the right.
 
 use super::list::{ListAction, Look, Rows};
 use super::textfield::{FieldAction, TextField};
@@ -43,11 +49,14 @@ pub struct PaletteItem {
     /// A chip after the text: its word and its colours (a connection's environment, as a word
     /// and not only as the dot's colour).
     pub tag: Option<(String, Swatch)>,
+    /// A short word in a column of its own before the secondary text (a connection's engine).
+    /// Items that have one are laid out in columns.
+    pub kind: String,
 }
 
 impl PaletteItem {
     pub fn new(text: &str, secondary: &str) -> PaletteItem {
-        PaletteItem { text: text.into(), secondary: secondary.into(), color: None, extra: String::new(), tag: None }
+        PaletteItem { text: text.into(), secondary: secondary.into(), color: None, extra: String::new(), tag: None, kind: String::new() }
     }
 }
 
@@ -62,8 +71,72 @@ pub enum PaletteAction {
 }
 
 /// The room between an item's text and its secondary text at the right, logical pixels: wider
-/// than a tree's, as the switcher's details are a column of their own.
+/// than a tree's, as the switcher's details are a column of their own. Columns are as far
+/// apart.
 const DETAIL_GAP: f32 = 16.0;
+/// The most of a row the text's column takes; a longer text is cut.
+const TEXT_COLUMN: f32 = 0.4;
+/// The least room the secondary text keeps in columns: below it the kind's column goes first.
+const DETAIL_LEAST: f32 = 120.0;
+
+/// Where the columns of items with a kind start, as offsets from the row's inner left edge,
+/// from the widths of all the items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Columns {
+    text: i32,
+    tag: i32,
+    kind: i32,
+    detail: i32,
+}
+
+impl Columns {
+    /// The columns for `items` in rows `w` wide (inside their padding), or `None` when no item
+    /// has a kind. A dot's place is kept on every row once one has a dot, so the texts line up.
+    fn of(ui: &mut Ui, items: &[PaletteItem], w: i32) -> Option<Columns> {
+        if items.iter().all(|it| it.kind.is_empty()) {
+            return None;
+        }
+        let gap = ui.px(DETAIL_GAP);
+        let text = if items.iter().any(|it| it.color.is_some()) { ui.px(DOT_SIZE + GAP) } else { 0 };
+        let widest = |ui: &mut Ui, f: &dyn Fn(&mut Ui, &PaletteItem) -> i32| items.iter().map(|it| f(ui, it)).max().unwrap_or(0);
+        let text_w = widest(ui, &|ui, it| ui.text.measure(&it.text, Face::Sans).ceil() as i32).min((w as f32 * TEXT_COLUMN) as i32);
+        let tag_w = widest(ui, &|ui, it| it.tag.as_ref().map_or(0, |(word, _)| chip_width(ui, word, Face::Tiny)));
+        let kind_w = widest(ui, &|ui, it| ui.text.measure(&it.kind, Face::MonoTiny).ceil() as i32);
+        let tag = text + text_w + gap;
+        let kind = if tag_w > 0 { tag + tag_w + gap } else { tag };
+        // A narrow palette gives up the kind's column before the secondary text's room.
+        let detail = if w - (kind + kind_w + gap) >= ui.px(DETAIL_LEAST) { kind + kind_w + gap } else { kind };
+        Some(Columns { text, tag, kind: if detail > kind { kind } else { -1 }, detail })
+    }
+}
+
+/// Draws one result in its row `r` in `cols`: the dot, the text with its `marks`, the tag, the
+/// kind and the secondary text, the last two brighter in the cursor's row (`lit`).
+fn draw_columns(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &[usize], lit: bool, cols: Columns) {
+    let t = ui.theme;
+    let pad = ui.px(ITEM_INSET);
+    let (x0, right) = (r.x + pad, r.right() - pad);
+    if let Some(color) = it.color {
+        dot(c, ui, r, x0, DOT_SIZE, color, true);
+    }
+    // The matched characters are bolder, so wider than the column was measured: the text may
+    // take half the gap after it.
+    let marked = Marked { text: &it.text, face: Face::Sans, marks, color: t.fg, mark: t.accent_text };
+    draw_marked(c, ui, (x0 + cols.text, ui.text_y(r, Face::Sans)), marked, cols.tag - cols.text - ui.px(DETAIL_GAP / 2.0));
+    if let Some((word, swatch)) = &it.tag {
+        chip(c, ui, r, x0 + cols.tag, word, Face::Tiny, *swatch);
+    }
+    let (kind_color, detail_color) = if lit { (t.fg_muted, t.fg_muted) } else { (t.fg_faint, t.fg_muted) };
+    if cols.kind >= 0 && !it.kind.is_empty() {
+        let w = cols.detail - cols.kind - ui.px(DETAIL_GAP);
+        ui.text.draw(c, (x0 + cols.kind, ui.text_y(r, Face::MonoTiny)), &it.kind, Face::MonoTiny, kind_color, w);
+    }
+    let room = right - (x0 + cols.detail);
+    if room > 0 && !it.secondary.is_empty() {
+        let shown = ui.text.fit_middle(&it.secondary, Face::Small, room).into_owned();
+        ui.text.draw(c, (x0 + cols.detail, ui.text_y(r, Face::Small)), &shown, Face::Small, detail_color, room);
+    }
+}
 
 /// Draws one result in its row `r`: the dot, the text with its `marks`, the tag, and the
 /// secondary text at the right, brighter in the cursor's row (`lit`).
@@ -157,6 +230,11 @@ impl Palette {
                 self.rows.cursor = Some(k);
             }
         }
+    }
+
+    /// What the empty field says (items that arrived late, and how many).
+    pub fn set_placeholder(&mut self, s: &str) {
+        self.field.set_placeholder(s);
     }
 
     /// What shows when nothing matches.
@@ -326,10 +404,14 @@ impl Palette {
             c.set_clip(was);
         }
         let look = Look { focused: true, inset: 0.0, gap: true, marked: None };
+        let cols = Columns::of(ui, &self.items, r.w - 2 * ui.px(ITEM_INSET));
         let (items, ranked) = (&self.items, &self.ranked);
         self.rows.draw_with(c, ui, look, |c, ui, i, rr, lit| {
             let (k, marks) = &ranked[i];
-            draw_item(c, ui, rr, &items[*k], marks, lit.focused);
+            match cols {
+                Some(cols) => draw_columns(c, ui, rr, &items[*k], marks, lit.focused, cols),
+                None => draw_item(c, ui, rr, &items[*k], marks, lit.focused),
+            }
         });
     }
 
@@ -479,6 +561,34 @@ mod tests {
         p.set_query("shop");
         assert_eq!(p.results().map(|(it, _)| it.text.clone()).collect::<Vec<_>>(), ["shop-pg"]);
         let _ = (&mut ui, &mut host);
+    }
+
+    /// Items with a kind are laid out in columns from the widths of all the items, a dot's place
+    /// kept on every row; a long text is cut at the column's limit, and a narrow palette gives up
+    /// the kind's column first. Items without a kind keep the plain layout.
+    #[test]
+    fn items_with_a_kind_in_columns() {
+        let (Some(mut text), theme) = (Text::for_test(14.0), Theme::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let item = |name: &str, kind: &str, color: Option<u32>| PaletteItem { kind: kind.into(), color, ..PaletteItem::new(name, "10.0.4.12 · erp") };
+        let tag = Some(("staging".to_string(), theme.dev.tinted()));
+        let items = vec![item("ERP", "mssql", Some(theme.red)), PaletteItem { tag, ..item("Bookings TEST", "postgres", None) }];
+        let cols = Columns::of(&mut ui, &items, 560).expect("columns");
+        let gap = ui.px(DETAIL_GAP);
+        assert_eq!(cols.text, ui.px(DOT_SIZE + GAP), "the dot's place, also on the row without one");
+        assert_eq!(cols.tag, cols.text + ui.text.measure("Bookings TEST", Face::Sans).ceil() as i32 + gap, "after the widest text");
+        assert_eq!(cols.kind, cols.tag + chip_width(&mut ui, "staging", Face::Tiny) + gap);
+        assert_eq!(cols.detail, cols.kind + ui.text.measure("postgres", Face::MonoTiny).ceil() as i32 + gap);
+        let long = vec![item(&"Monthly reporting warehouse ".repeat(4), "mssql", None)];
+        assert_eq!(Columns::of(&mut ui, &long, 560).unwrap().tag, (560.0 * TEXT_COLUMN) as i32 + gap, "a long text is cut");
+        let narrow = Columns::of(&mut ui, &items, 300).unwrap();
+        assert_eq!((narrow.kind, narrow.detail), (-1, cols.kind), "no room for the kind's column");
+        assert_eq!(Columns::of(&mut ui, &[PaletteItem::new("shop-pg", "postgres")], 560), None);
+        // Drawn in a window too narrow for the panel's width.
+        let mut p = Palette::new(items, "");
+        let mut buf = vec![0u32; 320 * 600];
+        p.draw(&mut Canvas::new(&mut buf, 320, 600), &mut ui, Rect::new(0, 0, 320, 600));
+        assert_eq!(p.results().count(), 2);
     }
 
     /// Items the caller found past their line count for the query they were found for: after

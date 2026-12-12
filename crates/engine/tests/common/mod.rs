@@ -153,7 +153,7 @@ impl Harness {
     /// Sends `sql` to run in `tab` for the grid, cut into batches; the run's number.
     pub fn send_run(&mut self, tab: TabId, sql: impl Into<String>) -> RunId {
         let run = self.run_id();
-        self.send(Command::Run { tab, run, sql: sql.into(), delivery: Delivery::Grid, split: Split::Batches, range: None });
+        self.send(Command::Run { tab, run, sql: sql.into(), delivery: Delivery::Grid, split: Split::Batches, range: None, history: true });
         run
     }
 

@@ -13,14 +13,19 @@
 //! text, then bytes. The collations that compare dates and times as what they mean
 //! ([`crate::collate`]) sit on top of it, and sorting on top of both
 //! ([`crate::result::view::compare_cells`]).
+//!
+//! The grid shows times with an offset with one fraction width per column, and in local time if
+//! asked ([`write_time`]).
 
 mod decimal;
 mod text;
+mod time;
 
 use std::cmp::Ordering;
 
 pub use self::decimal::Decimal;
 pub use self::text::{write_display, write_f64, write_plain};
+pub use self::time::{MAX_FRACTION, Zone, fraction_digits, write_time};
 use crate::driver::ColumnKind;
 
 /// One decoded cell, borrowing from its chunk.

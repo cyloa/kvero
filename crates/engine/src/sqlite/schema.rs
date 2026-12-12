@@ -170,7 +170,7 @@ fn columns(conn: &Connection, schema: &str, table: &str) -> rusqlite::Result<Vec
                 KeyKind::None
             };
             let kind = ColumnKind::from_type_name(Engine::Sqlite, &type_name);
-            ColumnInfo { name, type_name, kind, nullable: !notnull && !(pk && key_not_null), key }
+            ColumnInfo { name, type_name, kind, nullable: !notnull && !(pk && key_not_null), key, description: None }
         })
         .collect())
 }

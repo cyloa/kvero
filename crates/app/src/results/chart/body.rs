@@ -139,7 +139,8 @@ impl ResultView {
 
     /// Draws the result's body: the chart's pane in `chart` where it shows, and the grid in
     /// `grid_r` where it shows (the grid's place, or under the chart in the split view), with
-    /// the cursor put where Enter on the chart asked. The part with the keys is drawn focused.
+    /// the cursor put where Enter on the chart asked, and its times as they read now. The part
+    /// with the keys is drawn focused.
     pub fn draw_body(&mut self, c: &mut Canvas, ui: &mut Ui, chart: Rect, grid_r: Rect, focused: bool) {
         if self.chart.shown {
             let keys = self.chart.has_keys();
@@ -150,6 +151,7 @@ impl ResultView {
         }
         let to = self.chart.to_grid.take();
         let keys = !self.chart.has_keys();
+        self.sync_times(ui.text);
         let (grid, src) = self.grid_and_source();
         grid.focused = focused && keys;
         if let Some(cell) = to {

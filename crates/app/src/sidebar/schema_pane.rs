@@ -51,6 +51,11 @@ impl Sidebar {
         self.folded.contains(SCHEMA_KEY)
     }
 
+    /// Whether (x, y) is over the schema tree as last drawn (never while the pane is shut).
+    pub fn over_tree(&self, x: f64, y: f64) -> bool {
+        self.tree_rect.contains(x, y)
+    }
+
     /// Folds the schema pane shut or opens it. A shut pane has no tree to hold the keys: they
     /// stay on its header.
     fn fold_schema(&mut self, shut: bool) {

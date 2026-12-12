@@ -688,6 +688,43 @@ fn the_run_before_leaves_its_chart_only() {
     assert!(second.chart.for_next_run(false).is_none());
 }
 
+/// The same block run a day before is grouped as the chart was, its times moved forward a day
+/// onto the chart's, and drawn under it with its series named so; in place of the run before,
+/// and the run before in its place.
+#[test]
+fn the_day_before_is_drawn_on_the_charts_times() {
+    let mut r = charted(per_host(), Choice::default());
+    let day_before = result(
+        &[("ts", ColumnKind::Timestamp), ("host", ColumnKind::Text), ("n", ColumnKind::Integer)],
+        &[&[Some("2026-12-02 08:00:00"), Some("a"), Some("2")], &[Some("2026-12-02 09:00:00"), Some("b"), Some("4")]],
+    );
+    assert_eq!(r.chart.set_shifted(Shift::Day, Shift::Day.secs(), &day_before), Ok(true));
+    assert_eq!(r.chart.shifted(), Some(Shift::Day));
+    assert_eq!(r.chart.widget().previous_series(), ["a (a day before)", "b (a day before)"]);
+    let drawn = r.chart.drawn_chart().unwrap().time_base;
+    let (_, moved) = r.chart.shifted.as_ref().unwrap();
+    assert_eq!(moved.chart.time_base, drawn, "08:00 a day before is drawn at 08:00");
+    // The run before takes its place, and it the run before's.
+    let before = charted(per_host(), Choice::default()).chart.for_next_run(true).unwrap();
+    r.chart.set_before(before);
+    assert!(r.chart.toggle_compare());
+    assert_eq!((r.chart.shifted(), r.chart.widget().previous_name()), (None, None));
+    assert_eq!(r.chart.set_shifted(Shift::Week, Shift::Week.secs(), &day_before), Ok(true));
+    assert!(!r.chart.comparing());
+    assert_eq!(r.chart.widget().previous_name(), Some("a week before"));
+    // Turned off, nothing is drawn under the chart.
+    r.chart.clear_shifted();
+    assert!(r.chart.shifted().is_none() && !r.chart.widget().has_previous());
+    // No rows that day: on, with nothing to draw.
+    let none = result(&[("ts", ColumnKind::Timestamp), ("host", ColumnKind::Text), ("n", ColumnKind::Integer)], &[]);
+    assert_eq!(r.chart.set_shifted(Shift::Day, Shift::Day.secs(), &none), Ok(false));
+    assert_eq!(r.chart.shifted(), Some(Shift::Day));
+    assert!(r.chart.widget().previous_series().is_empty());
+    // A result of other columns gives no chart.
+    let other = result(&[("host", ColumnKind::Text), ("n", ColumnKind::Integer)], &[&[Some("a"), Some("1")]]);
+    assert!(r.chart.set_shifted(Shift::Day, Shift::Day.secs(), &other).is_err());
+}
+
 /// Several value columns and no column naming series: the legend is headed "Values".
 #[test]
 fn a_legend_of_value_columns_has_a_title() {

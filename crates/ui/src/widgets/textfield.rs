@@ -52,7 +52,7 @@ pub use words::{word_at, word_left, word_right};
 use super::scroll::ScrollView;
 use super::{Host, Input, KeyInput, Reply, Ui};
 use crate::canvas::Rect;
-use crate::text::Face;
+use crate::text::{Face, Text};
 use crate::window::{Ime, ImePurpose, Key, MouseButton, NamedKey};
 use buffer::buffer;
 use cosmic_text::{Attrs, AttrsList, Buffer, BufferLine, Edit, Editor, LineEnding, Metrics, Shaping};
@@ -313,6 +313,22 @@ impl TextField {
     pub fn select_all(&mut self) {
         let end = self.end();
         self.select(Pos::default(), end);
+    }
+
+    /// A right click at (x, y), before the menu it opens: the caret goes to the place clicked,
+    /// so what the menu puts in goes there. A click inside the selection keeps it, as the menu
+    /// is for it; one outside the field changes nothing. Whether the caret moved.
+    pub fn caret_to_point(&mut self, text: &mut Text, x: f64, y: f64) -> bool {
+        if !self.frame.contains(x, y) {
+            return false;
+        }
+        let p = self.hit(text, x, y);
+        if self.selection().is_some_and(|(a, b)| a <= p && p <= b) || (p == self.cursor && p == self.anchor) {
+            return false;
+        }
+        self.preedit = None;
+        self.set_cursor(p);
+        true
     }
 
     /// The preedit the input method is composing, if any.

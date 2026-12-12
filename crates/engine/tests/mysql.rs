@@ -170,7 +170,7 @@ fn types_and_more(o: Other) {
     let statement = "SELECT 7 \\W AS b, 8 \\u app; AS c";
     let batches = kvero_core::sql::run_at(Dialect::Mysql, statement, 0);
     let run = h.run_id();
-    h.send(Command::Run { tab: 1, run, sql: statement.into(), delivery: Delivery::Grid, split: Split::Single { batches }, range: None });
+    h.send(Command::Run { tab: 1, run, sql: statement.into(), delivery: Delivery::Grid, split: Split::Single { batches }, range: None, history: true });
     let o = h.collect(1, false, T);
     assert_eq!(o.rows(0), [["7", "8"]], "{:?}", o.summary.error);
 
@@ -257,7 +257,7 @@ fn mysql_client_commands_are_carried_out() {
         let r = found.last().expect("a statement").sql.clone();
         let batches = found.iter().map(|b| b.from(r.start)).collect();
         let run = h.run_id();
-        h.send(Command::Run { tab: 1, run, sql: editor[r].into(), delivery: Delivery::Grid, split: Split::Single { batches }, range: None });
+        h.send(Command::Run { tab: 1, run, sql: editor[r].into(), delivery: Delivery::Grid, split: Split::Single { batches }, range: None, history: true });
         let o = h.collect(1, false, T);
         assert!(o.summary.error.is_none(), "{:?}", o.summary.error);
         if on == "here" {

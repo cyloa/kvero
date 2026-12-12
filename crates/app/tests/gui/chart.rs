@@ -743,6 +743,222 @@ fn the_zoom_becomes_the_tabs_time_range_and_runs_again() {
     assert_eq!(r.tab().time_range(), Some(TimeRange::Between(second)));
 }
 
+/// An answer of the fake query API to `req`: a row every six hours of the timespan the request
+/// asks for (without one, of 2026-01-01), of host web-6, its value the hour of the day plus ten
+/// for each day since 1970 mod 7, so that the same hour of another day differs. After `slow`
+/// it waits, for a cancel.
+#[cfg(unix)]
+fn rows_in_timespan(req: &kvero_testkit::Recorded, slow: bool) -> kvero_testkit::Answer {
+    use super::azure_logs::recorded;
+    if req.method == "GET" {
+        return recorded("meta-la-cut.json");
+    }
+    let body: Value = serde_json::from_slice(&req.body).unwrap();
+    if body["query"].as_str().is_some_and(|q| q.starts_with("Usage |")) {
+        return recorded("usage-la.json");
+    }
+    let range = body["timespan"].as_str().unwrap_or("2026-01-01T00:00:00Z/2026-01-02T00:00:00Z");
+    let range = kvero_core::driver::AbsoluteRange::parse(range).expect("a timespan");
+    let step = 6 * 3600;
+    let mut rows = Vec::new();
+    let mut at = range.start.0.div_euclid(step) * step;
+    while at <= range.end.0 {
+        if at >= range.start.0 {
+            let t = kvero_core::driver::UtcTime(at).iso();
+            let v = at.div_euclid(86_400) % 7 * 10 + at.rem_euclid(86_400) / 3600;
+            rows.push(format!(r#"["{t}","web-6",{v}]"#));
+        }
+        at += step;
+    }
+    let json = format!(
+        r#"{{"tables":[{{"name":"PrimaryResult","columns":[{{"name":"t","type":"datetime"}},{{"name":"s","type":"string"}},{{"name":"v","type":"long"}}],"rows":[{}]}}]}}"#,
+        rows.join(",")
+    );
+    let answer = kvero_testkit::Answer::json(200, json);
+    if slow { answer.delay(Duration::from_secs(10)) } else { answer }
+}
+
+/// On Azure Monitor Logs, a chart over time compares with the day or the week before: its
+/// block runs once more over its run's range moved back, sent as that run's timespan while the
+/// tab's range stays, and that run's series are drawn under the chart's, named so, every row of
+/// it (its pages of two rows each are fetched as they pause). Chosen again it goes; a run of it
+/// under way is cancelled with Esc. A result whose query sets its own times is not offered it.
+/// The history does not keep the comparison's runs.
+#[cfg(unix)]
+#[test]
+fn compare_with_the_day_or_the_week_before() {
+    use super::azure_logs::{WS, fake_az, timespan};
+    use kvero::results::chart::shifted::Shift;
+    use kvero_core::driver::{AbsoluteRange, TimeRange, UtcTime};
+    use kvero_testkit::FakeHttps;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let slow = Arc::new(AtomicBool::new(false));
+    let slow_too = slow.clone();
+    let fake = FakeHttps::start(move |req| rows_in_timespan(req, slow_too.load(Ordering::SeqCst)));
+    let az_dir = tempfile::tempdir().unwrap();
+    let logs = format!(
+        "[[connection]]\nid = \"logs\"\nname = \"Shop telemetry\"\nengine = \"azure-logs\"\nworkspace = \"{WS}\"\nendpoint = \"{}\"\ntls_ca = \"{}\"\ntimespan = \"P1D\"\n",
+        fake.url(),
+        fake.ca_file().display()
+    );
+    let settings = Settings { azure_cli: Some(fake_az(az_dir.path())), row_page: 2, ..Settings::default() };
+    let Some(mut r) = Rig::builder().connections(&logs).settings(settings).start() else { return };
+    r.focus(Focus::Editor);
+    r.run_to_end("AppRequests | summarize v = count() by bin(TimeGenerated, 6h), s");
+    let rows = res(&r).set.rows();
+    assert!(rows > 2, "the grid fetched every page: {rows}");
+    r.focus(Focus::Results);
+    r.key(NamedKey::F4, NONE);
+    assert_eq!(res(&r).chart.drawn(), Some((Kind::Time, Stacking::Unstacked)));
+    assert_eq!(series(&r), ["web-6"]);
+    let sent = res(&r).range.and_then(|x| x.sent).expect("the run sent a range");
+    let key = res(&r).key();
+    let queries = |fake: &FakeHttps| fake.requests().iter().filter(|q| q.method == "POST" && !String::from_utf8_lossy(&q.body).contains("Usage |")).count();
+    assert_eq!(queries(&fake), 1);
+
+    // The day before: its own run, over the range a day back, drawn dashed under the chart.
+    more_menu(&mut r);
+    assert_eq!(menu_item(&r, "Compare with the day before"), Some((true, Some(false))));
+    assert_eq!(menu_item(&r, "Compare with the week before"), Some((true, Some(false))));
+    r.menu_pick("Compare with the day before");
+    r.pump_until("the comparison", |r| r.tab().comparing().is_none());
+    assert_eq!(queries(&fake), 2);
+    let day = AbsoluteRange { start: UtcTime(sent.start.0 - 86_400), end: UtcTime(sent.end.0 - 86_400) };
+    assert_eq!(timespan(&fake, 1), Some(day.iso()), "the range a day back is the timespan sent");
+    assert_eq!(r.tab().time_range(), Some(TimeRange::Last(Duration::from_secs(86_400))), "the tab's range stays");
+    assert_eq!(r.tab().results().len(), 1);
+    assert_eq!(res(&r).key(), key, "the result stays the one that shows");
+    assert_eq!(res(&r).chart.shifted(), Some(Shift::Day));
+    assert_eq!(res(&r).chart.widget().previous_series(), ["web-6 (a day before)"]);
+    assert_eq!(r.notice(), Some(format!("Dashed: a day before ({rows} rows)").as_str()), "every page of it");
+    let history = History::open(&history_path(r.dir.path()), HistoryLimits::default()).unwrap();
+    assert_eq!(history.len(), Ok(1), "the history keeps the user's run, not the comparison");
+    drop(history);
+    more_menu(&mut r);
+    assert_eq!(menu_item(&r, "Compare with the day before"), Some((true, Some(true))));
+    r.menu_pick("Compare with the day before");
+    assert!(!res(&r).chart.widget().has_previous() && res(&r).chart.shifted().is_none(), "turned off");
+    assert_eq!(queries(&fake), 2);
+
+    // The week before, slow: it runs (the tab is busy), and Esc cancels it.
+    slow.store(true, Ordering::SeqCst);
+    more_menu(&mut r);
+    r.menu_pick("Compare with the week before");
+    assert_eq!(r.tab().comparing(), Some((key, Shift::Week)));
+    assert!(r.tab().activity().running());
+    assert!(r.status().iter().any(|s| s == "comparing with the week before… · Esc cancels"), "{:?}", r.status());
+    r.pump_until("the request", |_| queries(&fake) == 3);
+    let week = AbsoluteRange { start: UtcTime(sent.start.0 - 7 * 86_400), end: UtcTime(sent.end.0 - 7 * 86_400) };
+    assert_eq!(timespan(&fake, 2), Some(week.iso()));
+    r.focus(Focus::Editor);
+    r.key(NamedKey::Escape, NONE);
+    r.pump_until("the cancel", |r| r.tab().comparing().is_none());
+    assert_eq!(r.notice(), Some("Compare with the week before: cancelled"));
+    assert!(!res(&r).chart.widget().has_previous() && !r.tab().busy());
+    slow.store(false, Ordering::SeqCst);
+    r.focus(Focus::Results);
+    more_menu(&mut r);
+    r.menu_pick("Compare with the week before");
+    r.pump_until("the comparison", |r| r.tab().comparing().is_none());
+    assert_eq!(res(&r).chart.widget().previous_series(), ["web-6 (a week before)"]);
+    assert_eq!(timespan(&fake, 3), Some(week.iso()));
+
+    // Run again, the result is a new one, without it. Its query setting its own times, the
+    // range is not sent and nothing would move back: not offered.
+    // (The grid shows while it runs, and fetches its pages.)
+    r.key(NamedKey::F4, NONE);
+    r.set_time_range(TimeRange::Query);
+    r.focus(Focus::Editor);
+    r.run_to_end("AppRequests | where TimeGenerated > ago(1d) | summarize v = count() by bin(TimeGenerated, 6h), s");
+    r.focus(Focus::Results);
+    r.key(NamedKey::F4, NONE);
+    assert!(res(&r).chart.shown());
+    assert!(res(&r).range.is_some_and(|x| x.sent.is_none()), "{:?}", res(&r).range);
+    assert!(!res(&r).chart.widget().has_previous());
+    more_menu(&mut r);
+    assert_eq!(menu_item(&r, "Compare with the day before"), None);
+    assert_eq!(menu_item(&r, "Compare with the week before"), None);
+}
+
+/// A chart from where the profile connected before it was pointed at another workspace does
+/// not compare with the day or the week before: its block run again would read the new
+/// workspace and draw its data under the old one's. Not offered, and chosen from a menu that
+/// opened before the change, nothing is sent.
+#[cfg(unix)]
+#[test]
+fn no_comparison_from_before_the_profile_moved() {
+    use super::azure_logs::{WS, fake_az};
+    use kvero_testkit::FakeHttps;
+
+    let fake = FakeHttps::start(|req| rows_in_timespan(req, false));
+    let az_dir = tempfile::tempdir().unwrap();
+    let logs = format!(
+        "[[connection]]\nid = \"logs\"\nname = \"Shop telemetry\"\nengine = \"azure-logs\"\nworkspace = \"{WS}\"\nendpoint = \"{}\"\ntls_ca = \"{}\"\ntimespan = \"P1D\"\n",
+        fake.url(),
+        fake.ca_file().display()
+    );
+    let settings = Settings { azure_cli: Some(fake_az(az_dir.path())), ..Settings::default() };
+    let Some(mut r) = Rig::builder().connections(&logs).settings(settings).start() else { return };
+    r.focus(Focus::Editor);
+    r.run_to_end("AppRequests | summarize v = count() by bin(TimeGenerated, 6h), s");
+    r.focus(Focus::Results);
+    r.key(NamedKey::F4, NONE);
+    let queries = |fake: &FakeHttps| fake.requests().iter().filter(|q| q.method == "POST" && !String::from_utf8_lossy(&q.body).contains("Usage |")).count();
+    more_menu(&mut r);
+    assert_eq!(menu_item(&r, "Compare with the day before"), Some((true, Some(false))));
+
+    let text = std::fs::read_to_string(connections_path(r.dir.path())).unwrap();
+    r.rewrite_config(&text.replace(WS, "11111111-2222-4333-8444-555555555555"));
+    assert!(res(&r).profile.changed());
+    r.menu_pick("Compare with the day before");
+    assert!(r.tab().comparing().is_none() && !r.tab().busy());
+    assert!(r.notice().is_some_and(|n| n.starts_with("This result came from where the connection's profile connected before")), "{:?}", r.notice());
+    r.settle(Duration::from_millis(200));
+    assert_eq!(queries(&fake), 1, "nothing sent");
+    more_menu(&mut r);
+    assert_eq!(menu_item(&r, "Compare with the day before"), None);
+    assert_eq!(menu_item(&r, "Compare with the week before"), None);
+}
+
+/// A tab reopened with its chart writes it into the statement it ran from. Reopened after its
+/// text changed since, the chart is not written into the statement that took the old one's
+/// place (the reopened editor counts its text's versions from the start, so a version the
+/// result was good for can name the new text): the result's statement is nowhere in the text,
+/// so the menu does not offer to write it.
+#[test]
+fn a_reopened_tab_writes_its_chart_only_into_its_statement() {
+    let Some(mut r) = hits() else { return };
+    // A tab of its own, whose editor's versions start where the reopened one's do.
+    r.chord("t", M::CONTROL);
+    r.focus(Focus::Editor);
+    r.run_to_end("SELECT ts, n FROM hits;");
+    r.focus(Focus::Results);
+    r.key(NamedKey::F4, NONE);
+    let reopen = |r: &mut Rig| {
+        r.focus(Focus::Editor);
+        r.chord("w", M::CONTROL);
+        r.chord("T", M::CONTROL | M::SHIFT);
+        assert!(r.tab().current_result().is_some(), "it came back with its result");
+        r.focus(Focus::Results);
+        assert!(res(r).chart.shown());
+    };
+
+    reopen(&mut r);
+    more_menu(&mut r);
+    r.menu_pick("Write the chart into the query");
+    let written = r.active_editor_mut().text();
+    assert!(written.starts_with("SELECT ts, n FROM hits;\n-- render "), "{written}");
+
+    let other = "SELECT host, n FROM hits WHERE n > 2;";
+    r.set_sql(other);
+    reopen(&mut r);
+    assert!(res(&r).source.is_none(), "its statement is not in the text");
+    more_menu(&mut r);
+    assert_eq!(menu_item(&r, "Write the chart into the query"), None);
+    assert_eq!(r.active_editor_mut().text(), other);
+}
+
 /// After Run all over two blocks, Alt+Enter on the zoomed chart of the second block's result
 /// runs that block alone over the zoom, not the whole text; its new result shows, as the chart
 /// it was (the kind picked for it from the menu, over its render hint).

@@ -16,10 +16,25 @@ use super::AppState;
 impl AppState {
     pub(super) fn key(&mut self, host: &mut dyn Host, k: &KeyInput, now: Instant) -> bool {
         use kvero_ui::window::{Key, NamedKey};
+        // Esc while a tab is dragged puts it back where it was pressed.
+        if k.key == Key::Named(NamedKey::Escape) && self.strip.dragging() {
+            if let Some((from, to)) = self.strip.cancel_drag() {
+                self.move_tab(from, to);
+            }
+            self.let_go_of_tab();
+            return true;
+        }
         let focus = self.focus_in_use();
         // The find bar's own keys come before the application's (Enter steps, not runs).
         if focus == Focus::Find && !k.mods.control_key() && matches!(k.key, Key::Named(NamedKey::Enter | NamedKey::ArrowUp | NamedKey::ArrowDown)) {
             return self.find_input(host, &Input::Key(k.clone()), now);
+        }
+        // Alt+1 … in the editor of a tab on Azure Monitor Logs: a starter query.
+        if focus == Focus::Editor
+            && let Some(i) = crate::starters::key_index(k)
+            && self.starter_key(host, i)
+        {
+            return true;
         }
         // Ctrl+C in the messages is theirs: they copy their selection, as the cell viewer does.
         let messages = focus == Focus::Results && self.tabs.active().view() == View::Messages;

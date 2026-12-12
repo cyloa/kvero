@@ -309,15 +309,11 @@ impl Rig {
         self.key(NamedKey::Enter, NONE);
     }
 
-    /// Ctrl+W on the active tab asks before closing it because of its text; the question is
-    /// closed again.
-    pub fn ctrl_w_asks(&mut self) -> bool {
-        self.chord("w", kvero_ui::window::ModifiersState::CONTROL);
-        let asks = super::asks_to_close(self);
-        if asks {
-            self.key(NamedKey::Escape, NONE);
-        }
-        asks
+    /// Whether the active tab holds text in neither its file nor the history: once it closes,
+    /// only Ctrl+Shift+T brings it back.
+    pub fn text_only_here(&mut self) -> bool {
+        let tab = self.tab().id();
+        self.app.text_only_in_tab(tab)
     }
 
     // The engine's part ----------------------------------------------------------------------

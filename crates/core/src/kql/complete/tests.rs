@@ -85,8 +85,10 @@ fn extend_offers_the_columns_before_it() {
 
 #[test]
 fn nothing_after_a_dot_in_strings_comments_and_numbers() {
-    assert_eq!(at("AppRequests | where Properties.‸").want, Want::Nothing);
-    assert_eq!(at("AppRequests | where Properties.a‸").want, Want::Nothing);
+    // After a `.` that is not a `dynamic` column's.
+    assert_eq!(at("AppRequests | where Name.‸").want, Want::Nothing);
+    assert_eq!(at("AppRequests | where Name.a‸").want, Want::Nothing);
+    assert_eq!(at("AppRequests | where strcat(Name).‸").want, Want::Nothing);
     assert_eq!(at("AppRequests | where Name == 'ab‸").want, Want::Nothing);
     assert_eq!(at("AppRequests | where Name == 'a‸b'").want, Want::Nothing);
     assert_eq!(at("// a comm‸").want, Want::Nothing);
@@ -98,6 +100,38 @@ fn nothing_after_a_dot_in_strings_comments_and_numbers() {
     assert_eq!(at("datatable (a: int) [‸").want, Want::Nothing);
     // After a closed string there is room for more.
     assert_eq!(columns("AppRequests | where Name == 'ab' and ‸"), requests());
+}
+
+/// The keys of a `dynamic` column after `X.`, `X['` and deeper, with what they replace: from
+/// the `.` or the `[` on, as a key brings its own.
+#[test]
+fn after_a_dynamic_columns_dot_its_keys() {
+    let keys = |column: &str, path: &[&str]| Want::Keys { column: column.into(), path: path.iter().map(|p| p.to_string()).collect() };
+    let c = at("AppRequests | where Properties.‸");
+    assert_eq!((c.want, c.prefix.as_str(), c.replace), (keys("Properties", &[]), "", 30..31));
+    let c = at("AppRequests | where Properties.re‸gion == 'x'");
+    assert_eq!((c.want, c.prefix.as_str(), c.replace), (keys("Properties", &[]), "re", 30..37));
+    assert_eq!(at("AppRequests | where Properties.a.‸").want, keys("Properties", &["a"]));
+    assert_eq!(at("AppRequests | where Properties.a.b.c.‸").want, keys("Properties", &["a", "b", "c"]));
+    // Deeper than the keys are kept, nothing.
+    assert_eq!(at("AppRequests | where Properties.a.b.c.d.‸").want, Want::Nothing);
+    // Bracketed, also on the way.
+    let c = at("AppRequests | where Properties['re‸");
+    assert_eq!((c.want, c.prefix.as_str(), c.replace), (keys("Properties", &[]), "re", 30..34));
+    let c = at("AppRequests | where Properties['re‸gion']");
+    assert_eq!((c.want, c.prefix.as_str(), c.replace), (keys("Properties", &[]), "re", 30..40));
+    assert_eq!(at("AppRequests | where Properties['a b'].‸").want, keys("Properties", &["a b"]));
+    assert_eq!(at("AppRequests | where Properties.a['b'].‸").want, keys("Properties", &["a", "b"]));
+    assert_eq!(at("AppRequests | where ['Properties'].‸").want, keys("Properties", &[]));
+    // A `dynamic` column made in the pipes, and one of a table not known.
+    assert_eq!(at("AppRequests | extend d = Properties.a | where d.‸").want, keys("d", &[]));
+    assert_eq!(at("Unknown | where p.‸").want, keys("p", &[]));
+    // Not a column's: a known shape without it, a name with a space before `['`, a key after a
+    // call.
+    assert_eq!(at("AppRequests | where Missing.‸").want, Want::Nothing);
+    assert_eq!(at("AppRequests | project Properties | where Name.‸").want, Want::Nothing);
+    assert!(matches!(at("AppRequests | where Properties ['a‸").want, Want::Columns { .. }));
+    assert_eq!(at("AppRequests | where parse_json(Name).‸").want, Want::Nothing);
 }
 
 #[test]

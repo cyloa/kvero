@@ -61,7 +61,9 @@ rusqlite = { version = "0.42", default-features = false, features = ["bundled", 
 # that a profile with `tls_legacy` uses, for servers that know only outdated TLS, which rustls
 # does not speak (PLAN section 6, "Per engine").
 tiberius = { path = "../../vendor/tiberius", default-features = false, features = ["tds73", "rustls", "kvero-sspi"] }
-openssl = { version = "0.10.70", optional = true }
+# Any 0.10: the version built is the one in Cargo.lock, and `cargo deny check` fails on a RustSec
+# advisory against it. A minimum here would fall behind with the next advisory.
+openssl = { version = "0.10", optional = true }
 # For OpenSSL's `SSL_OP_LEGACY_SERVER_CONNECT`, which `openssl` has no name for.
 openssl-sys = { version = "0.9", optional = true }
 tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
@@ -89,7 +91,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # source with the app there (`openssl-src`: needs Perl and make at build time, nothing at run
 # time).
 [target.'cfg(windows)'.dependencies]
-openssl = { version = "0.10.70", features = ["vendored"], optional = true }
+openssl = { version = "0.10", features = ["vendored"], optional = true }
 
 [dev-dependencies]
 # This crate's own integration tests get `testing` through here.

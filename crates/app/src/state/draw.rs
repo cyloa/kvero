@@ -7,6 +7,7 @@ use kvero_core::driver::Engine as Kind;
 use kvero_core::result::ResultState;
 use kvero_engine::{TabState, TxState};
 use kvero_ui::canvas::{Canvas, Rect};
+use kvero_ui::icons::Icon;
 use kvero_ui::metrics::{CHECKBOX_SIZE, GAP, MARK_GAP, PANE_PAD, SMALL_DOT};
 use kvero_ui::text::Face;
 use kvero_ui::theme::Theme;
@@ -21,11 +22,16 @@ use crate::keymap::Focus;
 use crate::layout;
 use crate::results::View;
 use crate::sidebar::SideContent;
-use crate::tab::{Activity, QueryTab};
+use crate::tab::{Activity, News, QueryTab};
 use crate::time_range;
 
 use super::pointer::StatusCmd;
 use super::{AppState, Modal};
+
+/// The word on a tab whose transaction is open, and on one whose transaction failed (in the
+/// error colour as well, so the two differ without their colours).
+const TX_OPEN: &str = "TX";
+const TX_FAILED: &str = "TX!";
 
 impl AppState {
     /// Glides on (the default) or off (tests): every widget is drawn and given input with a
@@ -163,6 +169,14 @@ impl AppState {
             if let Some(work) = r.view_work() {
                 segs.push(Segment::left(work).dot(t.accent));
             }
+            // So that a screenshot of the grid is not read as UTC.
+            if r.local_time() && r.has_times() {
+                segs.push(Segment::left("times in local time"));
+            }
+        }
+        // A chart's comparison with the day or the week before, while it runs.
+        if let Some((_, shift)) = tab.comparing() {
+            segs.push(Segment::left(&format!("comparing with {}… · Esc cancels", shift.what())).dot(t.accent));
         }
         if let Some(job) = &self.export {
             let name = job.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -185,6 +199,11 @@ impl AppState {
         // A notice: muted, as a link would be in the accent; an error in red with its dot.
         if let Some(n) = &self.notice {
             segs.push(if n.error { Segment::right(&n.text).dot(t.error).colored(t.error) } else { Segment::right(&n.text) });
+        }
+        // A tab's name being typed: what Enter and Esc do.
+        if matches!(self.modals.last(), Some(Modal::Rename { .. })) {
+            segs.push(Segment::right("keeps the name").key("Enter"));
+            segs.push(Segment::right("keeps the old one").key("Esc"));
         }
         // A connection under the cursor in the sidebar: what Enter and Ctrl+Enter do with it.
         if self.focus == Focus::Sidebar && !self.sidebar.tree_focused {
@@ -242,9 +261,10 @@ impl AppState {
         }
         // Azure Monitor Logs: what the result cost on the server, and the time range it covers
         // (the one the run was sent with, made absolute at its start), else the running one's,
-        // else the tab's as chosen, which the next run is sent with ("last 24 hours"). The two
-        // times are of a result, the words of the tab: the bar over the editor always shows the
-        // tab's. A click opens the list of ranges, as the bar's box does.
+        // else the tab's as chosen, which the next run is sent with ("last 24 hours"), or "set in
+        // query" while the query under the caret filters on its own time. The two times are of a
+        // result, the words of the tab: the bar over the editor always shows the tab's. A click
+        // opens the list of ranges, as the bar's box does.
         let shown = tab.shown_or_last_result();
         if let Some(text) = shown.and_then(|r| r.stats.as_deref()).and_then(query_stats) {
             segs.push(Segment::right(&text).mono());
@@ -253,7 +273,9 @@ impl AppState {
             Some(range) => segs.push(Segment::right(&range.label()).mono().acts(StatusCmd::TimeRange)),
             None => {
                 if let Some(chosen) = tab.time_range() {
-                    segs.push(Segment::right(&chosen.label()).acts(StatusCmd::TimeRange));
+                    let every = tab.time_filter_here().is_some_and(|q| q.every());
+                    let next = if every { kvero_core::driver::TimeRange::Query } else { chosen };
+                    segs.push(Segment::right(&next.label()).acts(StatusCmd::TimeRange));
                 }
             }
         }
@@ -287,7 +309,8 @@ impl AppState {
     }
 
     /// The tab strip's tabs as they show at `now`: each by its name and connection, whether it
-    /// runs (with its clock) or connects, and its marks.
+    /// runs (with its clock) or connects, is pinned, and its marks: what came in since it
+    /// showed is a check mark, or the error's mark for a run that failed.
     fn strip_tabs(&mut self, now: Instant) -> Vec<StripTab> {
         let labels = self.tabs.labels();
         self.tabs
@@ -300,13 +323,29 @@ impl AppState {
                     Activity::Running { since } => Some(running_duration(now.saturating_duration_since(since))),
                     _ => None,
                 };
+                // An open transaction holds locks on the server whichever tab shows, so every
+                // tab says it, not only the status bar of the one that shows.
+                let badge = match t.tx() {
+                    TxState::Open => Some((TX_OPEN.to_string(), self.theme.warn)),
+                    TxState::Failed => Some((TX_FAILED.to_string(), self.theme.error)),
+                    TxState::Idle => None,
+                };
+                // A paused result's tab keeps the dot of a busy session, but news of its first
+                // rows comes first.
+                let paused = activity == Activity::Paused && t.news().is_none();
                 StripTab {
                     detail: connection,
                     env: look(&self.theme, t.connection()).colors,
-                    running: activity.busy() || activity == Activity::Connecting,
+                    running: activity.running() || paused || activity == Activity::Connecting,
                     elapsed,
                     modified: t.modified(),
                     fresh: t.is_proposed(),
+                    badge,
+                    news: t.news().map(|n| match n {
+                        News::Ended => (Icon::Check, self.theme.ok),
+                        News::Failed => (Icon::Error, self.theme.error),
+                    }),
+                    pinned: t.pinned(),
                     ..StripTab::new(&name)
                 }
             })
@@ -352,12 +391,17 @@ impl AppState {
         // A connection that asks before it writes draws a rail in its colour under the strip.
         let active = self.tabs.active();
         self.strip.rail = active.is_protected().then(|| look(&self.theme, active.connection()).dot(self.theme.prod.env));
-        let range = active.time_range().map(|r| (time_range::title(&r), self.range_box_look(now)));
+        let range = self.range_bar_text().map(|text| (text, self.range_box_look(now)));
         let controls = self.strip_controls();
+        let starters = self.listed_starters();
+        let language = match self.tabs.active().engine().language() {
+            kvero_core::driver::Language::Sql => "SQL",
+            kvero_core::driver::Language::Kql => "KQL",
+        };
         let mut ui = ui!(self, now);
         let mut l = self.panes.lay_out(&mut ui, body);
-        if let Some((label, _)) = &range {
-            l.range_box = time_range::box_rect(&mut ui, l.range_bar, label);
+        if let Some((text, _)) = &range {
+            l.range_box = time_range::box_rect(&mut ui, l.range_bar, &text.label);
         }
         let t = ui.theme;
         c.reset_clip();
@@ -385,20 +429,39 @@ impl AppState {
         self.sidebar.draw(c, &mut ui, l.sidebar, content, pane, wall);
         self.panes.side_split.draw(c, &mut ui, l.body);
         self.strip.set_tabs(strip_tabs);
+        // Tabs opened before the one that shows without showing (reopened at their places)
+        // move it along: the strip follows, here, so no way of opening a tab can miss it. Only
+        // a change scrolls it into view, so the strip still scrolls away from it.
+        let active = self.tabs.active_index();
+        if self.strip.active() != active {
+            self.strip.set_active(active);
+        }
+        // The tab whose name is typed stays in view (a narrower window could push it onto
+        // "+N"), so its field has a place.
+        if let Some(i) = self.modals.iter().find_map(|m| if let Modal::Rename { tab, .. } = m { self.tabs.index_of(*tab) } else { None }) {
+            self.strip.set_active(i);
+        }
         c.fill(l.tabs, t.chrome);
         self.strip.draw(c, &mut ui, l.tabs);
         if let Some((project, send_back)) = &mcp_bar {
             draw_mcp_bar(c, &mut ui, l.mcp_bar, l.mcp_switch, project, *send_back);
         }
-        if let Some((label, look)) = &range {
-            time_range::draw_bar(c, &mut ui, l.range_bar, l.range_box, label, *look);
+        if let Some((text, look)) = &range {
+            time_range::draw_bar(c, &mut ui, l.range_bar, l.range_box, text, *look);
         }
         let tab = self.tabs.active_mut();
         tab.editor.draw(c, &mut ui, l.editor);
+        // An empty editor on Azure Monitor Logs lists the starter queries, at the top of its
+        // room, over the keys while they show.
+        self.starters.begin();
+        let cols = keymap_columns(&ui, l.editor);
+        let top = l.editor.y + ui.px(if body.results { STARTERS_TOP } else { KEYMAP_TOP });
+        let under = self.starters.draw(c, &mut ui, l.editor, top, cols, &starters);
         if !body.results {
             // The keys, in the empty editor until the first keystroke.
-            if tab.editor.text().is_empty() {
-                draw_keymap(c, &mut ui, l.editor);
+            if tab.editor.field().is_empty() {
+                let title = if starters.is_empty() { format!("Write {language}, then:") } else { format!("Or write {language}, then:") };
+                draw_keymap(c, &mut ui, l.editor, under, &title);
             }
         } else {
             draw_results(c, &mut ui, &l, focus, now, tab, self.viewer_open.then_some(&mut self.viewer), &controls);
@@ -416,6 +479,12 @@ impl AppState {
         self.status.segments = segments;
         self.status.draw(c, &mut ui, l.status);
         for m in &mut self.modals {
+            // A name typed in place goes over its tab, where the strip was just drawn.
+            if let Modal::Rename { tab, edit } = m
+                && let Some(r) = self.tabs.index_of(*tab).and_then(|i| self.strip.tab_rect(i))
+            {
+                edit.place(r, l.tabs);
+            }
             m.overlay().draw(c, &mut ui, l.window);
         }
         // The chart setup closes once its result is gone.
@@ -536,9 +605,19 @@ const KEYMAP_KEY_GAP: f32 = 4.0;
 const KEYMAP_KEY_PAD: f32 = 4.0;
 const KEYMAP_ROW_PAD: f32 = 10.0;
 
-/// The keys, in the empty editor before anything ran: each as keycaps, right-aligned in a
-/// column, and what it does after it.
-fn draw_keymap(c: &mut Canvas, ui: &mut Ui, editor: Rect) {
+/// Where the starter queries begin in an editor that shows no keys (results show under it),
+/// logical: under its first line.
+const STARTERS_TOP: f32 = 40.0;
+
+/// The columns of the keys in the empty editor, which its starter queries share.
+fn keymap_columns(ui: &Ui, editor: Rect) -> crate::starters::Columns {
+    let keys_right = editor.x + ui.px(KEYMAP_LEFT) + ui.px(KEYMAP_KEYS_W);
+    crate::starters::Columns { keys_right, text_x: keys_right + ui.px(KEYMAP_GAP) }
+}
+
+/// The keys, in the empty editor before anything ran, from `top` under `title`: each as
+/// keycaps, right-aligned in a column, and what it does after it.
+fn draw_keymap(c: &mut Canvas, ui: &mut Ui, editor: Rect, top: i32, title: &str) {
     let t = ui.theme;
     let was = c.narrow_clip(editor);
     let lines: [(&[&str], &str); 7] = [
@@ -553,9 +632,9 @@ fn draw_keymap(c: &mut Canvas, ui: &mut Ui, editor: Rect) {
     let key_col = ui.px(KEYMAP_KEYS_W);
     let x0 = editor.x + ui.px(KEYMAP_LEFT);
     let row_h = (ui.line_h(Face::MonoTiny) + ui.px(KEYMAP_KEY_PAD)).max(ui.line_h(Face::Small)) + ui.px(KEYMAP_ROW_PAD);
-    let mut y = editor.y + ui.px(KEYMAP_TOP);
+    let mut y = top;
     let text_x = x0 + key_col + ui.px(KEYMAP_GAP);
-    ui.text.draw(c, (text_x, y), "Write SQL, then:", Face::Bold, t.fg, editor.right() - text_x);
+    ui.text.draw(c, (text_x, y), title, Face::Bold, t.fg, editor.right() - text_x);
     y += ui.line_h(Face::Bold) + ui.px(KEYMAP_TITLE_GAP);
     for (keys, what) in lines {
         let r = Rect::new(x0, y, key_col, row_h - ui.px(KEYMAP_ROW_PAD));

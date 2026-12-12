@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use kvero_core::driver::{Engine, TimeRange};
+use kvero_core::driver::{Engine, RangeAsk, TimeRange};
 
 use super::{Ask, CallRef};
 use crate::control::BridgeId;
@@ -31,6 +31,14 @@ pub struct Pending {
     /// The MCP client's name, as the card shows it, if it gave one.
     pub client: Option<String>,
     pub arrived: Instant,
+}
+
+impl Pending {
+    /// The time range the run asks for: the one the client named, sent as it is, else the
+    /// tab's, which gives way to a query that filters on its own time ([`RangeAsk`]).
+    pub fn range_ask(&self) -> Option<RangeAsk> {
+        self.range.map(|r| if self.range_asked { RangeAsk::Given(r) } else { RangeAsk::Tab(r) })
+    }
 }
 
 /// The most requests that wait for the user at once; more are refused.

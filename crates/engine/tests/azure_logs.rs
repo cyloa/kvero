@@ -29,7 +29,7 @@ use common::{Harness, Outcome, answers, options};
 use kvero_core::assist::check::Purpose;
 use kvero_core::assist::refusal;
 use kvero_core::config::{Cloud, Connection, SshAuth, SshProfile};
-use kvero_core::driver::{AbsoluteRange, ColumnKind, Engine as Kind, MessageLevel, RunRange, SqlPosition, Stage, TimeRange};
+use kvero_core::driver::{AbsoluteRange, ColumnKind, Engine as Kind, MessageLevel, RangeAsk, RunRange, SqlPosition, Stage, TimeRange};
 use kvero_core::export::{ExportFile, RowFormat, TsvOptions};
 use kvero_core::result::ResultState;
 use kvero_core::schema::{Recent, SchemaPart, SchemaPath, SchemaRequest};
@@ -217,10 +217,17 @@ fn serving(answer: impl Fn(&str) -> Answer + Send + Sync + 'static) -> Azure {
     azure(fake, FakeAz::numbered(3600), Target::Workspace, |_| {})
 }
 
-/// Runs `kql` in `tab` with the time range `range` and collects the run, every page fetched.
+/// Runs `kql` in `tab` with the tab's time range `range` and collects the run, every page
+/// fetched.
 fn run_kql(h: &mut Harness, tab: TabId, kql: &str, range: Option<TimeRange>) -> Outcome {
+    run_asking(h, tab, kql, range.map(RangeAsk::Tab))
+}
+
+/// Runs `kql` in `tab` with the time range `range` asks for and collects the run, every page
+/// fetched.
+fn run_asking(h: &mut Harness, tab: TabId, kql: &str, range: Option<RangeAsk>) -> Outcome {
     let run = h.run_id();
-    h.send(Command::Run { tab, run, sql: kql.into(), delivery: Delivery::Grid, split: Split::Batches, range });
+    h.send(Command::Run { tab, run, sql: kql.into(), delivery: Delivery::Grid, split: Split::Batches, range, history: true });
     h.collect(tab, true, T)
 }
 
@@ -242,7 +249,8 @@ fn ok(o: &Outcome) {
 
 /// A run is one POST of the block and the run's range, made absolute at its start; with the
 /// server-side timeout, render and statistics asked for, gzip, and the token. "Set in query"
-/// sends no range. The history keeps the range chosen and the one sent.
+/// sends no range. The history keeps the range chosen and the one sent, of the runs it is to
+/// keep.
 #[test]
 fn a_run_is_one_request_as_azure_wants_it() {
     let fake = FakeHttps::start(|_| recorded(200, "print-la.json"));
@@ -276,11 +284,55 @@ fn a_run_is_one_request_as_azure_wants_it() {
     assert_eq!(body_of(&a.fake.requests()[1]), json!({"query": "print 2"}), "no timespan for a range set in the query");
     assert_eq!(a.az.runs(), [LA], "one token, for Log Analytics, kept for the second run");
 
+    // A run the application makes on the side of the user's (a chart's comparison) is sent
+    // the same way, but the history does not keep it.
+    let run_id = a.h.run_id();
+    let given = Some(RangeAsk::Given(hour));
+    a.h.send(Command::Run { tab: 1, run: run_id, sql: "print 3".into(), delivery: Delivery::Grid, split: Split::Batches, range: given, history: false });
+    ok(&a.h.collect(1, true, T));
+    assert_eq!(a.fake.requests().len(), 3);
+
     a.h.stop();
     let history = History::open(&a.dir.path().join("state/history.db"), HistoryLimits::default()).unwrap();
     let runs = history.recent(Some("logs"), 10, str::to_string).unwrap();
     let kept: Vec<(String, Option<RunRange>)> = runs.into_iter().map(|(r, sql)| (sql, r.range)).collect();
     assert_eq!(kept, [("print 2".to_string(), Some(RunRange { chosen: TimeRange::Query, sent: None })), ("print 1".to_string(), Some(range))]);
+}
+
+/// A block that filters on its own time goes without the tab's range, each block of a Run all
+/// for itself; the history keeps the tab's range as chosen and the one the run's queries went
+/// with. A range given for the run goes with it whatever the block filters on.
+#[test]
+fn a_block_that_filters_on_time_goes_without_the_tabs_range() {
+    let mut a = serving(|_| recorded(200, "print-la.json"));
+    let hour = TimeRange::Last(Duration::from_secs(3600));
+    let timespans = |a: &Azure| a.fake.requests().iter().map(|r| body_of(r).get("timespan").and_then(|t| t.as_str()).map(str::to_string)).collect::<Vec<_>>();
+
+    let o = run_kql(&mut a.h, 1, "print timestamp = now() | where timestamp > ago(1h)", Some(hour));
+    ok(&o);
+    assert_eq!(o.range, Some(RunRange { chosen: hour, sent: None }));
+    assert_eq!(timespans(&a), [None]);
+
+    // Run all: the first block filters on time, the second does not, and is told last.
+    let o = run_kql(&mut a.h, 1, "print timestamp = now() | where timestamp > ago(1d)\n\nprint 2", Some(hour));
+    ok(&o);
+    let sent = AbsoluteRange::parse(timespans(&a)[2].as_deref().expect("the second block goes with the range")).unwrap();
+    assert_eq!(timespans(&a)[1], None);
+    assert_eq!(o.range, Some(RunRange { chosen: hour, sent: Some(sent) }));
+
+    // A range given for the run: sent, though the block filters on time.
+    let o = run_asking(&mut a.h, 1, "print TimeGenerated = now() | where TimeGenerated > ago(2h)", Some(RangeAsk::Given(hour)));
+    ok(&o);
+    let given = o.range.and_then(|r| r.sent).expect("sent with the range given");
+    assert_eq!(timespans(&a)[3], Some(given.iso()));
+
+    a.h.stop();
+    let history = History::open(&a.dir.path().join("state/history.db"), HistoryLimits::default()).unwrap();
+    let kept: Vec<Option<RunRange>> = history.recent(Some("logs"), 10, str::to_string).unwrap().into_iter().map(|(r, _)| r.range).collect();
+    assert_eq!(
+        kept,
+        [Some(RunRange { chosen: hour, sent: Some(given) }), Some(RunRange { chosen: hour, sent: Some(sent) }), Some(RunRange { chosen: hour, sent: None })]
+    );
 }
 
 /// Every type A1 printed comes through with its kind, from both targets; the form of old
@@ -366,7 +418,7 @@ fn errors_mark_their_place() {
     // The same block after another: the place is in the run's whole text.
     let text = format!("AppRequests | take 1\n\n{q}");
     let run_id = a.h.run_id();
-    a.h.send(Command::Run { tab: 1, run: run_id, sql: text.clone(), delivery: Delivery::Grid, split: Split::Batches, range: None });
+    a.h.send(Command::Run { tab: 1, run: run_id, sql: text.clone(), delivery: Delivery::Grid, split: Split::Batches, range: None, history: true });
     let o = a.h.collect(1, true, T);
     assert_eq!(o.summary.error.unwrap().position, Some(SqlPosition::Offset(text.rfind("by").unwrap())));
     let q = "AppRequests\n| where TimeGenerated > ago(1h)\n|   summarize count( by Name";
@@ -613,7 +665,7 @@ fn half_a_million_rows_under_backpressure() {
     h.open(2, "logs");
     let t0 = Instant::now();
     let run_id = h.run_id();
-    h.send(Command::Run { tab: 1, run: run_id, sql: "big".into(), delivery: Delivery::Grid, split: Split::Batches, range: None });
+    h.send(Command::Run { tab: 1, run: run_id, sql: "big".into(), delivery: Delivery::Grid, split: Split::Batches, range: None, history: true });
     h.wait_for(T, |e| common::paused(e, 1));
     let first_page = t0.elapsed();
     // Paused, with most of the answer still to parse: the core thread answers another tab.
@@ -651,7 +703,7 @@ fn a_cancel_drops_the_request() {
     let mut h = Harness::start(o, answers("unused"));
     h.open(1, "logs");
     let run_id = h.run_id();
-    h.send(Command::Run { tab: 1, run: run_id, sql: "slow".into(), delivery: Delivery::Grid, split: Split::Batches, range: None });
+    h.send(Command::Run { tab: 1, run: run_id, sql: "slow".into(), delivery: Delivery::Grid, split: Split::Batches, range: None, history: true });
     assert!(fake.wait_for(|f| f.requests().len() == 1), "the request is sent");
     let ended = fake.ended();
     h.send(Command::Cancel { tab: 1 });
@@ -660,7 +712,7 @@ fn a_cancel_drops_the_request() {
     assert!(fake.wait_for(|f| f.ended() > ended), "the connection of the dropped request is closed");
 
     let run_id = h.run_id();
-    h.send(Command::Run { tab: 1, run: run_id, sql: "big".into(), delivery: Delivery::Grid, split: Split::Batches, range: None });
+    h.send(Command::Run { tab: 1, run: run_id, sql: "big".into(), delivery: Delivery::Grid, split: Split::Batches, range: None, history: true });
     h.wait_for(T, |e| common::paused(e, 1));
     h.send(Command::Cancel { tab: 1 });
     let o = h.collect(1, false, T);
@@ -859,7 +911,7 @@ fn a_check_takes_getschemas_table_only() {
 /// engine's refusal, if it refused.
 fn mcp_run(a: &mut Azure, kql: &str, purpose: Purpose, range: Option<TimeRange>) -> (Outcome, Option<&'static str>) {
     let run = a.h.run_id();
-    a.h.send(Command::McpRun { tab: 7, run, sql: kql.into(), purpose, source: HistorySource::McpApproved, range });
+    a.h.send(Command::McpRun { tab: 7, run, sql: kql.into(), purpose, source: HistorySource::McpApproved, range: range.map(RangeAsk::Tab) });
     let o = a.h.collect(7, false, T);
     let refused = a.h.seen.iter().find_map(|e| match e.run() {
         Some((7, r, RunEvent::McpRefused(why))) if r == run => Some(*why),
@@ -1090,12 +1142,15 @@ fn huge_retry_after_and_describe_respect_metadata_backoff() {
 }
 
 /// A non-GUID `app_id` or `workspace` that bypassed profile checks is refused before `az` runs.
+/// The run that could not connect still says the range it would have been sent with.
 #[test]
 fn invalid_guid_gets_no_token() {
     let fake = FakeHttps::start(|_| recorded(200, "print-la.json"));
     let mut a = azure(fake, FakeAz::numbered(3600), Target::Workspace, |c| c.workspace = Some("../other".into()));
-    let e = error_of(&run(&mut a, "print 1"));
+    let o = run(&mut a, "print 1");
+    let e = error_of(&o);
     assert!(e.contains("GUID"), "{e}");
+    assert_eq!(o.range.map(|r| r.chosen), Some(TimeRange::default()), "the range is told before connecting");
     assert!(a.az.runs().is_empty(), "{:?}", a.az.runs());
 }
 

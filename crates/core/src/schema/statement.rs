@@ -1,7 +1,8 @@
 //! The text Kvero writes for an object of the schema: its name as a statement refers to it from
 //! a session ([`sql_name`]), qualified only as far as that session needs, and the query that
-//! shows a table's first rows ([`select_first_rows`]). The sidebar's tree inserts the one and
-//! opens the other; it only says which object and which session.
+//! shows a table's first rows ([`select_first_rows`]), or in KQL its latest by its time column
+//! ([`latest_rows`]). The sidebar's tree inserts the one and opens the other; it only says
+//! which object and which session.
 
 use super::SchemaPath;
 use crate::driver::Engine;
@@ -54,6 +55,13 @@ pub fn select_first_rows(engine: Engine, table: &str, n: usize) -> String {
         Some(dialect) => format!("{};", dialect.select_first(n, "*", table, "\n")),
         None => format!("{table}\n| take {n}"),
     }
+}
+
+/// The KQL query that shows the latest `n` rows of `table` (its name as a statement writes it)
+/// by its time column `time_column`, newest first: the table, then `| top n by <column> desc`.
+/// `take` gives any `n` rows, which on a log table are seldom the ones wanted.
+pub fn latest_rows(table: &str, time_column: &str, n: usize) -> String {
+    format!("{table}\n| top {n} by {} desc", Engine::AzureLogs.quote_ident(time_column))
 }
 
 #[cfg(test)]
@@ -164,5 +172,12 @@ mod tests {
         assert_eq!(select_first_rows(Engine::Sqlite, "orders", 100), "SELECT *\nFROM orders\nLIMIT 100;");
         assert_eq!(select_first_rows(Engine::AzureLogs, "AppRequests", 100), "AppRequests\n| take 100");
         assert_eq!(select_first_rows(Engine::AzureLogs, "['My Logs_CL']", 5), "['My Logs_CL']\n| take 5");
+    }
+
+    /// KQL's latest rows: newest first by the table's time column, quoted when it needs it.
+    #[test]
+    fn latest_rows_by_the_time_column() {
+        assert_eq!(latest_rows("AppRequests", "TimeGenerated", 100), "AppRequests\n| top 100 by TimeGenerated desc");
+        assert_eq!(latest_rows("['My Logs_CL']", "event time", 5), "['My Logs_CL']\n| top 5 by ['event time'] desc");
     }
 }

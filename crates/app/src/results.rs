@@ -4,11 +4,14 @@
 //! "orders (2)" for a second one in the same run, "Result 3" when there is none), its row count
 //! after it, dimmed. F4 shows a result as a chart in the place of its grid ([`chart`]). A row
 //! opens under itself to show its columns, and inside a JSON column its members ([`details`]).
+//! Times with an offset line up their fractions of a second, and show in local time when asked
+//! ([`times`]): in the grid's cells only.
 
 pub mod chart;
 pub mod details;
 pub mod messages;
 pub mod strip;
+pub mod times;
 mod view;
 
 use std::fmt::Write as _;
@@ -39,17 +42,18 @@ pub use view::Asked;
 use view::ViewState;
 
 /// A result set as the grid reads it: in its own order, or through a view (`order`, display row
-/// to result row) when it is sorted or filtered.
+/// to result row) when it is sorted or filtered; its times as `times` shows them, else as sent.
 pub struct SetSource<'a> {
     pub set: &'a ResultSet,
     pub order: Option<&'a [u32]>,
     pub sort: Option<(usize, bool)>,
+    pub times: Option<&'a times::Times>,
 }
 
 impl<'a> SetSource<'a> {
-    /// The set in its own order.
+    /// The set in its own order, every value as sent.
     pub fn plain(set: &'a ResultSet) -> SetSource<'a> {
-        SetSource { set, order: None, sort: None }
+        SetSource { set, order: None, sort: None, times: None }
     }
 
     /// The result row shown at display row `display`.
@@ -78,8 +82,14 @@ impl GridSource for SetSource<'_> {
         if self.set.columns()[col].kind.is_numeric() { Align::Right } else { Align::Left }
     }
 
+    /// The type as the source names it; for times shown in local time, saying so.
     fn column_type(&self, col: usize) -> &str {
-        &self.set.columns()[col].type_name
+        let ty = &self.set.columns()[col].type_name;
+        self.times.map_or(ty, |t| t.column_type(col, ty))
+    }
+
+    fn look(&self) -> u64 {
+        self.times.map_or(0, times::Times::look)
     }
 
     fn column_sort(&self, col: usize) -> Option<bool> {
@@ -87,12 +97,18 @@ impl GridSource for SetSource<'_> {
     }
 
     /// A cell's text and kind ([`cell_text`]). A column of numbers aligns right as a whole
-    /// ([`Self::column_align`]), also where a cell of it is no number (`$5.00`).
+    /// ([`Self::column_align`]), also where a cell of it is no number (`$5.00`). A time with an
+    /// offset as [`times`] shows it: here alone, as the row's details and what reads the cells
+    /// (copy, export, the filter) keep it as sent.
     fn cell(&self, row: u64, col: usize, out: &mut String) -> CellKind {
-        match self.row(row) {
-            Some(row) => cell_text(self.set, row, col, out),
-            None => CellKind::Null,
+        let Some(row) = self.row(row) else { return CellKind::Null };
+        if let Some(times) = self.times
+            && let Some(Cell::Text(t)) = self.set.cell(row, col)
+            && times.write(col, t, out)
+        {
+            return CellKind::Text;
         }
+        cell_text(self.set, row, col, out)
     }
 
     /// The row's columns, and the members of the JSON one holds ([`details::nodes`]).
@@ -194,6 +210,9 @@ pub struct ResultView {
     pub stats: Option<Arc<kvero_core::driver::QueryStats>>,
     /// The result as a chart (F4), and whether it shows in the place of the grid.
     pub chart: chart::ChartView,
+    /// How the grid shows times with an offset: their fractions lined up, in local time or as
+    /// sent.
+    times: times::Times,
     key: ResultKey,
 }
 
@@ -206,6 +225,7 @@ impl ResultView {
         grid.set_face(Face::Grid);
         let mut filter = TextField::single_line();
         filter.set_placeholder("Type to filter");
+        let times = times::Times::of(set.columns());
         ResultView {
             set,
             grid,
@@ -220,6 +240,7 @@ impl ResultView {
             range,
             stats: None,
             chart: chart::ChartView::default(),
+            times,
             key,
         }
     }
@@ -259,12 +280,44 @@ impl ResultView {
 
     /// The grid's source: the set through the view.
     pub fn source(&self) -> SetSource<'_> {
-        SetSource { set: &self.set, order: self.view.order(), sort: self.view.sort() }
+        SetSource { set: &self.set, order: self.view.order(), sort: self.view.sort(), times: Some(&self.times) }
     }
 
     /// The grid, and its source beside it (they are borrowed apart).
     pub fn grid_and_source(&mut self) -> (&mut Grid, SetSource<'_>) {
-        (&mut self.grid, SetSource { set: &self.set, order: self.view.order(), sort: self.view.sort() })
+        (&mut self.grid, SetSource { set: &self.set, order: self.view.order(), sort: self.view.sort(), times: Some(&self.times) })
+    }
+
+    /// Whether the result has a column of times with an offset, which can show in local time.
+    pub fn has_times(&self) -> bool {
+        self.times.any()
+    }
+
+    /// Whether its times show in local time, in its grid and its chart alike.
+    pub fn local_time(&self) -> bool {
+        self.times.local()
+    }
+
+    /// Shows the result's times in local time, or as sent (the chart's in UTC): one choice for
+    /// its grid and its chart ([`times`]).
+    pub fn set_local_time(&mut self, on: bool) {
+        self.times.set_local(on, self.set.columns());
+        self.chart.widget_mut().set_local_time(on);
+    }
+
+    /// Before the grid is drawn: takes in the digits of the rows that came, and where the times
+    /// came to read longer (more digits, local time), widens their columns to fit the rows on
+    /// screen.
+    fn sync_times(&mut self, text: &mut kvero_ui::text::Text) {
+        self.times.scan(&self.set);
+        if !self.times.take_refit() {
+            return;
+        }
+        let columns: Vec<usize> = self.times.columns().collect();
+        let (grid, src) = self.grid_and_source();
+        for col in columns {
+            grid.widen_to_fit(col, &src, text);
+        }
     }
 
     /// The rows the grid shows: all, or the view's.
@@ -338,6 +391,9 @@ impl ResultView {
         let renamed = changed.iter().any(|&i| found[i].type_name.is_some());
         if resort {
             self.in_view(ViewState::order_changed);
+        }
+        if renamed {
+            self.times.retype(self.set.columns());
         }
         resort || renamed
     }

@@ -352,20 +352,7 @@ pub(crate) fn kql_value(kind: ColumnKind, cell: Cell<'_>) -> Option<String> {
             v.push_str(t);
             v.push(')');
         }
-        (None, Cell::Text(t)) => {
-            v.push('\'');
-            for c in t.chars() {
-                match c {
-                    '\\' => v.push_str("\\\\"),
-                    '\'' => v.push_str("\\'"),
-                    '\n' => v.push_str("\\n"),
-                    '\r' => v.push_str("\\r"),
-                    '\t' => v.push_str("\\t"),
-                    c => v.push(c),
-                }
-            }
-            v.push('\'');
-        }
+        (None, Cell::Text(t)) => v.push_str(&crate::kql::string_literal(t)),
         (None, _) => return None,
     }
     Some(v)

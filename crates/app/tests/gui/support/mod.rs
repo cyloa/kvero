@@ -517,9 +517,26 @@ impl Rig {
         self.app.range_lit(self.now())
     }
 
+    /// What the bar of the time range says, if it shows: the box's label, and why the query
+    /// sets the range when it does.
+    pub fn range_bar(&self) -> Option<(String, Option<String>)> {
+        self.app.range_bar()
+    }
+
+    /// The keys completion knows of the `dynamic` column `column` on connection `connection`.
+    pub fn dynamic_keys(&self, connection: &str, column: &str) -> Vec<String> {
+        self.app.dynamic_keys(connection, column)
+    }
+
     /// The items of the menu that shows.
     pub fn menu_items(&self) -> Option<Vec<kvero::state::MenuLine>> {
         self.app.menu_items()
+    }
+
+    /// The starter queries the active tab's empty editor lists, by their titles, and where the
+    /// last frame drew the line of each that shows.
+    pub fn starter_lines(&self) -> (Vec<&'static str>, Vec<Rect>) {
+        self.app.starter_lines()
     }
 
     /// Where the menu that shows was drawn last.
@@ -741,6 +758,55 @@ impl Rig {
     /// Each tab as the strip drew it at the last frame: its name and its connection.
     pub fn tab_labels(&self) -> Vec<(String, String)> {
         self.app.strip().tabs().iter().map(|t| (t.title.clone(), t.detail.clone())).collect()
+    }
+
+    /// Each tab's badge as the strip drew it at the last frame: its word and colour.
+    pub fn tab_badges(&self) -> Vec<Option<(String, u32)>> {
+        self.app.strip().tabs().iter().map(|t| t.badge.clone()).collect()
+    }
+
+    /// Each tab's news as the strip drew it at the last frame: the colour of its mark.
+    pub fn tab_news(&self) -> Vec<Option<u32>> {
+        self.app.strip().tabs().iter().map(|t| t.news.map(|n| n.1)).collect()
+    }
+
+    /// Which tabs the strip drew pinned at the last frame.
+    pub fn tab_pins(&self) -> Vec<bool> {
+        self.app.strip().tabs().iter().map(|t| t.pinned).collect()
+    }
+
+    /// The tooltip of what is at (x, y), once the pointer rested there.
+    pub fn rest_on(&mut self, x: i32, y: i32) -> Option<String> {
+        self.send(Input::PointerMove { x: f64::from(x), y: f64::from(y) });
+        let due = self.wake_deadline()?;
+        self.pass(std::time::Duration::from_millis(600));
+        self.wake(due.max(self.now()));
+        self.tooltip().map(str::to_string)
+    }
+
+    /// Where the last frame drew the tab at place `i` of the strip.
+    pub fn strip_tab(&self, i: usize) -> Rect {
+        self.app.strip().tab_rect(i).unwrap_or_else(|| panic!("tab {i} shows in the strip"))
+    }
+
+    /// Whether the strip holds a tab pressed in it.
+    pub fn strip_holds(&self) -> bool {
+        self.app.strip().holds()
+    }
+
+    /// The place of the tab the strip shows as active.
+    pub fn strip_active(&self) -> usize {
+        self.app.strip().active()
+    }
+
+    /// A double click at (x, y), the second press saying so.
+    pub fn double_click(&mut self, x: i32, y: i32, mods: M) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        self.send(Input::PointerMove { x, y });
+        for clicks in [1, 2] {
+            self.send(Input::Press { x, y, button: MouseButton::Left, clicks, mods });
+            self.send(Input::Release { x, y, button: MouseButton::Left });
+        }
     }
 
     pub fn sidebar(&self) -> &Sidebar {

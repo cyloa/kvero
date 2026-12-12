@@ -8,15 +8,16 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use kvero_engine::{Answer, Command, PinRequest, PromptKind, TabId};
-use kvero_ui::widgets::dialog::Body;
+use kvero_ui::widgets::dialog::{Block, Body};
 use kvero_ui::widgets::form::{Form, FormAction};
 use kvero_ui::widgets::form_dialog::FormDialog;
 use kvero_ui::widgets::palette::{Palette, PaletteAction};
+use kvero_ui::widgets::tabs::{NameAction, NameEdit};
 use kvero_ui::widgets::{ButtonKind, Host, Input, Overlay, Reply, Ui};
 use kvero_ui::window::MouseButton;
 
 use crate::card::{Card, CardAction};
-use crate::connections::{ConnForm, FormButton, ScriptForm, SshButton, SshForm};
+use crate::connections::{ConnForm, FormButton, ScriptForm, SshButton, SshForm, TargetFinder};
 use crate::export::{ExportForm, Plan};
 use crate::files::PathPrompt;
 use crate::history::HistoryView;
@@ -45,6 +46,12 @@ pub enum Confirm {
     DropPin(String),
     /// Closing a tab whose text differs from its file.
     CloseTab(TabId),
+    /// Closing several tabs at once (the tab strip's menu), some of whose text is in no file
+    /// and not in the history: `tabs` close, and `show` shows after, if it is still open.
+    CloseTabs {
+        tabs: Vec<TabId>,
+        show: Option<TabId>,
+    },
     /// Saving over a file that is there already.
     Overwrite {
         tab: TabId,
@@ -107,6 +114,13 @@ pub fn confirmation(title: &str, message: &str, go: &str, kind: ButtonKind) -> F
     confirmation_of(title, message, &[("Cancel", ButtonKind::Normal, Choice::Cancel), (go, kind, Choice::Go)], 0)
 }
 
+/// A confirmation whose message is `paragraphs`, each a block of its own.
+pub fn confirmation_paragraphs(title: &str, paragraphs: Vec<String>, go: &str, kind: ButtonKind) -> FormDialog<Choice> {
+    let mut dialog = confirmation(title, "", go, kind);
+    dialog.body = Body::new(paragraphs.into_iter().map(Block::Text).collect());
+    dialog
+}
+
 /// A confirmation of `buttons`, each with what it answers, the focus first on button `focus`.
 pub fn confirmation_of(title: &str, message: &str, buttons: &[(&str, ButtonKind, Choice)], focus: usize) -> FormDialog<Choice> {
     let mut form = Form::new();
@@ -152,6 +166,16 @@ pub enum Modal {
     UploadPick(Box<UploadPick>),
     /// The upload dialog, open until the upload ended or was cancelled.
     Upload(Box<UploadForm>),
+    /// The name of tab `tab` typed in place, over the tab.
+    Rename {
+        tab: TabId,
+        edit: Box<NameEdit>,
+    },
+    /// A tab found by typing (Ctrl+Shift+O).
+    TabFinder(Box<super::tab_menu::TabFinder>),
+    /// The Azure Monitor Logs targets the account can read, over the connection form that
+    /// opened it ("Find…").
+    FindTarget(Box<TargetFinder>),
 }
 
 impl Modal {
@@ -174,6 +198,9 @@ impl Modal {
             Modal::Range(f) => f.as_mut(),
             Modal::UploadPick(p) => p.palette.as_mut(),
             Modal::Upload(f) => f.as_mut(),
+            Modal::Rename { edit, .. } => edit.as_mut(),
+            Modal::TabFinder(f) => f.palette.as_mut(),
+            Modal::FindTarget(f) => f.palette.as_mut(),
         }
     }
 
@@ -188,6 +215,8 @@ impl Modal {
             Modal::Switcher { palette, .. } => palette.animating(),
             Modal::History(h) => h.palette.animating(),
             Modal::UploadPick(p) => p.palette.animating(),
+            Modal::TabFinder(f) => f.palette.animating(),
+            Modal::FindTarget(f) => f.palette.animating(),
             _ => false,
         }
     }
@@ -350,6 +379,12 @@ enum Then {
     Card(CardAction<mcp::CardCmd>),
     UploadPicked(PickOption),
     Upload(UploadButton),
+    /// A tab's name, typed in place.
+    Renamed(TabId, String),
+    /// A tab found by typing, to show.
+    GoToTab(TabId),
+    /// An Azure Monitor Logs target chosen from the list of "Find…", for the form under it.
+    TargetChosen(Box<kvero_engine::AzureResource>),
 }
 
 impl<A> ModalReply<A> {
@@ -397,6 +432,18 @@ impl AppState {
         let then = match top {
             Modal::Switcher { palette, ids } => match palette.handle(&mut ui, host, input) {
                 Reply::Action(PaletteAction::Chosen { index, alt }) => Then::Switch { id: ids[index].clone(), alt },
+                Reply::Action(PaletteAction::Closed) => Then::Close,
+                r => Then::Redraw(r.redraw()),
+            },
+            Modal::TabFinder(f) => match f.palette.handle(&mut ui, host, input) {
+                Reply::Action(PaletteAction::Chosen { index, .. }) => f.tab(index).map_or(Then::Close, Then::GoToTab),
+                Reply::Action(PaletteAction::Closed) => Then::Close,
+                r => Then::Redraw(r.redraw()),
+            },
+            Modal::FindTarget(f) => match f.palette.handle(&mut ui, host, input) {
+                Reply::Action(PaletteAction::Chosen { index, .. }) => f.chosen(index).map_or(Then::Close, |r| Then::TargetChosen(Box::new(r.clone()))),
+                // Esc goes back to the form as it was; what the engine still does for the list
+                // is dropped with it ([`AppState::sync_find`]).
                 Reply::Action(PaletteAction::Closed) => Then::Close,
                 r => Then::Redraw(r.redraw()),
             },
@@ -460,6 +507,11 @@ impl AppState {
             },
             // Esc and Cancel stop the upload, which the window tells the engine.
             Modal::Upload(f) => f.handle(&mut ui, host, input).then(Then::Upload),
+            Modal::Rename { tab, edit } => match edit.handle(&mut ui, host, input) {
+                Reply::Action(NameAction::Done(name)) => Then::Renamed(*tab, name),
+                Reply::Action(NameAction::Cancel) => Then::Close,
+                r => Then::Redraw(r.redraw()),
+            },
         };
         match then {
             Then::Redraw(r) => return r,
@@ -469,6 +521,14 @@ impl AppState {
             Then::Switch { id, alt } => {
                 self.pop_modal(host);
                 self.open_connection(host, &id, alt);
+            }
+            Then::GoToTab(tab) => {
+                self.pop_modal(host);
+                self.activate(host, tab);
+            }
+            Then::TargetChosen(r) => {
+                self.pop_modal(host);
+                self.target_chosen(host, &r);
             }
             Then::Conn(b) => self.conn_button(host, b, now),
             Then::Ssh(b) => self.ssh_button(host, b, now),
@@ -511,6 +571,15 @@ impl AppState {
                 self.upload_picked(host, o, now);
             }
             Then::Upload(b) => self.upload_button(host, b, now),
+            Then::Renamed(tab, name) => {
+                self.pop_modal(host);
+                self.renamed(tab, &name);
+                // A press off the field also does what it does there: another tab shows, the
+                // caret goes where the editor was clicked.
+                if matches!(input, Input::Press { .. }) && self.modals.is_empty() {
+                    self.pointer_input(host, input, now);
+                }
+            }
         }
         true
     }
@@ -553,6 +622,7 @@ impl AppState {
             Confirm::DeleteConnection(id) => self.delete_connection(host, &id, now),
             Confirm::DropPin(name) => self.send(Command::DropPin { name }),
             Confirm::CloseTab(tab) => self.close_tab(host, tab),
+            Confirm::CloseTabs { tabs, show } => self.close_tabs_now(host, &tabs, show, now),
             Confirm::Overwrite { tab, path } => {
                 if self.write_file(tab, &path, now).is_ok() && matches!(self.modals.last(), Some(Modal::Path(_))) {
                     self.pop_modal(host);

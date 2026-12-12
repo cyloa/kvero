@@ -485,10 +485,10 @@ fn names_a_name(engine: Engine, e: &DbError, code: Option<ErrorCode>) -> bool {
 }
 
 /// The name KQL's `SEM0100` could not resolve, as it quotes it after `named` (the operator it
-/// quotes first is not the name), if the client's KQL `sql` writes it.
+/// quotes first is not the name, [`crate::kql::unresolved::unresolved_name`]), if the client's
+/// KQL `sql` writes it.
 fn kql_name_in(message: &str, sql: &str) -> Option<Ident> {
-    let (_, rest) = message.split_once("named '")?;
-    let name = rest.split('\'').next()?;
+    let name = crate::kql::unresolved::unresolved_name(message)?;
     ClientNames::of(Engine::AzureLogs, sql).name(name)
 }
 

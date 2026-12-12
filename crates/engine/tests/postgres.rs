@@ -742,7 +742,7 @@ fn money_after_a_set_of_lc_monetary_is_never_a_wrong_number() {
     let value = |h: &mut Harness, sql: &str, single: bool| -> String {
         let run = h.run_id();
         let split = if single { Split::whole(sql) } else { Split::Batches };
-        h.send(Command::Run { tab: 1, run, sql: sql.into(), delivery: Delivery::Grid, split, range: None });
+        h.send(Command::Run { tab: 1, run, sql: sql.into(), delivery: Delivery::Grid, split, range: None, history: true });
         let o = h.collect(1, false, T);
         assert!(o.summary.error.is_none(), "{sql}: {:?}", o.summary.error);
         if o.sets.is_empty() { String::new() } else { o.rows(o.sets.len() - 1)[0][0].clone() }

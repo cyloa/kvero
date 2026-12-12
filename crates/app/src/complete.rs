@@ -6,14 +6,20 @@
 //!
 //! A KQL tab's text goes to core's KQL completion instead ([`kql_candidates`]), which follows
 //! the columns through the query's pipes; its candidates are ranked and shown the same way.
+//! After `customDimensions.` it offers the keys that the connection's results showed in a
+//! `dynamic` column of that name ([`DynamicKeys`]).
 //!
 //! The popup opens with Ctrl+Space, and by itself after `.`, after `FROM` and `JOIN` (in KQL
 //! after `|`, `join`, `lookup` and `union`), and while an identifier is typed.
 
+mod keys;
+
 use std::cell::RefCell;
 use std::ops::Range;
 
+pub use keys::DynamicKeys;
 use kvero_core::driver::{Engine, Language};
+use kvero_core::kql::KeyIndex;
 use kvero_core::kql::words::AGGREGATIONS;
 use kvero_core::schema::{Candidate, CandidateKind, Completions, SchemaCache, SchemaRequest, candidates, kql_candidates};
 use kvero_core::sql::{CompletionCache, CompletionContext, CompletionKind, Dialect};
@@ -40,6 +46,9 @@ pub struct Offer {
     pub replace: Range<usize>,
     /// The table whose columns are offered after `alias.`, named once over them.
     pub header: Option<CompletionHeader>,
+    /// After `X.` on a KQL `dynamic` column: the column (and keys) whose keys are wanted, to say
+    /// why none are offered.
+    pub keys_of: Option<String>,
 }
 
 /// The icon of a candidate's kind; none for a keyword, a database or a schema.
@@ -49,9 +58,13 @@ fn icon(kind: CandidateKind) -> Option<Icon> {
         CandidateKind::View => Some(Icon::View),
         CandidateKind::Column => Some(Icon::Column),
         CandidateKind::Function => Some(Icon::Function),
-        CandidateKind::Database | CandidateKind::Schema | CandidateKind::Keyword | CandidateKind::Operator | CandidateKind::Builtin | CandidateKind::Let => {
-            None
-        }
+        CandidateKind::Database
+        | CandidateKind::Schema
+        | CandidateKind::Keyword
+        | CandidateKind::Operator
+        | CandidateKind::Builtin
+        | CandidateKind::Let
+        | CandidateKind::Key => None,
     }
 }
 
@@ -71,6 +84,7 @@ fn detail(c: &Candidate, header: Option<&str>) -> String {
         CandidateKind::Builtin if AGGREGATIONS.contains(&c.label.as_str()) => "aggregation",
         CandidateKind::Builtin => "function",
         CandidateKind::Let => "let",
+        CandidateKind::Key => "key",
         CandidateKind::Column => match (c.of.as_deref(), c.ty.as_deref()) {
             (Some(of), Some(ty)) if Some(of) == header => return ty.to_string(),
             (Some(of), Some(ty)) => return format!("{of} · {ty}"),
@@ -80,7 +94,7 @@ fn detail(c: &Candidate, header: Option<&str>) -> String {
         },
     };
     match (&c.of, c.kind) {
-        (Some(of), CandidateKind::Table | CandidateKind::View | CandidateKind::Alias) => format!("{what} · {of}"),
+        (Some(of), CandidateKind::Table | CandidateKind::View | CandidateKind::Alias | CandidateKind::Key) => format!("{what} · {of}"),
         _ => what.to_string(),
     }
 }
@@ -119,9 +133,10 @@ fn item(c: &Candidate, header: Option<&str>) -> CompletionItem {
     }
 }
 
-/// The candidates at byte `caret` of `text`, ranked for what is typed.
-pub fn offer(dialect: Engine, text: &str, caret: usize, cache: &SchemaCache) -> Offer {
-    let Some(sql_dialect) = dialect.sql_dialect() else { return kql_offer(text, caret, cache) };
+/// The candidates at byte `caret` of `text`, ranked for what is typed; in KQL after `X.` the
+/// keys `keys` has of the `dynamic` column `X`.
+pub fn offer(dialect: Engine, text: &str, caret: usize, cache: &SchemaCache, keys: &KeyIndex) -> Offer {
+    let Some(sql_dialect) = dialect.sql_dialect() else { return kql_offer(text, caret, cache, keys) };
     let ctx = context_at(sql_dialect, text, caret);
     if ctx.kind == CompletionKind::None {
         return Offer { nothing_here: true, ..Offer::default() };
@@ -149,18 +164,18 @@ pub fn offer(dialect: Engine, text: &str, caret: usize, cache: &SchemaCache) -> 
     };
     let items = ranked.into_iter().map(|i| item(&found.items[i], header.as_ref().map(|(_, q)| *q))).collect();
     let replace = ctx.replace.start.min(caret)..ctx.replace.end.max(caret);
-    Offer { items, missing: found.missing, nothing_here: false, prefix: ctx.prefix, replace, header: header.map(|(h, _)| h) }
+    Offer { items, missing: found.missing, nothing_here: false, prefix: ctx.prefix, replace, header: header.map(|(h, _)| h), keys_of: None }
 }
 
 /// The KQL candidates at byte `caret` of `text`, ranked for what is typed.
-fn kql_offer(text: &str, caret: usize, cache: &SchemaCache) -> Offer {
-    let at = kql_candidates(text, caret, cache);
+fn kql_offer(text: &str, caret: usize, cache: &SchemaCache, keys: &KeyIndex) -> Offer {
+    let at = kql_candidates(text, caret, cache, keys);
     if at.nothing_here {
         return Offer { nothing_here: true, missing: at.found.missing, ..Offer::default() };
     }
     let items = ranked(&at.found, &at.prefix).into_iter().map(|i| item(&at.found.items[i], None)).collect();
     let replace = at.replace.start.min(caret)..at.replace.end.max(caret);
-    Offer { items, missing: at.found.missing, nothing_here: false, prefix: at.prefix, replace, header: None }
+    Offer { items, missing: at.found.missing, nothing_here: false, prefix: at.prefix, replace, header: None, keys_of: at.keys_of }
 }
 
 /// Whether typing `typed` just now, leaving `before` in front of the caret, opens the popup by
@@ -208,7 +223,7 @@ mod tests {
 
     fn at(cache: &SchemaCache, marked: &str) -> Offer {
         let caret = marked.find('|').unwrap();
-        offer(cache.engine(), &marked.replacen('|', "", 1), caret, cache)
+        offer(cache.engine(), &marked.replacen('|', "", 1), caret, cache, &KeyIndex::default())
     }
 
     #[test]
@@ -226,7 +241,8 @@ mod tests {
         let o = at(&cache, "select * from or|");
         assert_eq!(o.items.iter().find(|i| i.label == "orders").unwrap().insert, "orders", "no quotes where none are needed");
         // An alias's columns.
-        let col = |n: &str| ColumnInfo { name: n.into(), type_name: "int".into(), kind: ColumnKind::Integer, nullable: true, key: KeyKind::None };
+        let col =
+            |n: &str| ColumnInfo { name: n.into(), type_name: "int".into(), kind: ColumnKind::Integer, nullable: true, key: KeyKind::None, description: None };
         let orders = SchemaRequest::Columns { path: public.clone(), table: "orders".into() };
         let columns = SchemaPart::Columns(vec![col("id"), col("customer_id")]);
         assert_eq!(cache.apply(&orders, columns), Arrival::Taken);

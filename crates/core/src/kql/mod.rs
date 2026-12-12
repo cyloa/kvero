@@ -20,15 +20,25 @@
 //!
 //! Completion reads the same tokens: what fits at the cursor ([`complete()`]), and the columns a
 //! query has at each point of its pipes, followed operator by operator from the tables the schema
-//! cache knows ([`block_shape`]). The MCP client's KQL goes through [`gate()`] (the whole rule,
-//! in one place and in order: what it reads for certain, what the `getschema` check takes, and
-//! what reaches past the target it is sent to or past what the check can see, a saved function
-//! or a wildcard over tables), which gives what it read of a text it takes ([`Analysis`]): among
-//! it the names the text reads tables by, which have to be tables the target lists. Every pass
+//! cache knows ([`block_shape`]); after `customDimensions.` the keys that loaded results showed
+//! in a `dynamic` column of that name ([`KeyIndex`]). The MCP client's KQL goes through
+//! [`gate()`] (the whole rule, in one place and in order: what it reads for certain, what the
+//! `getschema` check takes, and what reaches past the target it is sent to or past what the
+//! check can see, a saved function or a wildcard over tables), which gives what it read of a
+//! text it takes ([`Analysis`]): among it the names the text reads tables by, which have to be
+//! tables the target lists. Every pass
 //! reads a text through one reading of its groups (`code`) and of its grammar (`syntax`), so
 //! the shape and completion follow a block as the gate approved it.
+//!
+//! The KQL Kvero writes itself for the telemetry of Azure Monitor Logs, in the names of the
+//! target it goes to, is in `telemetry`: the items of one operation, and the starter queries.
+//!
+//! A semantic error, which has no position, is placed by the name it quotes ([`unresolved`]),
+//! with what the user may have meant: a slip of a name the query has there, or a name of App
+//! Insights' other naming, which [`classic`] maps and rewrites.
 
 mod blocks;
+pub mod classic;
 mod code;
 mod complete;
 mod functions;
@@ -36,6 +46,7 @@ mod gate;
 mod getschema;
 mod highlight;
 mod kept;
+pub mod keys;
 mod lexer;
 mod literal;
 mod names;
@@ -46,7 +57,10 @@ mod refine;
 mod shape;
 mod sources;
 mod syntax;
+mod telemetry;
+mod time_filter;
 mod types;
+pub mod unresolved;
 pub mod words;
 
 pub use blocks::{batches, block_at, blocks, run_at};
@@ -56,13 +70,17 @@ pub use gate::{Analysis, MAX_LEN, MAX_NESTING, Refusal, gate};
 pub use getschema::getschema_query;
 pub use highlight::{class_of, highlight_line};
 pub use kept::{kept_hashes, kept_ranges};
+pub use keys::{KeyIndex, KeySample, key_insert};
 pub use lexer::{LexState, Lexer, is_hidden, tokenize};
+pub use literal::string_literal;
 pub use names::{Name, first_table, ident_text, written_names};
 pub use plugins::plugin_columns;
 pub use reach::SAFE_PLUGINS;
 pub use redact::redact;
 pub use refine::append_operator;
 pub use shape::{Catalog, Column, Shape, TableColumns, block_shape};
+pub use telemetry::{Starter, offered_starters, operation_column, operation_query, operation_window, starters, time_column};
+pub use time_filter::{InQuery, time_filter, time_filters};
 pub use types::is_column_type;
 pub use words::is_keyword;
 
@@ -196,7 +214,8 @@ mod fuzz {
                     assert!(q.ends_with("\n| getschema"));
                 }
                 let walked = sources::walk(code::CodeBuf::new(block).code());
-                let _ = (walked, written_names(block), plugin_columns(block), first_table(block), block_shape(block, &shape::tests::Tables));
+                let _ =
+                    (walked, written_names(block), plugin_columns(block), first_table(block), block_shape(block, &shape::tests::Tables), time_filter(block));
             }
             if let Ok(a) = gate(&text) {
                 assert!(runs.iter().any(|b| b.sql == a.block()), "round {round}: {text:?}");

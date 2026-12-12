@@ -4,20 +4,26 @@
 //! what the tab is doing is one answer, [`QueryTab::activity`]. Which of its output shows is the
 //! tab's alone to change ([`QueryTab::show`]). How an error reads is in `errors`, what a change
 //! of the connection's profile does to the tab in `profile`, and where its text is kept besides
-//! the editor (its file, and what of it the history holds: core's [`Kept`]) in `file`.
+//! the editor (its file, and what of it the history holds: core's [`Kept`]) in `file`. A chart's
+//! comparison with the day or the week before runs on the tab's session as a run of its own, in
+//! `compare`.
 
+mod compare;
 mod errors;
 mod events;
 mod file;
 mod profile;
+mod unresolved;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
-use kvero_core::config::Connection;
-use kvero_core::driver::{Engine, RunRange, Summary, TimeRange};
+use kvero_core::config::{Connection, SshProfile};
+use kvero_core::driver::{Engine, RangeAsk, RunRange, Summary, TimeRange};
+use kvero_core::kql::InQuery;
 use kvero_core::query::{self, Kept};
 use kvero_core::result::ResultState;
 use kvero_engine::{RunId, SessionId, SessionInfo, Split, TabId, TabState, TxState};
@@ -28,11 +34,14 @@ use crate::results::chart::Before;
 use crate::results::{Messages, ResultKey, ResultTabs, ResultView, StaleResult, View, stale_note};
 use crate::upload::Temporary;
 
+pub use compare::CompareEnd;
+use compare::CompareRun;
 pub use errors::{ErrorPlace, error_message, error_range, error_text, line_col, script_output};
 use events::RunHints;
 use file::TabFile;
 use profile::DeferredProfile;
 pub use profile::{NoRerun, ProfileMark};
+pub use unresolved::{Rewritten, target_words};
 
 /// The SQL of a run as it was sent: positions in errors point into it, and it started at
 /// `offset` in the editor, whose text had `version` then (`None`: not from the editor).
@@ -44,13 +53,17 @@ pub struct RunText {
     /// [`Split::Single`] for the statement under the caret: the engine sends it whole instead
     /// of splitting it again (a MySQL routine in a `DELIMITER` block has `;` inside).
     pub split: Split,
+    /// A time range given for this run alone (Azure Monitor Logs), sent as it is whatever the
+    /// block filters on ([`RangeAsk::Given`]): the chart's run over its zoom. `None`: the tab's
+    /// range, which gives way to a block's own filter on time ([`QueryTab::range_for_run`]).
+    pub range: Option<TimeRange>,
 }
 
 impl RunText {
     /// SQL the application runs by itself (a COMMIT before closing): it comes from no text of
     /// the editor's, so it marks nothing there.
     pub fn internal(sql: &str) -> RunText {
-        RunText { sql: sql.to_string(), offset: 0, version: None, split: Split::Batches }
+        RunText { sql: sql.to_string(), offset: 0, version: None, split: Split::Batches, range: None }
     }
 }
 
@@ -96,6 +109,18 @@ impl Activity {
     }
 }
 
+/// What came in while a tab did not show, which its tab in the strip says until it shows:
+/// its run ended, or failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    Ended,
+    Failed,
+}
+
+/// The note of a result whose rest was still to be read when its tab closed, once the tab is
+/// reopened: the session that would have read it is gone.
+const REST_NOT_READ: &str = "the tab was closed before the rest was read";
+
 pub struct QueryTab {
     id: TabId,
     kind: TabKind,
@@ -116,13 +141,61 @@ pub struct QueryTab {
     /// at first (`timespan`), then what the user picks ([`QueryTab::set_time_range`]); `None`
     /// on the engines that have none.
     time_range: Option<TimeRange>,
+    /// The name the user gave the tab, which the strip shows in place of the one it works out
+    /// (the file's, the first table's); `None` until one is given.
+    name: Option<String>,
+    /// What the blocks of the text Run would send filter on ([`QueryTab::time_filter_here`]),
+    /// as read for the editor's version, caret and selection then: read again only when one of
+    /// them changed, not at every frame.
+    in_query: Cell<Option<(InQueryAt, Option<InQuery>)>>,
     /// Whether the tab's results open as charts, and the kind last picked for them.
     pub(crate) chart: crate::results::chart::TabChart,
     /// A run of a zoomed chart's block over its zoom (Alt+Enter), the place among the run's
     /// results of the one that was zoomed, and its chart: that result shows when it comes,
     /// as that chart ([`QueryTab::show_when_run`]).
     show_run: Option<(RunId, usize, crate::results::chart::ChartSeed)>,
+    /// A chart's comparison with the day or the week before, while it runs ([`compare`]).
+    compare: Option<CompareRun>,
+    /// How the last comparison ended, until the caller has said it.
+    compare_end: Option<CompareEnd>,
+    /// Kept at the left of the strip, out of the way of closing several tabs.
+    pinned: bool,
+    /// What came in since the tab last showed.
+    news: Option<News>,
 }
+
+/// What a closed tab showed of its runs (results, messages, charts, which of them showed),
+/// kept in memory for a while to come back with the tab ([`QueryTab::take_output`]), and the
+/// news of a run that ended while it did not show, as it was not seen yet.
+pub struct KeptOutput {
+    output: TabOutput,
+    news: Option<News>,
+    /// The editor's text version when the tab closed: the places of the results' statements
+    /// that were good for that version are good for the text the tab closed with. The editor
+    /// of the reopened tab counts its versions anew, so they mean nothing to it.
+    version: u64,
+    /// Where the results came from: where the tab's session connected, and the SSH profiles
+    /// it went through. Reopened after the profile changed where it connects, they are marked
+    /// as from before ([`QueryTab::mark_results_from_before`]).
+    from: (Connection, Vec<SshProfile>),
+}
+
+impl KeptOutput {
+    /// The memory its results' rows take.
+    pub fn bytes(&self) -> u64 {
+        self.output.results.iter().map(|r| r.set.bytes()).sum()
+    }
+
+    /// Where the results came from: the place the tab's session connected to, and the SSH
+    /// profiles it went through.
+    pub fn from(&self) -> (&Connection, &[SshProfile]) {
+        (&self.from.0, &self.from.1)
+    }
+}
+
+/// Where the editor stood when [`QueryTab::time_filter_here`] read it: its text's version,
+/// the caret and the selection, as offsets.
+type InQueryAt = (u64, usize, Option<(usize, usize)>);
 
 /// What Ctrl+/ puts before a line in a tab on `engine`: its language's line comment, `//` in
 /// KQL, `--` in SQL, and a blank.
@@ -310,6 +383,9 @@ struct RunState {
     paused: bool,
     /// A FetchMore was sent and its page has not come yet.
     fetch_pending: bool,
+    /// The last of the run's result sets that paused: a pause of it again is a page the user
+    /// asked for.
+    paused_set: Option<u32>,
     /// "Load the rest": every page of the paused result is fetched, not only near the end.
     load_all: bool,
     /// Its SQL as it was sent.
@@ -327,6 +403,9 @@ struct RunState {
     /// the run's text ([`RunHints`]): read in one pass at the first result ([`RunState::hint`]),
     /// dropped at the run's end.
     hints: Option<RunHints>,
+    /// A KQL semantic error it ended with, which names no place: kept to be placed and
+    /// explained ([`unresolved`]).
+    unresolved: Option<unresolved::Unresolved>,
 }
 
 impl RunState {
@@ -363,6 +442,7 @@ impl QueryTab {
             id,
             kind,
             time_range: profile_range(&connection),
+            in_query: Cell::new(None),
             connection,
             editor,
             output: TabOutput::default(),
@@ -370,9 +450,97 @@ impl QueryTab {
             run: RunState::default(),
             file: None,
             kept: Kept::default(),
+            name: None,
             chart: Default::default(),
             show_run: None,
+            compare: None,
+            compare_end: None,
+            pinned: false,
+            news: None,
         }
+    }
+
+    /// Whether the tab is pinned at the left of the strip.
+    pub fn pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Pins the tab, or unpins it. Only the tab set calls it, which keeps pinned tabs first.
+    pub(crate) fn set_pinned(&mut self, on: bool) {
+        self.pinned = on && !self.is_mcp();
+    }
+
+    /// What came in since the tab last showed, if anything.
+    pub fn news(&self) -> Option<News> {
+        self.news
+    }
+
+    /// Whether result `set` of the run going on pauses for the first time, its first rows
+    /// waiting to be seen; a pause after that is a page the user asked for.
+    pub fn first_pause(&mut self, set: u32) -> bool {
+        let first = self.run.paused_set.is_none_or(|s| s < set);
+        if first {
+            self.run.paused_set = Some(set);
+        }
+        first
+    }
+
+    /// The tab's run ended, or failed, while another tab showed: the strip says so until the
+    /// tab shows. A failure stays news over a later run that ended well.
+    pub fn ran_unseen(&mut self, failed: bool) {
+        self.news = Some(if failed || self.news == Some(News::Failed) { News::Failed } else { News::Ended });
+    }
+
+    /// What the tab shows of its runs, taken out to come back with it once it is reopened;
+    /// `None` while a query runs (rows are still coming), and when there is nothing to show.
+    /// `ssh` are the SSH profiles as they are now, which the session went through unless a
+    /// change of the profile waits for it.
+    pub fn take_output(&mut self, ssh: &[SshProfile]) -> Option<KeptOutput> {
+        if self.activity().running() || (self.output.results.is_empty() && self.output.messages.lines.is_empty()) {
+            return None;
+        }
+        // While a change waits, `connection` still holds where the session connects.
+        let from = (self.connection.clone(), self.session_ssh().unwrap_or(ssh).to_vec());
+        Some(KeptOutput { output: std::mem::take(&mut self.output), news: self.news, version: self.editor.field().version(), from })
+    }
+
+    /// Shows `kept`, what a closed tab showed, in this tab, which reopened it on a new session,
+    /// with its news, if it was not seen. A result whose rest was still to be read stays as far
+    /// as it came, and says so: the session that would have read the rest is gone.
+    ///
+    /// `closed_text` is the text the tab closed with. Where the editor holds it again, a
+    /// result's place in it that was good when the tab closed is good now; any other is looked
+    /// for among the text's own statements, and the result has none where it is not found. A
+    /// place is never taken on trust by its version alone: the new editor counts its versions
+    /// from the start, so an old version can name other text.
+    pub fn adopt_output(&mut self, kept: KeptOutput, closed_text: &str) {
+        let KeptOutput { output: mut out, news, version, .. } = kept;
+        self.news = news;
+        out.drop_stale();
+        let (engine, text, now) = (self.engine(), self.editor.text(), self.editor.field().version());
+        let same = text == closed_text;
+        for r in &mut out.results {
+            if matches!(r.set.state(), ResultState::Paused | ResultState::Loading) {
+                r.set.set_state(ResultState::Truncated);
+                r.note = Some(REST_NOT_READ.to_string());
+            }
+            r.source = r.source.take().and_then(|(at, v)| {
+                let at = if same && v == version { Some(at) } else { query::find_statement(engine, &text, &r.sql, Some(at)) };
+                at.map(|at| (at, now))
+            });
+        }
+        self.output = out;
+    }
+
+    /// The name the user gave the tab, if any.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Gives the tab the name `name` (on one line, without the spaces around it); an empty one
+    /// takes the name away, and the strip works one out again.
+    pub fn set_name(&mut self, name: Option<&str>) {
+        self.name = name.map(|n| n.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|n| !n.is_empty());
     }
 
     /// The time range the tab's runs are sent with; `None` where the engine has none.
@@ -386,6 +554,43 @@ impl QueryTab {
         if self.time_range.is_some() {
             self.time_range = Some(range);
         }
+    }
+
+    /// The time range a run of the tab asks for ([`RangeAsk`]): `given` for this run alone
+    /// ([`RunText::range`]), sent as it is, else the tab's, which the engine sends with each block
+    /// unless the block filters on its own time ([`RangeAsk::for_block`]). `None` on the engines
+    /// without time ranges. Every run of the tab's text takes its range from here.
+    pub fn range_for_run(&self, given: Option<TimeRange>) -> Option<RangeAsk> {
+        let chosen = self.time_range?;
+        Some(given.map_or(RangeAsk::Tab(chosen), RangeAsk::Given))
+    }
+
+    /// What the blocks of the text Run would send now (the block under the caret, or the
+    /// selection, of one block or more) filter on, where the tab's range gives way to them
+    /// ([`kvero_core::kql::time_filters`]), each block read for itself as the engine sends it:
+    /// a run whose every block does goes "set in query", and the bar over the editor says why.
+    /// `None` on a tab without a range or with "set in query" chosen, which has nothing to give
+    /// way, and where no block filters on its own time.
+    pub fn time_filter_here(&self) -> Option<InQuery> {
+        if self.time_range.is_none_or(|r| r == TimeRange::Query) {
+            return None;
+        }
+        let field = self.editor.field();
+        let at = (field.version(), field.offset_of(field.cursor()), field.selection().map(|(a, b)| (field.offset_of(a), field.offset_of(b))));
+        if let Some((was, column)) = self.in_query.get()
+            && was == at
+        {
+            return column;
+        }
+        let found = self.run_text(false).and_then(|r| {
+            let batches = match r.split {
+                Split::Single { batches } => batches,
+                Split::Batches => query::batches(self.engine(), &r.sql),
+            };
+            kvero_core::kql::time_filters(batches.iter().filter_map(|b| b.sent(&r.sql)))
+        });
+        self.in_query.set(Some((at, found)));
+        found
     }
 
     /// The absolute time range of the run under way, once the engine has said it.
@@ -412,11 +617,12 @@ impl QueryTab {
         self.kind == TabKind::User { proposed: true }
     }
 
-    /// The user looked at the tab: a proposed one is no longer marked.
+    /// The user looked at the tab: a proposed one is no longer marked, nor is what came in.
     pub fn seen(&mut self) {
         if let TabKind::User { proposed } = &mut self.kind {
             *proposed = false;
         }
+        self.news = None;
     }
 
     /// The connection the tab works on, as its profile is now (but where a change of the profile
@@ -547,6 +753,13 @@ impl QueryTab {
 
     /// What the tab is doing.
     pub fn activity(&self) -> Activity {
+        // A chart's comparison runs: its pages are fetched as they come, so it runs until it
+        // ends, and Esc cancels it as any run.
+        if self.run.since.is_none()
+            && let Some(since) = self.compare_since()
+        {
+            return Activity::Running { since };
+        }
         match (self.run.since, self.session.state) {
             // The engine's word: a paused result keeps the session until something else runs.
             (_, TabState::Paused) => Activity::Paused,
@@ -633,7 +846,8 @@ impl QueryTab {
     /// Whether to fetch the next page of the paused result now: the grid came near its end, or
     /// the rest is to load. It is then taken as asked for, until the page comes.
     pub fn take_fetch(&mut self) -> bool {
-        if self.session.state != TabState::Paused || self.run.fetch_pending {
+        // A comparison's pages are its own ([`QueryTab::take_compare_fetch`]).
+        if self.session.state != TabState::Paused || self.run.fetch_pending || self.compare_since().is_some() {
             return false;
         }
         let loading_all = self.run.load_all && self.output.results.iter().any(|r| r.set.state() == ResultState::Paused);
@@ -644,15 +858,17 @@ impl QueryTab {
         false
     }
 
-    /// The tab as a question names it: the connection, after the file's name when there is one.
+    /// The tab by the name the user gave it, else its file's or "MCP", and its connection, as
+    /// sentences name tabs ("orders (ERP prod)"); an untitled tab by its connection alone. The
+    /// state's `tab_label` also names an untitled tab by the table its text reads.
     pub fn title(&self) -> String {
-        if self.is_mcp() {
-            return format!("MCP · {}", self.connection.name);
-        }
-        match self.file().and_then(Path::file_name) {
-            Some(name) => format!("{} · {}", name.to_string_lossy(), self.connection.name),
-            None => self.connection.name.clone(),
-        }
+        let name = match (&self.name, self.is_mcp(), self.file().and_then(Path::file_name)) {
+            (Some(name), ..) => name.clone(),
+            (None, true, _) => "MCP".to_string(),
+            (None, false, Some(file)) => file.to_string_lossy().into_owned(),
+            (None, false, None) => return self.connection.name.clone(),
+        };
+        format!("{name} ({})", self.connection.name)
     }
 
     /// The connection's engine, which also says the language (and SQL dialect) the editor's
@@ -688,6 +904,7 @@ impl QueryTab {
         self.set_connection(c);
         self.output = TabOutput::default();
         self.run = RunState::default();
+        self.compare = None;
     }
 
     /// The tab gets a new engine session (another connection, or the profile now connects
@@ -697,6 +914,8 @@ impl QueryTab {
     /// that waited for the old one is over: the new one connects as the connection is now.
     pub fn session_replaced(&mut self) {
         self.session = TabSession::new(self.session.number + 1);
+        // A comparison ran on the old one, whose end is not the tab's to hear.
+        self.compare = None;
     }
 
     /// The number of the tab's engine session: the `Open` that made it carried it, and so do
@@ -736,7 +955,7 @@ impl QueryTab {
             let batches = found.iter().map(|b| b.from(start)).collect();
             (text[start..end].to_string(), start, Split::Single { batches })
         };
-        (!sql.trim().is_empty()).then_some(RunText { sql, offset, version: Some(version), split })
+        (!sql.trim().is_empty()).then_some(RunText { sql, offset, version: Some(version), split, range: None })
     }
 
     /// Run `run` was sent with `text`.

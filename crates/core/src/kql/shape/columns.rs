@@ -21,7 +21,7 @@ impl Column {
         Column { name: name.into(), ty: ty.map(str::to_string), table: None }
     }
 
-    pub(super) fn is_dynamic(&self) -> bool {
+    pub(in crate::kql) fn is_dynamic(&self) -> bool {
         self.ty.as_deref().is_none_or(|t| t == "dynamic")
     }
 }
@@ -52,7 +52,7 @@ pub(in crate::kql) struct Columns {
     pub(super) list: Vec<Column>,
     /// The position of the first column of each name.
     pub(super) at: OnceCell<HashMap<String, usize>>,
-    pub(super) exact: bool,
+    pub(in crate::kql) exact: bool,
 }
 
 impl Columns {
@@ -84,7 +84,7 @@ impl Columns {
         self.index().get(name).copied()
     }
 
-    pub(super) fn get(&self, name: &str) -> Option<&Column> {
+    pub(in crate::kql) fn get(&self, name: &str) -> Option<&Column> {
         self.position(name).map(|i| &self.list[i])
     }
 

@@ -2,18 +2,19 @@
 //! holds which, so the tests never match them; and its buttons, found by their names.
 
 use kvero::card::Card;
-use kvero::connections::{ConnForm, ScriptForm, SshForm};
+use kvero::connections::{ConnForm, ScriptForm, SshForm, TargetFinder};
 use kvero::export::ExportForm;
 use kvero::files::PathPrompt;
 use kvero::history::HistoryView;
 use kvero::pins::PinForm;
 use kvero::prompts::PromptDialog;
 use kvero::state::mcp::RequestCard;
-use kvero::state::{Choice, Confirm, Modal};
+use kvero::state::{Choice, Confirm, Modal, TabFinder};
 use kvero::time_range::RangeForm;
 use kvero::upload::{UploadForm, UploadPick};
 use kvero_ui::widgets::form_dialog::FormDialog;
 use kvero_ui::widgets::palette::Palette;
+use kvero_ui::widgets::tabs::NameEdit;
 use kvero_ui::window::NamedKey;
 
 use super::{NONE, Rig};
@@ -137,6 +138,9 @@ modal_kinds! {
     RangeForm: Modal::Range(x) => x,
     UploadPick: Modal::UploadPick(x) => x,
     UploadForm: Modal::Upload(x) => x,
+    NameEdit: Modal::Rename { edit: x, .. } => x,
+    TabFinder: Modal::TabFinder(x) => x,
+    TargetFinder: Modal::FindTarget(x) => x,
 }
 
 /// A modal whose buttons take the focus in turn, so [`Rig::tab_to`] can find one by its name.
@@ -200,6 +204,9 @@ fn kind_name(m: &Modal) -> &'static str {
         Modal::Range(_) => "the custom time range form",
         Modal::UploadPick(_) => "the upload's picker",
         Modal::Upload(_) => "the upload dialog",
+        Modal::Rename { .. } => "a tab's name typed in place",
+        Modal::TabFinder(_) => "the tab finder",
+        Modal::FindTarget(_) => "the list of Azure Monitor Logs targets",
     }
 }
 

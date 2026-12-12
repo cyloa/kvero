@@ -211,6 +211,29 @@ impl Messages {
         self.lines.extend(line);
     }
 
+    /// Message `i` says more now (an error found its place): the pane lays it out again.
+    pub fn replace(&mut self, i: usize, line: MessageLine) {
+        if let Some(l) = self.lines.get_mut(i) {
+            *l = line;
+            self.view.relaid();
+        }
+    }
+
+    /// A message put before message `i` (after the last when there are fewer).
+    pub fn insert(&mut self, i: usize, line: MessageLine) {
+        self.lines.insert(i.min(self.lines.len()), line);
+        self.view.relaid();
+    }
+
+    /// Message `i` no longer holds (a hint said before, which the schema now says otherwise of):
+    /// it goes.
+    pub fn remove(&mut self, i: usize) {
+        if i < self.lines.len() {
+            self.lines.remove(i);
+            self.view.relaid();
+        }
+    }
+
     pub fn errors(&self) -> usize {
         self.lines.iter().filter(|l| l.level == MessageLevel::Error).count()
     }

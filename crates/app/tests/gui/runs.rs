@@ -47,7 +47,7 @@ fn runs_sent_before_they_start_each_get_their_own_results() {
     assert_eq!(m, ["Error at line 1, column 8: no such column: nope"], "only the second run's messages");
     let (from, _, what) = r.tab_of(tab).editor().error().expect("the error is marked in the editor");
     assert_eq!((from.line, from.index, what), (0, 7, "no such column: nope"));
-    assert!(!r.ctrl_w_asks(), "the history holds the text as it is now");
+    assert!(!r.text_only_here(), "the history holds the text as it is now");
 }
 
 /// Runs in two tabs at once, their events interleaved: each tab shows only its own run, the

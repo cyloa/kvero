@@ -54,6 +54,9 @@ pub(super) struct Core {
     azure_cli_dir: std::path::PathBuf,
     /// Overrides [`Settings::paused_timeout`], for tests.
     pub(super) paused_timeout: Option<Duration>,
+    /// The finds of the connection form under way ([`Command::FindAzureTargets`]), by the
+    /// application's number: a cancel drops the task.
+    finds: RefCell<HashMap<u64, tokio::task::AbortHandle>>,
     pub(super) tabs: RefCell<HashMap<super::TabId, Rc<Tab>>>,
     /// The schema session's task of each connection that has one, by the connection's id.
     pub(super) schema: RefCell<HashMap<String, mpsc::UnboundedSender<SchemaJob>>>,
@@ -104,6 +107,7 @@ impl Core {
             settings: RefCell::new(opts.settings),
             azure_cli_dir: opts.azure_cli_dir,
             paused_timeout: opts.paused_timeout,
+            finds: RefCell::default(),
             tabs: RefCell::new(HashMap::new()),
             schema: RefCell::new(HashMap::new()),
             local,
@@ -212,6 +216,12 @@ impl Core {
                 let core = self.clone();
                 tokio::task::spawn_local(async move { core.run_script(&connection, &script).await });
             }
+            Command::FindAzureTargets { find, connection, ssh, scripts } => self.find_targets(find, *connection, ssh, scripts),
+            Command::CancelFindAzureTargets { find } => {
+                if let Some(task) = self.finds.borrow_mut().remove(&find) {
+                    task.abort();
+                }
+            }
             Command::Open { tab, session, connection, connect } => {
                 if let Some(t) = self.open_tab(tab, session, &connection, TabKind::User)
                     && connect
@@ -228,8 +238,8 @@ impl Core {
                     t.close();
                 }
             }
-            Command::Run { tab, run, sql, delivery, split, range } => {
-                self.queue_run(tab, run, TabCmd::Run(UserRun { run, sql, delivery, split, range }));
+            Command::Run { tab, run, sql, delivery, split, range, history } => {
+                self.queue_run(tab, run, TabCmd::Run(UserRun { run, sql, delivery, split, range, history }));
             }
             Command::McpRun { tab, run, sql, purpose, source, range } => {
                 self.queue_run(tab, run, TabCmd::McpRun(McpRun { run, sql, purpose, source, range }));
@@ -334,6 +344,22 @@ impl Core {
         if let Err(error) = result {
             self.ev.send(Event::Script(ScriptEvent::Refused { script: script.to_string(), error }));
         }
+    }
+
+    /// Lists the targets the account can read for the form's profile `conn`
+    /// ([`Command::FindAzureTargets`]), on a task of its own that a cancel drops: `az`'s run
+    /// and the request end with it.
+    fn find_targets(self: &Rc<Self>, find: u64, conn: Connection, ssh: Vec<config::SshProfile>, scripts: Vec<config::Script>) {
+        let core = self.clone();
+        let task = tokio::task::spawn_local(async move {
+            let mut ctx = core.ctx();
+            ctx.ssh_profiles = ssh;
+            ctx.scripts = scripts;
+            let result = crate::azure_logs::find_targets(&ctx, &conn).await;
+            core.finds.borrow_mut().remove(&find);
+            core.ev.send(Event::AzureTargets { find, result });
+        });
+        self.finds.borrow_mut().insert(find, task.abort_handle());
     }
 
     /// The staged connection test of the connection form ([`Command::Test`]).

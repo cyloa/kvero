@@ -116,9 +116,12 @@ differences:
 - **`explain`** is not supported (Azure Monitor Logs has no query plans).
 - **Timespan handling:** `propose` and `run` accept an optional `timespan` (`P1D`, `PT1H`, `query`
   for "Set in query", or an ISO 8601 `start/end` pair). If omitted, `run` uses the MCP tab's
-  current range (new MCP tabs inherit the profile's default). The approval card shows the range and
-  whether the client requested it. Run responses return the resolved `start/end` range (or `query`)
-  and omit `rolled_back` since KQL is read-only.
+  current range (new MCP tabs inherit the profile's default), except for a query that filters on
+  its own time (a `where` on `TimeGenerated` or `timestamp`), which runs with none, as in the
+  editor; a `timespan` the client names for `run` is always sent, and for `propose` becomes the
+  new tab's range. The approval card shows the range and whether the client requested it, or "set
+  in query" and the column the query filters on. Run responses return the resolved `start/end`
+  range (or `query`) and omit `rolled_back` since KQL is read-only.
 
 ### KQL validation rules
 

@@ -2,9 +2,10 @@
 //! first level", A4): tables, saved functions and `let` names where a query starts (also after
 //! `union`, `join`, `lookup` and in `let x = `), the tabular operators right after a `|`, and
 //! after that the columns the query has at that point with the functions, followed through the
-//! pipes before it ([`super::shape`], A5). After a `.` nothing yet: a `dynamic` column's keys
-//! would need a sample of its values (section 11), only `$left.` and `$right.` in a join's
-//! condition offer that side's columns.
+//! pipes before it ([`super::shape`], A5). After `X.`, `X.a.` or `X['`, where `X` is a
+//! `dynamic` column, the keys below it, which the caller has from the results it loaded
+//! ([`super::KeyIndex`], section 11); `$left.` and `$right.` in a join's condition offer that
+//! side's columns; after any other `.` nothing.
 //!
 //! The block around the cursor is what is read: the run of non-blank lines it is in, as Run
 //! sends it, with a blank line the cursor is on counted as a line of the block (typing there
@@ -16,9 +17,10 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use super::code::{Code, CodeBuf};
+use super::keys::MAX_DEPTH;
 use super::lexer::tokenize;
 use super::literal::{Delim, StringToken};
-use super::names::name_at;
+use super::names::{ident_text, name_at};
 use super::shape::{Catalog, Column, Columns, Eval};
 use super::syntax::{Keys, options, right_side};
 use super::words::{DASHED, TABULAR_OPERATORS};
@@ -43,7 +45,8 @@ pub fn pipe_operators() -> Vec<&'static str> {
 /// What fits at the cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Want {
-    /// Inside a string or a comment, a name being made up, or after a `.`.
+    /// Inside a string or a comment, a name being made up, or after a `.` that is not a
+    /// `dynamic` column's.
     Nothing,
     /// Tables, saved functions and `let` names; with the words that start a statement (`let`,
     /// `union`, `print` …) where one starts.
@@ -55,6 +58,9 @@ pub enum Want {
     /// The columns at that point of the query, in their order, with the `let` names; the
     /// functions with them in an expression, and `$left` and `$right` in a join's condition.
     Columns { columns: Vec<Column>, functions: bool, sides: bool },
+    /// The keys of the `dynamic` column `column` after `column.`, `column['` or deeper
+    /// (`column.a.`): `path` holds the keys between the column and the cursor.
+    Keys { column: String, path: Vec<String> },
 }
 
 /// What completion found at a cursor.
@@ -66,7 +72,8 @@ pub struct Completion {
     /// What is typed of the name before the cursor, without the `['` of a bracketed name.
     pub prefix: String,
     /// The text a chosen name replaces: the whole name at the cursor, a bracketed one with its
-    /// brackets (the candidate brings its own), or nothing at the cursor where none is typed.
+    /// brackets (the candidate brings its own), or nothing at the cursor where none is typed. A
+    /// key replaces its `.` too, as it brings a `.` or brackets of its own ([`super::key_insert`]).
     pub replace: Range<usize>,
     /// The tables whose columns were needed and the catalog does not have yet: the caller loads
     /// them and asks again.
@@ -86,9 +93,18 @@ pub fn complete(text: &str, cursor: usize, catalog: &dyn Catalog) -> Completion 
         return Completion { want: Want::Nothing, lets: Vec::new(), prefix: String::new(), replace: cursor..cursor, pending: Vec::new() };
     };
     let before = CodeBuf::of(text, block.into_iter().filter(|t| !t.kind.is_trivia() && t.end <= typed.start).collect());
+    // A bracketed name being typed, which may be a key: `customDimensions['re`.
+    let bracket = (typed.start < cursor && text[typed.start..].starts_with('[')).then_some(typed.start);
     let mut eval = Eval::new(catalog);
-    let want = Place { eval: &mut eval, code: before.code(), open: Vec::new() }.want();
-    Completion { want, lets: eval.let_names(), prefix: typed.prefix, replace: typed.replace, pending: eval.pending }
+    let want = Place { eval: &mut eval, code: before.code(), open: Vec::new(), bracket }.want();
+    let mut replace = typed.replace;
+    if matches!(want, Want::Keys { .. })
+        && bracket.is_none()
+        && let Some(dot) = before.code().last()
+    {
+        replace.start = dot.start;
+    }
+    Completion { want, lets: eval.let_names(), prefix: typed.prefix, replace, pending: eval.pending }
 }
 
 /// The block the cursor is in: from after the last blank line before it to the first blank
@@ -240,6 +256,8 @@ struct Place<'e, 'a> {
     /// The groups still open at the cursor, in the statement it is in: the indexes in `code`
     /// of their opening tokens, outermost first.
     open: Vec<usize>,
+    /// Where a bracketed name being typed at the cursor starts (`['re`), if one is.
+    bracket: Option<usize>,
 }
 
 /// A place on the way to the cursor, or the cursor's.
@@ -416,6 +434,9 @@ impl<'a> Place<'_, 'a> {
         if matches!(word, "join" | "lookup") {
             return self.join(shape, seg);
         }
+        if let Some(keys) = self.keys(&shape, seg) {
+            return keys;
+        }
         if seg.last().is_some_and(|t| t.kind == TokenKind::Dot) {
             return Want::Nothing;
         }
@@ -427,6 +448,47 @@ impl<'a> Place<'_, 'a> {
             "render" if rest.open_groups().is_empty() => Want::Nothing,
             _ => Want::Columns { columns: shape.into_list(), functions: true, sides: false },
         }
+    }
+
+    /// After `X.`, `X.a.` or `X['` at the end of `seg`, where `X` is a `dynamic` column of
+    /// `shape` (or of unknown type), or one `shape` may have when it is not exact: the column and
+    /// the keys after it. A key is joined to what it is a key of by a `.`, or written right
+    /// after it in brackets (`X['a'].`); nothing is offered deeper than the keys are kept.
+    fn keys(&self, shape: &Columns, seg: Code<'a>) -> Option<Want> {
+        let last = seg.last()?;
+        let mut end = match self.bracket {
+            Some(at) if last.end == at => seg.len(),
+            Some(_) => return None,
+            None if last.kind == TokenKind::Dot => seg.len() - 1,
+            None => return None,
+        };
+        let mut path = Vec::new();
+        let column = loop {
+            let i = end.checked_sub(1)?;
+            let t = seg[i];
+            if !matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent) {
+                return None;
+            }
+            let name = ident_text(seg.src, &t);
+            let prev = i.checked_sub(1).map(|p| seg[p]);
+            if prev.is_some_and(|p| p.kind == TokenKind::Dot) {
+                end = i - 1;
+            } else if t.kind == TokenKind::QuotedIdent && prev.is_some_and(|p| p.end == t.start && matches!(p.kind, TokenKind::Word | TokenKind::QuotedIdent)) {
+                end = i;
+            } else {
+                break name;
+            }
+            path.push(name);
+            if path.len() >= MAX_DEPTH {
+                return None;
+            }
+        };
+        path.reverse();
+        let dynamic = match shape.get(&column) {
+            Some(c) => c.is_dynamic(),
+            None => !shape.exact,
+        };
+        dynamic.then_some(Want::Keys { column, path })
     }
 
     /// The place in a `join` or `lookup`: the right side's table before `on`, a side's columns

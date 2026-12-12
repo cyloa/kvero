@@ -67,11 +67,13 @@ impl Resource {
     /// The query API of `target`'s kind in `cloud`: the resource core names for it, and the cloud
     /// `az` has to be set to.
     pub(crate) const fn azure_monitor(target: AzureTargetKind, cloud: Cloud) -> Resource {
-        let az_cloud = match cloud {
-            Cloud::Global => PUBLIC_CLOUD,
-            Cloud::China => CHINA_CLOUD,
-        };
-        Resource { url: target.resource(cloud), az_cloud }
+        Resource { url: target.resource(cloud), az_cloud: az_cloud(cloud) }
+    }
+
+    /// Azure Resource Manager in `cloud` ([`Cloud::resource_manager`]), whose token lists the
+    /// targets the account can read through Azure Resource Graph (the form's "Find…").
+    pub(crate) const fn resource_manager(cloud: Cloud) -> Resource {
+        Resource { url: cloud.resource_manager(), az_cloud: az_cloud(cloud) }
     }
 
     /// Azure SQL's resource for the server named `host`, in the cloud its domain is of. Azure
@@ -86,6 +88,14 @@ impl Resource {
         } else {
             Resource::SQL
         }
+    }
+}
+
+/// The name `az cloud set --name` takes for `cloud`.
+const fn az_cloud(cloud: Cloud) -> &'static str {
+    match cloud {
+        Cloud::Global => PUBLIC_CLOUD,
+        Cloud::China => CHINA_CLOUD,
     }
 }
 

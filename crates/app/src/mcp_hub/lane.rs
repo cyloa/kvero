@@ -182,6 +182,12 @@ impl McpLane {
         back.into_iter().map(|a| a.pending).collect()
     }
 
+    /// Whether closing the tab would cancel a client's call: a run not answered yet, a request
+    /// waiting for the tab, or one in its editor ([`McpLane::close`]).
+    pub fn holds_calls(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| !a.is_answered()) || !self.waiting.is_empty() || self.editing.is_some()
+    }
+
     /// The tab closed: the calls of what it was doing for the clients, which are cancelled. Its
     /// run unless answered, then the requests waiting for it, then the one in its editor.
     pub fn close(self) -> Vec<CallRef> {

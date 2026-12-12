@@ -33,6 +33,8 @@
 mod errors;
 mod parse;
 mod schema;
+// The targets the account can read, for the connection form's "Find…".
+mod targets;
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +52,8 @@ use self::errors::{About, Sent};
 use self::parse::Part;
 use self::parse::size;
 use self::schema::Metadata;
+pub(crate) use self::targets::find as find_targets;
+pub use self::targets::{AzureResource, AzureResources};
 use crate::cancel::Flag;
 use crate::delivery::deliver;
 use crate::driver::{Driver, Shell, Tally};

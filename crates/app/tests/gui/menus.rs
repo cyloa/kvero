@@ -73,7 +73,7 @@ fn a_tabs_menu_does_nothing_once_another_tab_shows() {
     r.switch_to("Shop telemetry");
     let logs = r.tab_id();
     assert_eq!(r.tab().time_range(), Some(TimeRange::Last(Duration::from_secs(86_400))));
-    r.chord("T", M::CONTROL | M::SHIFT);
+    r.chord("D", M::CONTROL | M::SHIFT);
     let e = DbError::new(Stage::Query, "FOREIGN KEY constraint failed");
     play_commit(&mut r, closing, Summary { error: Some(e), ..Summary::default() }, None);
     assert_eq!(r.tab_id(), closing, "the tab whose COMMIT failed shows");

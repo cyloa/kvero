@@ -408,6 +408,36 @@ fn the_tooltip_compares_with_the_run_before() {
     assert_eq!(axis::signed_percent(0.2), "0 %");
 }
 
+/// A run with a name (the same block a day before) names its series with it, in the tooltip
+/// and in the line above the chart; matched by the series' own names, as the run before is.
+#[test]
+fn a_run_with_a_name_names_its_series() {
+    let line = |label: &str, y: f64| SeriesData { label: label.into(), xs: (0..10).map(f64::from).collect(), ys: vec![y; 10] };
+    let data = ChartData { series: vec![line("web-6", 180.0)], ..ChartData::default() };
+    let Some(mut rig) = Rig::new(data.clone(), 900, 360) else { return };
+    let before = ChartData { series: vec![line("web-6", 160.0), line("web-9", 1.0)], ..data.clone() };
+    rig.chart.set_previous_named(Some(before.clone()), Some("a day before"));
+    rig.draw();
+    assert_eq!(rig.chart.previous_name(), Some("a day before"));
+    assert_eq!(rig.chart.previous_series(), ["web-6 (a day before)"], "only the series this run has");
+    let (_, rows) = rig.chart.tooltip(Pt { series: 0, index: 4 });
+    assert_eq!(rows[0].before.as_deref(), Some("web-6 (a day before) 160 · +13 %"));
+    assert_eq!(rig.chart.note(), "Dashed: web-6 (a day before).");
+    // Two series: the line names the run.
+    let two = ChartData { series: vec![line("web-6", 180.0), line("web-9", 2.0)], ..data.clone() };
+    rig.chart.set_data(two);
+    rig.chart.set_previous_named(Some(before.clone()), Some("a day before"));
+    rig.draw();
+    assert_eq!(rig.chart.previous_series(), ["web-6 (a day before)", "web-9 (a day before)"]);
+    assert_eq!(rig.chart.note(), "Dashed: each series a day before.");
+    // Without a name it is the run before, and taken away, nothing.
+    rig.chart.set_previous(Some(before));
+    assert_eq!((rig.chart.previous_name(), rig.chart.previous_series()[0].as_str()), (None, "web-6"));
+    assert_eq!(rig.chart.note(), "");
+    rig.chart.set_previous_named(None, None);
+    assert!(rig.chart.previous_series().is_empty() && !rig.chart.has_previous());
+}
+
 /// The pixel row the reference line is drawn along, in window pixels: of the rows where the
 /// frame differs from the same frame without the line, the one that differs most (the line
 /// crosses the plot, its pill is a short way along it). None where the frame has no line.

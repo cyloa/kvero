@@ -42,6 +42,7 @@ use crate::keymap::Focus;
 use crate::latest::{Latest, Threads};
 use crate::layout::ChartPane;
 use crate::results::chart::pane::PaneHit;
+use crate::results::chart::shifted::Shift;
 use crate::results::chart::{TSV_CELLS, TooLarge};
 use crate::results::strip::{ChartControls, StripControls, StripHit, kind_label, stacking_label};
 use crate::results::{ResultKey, View, stale_note};
@@ -78,7 +79,8 @@ pub(super) enum ChartCmd {
     SavePicture(PictureFormat),
     /// The legend's figure.
     Figure(Figure),
-    /// Times in local time, or in UTC again.
+    /// Times in local time, or in UTC again: the chart's and the grid's
+    /// ([`crate::results::ResultView::set_local_time`]).
     LocalTime(bool),
     /// The order of a text x's categories.
     Order(Order),
@@ -88,6 +90,9 @@ pub(super) enum ChartCmd {
     Reference(Option<Reference>),
     /// The run before drawn under the chart, or no longer.
     Compare,
+    /// The block run over the range a day or a week before drawn under the chart, or no longer
+    /// ([`AppState::compare_shifted`]).
+    CompareShifted(Shift),
     /// The strip's Panels: one panel per series, or one plot again.
     Panels,
     /// The chart setup, under the strip's Setup pill (or where `.0` says).
@@ -696,6 +701,17 @@ impl AppState {
         if (drawn && r.chart.can_compare()) || r.chart.comparing() {
             entries.push(Entry::Item(MenuItem::new("Compare with the run before", "").checked(r.chart.comparing()), cmd(ChartCmd::Compare)));
         }
+        // The block over its range a day or a week before: for a chart over time whose run sent
+        // a range (not "Set in query", whose times the query sets), from where the profile
+        // connects now.
+        let running = t.comparing().filter(|(k, _)| *k == key).map(|(_, s)| s);
+        let sent = r.range.is_some_and(|x| x.sent.is_some()) && !t.is_mcp() && !r.profile.changed();
+        if (sent && built.is_some_and(|c| c.x_kind == XKind::Time)) || r.chart.shifted().is_some() || running.is_some() {
+            for shift in Shift::ALL {
+                let on = r.chart.shifted() == Some(shift) || running == Some(shift);
+                entries.push(Entry::Item(MenuItem::new(shift.label(), "").checked(on), cmd(ChartCmd::CompareShifted(shift))));
+            }
+        }
         entries.push(Entry::Separator);
         // The zoom's steps, while zoomed: the strip's pill resets it.
         if drawn && w.zoom().is_some() {
@@ -784,6 +800,7 @@ impl AppState {
             ChartCmd::CopyPicture => self.copy_chart_picture(host, now),
             ChartCmd::SavePicture(format) => self.save_picture_prompt(host, format, now),
             ChartCmd::RunZoomed => self.run_zoomed(host, now),
+            ChartCmd::CompareShifted(shift) => self.compare_shifted(shift, now),
             ChartCmd::Setup(at) => {
                 let at = at.or_else(|| {
                     let p = self.tabs.active().result_tabs().controls.rect(StripHit::Setup)?;
@@ -808,7 +825,18 @@ impl AppState {
                 let Some(r) = t.result_mut(set) else { return };
                 match cmd {
                     ChartCmd::Figure(f) => r.chart.widget_mut().set_figure(Some(f)),
-                    ChartCmd::LocalTime(on) => r.chart.widget_mut().set_local_time(on),
+                    // One choice for the result's chart and its grid.
+                    ChartCmd::LocalTime(on) => {
+                        r.set_local_time(on);
+                        if r.has_times() {
+                            let what = if on {
+                                "Times show in local time in the grid: copy, export, filters and row details keep them as sent"
+                            } else {
+                                "Times show as sent"
+                            };
+                            self.note(what, false, now);
+                        }
+                    }
                     ChartCmd::Reference(rf) => r.chart.widget_mut().set_reference(rf),
                     ChartCmd::Compare => {
                         if !r.chart.toggle_compare() && !r.chart.can_compare() {
@@ -1080,7 +1108,9 @@ impl AppState {
         // it; and which of the block's results this is (a block of several statements gives
         // several), the one to show of the new run.
         let (offset, version) = r.source.as_ref().map_or((0, None), |(at, version)| (at.start, Some(*version)));
-        let run = RunText { sql: r.sql.clone(), offset, version, split: Split::whole(&r.sql) };
+        // The zoom is given for this run: it goes with it even where the block filters on its
+        // own time, which would set aside the tab's range ([`RunText::range`]).
+        let run = RunText { sql: r.sql.clone(), offset, version, split: Split::whole(&r.sql), range: Some(TimeRange::Between(range)) };
         let nth = t.results()[..set].iter().filter(|o| o.source == r.source && o.sql == r.sql).count();
         let seed = r.chart.seed();
         let tab = t.id();

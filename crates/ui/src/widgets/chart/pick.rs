@@ -35,7 +35,8 @@ pub(super) struct TipRow {
     pub focus: bool,
     pub at: Option<(f64, f64)>,
     /// With the run before drawn, the focused series' value there at the same x and the
-    /// change since: `before 120 · +16 %`.
+    /// change since: `before 120 · +16 %`; for a run with a name, the series named with it:
+    /// `web-6 (a day before) 120 · +16 %`.
     pub before: Option<String>,
 }
 
@@ -372,8 +373,9 @@ impl Chart {
     }
 
     /// What the tooltip says of the run before for series `s` at `x`, where this run has `v`:
-    /// its value at the same x (within a few pixels) and the change to this run; None where
-    /// the run before is not drawn or has no point there.
+    /// its value at the same x (within a few pixels) and the change to this run, after the
+    /// series' name where the run has one; None where the run before is not drawn or has no
+    /// point there.
     fn before_at(&self, s: usize, x: f64, v: f64) -> Option<String> {
         if !self.previous_shown() {
             return None;
@@ -385,6 +387,9 @@ impl Chart {
         let i = exactly(&prev.xs, &prev.ys, x).or_else(|| nearest(&prev.xs, &prev.ys, x).filter(|&i| (ax.cat.px(prev.xs[i]) - ax.cat.px(x)).abs() <= near))?;
         let was = prev.ys[i];
         let change = if was != 0.0 && v.is_finite() { format!(" · {}", axis::signed_percent((v - was) / was.abs() * 100.0)) } else { String::new() };
+        if self.model.previous.name.is_some() {
+            return Some(format!("{} {}{change}", self.previous_label(&prev.label), grouped(was)));
+        }
         Some(format!("before {}{change}", grouped(was)))
     }
 }

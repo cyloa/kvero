@@ -175,6 +175,24 @@ INSERT INTO orders (customer, city, total, note, data, created_at) VALUES ('Mül
         r.run_to_end("BEGIN;\nUPDATE orders SET note = 'checked' WHERE id = 1;");
         r.pump_until("the transaction", |a| a.tabs()[0].tx() == kvero_engine::TxState::Open);
         s(&mut r, "23-transaction");
+        // The menu of the file's tab, which does not show, beside the tab whose transaction is
+        // open; then the file's tab given a name of its own, typed in place.
+        let file_tab = r.strip_tab(1);
+        r.click(file_tab.x + file_tab.w / 2, file_tab.y + file_tab.h / 2, MouseButton::Right);
+        s(&mut r, "23b-tab-menu");
+        r.key(NamedKey::Escape, NONE);
+        r.double_click(file_tab.x + file_tab.w / 2, file_tab.y + file_tab.h / 2, NONE);
+        r.type_text("Monthly report");
+        s(&mut r, "23c-tab-rename");
+        r.key(NamedKey::Escape, NONE);
+        // The file's tab dragged half way over the tab before it, which keeps its place yet.
+        let (fx, fy) = (f64::from(file_tab.x + 30), f64::from(file_tab.y + file_tab.h / 2));
+        r.send(Input::PointerMove { x: fx, y: fy });
+        r.send(Input::Press { x: fx, y: fy, button: MouseButton::Left, clicks: 1, mods: NONE });
+        r.send(Input::PointerMove { x: fx - 60.0, y: fy });
+        s(&mut r, "23d-tab-drag");
+        r.send(Input::Release { x: fx - 60.0, y: fy, button: MouseButton::Left });
+        r.chord("1", M::CONTROL);
         r.run_to_end("COMMIT;");
 
         // The cell viewer beside the results: JSON pretty-printed, then bytes as a hex dump, and
@@ -469,9 +487,11 @@ fn time_range_snapshots() {
         let s = |r: &mut Rig, name: &str| r.snap(&format!("{name}-{variant}"));
         let kql = "AppRequests\n| where Success == false\n| summarize failed = count() by bin(TimeGenerated, 1h)\n| order by TimeGenerated asc";
         r.focus(Focus::Editor);
+        // The empty editor: the starter queries over the keys.
+        s(&mut r, "52-kql-starters");
         r.set_sql(kql);
         s(&mut r, "45-time-range-bar");
-        r.chord("T", M::CONTROL | M::SHIFT);
+        r.chord("D", M::CONTROL | M::SHIFT);
         s(&mut r, "46-time-range-list");
         r.key(NamedKey::End, NONE);
         r.key(NamedKey::Enter, NONE);
@@ -481,7 +501,7 @@ fn time_range_snapshots() {
         r.key(NamedKey::Escape, NONE);
 
         // A run of the last 4 hours: the status line shows the two times it covers.
-        r.chord("T", M::CONTROL | M::SHIFT);
+        r.chord("D", M::CONTROL | M::SHIFT);
         r.key(NamedKey::Home, NONE);
         for _ in 0..2 {
             r.key(NamedKey::ArrowDown, NONE);
@@ -696,4 +716,164 @@ fn azure_chart(variant: &str, theme: Theme, scale: f32) {
     r.send(Input::PointerMove { x: b, y });
     r.send(Input::Release { x: b, y, button: MouseButton::Left });
     r.snap(&format!("chart-11-azure-zoomed-{variant}"));
+}
+
+/// Connections of the kinds a switcher lists side by side: production and test of the same
+/// systems, a SQLite file without an environment, Azure Monitor Logs, a named port and a long
+/// host name.
+const SWITCHER_CONNS: &str = "\
+[[connection]]\nid = \"billing\"\nname = \"Billing PROD\"\ngroup = \"PROD\"\nenv = \"prod\"\nengine = \"mysql\"\nhost = \"10.40.0.12\"\ndatabase = \"billing_v4\"\n\n\
+[[connection]]\nid = \"web\"\nname = \"Webshop PROD\"\ngroup = \"PROD\"\nenv = \"prod\"\nengine = \"mssql\"\nhost = \"10.41.0.7\"\ndatabase = \"ShopWebPortal\"\n\n\
+[[connection]]\nid = \"geo\"\nname = \"geodata\"\nengine = \"sqlite\"\ndatabase = \"$DIR/geodata.sqlite\"\n\n\
+[[connection]]\nid = \"store\"\nname = \"Storefront PROD\"\ngroup = \"PROD\"\nenv = \"prod\"\nengine = \"mysql\"\nhost = \"10.40.0.31\"\ndatabase = \"storefront\"\n\n\
+[[connection]]\nid = \"ops\"\nname = \"ops-telemetry\"\nenv = \"dev\"\nengine = \"azure-logs\"\napp_id = \"5c1e8a2d-7b40-4c9e-9f13-2a6d0e4b8c71\"\n\n\
+[[connection]]\nid = \"ledger\"\nname = \"Ledger\"\ngroup = \"PROD\"\nenv = \"prod\"\nengine = \"mssql\"\nhost = \"192.168.10.205\"\ndatabase = \"ledger\"\n\n\
+[[connection]]\nid = \"book-test\"\nname = \"Bookings TEST\"\ngroup = \"TEST\"\nenv = \"staging\"\nengine = \"mssql\"\nhost = \"192.168.20.4\"\ndatabase = \"bookings\"\n\n\
+[[connection]]\nid = \"erp\"\nname = \"ERP\"\ngroup = \"PROD\"\nenv = \"prod\"\nengine = \"mssql\"\nhost = \"192.168.10.36\"\nport = 50000\ndatabase = \"ERP-PROD-2024\"\n\n\
+[[connection]]\nid = \"book\"\nname = \"Bookings PROD\"\ngroup = \"PROD\"\nenv = \"prod\"\nengine = \"mssql\"\nhost = \"q7xk2m4pz.database.windows.net\"\ndatabase = \"bookings\"\n\n\
+[[connection]]\nid = \"store-test\"\nname = \"Storefront TEST\"\ngroup = \"TEST\"\nenv = \"staging\"\nengine = \"mysql\"\nhost = \"10.40.0.19\"\ndatabase = \"storefront\"\n\n\
+[[connection]]\nid = \"crm\"\nname = \"crm-reporting\"\nenv = \"dev\"\nengine = \"postgres\"\nhost = \"localhost\"\nport = 5433\ndatabase = \"crm\"\n";
+
+/// The connection switcher over a list of the kinds above: all of it, then filtered.
+#[test]
+#[ignore = "writes snapshot images to look at; see the file header"]
+fn switcher_snapshots() {
+    for (variant, theme, scale) in variants() {
+        let Some(mut r) = Rig::builder().connections(SWITCHER_CONNS).theme(theme.clone(), scale).scripted() else { return };
+        let s = |r: &mut Rig, name: &str| r.snap(&format!("switcher-{name}-{variant}"));
+        r.chord("p", M::CONTROL);
+        s(&mut r, "01-all");
+        r.type_text("book");
+        s(&mut r, "02-filtered");
+        r.key(NamedKey::Escape, NONE);
+    }
+}
+
+/// The tab strip with two pinned tabs, news of a run that ended and of one that failed while
+/// another tab showed, a tab's tooltip, and the tab finder.
+#[test]
+#[ignore = "writes snapshot images to look at; see the file header"]
+fn tab_snapshots() {
+    for (variant, theme, scale) in variants() {
+        let Some(mut r) = Rig::builder().connections(SWITCHER_CONNS).theme(theme.clone(), scale).scripted() else { return };
+        let s = |r: &mut Rig, name: &str| r.snap(&format!("tabs-{name}-{variant}"));
+        let tabs = [
+            ("Billing PROD", "SELECT * FROM invoices"),
+            ("Webshop PROD", "SELECT * FROM orders"),
+            ("Bookings TEST", "SELECT * FROM shipments"),
+            ("geodata", "SELECT * FROM stock"),
+            ("crm-reporting", "SELECT * FROM visits"),
+        ];
+        for (i, (conn, sql)) in tabs.iter().enumerate() {
+            if i > 0 {
+                r.chord("t", M::CONTROL);
+            }
+            r.switch_to(conn);
+            r.set_sql(sql);
+        }
+        for i in [1, 2] {
+            r.chord(&i.to_string(), M::CONTROL);
+            let t = r.strip_tab(i - 1);
+            r.click(t.x + t.w / 2, t.y + t.h / 2, MouseButton::Right);
+            r.menu_pick("Pin tab");
+        }
+        // Shipments and stock run, and end while visits shows: one well, one failing.
+        let ids: Vec<_> = r.tabs().iter().map(|t| t.id()).collect();
+        for i in [3, 4] {
+            r.chord(&i.to_string(), M::CONTROL);
+            r.key(NamedKey::Enter, M::CONTROL);
+        }
+        let (ok, failing) = (r.start(ids[2]), r.start(ids[3]));
+        r.chord("5", M::CONTROL);
+        ok.select(&mut r, "n", &[1, 2, 3]);
+        ok.done(&mut r);
+        failing.failed(&mut r, DbError::new(Stage::Query, "no such table: stock"));
+        s(&mut r, "01-strip");
+        let t = r.strip_tab(3);
+        r.rest_on(t.x + t.w / 2, t.y + t.h / 2);
+        s(&mut r, "02-tooltip");
+        r.chord("O", M::CONTROL | M::SHIFT);
+        s(&mut r, "03-finder");
+        r.type_text("prod");
+        s(&mut r, "04-finder-filtered");
+        r.key(NamedKey::Escape, NONE);
+        // A pinned tab's menu, the shown tab's from the keyboard, the strip's past the tabs.
+        let t = r.strip_tab(0);
+        r.click(t.x + t.w / 2, t.y + t.h / 2, MouseButton::Right);
+        s(&mut r, "05-pinned-menu");
+        r.key(NamedKey::Escape, NONE);
+        r.key(NamedKey::F10, M::SHIFT);
+        s(&mut r, "06-menu-from-keys");
+        r.key(NamedKey::Escape, NONE);
+        let (x, y) = (r.layout().tabs.right() - 40, t.y + t.h / 2);
+        r.click(x, y, MouseButton::Right);
+        s(&mut r, "07-strip-menu");
+        r.key(NamedKey::Escape, NONE);
+        // Close others on the shown tab, then the menu offers them all back, and they come.
+        let t = r.strip_tab(4);
+        r.click(t.x + t.w / 2, t.y + t.h / 2, MouseButton::Right);
+        r.menu_pick("Close others");
+        if !r.no_modal() {
+            s(&mut r, "08-close-others-question");
+            r.key(NamedKey::Enter, NONE);
+        }
+        r.click(x, y, MouseButton::Right);
+        s(&mut r, "09-reopen-several");
+        r.key(NamedKey::Escape, NONE);
+        r.chord("T", M::CONTROL | M::SHIFT);
+        s(&mut r, "10-reopened");
+    }
+}
+
+/// The strip in a narrow window: two pinned tabs, and news on tabs hidden behind "+N".
+#[test]
+#[ignore = "writes snapshot images to look at; see the file header"]
+fn tab_overflow_snapshots() {
+    for (variant, theme, scale) in variants() {
+        let Some(mut r) = Rig::builder().connections(SWITCHER_CONNS).theme(theme.clone(), scale).window(820, 600).scripted() else { return };
+        let s = |r: &mut Rig, name: &str| r.snap(&format!("tabs-narrow-{name}-{variant}"));
+        let tabs = ["invoices", "orders", "shipments", "stock", "visits", "payments", "returns"];
+        for (i, table) in tabs.iter().enumerate() {
+            if i > 0 {
+                r.chord("t", M::CONTROL);
+            }
+            r.switch_to(if i < 2 { "Billing PROD" } else { "geodata" });
+            r.set_sql(&format!("SELECT * FROM {table}"));
+        }
+        for i in [1, 2] {
+            r.chord(&i.to_string(), M::CONTROL);
+            r.key(NamedKey::F10, M::SHIFT);
+            r.menu_pick("Pin tab");
+        }
+        let ids: Vec<_> = r.tabs().iter().map(|t| t.id()).collect();
+        r.chord("3", M::CONTROL);
+        r.key(NamedKey::Enter, M::CONTROL);
+        let run = r.start(ids[2]);
+        r.chord("9", M::CONTROL);
+        run.failed(&mut r, DbError::new(Stage::Query, "no such table: shipments"));
+        s(&mut r, "01-strip");
+        r.chord("1", M::CONTROL);
+        s(&mut r, "02-pinned-shown");
+        // The "+N" just left of the "+", its menu naming the failure.
+        let strip = r.layout().tabs;
+        r.click(strip.right() - (48.0 * scale) as i32, strip.y + strip.h / 2, MouseButton::Left);
+        s(&mut r, "03-more-menu");
+        r.key(NamedKey::Escape, NONE);
+        // Five pinned, narrower; then seven, more than leave room for the others: the strip
+        // scrolls over them all.
+        for i in [3, 4, 5] {
+            r.chord(&i.to_string(), M::CONTROL);
+            r.key(NamedKey::F10, M::SHIFT);
+            r.menu_pick("Pin tab");
+        }
+        r.chord("9", M::CONTROL);
+        s(&mut r, "04-five-pinned");
+        for i in [6, 7] {
+            r.chord(&i.to_string(), M::CONTROL);
+            r.key(NamedKey::F10, M::SHIFT);
+            r.menu_pick("Pin tab");
+        }
+        r.chord("9", M::CONTROL);
+        s(&mut r, "05-pinned-overflow");
+    }
 }

@@ -1,7 +1,8 @@
 //! The context menus of the sidebar, the schema tree, the grid and the messages (the chart's is
-//! `chart`'s, the list of time ranges `range`'s). Each item is built with what it does ([`MenuCmd`])
-//! and what that acts on ([`Scope`]), which choosing it hands back: adding or moving an item cannot
-//! make another one do something else, and one whose tab or tree no longer shows does nothing.
+//! `chart`'s, the list of time ranges `range`'s, a tab's in the strip `tab_menu`'s, the editor's
+//! `starters`'). Each item is built with what it does ([`MenuCmd`]) and what that acts on
+//! ([`Scope`]), which choosing it hands back: adding or moving an item cannot make another one do
+//! something else, and one whose tab or tree no longer shows does nothing.
 
 use std::time::Instant;
 
@@ -10,17 +11,19 @@ use kvero_core::export::{CsvOptions, RowFormat};
 use kvero_core::query::refine::{How, Value, path_text, refine};
 use kvero_core::upload::Dialect;
 use kvero_core::value::Cell;
-use kvero_engine::TabId;
+use kvero_engine::{TabId, TxState};
 use kvero_ui::widgets::menu::{Entry, Menu, MenuAction, MenuItem};
 use kvero_ui::widgets::{Host, Input, Reply, Ui};
 
 use crate::results::details::{self, At};
 use crate::results::{Messages, ResultKey, stale_note};
 use crate::sidebar::{Group, Row};
-use crate::tab::NoResult;
+use crate::tab::{News, NoResult, QueryTab};
 
 use super::AppState;
 use super::chart::ChartCmd;
+use super::operation::operation_query;
+use super::tab_menu::Closing;
 
 /// What a menu item's command acts on, which still has to show when the item is chosen. A menu
 /// takes every key and click while it is open, but the engine's events go on: the COMMIT that
@@ -31,6 +34,8 @@ pub(super) enum Scope {
     /// What is there whichever tab shows: the sidebar's connections, groups, pins and history,
     /// the tabs the strip has no room for.
     Window,
+    /// Tab `.0` while it is open, whether it shows or not: the tab strip's menu of a tab.
+    Open(TabId),
     /// Tab `.0`, while it is the one that shows: its messages, time range and temporary tables,
     /// and what the sidebar does to it (a connection or a statement opened in it, an upload into
     /// it).
@@ -101,8 +106,25 @@ pub(super) enum MenuCmd {
     CopyMessage(Option<usize>),
     CopyMessages,
     SelectAllMessages,
+    /// The block whose KQL error named a table or a column in App Insights' other naming, in
+    /// the target's names ([`crate::tab::QueryTab::rewrite_names`]).
+    RewriteNames,
     /// A tab from the "+N" menu of the tabs that do not fit the strip.
     ActivateTab(TabId),
+    /// The tab strip's menu of a tab: its name typed in place, a copy of it, the tab pinned or
+    /// not, another connection for it (the switcher, over the tab), closing it or other tabs,
+    /// the closed tab reopened, the path of its file copied.
+    RenameTab(TabId),
+    DuplicateTab(TabId),
+    PinTab(TabId, bool),
+    TabConnection(TabId),
+    CloseTab(TabId),
+    CloseTabs(TabId, Closing),
+    ReopenTab,
+    CopyTabPath(TabId),
+    /// The strip's own menu, past its tabs: a new tab, a tab found by its name.
+    NewTab,
+    FindTab,
     /// The chart of the result that shows: on or off, its kind, its stacking.
     Chart(ChartCmd),
     /// The tab runs with this range from now on (the list of time ranges).
@@ -140,6 +162,11 @@ pub(super) enum MenuCmd {
         to: String,
         written: String,
     },
+    /// "Show this operation" on a row of a result on Azure Monitor Logs: the query that lists
+    /// the items of the row's operation, made when the menu opened.
+    ShowOperation(String),
+    /// A starter query from the editor's menu, by its text.
+    InsertStarter(&'static str),
 }
 
 /// The longest a menu item shows of what it writes into the query; more is cut with `…`.
@@ -223,6 +250,7 @@ impl AppState {
         let t = self.tabs.active();
         match scope {
             Scope::Window => None,
+            Scope::Open(tab) => self.tabs.get(*tab).is_none().then_some("That tab was closed"),
             Scope::Tab(tab) | Scope::Result(tab, _) | Scope::Tree(tab, _) if *tab != t.id() => match self.tabs.get(*tab) {
                 Some(_) => Some("That tab no longer shows: nothing was done"),
                 None => Some("That tab was closed"),
@@ -294,20 +322,36 @@ impl AppState {
     }
 
     /// The menu of the tabs the strip has no room for, at `at`: each by its name and
-    /// connection.
+    /// connection, an open transaction's mark and what came in since it showed, which the
+    /// strip cannot show for them.
     pub(super) fn tab_menu(&mut self, at: (i32, i32)) {
         let labels = self.tab_labels();
-        let entries =
-            self.strip.hidden().into_iter().filter_map(|i| Some(item(&labels.get(i)?.0, &labels[i].1, MenuCmd::ActivateTab(self.tabs.id_at(i)?)))).collect();
+        let entry = |i: usize| {
+            let (name, connection) = labels.get(i)?;
+            let t = self.tabs.get(self.tabs.id_at(i)?)?;
+            let tx = match t.tx() {
+                TxState::Open => Some("TX"),
+                TxState::Failed => Some("TX!"),
+                TxState::Idle => None,
+            };
+            let news = t.news().map(|n| match n {
+                News::Ended => "done",
+                News::Failed => "failed",
+            });
+            let hint = tx.into_iter().chain(news).chain([connection.as_str()]).collect::<Vec<_>>().join(" · ");
+            Some(item(name, &hint, MenuCmd::ActivateTab(self.tabs.id_at(i)?)))
+        };
+        let entries = self.strip.hidden().into_iter().filter_map(entry).collect();
         self.menu = Some(Menu::new(scoped(entries, |_| Scope::Window), at));
     }
 
     /// The menu of node `node` of the schema tree of `connection` at `at`; a table's starts
-    /// with its first rows, which it highlights.
-    pub(super) fn schema_menu(&mut self, connection: &str, node: u64, is_table: bool, named: bool, at: (i32, i32)) {
+    /// with its first rows (`first_rows`, what that entry is called), which it highlights.
+    pub(super) fn schema_menu(&mut self, connection: &str, node: u64, first_rows: Option<&str>, named: bool, at: (i32, i32)) {
         let mut entries = Vec::new();
-        if is_table {
-            entries.push(item("SELECT first 100 rows", "", MenuCmd::SelectFirstRows(node)));
+        let is_table = first_rows.is_some();
+        if let Some(label) = first_rows {
+            entries.push(item(label, "", MenuCmd::SelectFirstRows(node)));
         }
         if named {
             entries.push(item("Insert the name", "Enter", MenuCmd::InsertName(node)));
@@ -391,6 +435,10 @@ impl AppState {
                 let cell = r.set.cell(row, col).unwrap_or(Cell::Null);
                 entries.extend(self.refine_entries(col, Value::Cell(cell), false, &mut tips));
             }
+            // Azure Monitor Logs: every item of the cursor's row's operation, in a new tab.
+            if let Some((_, query)) = r.row_at(r.grid.cursor().row).and_then(|row| operation_query(self.tabs.active(), row, self.wall())) {
+                entries.push(item("Show this operation", "", MenuCmd::ShowOperation(query)));
+            }
             entries.push(Entry::Separator);
         }
         // A Local result goes to a server's temporary table (PLAN-UPLOAD).
@@ -400,8 +448,13 @@ impl AppState {
         entries.extend([
             item(if self.viewer_open { "Hide the cell viewer" } else { "Show the cell viewer" }, "F3", MenuCmd::ToggleViewer),
             item("Show as a chart", "F4", MenuCmd::Chart(ChartCmd::Toggle)),
-            item("Export…", "Ctrl+E", MenuCmd::Export),
         ]);
+        // Times with an offset in local time, for the grid and the chart alike.
+        if let Some(r) = self.tabs.active().current_result().filter(|r| r.has_times()) {
+            let local = r.local_time();
+            entries.push(Entry::Item(MenuItem::new("Times in local time", "").checked(local), MenuCmd::Chart(ChartCmd::LocalTime(!local))));
+        }
+        entries.push(item("Export…", "Ctrl+E", MenuCmd::Export));
         self.menu = Some(Menu::new(on_result(tab, key, entries), at));
         self.menu_tips = tips;
     }
@@ -426,6 +479,10 @@ impl AppState {
                 entries.push(Entry::Separator);
                 let cell = r.set.cell(result_row, col).unwrap_or(Cell::Null);
                 entries.extend(self.refine_entries(col, Value::Cell(cell), false, &mut tips));
+                // On the line of the operation's id (Azure Monitor Logs): its items, in a new tab.
+                if let Some((_, query)) = operation_query(t, result_row, self.wall()).filter(|(id_col, _)| *id_col == col) {
+                    entries.push(item("Show this operation", "", MenuCmd::ShowOperation(query)));
+                }
             }
             At::Inner(path) => {
                 let root = details::json_of(&r.set, result_row, col);
@@ -520,20 +577,31 @@ impl AppState {
         v
     }
 
-    /// The messages' menu at `at`, for the message under the pointer at (x, y).
+    /// The messages' menu at `at`, for the message under the pointer at (x, y). After a KQL
+    /// error that named something in App Insights' other naming, it starts with rewriting the
+    /// block in the target's names ([`AppState::rewrite_item`]), as the tab's menu does.
     pub(super) fn messages_menu(&mut self, at: (i32, i32), x: f64, y: f64) {
         let t = self.tabs.active();
         let (tab, m) = (t.id(), t.messages());
         let message = m.message_at(x, y);
         let on = |item: MenuItem, yes: bool, cmd| Entry::Item(if yes { item } else { item.disabled() }, cmd);
-        let entries = vec![
+        let entries = Self::rewrite_item(t).into_iter().flatten().chain([
             on(MenuItem::new("Copy", "Ctrl+C"), m.selected_text().is_some(), MenuCmd::CopySelectedText),
             on(MenuItem::new("Copy this message", ""), message.is_some(), MenuCmd::CopyMessage(message)),
             on(MenuItem::new("Copy all messages", ""), !m.lines.is_empty(), MenuCmd::CopyMessages),
             Entry::Separator,
             on(MenuItem::new("Select all", "Ctrl+A"), !m.lines.is_empty(), MenuCmd::SelectAllMessages),
-        ];
-        self.menu = Some(Menu::new(on_tab(tab, entries), at));
+        ]);
+        self.menu = Some(Menu::new(on_tab(tab, entries.collect()), at));
+    }
+
+    /// "Rewrite the block in this workspace's names" (or this App Insights resource's) and a
+    /// separator after it, while tab `t`'s last KQL error named a table or a column in the
+    /// other naming and its text is still the one that ran ([`QueryTab::rewrite_offered`]).
+    pub(super) fn rewrite_item(t: &QueryTab) -> Option<[Entry<MenuCmd>; 2]> {
+        let naming = t.rewrite_offered()?;
+        let label = format!("Rewrite the block in this {}'s names", crate::tab::target_words(naming));
+        Some([item(&label, "", MenuCmd::RewriteNames), Entry::Separator])
     }
 
     /// Does `cmd`, whose scope still shows ([`AppState::menu_input`] checked it).
@@ -569,7 +637,21 @@ impl AppState {
             MenuCmd::CopyMessage(k) => self.copy_from_messages(host, |m| Some(m.lines.get(k?)?.text.clone()), "Copied the message", now),
             MenuCmd::CopyMessages => self.copy_from_messages(host, Messages::copy_all, "Copied the messages", now),
             MenuCmd::SelectAllMessages => self.tabs.active_mut().messages_mut().select_all(),
+            MenuCmd::RewriteNames => self.rewrite_names(host, now),
             MenuCmd::ActivateTab(to) => self.activate(host, to),
+            MenuCmd::RenameTab(to) => self.start_rename(host, to),
+            MenuCmd::DuplicateTab(of) => self.duplicate_tab(host, of, now),
+            MenuCmd::PinTab(of, on) => self.pin_tab(of, on),
+            MenuCmd::NewTab => self.new_tab(host),
+            MenuCmd::FindTab => self.open_tab_finder(host),
+            MenuCmd::TabConnection(of) => {
+                self.activate(host, of);
+                self.open_switcher(host, now);
+            }
+            MenuCmd::CloseTab(of) => self.request_close(host, of, now),
+            MenuCmd::CloseTabs(of, which) => self.close_tabs(host, of, which, now),
+            MenuCmd::ReopenTab => self.reopen_closed(host, now),
+            MenuCmd::CopyTabPath(of) => self.copy_tab_path(host, of, now),
             MenuCmd::Chart(cmd) => self.chart_command(host, cmd, now),
             MenuCmd::TimeRange(range) => self.pick_range(tab, range),
             MenuCmd::CustomRange => self.open_custom_range(host, tab),
@@ -594,6 +676,8 @@ impl AppState {
             }
             MenuCmd::CopyText { text, what } => self.copy_and_note(host, &text, &what, now),
             MenuCmd::Refine { from, to, written } => self.refine_query(host, &from, &to, &written, now),
+            MenuCmd::ShowOperation(query) => self.show_operation(host, &query, now),
+            MenuCmd::InsertStarter(text) => self.insert_starter(host, text),
         }
     }
 

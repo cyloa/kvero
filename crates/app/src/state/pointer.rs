@@ -7,6 +7,7 @@
 
 use std::time::Instant;
 
+use kvero_engine::TabId;
 use kvero_ui::widgets::statusbar::StatusAction;
 use kvero_ui::widgets::tabs::TabsAction;
 use kvero_ui::widgets::{Host, Input, Reply, Ui};
@@ -40,6 +41,8 @@ pub(super) enum Capture {
     Sidebar,
     Viewer,
     Messages,
+    /// Tab `.0`, held in the strip, which may be dragged to another place.
+    Tabs(TabId),
 }
 
 /// The part of the window at a point, as the last frame laid it out.
@@ -122,6 +125,12 @@ impl AppState {
         if region == Region::ResultTabs && self.menu.is_none() && t.result_tabs().controls.hit(x, y).is_some() {
             return CursorIcon::Pointer;
         }
+        if self.strip.dragging() {
+            return CursorIcon::Grabbing;
+        }
+        if region == Region::Editor && self.panes.capture.is_none() && self.starters.hit(x, y).is_some() {
+            return CursorIcon::Pointer;
+        }
         if matches!(region, Region::Editor | Region::Find(_)) || self.panes.capture == Some(Capture::Editor) {
             return t.editor.cursor_icon();
         }
@@ -141,7 +150,12 @@ impl AppState {
         let (x, y) = self.panes.pointer;
         // A drag goes on where it started.
         if let Some(cap) = self.panes.capture {
-            let release = matches!(input, Input::Release { .. });
+            // A tab is held by the left button, and only its release lets go: the strip goes by
+            // the same release, so another button's leaves the two holding together.
+            let release = match cap {
+                Capture::Tabs(_) => matches!(input, Input::Release { button: MouseButton::Left, .. }),
+                _ => matches!(input, Input::Release { .. }),
+            };
             let redraw = self.captured(host, cap, input, now);
             if release {
                 self.panes.capture = None;
@@ -184,11 +198,16 @@ impl AppState {
             Input::PointerMove { .. } | Input::PointerLeft => {
                 let (px, py) = if matches!(input, Input::PointerLeft) { (-1.0, -1.0) } else { (x, y) };
                 redraw |= self.range_hover_at(px, py);
+                redraw |= self.starters.pointer_move(px, py);
                 // The result strip's controls light under the pointer, and say what they do
                 // once it rests on one.
+                // So do the tabs, with their whole name and what they are doing, and a table or
+                // column of the schema tree, with what it holds.
+                let schema_tip = self.schema_tip(px, py).is_some();
                 let controls = &mut self.tabs.active_mut().result_tabs_mut().controls;
                 redraw |= controls.pointer_move(px, py);
-                redraw |= if controls.tip(px, py).is_some() { self.tip.pointer_moved(px, py, now) } else { self.tip.hide() };
+                let tip = schema_tip || controls.tip(px, py).is_some() || self.strip.tab_at(px, py).is_some();
+                redraw |= if tip { self.tip.pointer_moved(px, py, now) } else { self.tip.hide() };
                 let mut ui = ui!(self, now);
                 redraw |= self.strip.handle(&mut ui, host, input).redraw();
                 redraw |= self.sidebar.handle(&mut ui, host, input, self.schemas.pane(self.tabs.active())).redraw();
@@ -253,12 +272,32 @@ impl AppState {
                 let mut ui = ui!(self, now);
                 match self.strip.handle(&mut ui, host, input) {
                     Reply::Action(TabsAction::Select(i)) => {
+                        // The press holds the tab: its moves may drag it, wherever they go.
+                        if self.strip.holds()
+                            && let Some(tab) = self.tabs.id_at(i)
+                        {
+                            self.panes.capture = Some(Capture::Tabs(tab));
+                        }
                         self.activate_at(host, i);
+                        true
+                    }
+                    Reply::Action(TabsAction::Rename(i)) => {
+                        if let Some(tab) = self.tabs.id_at(i) {
+                            self.start_rename(host, tab);
+                        }
+                        true
+                    }
+                    Reply::Action(TabsAction::Menu(i, at)) => {
+                        self.tab_strip_menu(i, at, false);
+                        true
+                    }
+                    Reply::Action(TabsAction::StripMenu(at)) => {
+                        self.empty_strip_menu(at);
                         true
                     }
                     Reply::Action(TabsAction::Close(i)) => {
                         if let Some(tab) = self.tabs.id_at(i) {
-                            self.request_close(host, tab);
+                            self.request_close(host, tab, now);
                         }
                         true
                     }
@@ -301,6 +340,17 @@ impl AppState {
                     }
                 }
                 true
+            }
+            // A line of the empty editor's starter queries puts its query in; a right click
+            // opens the editor's menu of them, where the tab offers some, with the caret moved
+            // to the place clicked, where the one picked goes in.
+            Region::Editor if button == MouseButton::Left && self.starters.hit(x, y).is_some() => self.starter_clicked(host, x, y),
+            Region::Editor if button == MouseButton::Right && !self.offered_starters().is_empty() => {
+                if self.focus != Focus::Editor {
+                    self.set_focus(host, Focus::Editor);
+                }
+                self.tabs.active_mut().editor.field_mut().caret_to_point(&mut self.text, x, y);
+                self.editor_menu((x as i32, y as i32))
             }
             // Other buttons go through the find bar to the editor under it.
             Region::Find(_) | Region::Editor => {
@@ -382,6 +432,16 @@ impl AppState {
         }
     }
 
+    /// Lets go of a tab held in the strip, if one is: the strip shows the tab that shows, in
+    /// the order the tabs are in.
+    pub(super) fn let_go_of_tab(&mut self) {
+        if matches!(self.panes.capture, Some(Capture::Tabs(_))) {
+            self.panes.capture = None;
+            self.strip.let_go();
+            self.strip.set_active(self.tabs.active_index());
+        }
+    }
+
     fn captured(&mut self, host: &mut dyn Host, cap: Capture, input: &Input, now: Instant) -> bool {
         let mut ui = ui!(self, now);
         match cap {
@@ -392,6 +452,24 @@ impl AppState {
             Capture::Viewer | Capture::Messages if !matches!(input, Input::PointerMove { .. } | Input::Release { .. }) => false,
             Capture::Viewer => self.viewer_input(host, input, now),
             Capture::Messages => self.messages_input(host, input, now),
+            // A press while a tab is held is one whose release went elsewhere: the hold ends, and
+            // the press goes where it lands. The hold ends too once the held tab is no longer
+            // where the strip holds it (a tab closed or opened before it, a key moved it).
+            Capture::Tabs(_) if matches!(input, Input::Press { .. }) => {
+                self.let_go_of_tab();
+                self.pointer_input(host, input, now)
+            }
+            Capture::Tabs(tab) if self.strip.held() != self.tabs.index_of(tab) => {
+                self.let_go_of_tab();
+                true
+            }
+            Capture::Tabs(_) => match self.strip.handle(&mut ui, host, input) {
+                Reply::Action(TabsAction::Move { from, to }) => {
+                    self.move_tab(from, to);
+                    true
+                }
+                r => r.redraw(),
+            },
         }
     }
 }

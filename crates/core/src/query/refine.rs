@@ -13,12 +13,12 @@
 //! inside JSON read with the server's JSON functions (`sql_json`: `json_extract(…, '$.items')`).
 //!
 //! A value is written as the "Copy as list" formats write it (`export`'s `sql_value`,
-//! `kql_value`), so what is compared is the value as the server sent it. NULL and KQL's empty
-//! string are asked about with their own words (`IS NULL`, `isempty(…)`), as `=` never matches
-//! them. A single-precision float is sent as the shortest text that reads back as it, which as
-//! the double a literal is would be another number: PostgreSQL's `real` is compared with the
-//! literal cast to it, and MySQL's FLOAT, sent rounded to 6 digits, is refused (SQL Server makes
-//! the literal a `real` itself).
+//! `kql_value`, a string by `kql::string_literal`), so what is compared is the value as the
+//! server sent it. NULL and KQL's empty string are asked about with their own words (`IS NULL`,
+//! `isempty(…)`), as `=` never matches them. A single-precision float is sent as the shortest
+//! text that reads back as it, which as the double a literal is would be another number:
+//! PostgreSQL's `real` is compared with the literal cast to it, and MySQL's FLOAT, sent rounded
+//! to 6 digits, is refused (SQL Server makes the literal a `real` itself).
 
 use std::fmt;
 
@@ -226,7 +226,7 @@ fn inner_condition(at: &str, v: &serde_json::Value, how: How) -> Result<String, 
             format!("{convert}({at}) {op} {text}")
         }
         serde_json::Value::String(s) => {
-            let literal = kql_value(ColumnKind::Text, Cell::Text(s)).ok_or(Refusal::Whole)?;
+            let literal = kql::string_literal(s);
             if literal.len() > MAX_LITERAL {
                 return Err(Refusal::TooLong);
             }
@@ -330,7 +330,7 @@ fn path_of(name: &str, path: &[Step]) -> String {
             }
             Step::Key(k) => {
                 out.push('[');
-                out.push_str(&kql_value(ColumnKind::Text, Cell::Text(k)).unwrap_or_default());
+                out.push_str(&kql::string_literal(k));
                 out.push(']');
             }
             Step::Index(i) => {

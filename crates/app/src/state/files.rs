@@ -93,7 +93,7 @@ impl AppState {
     }
 
     /// Reads `path` into a tab: the one that has it open already, the active one when it is
-    /// empty, else a new one on the active tab's connection.
+    /// empty and has no name of its own, else a new one on the active tab's connection.
     fn open_file(&mut self, host: &mut dyn Host, path: &Path, now: Instant) -> Result<(), String> {
         if let Some(t) = self.tabs.iter().find(|t| t.file() == Some(path)) {
             self.show_editor(host, t.id());
@@ -102,7 +102,7 @@ impl AppState {
         let (text, format, seen) = crate::files::read_sql(path).map_err(|e| format!("{}: {e}", crate::files::display(path)))?;
         // Never an MCP tab: it runs the client's requests only, and is not kept in the session.
         let t = self.tabs.active();
-        let reuse = t.file().is_none() && t.editor.text().trim().is_empty() && !t.busy() && !t.is_mcp();
+        let reuse = t.file().is_none() && t.editor.text().trim().is_empty() && t.name().is_none() && !t.busy() && !t.is_mcp();
         if !reuse {
             self.new_tab(host);
         }

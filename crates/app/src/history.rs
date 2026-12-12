@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
-use kvero_core::driver::RunRange;
+use kvero_core::driver::{RunRange, TimeRange};
 use kvero_engine::{History, HistoryLimits, HistoryRun};
 use kvero_ui::fuzzy::Matcher;
 use kvero_ui::theme::Theme;
@@ -172,9 +172,11 @@ impl HistoryView {
             } else if e.source != kvero_engine::HistorySource::McpRejected {
                 sec.push(format!("{} row{}", thousands(e.rows), if e.rows == 1 { "" } else { "s" }));
             }
-            // The time range it ran with, as chosen, which choosing it gives the tab again.
+            // The time range it ran with, as chosen, which choosing it gives the tab again; "set
+            // in query" where it was sent with none (its query filtered on its own time), which
+            // leaves the tab's range as it is ([`AppState::range_from_history`]).
             if let Some(r) = &e.range {
-                sec.push(r.chosen.label());
+                sec.push(if r.sent.is_none() { TimeRange::Query.label() } else { r.chosen.label() });
             }
             sec.push(ago(e.time, now));
             let mut it = PaletteItem::new(&text, &sec.join(" · "));

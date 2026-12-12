@@ -96,6 +96,7 @@ impl Temporary {
                 kind: c.kind,
                 nullable: !c.key,
                 key: if c.key && self.key { KeyKind::Primary } else { KeyKind::None },
+                description: None,
             })
             .collect();
         let detail = if self.gone { "gone with the session".to_string() } else { format!("{} rows", thousands(self.rows)) };

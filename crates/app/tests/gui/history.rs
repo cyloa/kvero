@@ -147,6 +147,7 @@ fn history_in_the_sidebar() {
     r.sidebar_select(Row::History(ids[0]));
     r.key(NamedKey::Enter, M::CONTROL);
     assert_eq!(r.tabs().len(), 3);
+    assert_eq!(r.tabs().active_index(), 1, "the new tab comes right after the one that showed");
     assert_eq!((r.tab().connection().id.as_str(), r.tab().editor().text().as_str()), ("a", "SELECT nope"));
 
     // The sidebar keeps each statement as its line only: one cut there, over lines of its own,
@@ -154,7 +155,7 @@ fn history_in_the_sidebar() {
     let long = format!("SELECT\n  '{}' AS padding\nFROM (SELECT 1) AS zqxneedle", "a".repeat(400));
     r.run_to_end(&long);
     let newest = shown(&r)[0];
-    r.editor_mut(2).set_text("");
+    r.active_editor_mut().set_text("");
     r.sidebar_select(Row::History(newest));
     r.key(NamedKey::Enter, NONE);
     assert_eq!(r.tab().editor().text(), long);
@@ -168,19 +169,20 @@ fn run_key(r: &mut Rig, mods: M) {
     r.wait_run();
 }
 
-/// B72: closing an untitled tab asks unless the history holds all of its text as it is now.
-/// Having run something is not enough: text typed after the run, or a statement the run left
-/// out, would be lost. Text that ran as it is (whole, or a statement at a time, edits taken
-/// back) and text saved to a file close without asking.
+/// B72: an untitled tab's text is only in the tab, which closing it says (only Ctrl+Shift+T
+/// brings it back), unless the history holds all of it as it is now. Having run something is
+/// not enough: text typed after the run, or a statement the run left out, is not held. Text
+/// that ran as it is (whole, or a statement at a time, edits taken back) and text saved to a
+/// file are.
 #[test]
-fn closing_asks_for_text_the_history_does_not_hold() {
+fn text_the_history_does_not_hold_is_only_in_its_tab() {
     let Some(mut r) = Rig::builder().connections(&sqlite_conn("a", "A", "a.sqlite", "")).start() else { return };
     sqlite_file(r.dir.path(), "a.sqlite");
     r.chord("t", M::CONTROL);
     r.type_text("SELECT 1");
     run_key(&mut r, M::CONTROL);
+    assert!(!r.text_only_here(), "the text ran as it is; {:?}", r.notice());
     r.chord("w", M::CONTROL);
-    assert!(r.no_modal(), "the text ran as it is; {:?}", r.notice());
     assert_eq!(r.tabs().len(), 1);
 
     // Typed after the run: asked about until it ran too.
@@ -189,14 +191,12 @@ fn closing_asks_for_text_the_history_does_not_hold() {
     run_key(&mut r, M::CONTROL);
     r.type_text(";\nSELECT 'typed after the run'");
     assert_eq!(r.tab().editor().text(), "SELECT 1;\nSELECT 'typed after the run'");
-    r.chord("w", M::CONTROL);
-    assert!(asks_to_close(&r), "the new statement is in neither the history nor a file");
-    r.key(NamedKey::Escape, NONE);
-    assert_eq!(r.tabs().len(), 2, "Cancel keeps it");
+    assert!(r.text_only_here(), "the new statement is in neither the history nor a file");
+    assert_eq!(r.tabs().len(), 2);
     run_key(&mut r, M::CONTROL);
     assert_eq!(r.tab().run_sql(), Some("SELECT 'typed after the run'"));
+    assert!(!r.text_only_here(), "each statement ran as it is now");
     r.chord("w", M::CONTROL);
-    assert!(r.no_modal(), "each statement ran as it is now");
     assert_eq!(r.tabs().len(), 1);
 
     // A run of one statement keeps only that one; running all keeps the rest, also after an
@@ -206,22 +206,18 @@ fn closing_asks_for_text_the_history_does_not_hold() {
     r.active_editor_mut().field_mut().set_cursor(kvero_ui::widgets::textfield::Pos::new(0, 0));
     run_key(&mut r, M::CONTROL);
     assert_eq!(r.tab().run_sql(), Some("SELECT 2"));
-    r.chord("w", M::CONTROL);
-    assert!(asks_to_close(&r), "SELECT 3 never ran");
-    r.key(NamedKey::Escape, NONE);
+    assert!(r.text_only_here(), "SELECT 3 never ran");
     run_key(&mut r, M::CONTROL | M::SHIFT);
     assert_eq!(r.tab().run_sql(), Some("SELECT 2;\nSELECT 3;"));
     r.type_text("x");
-    r.chord("w", M::CONTROL);
-    assert!(asks_to_close(&r), "edited since");
-    r.key(NamedKey::Escape, NONE);
+    assert!(r.text_only_here(), "edited since");
     r.chord("z", M::CONTROL);
     assert_eq!(r.tab().editor().text(), "SELECT 2;\nSELECT 3;");
+    assert!(!r.text_only_here(), "as it ran again");
     r.chord("w", M::CONTROL);
-    assert!(r.no_modal(), "as it ran again");
     assert_eq!(r.tabs().len(), 1);
 
-    // Saved to a file: closes without asking, though it never ran.
+    // Saved to a file: kept there, though it never ran.
     r.chord("t", M::CONTROL);
     r.type_text("SELECT 'saved, never run'");
     r.chord("S", M::CONTROL | M::SHIFT);
@@ -230,17 +226,17 @@ fn closing_asks_for_text_the_history_does_not_hold() {
     set_path(&mut r, &path);
     r.key(NamedKey::Enter, NONE);
     assert!(r.no_modal(), "{:?}", r.notice());
+    assert!(!r.text_only_here(), "saved");
     r.chord("w", M::CONTROL);
-    assert!(r.no_modal(), "saved");
     assert_eq!(r.tabs().len(), 1);
 }
 
 /// B72: text that ran before the app was started again is in the history, though the tab that
-/// comes back with the session does not know it ran: closing the tab asks the history, and
-/// closes without a question when it holds all of the text as it is. Text it does not hold
-/// (typed after the run) is still asked about. It asked for every restored untitled tab.
+/// comes back with the session does not know it ran: the history is asked, and holds all of
+/// the text as it is. Text it does not hold (typed after the run) is only in the tab. Every
+/// restored untitled tab counted as holding text of its own.
 #[test]
-fn closing_a_restored_tab_asks_the_history() {
+fn a_restored_tab_asks_the_history() {
     let Some(mut r) = Rig::builder().connections(&sqlite_conn("a", "A", "a.sqlite", "")).start() else { return };
     sqlite_file(r.dir.path(), "a.sqlite");
     r.chord("t", M::CONTROL);
@@ -256,21 +252,20 @@ fn closing_a_restored_tab_asks_the_history() {
     let tab_with = |app: &Rig, text: &str| app.tabs().iter().position(|t| t.editor().text() == text).unwrap_or_else(|| panic!("a tab has {text:?}"));
     let ran = tab_with(&app, "SELECT 1;\nSELECT 2;");
     app.chord(&(ran + 1).to_string(), M::CONTROL);
+    assert!(!app.text_only_here(), "the history holds it");
     app.chord("w", M::CONTROL);
-    assert!(app.no_modal(), "the history holds it");
     assert!(app.tabs().iter().all(|t| t.editor().text() != "SELECT 1;\nSELECT 2;"), "closed");
     let typed = tab_with(&app, "SELECT 3;\nSELECT 'typed after the run';");
     app.chord(&(typed + 1).to_string(), M::CONTROL);
-    app.chord("w", M::CONTROL);
-    assert!(asks_to_close(&app), "the history does not hold what was typed after the run");
+    assert!(app.text_only_here(), "the history does not hold what was typed after the run");
 }
 
-/// B72: the close asks the history file by the hashes of the tab's texts, so a text that ran on
-/// another connection, or before thousands of later runs, counts as kept. It asked when the
-/// text was not in the last 2,000 entries of the tab's connection. Text that never ran still
-/// asks.
+/// B72: the history file is asked by the hashes of the tab's texts, so a text that ran on
+/// another connection, or before thousands of later runs, counts as kept. It did not when the
+/// text was not in the last 2,000 entries of the tab's connection. Text that never ran is only
+/// in the tab.
 #[test]
-fn closing_finds_text_that_ran_long_ago_or_on_another_connection() {
+fn the_history_finds_text_that_ran_long_ago_or_on_another_connection() {
     let conns = format!("{}{}", sqlite_conn("a", "A", "a.sqlite", ""), sqlite_conn("b", "B", "b.sqlite", ""));
     let Some(mut r) = Rig::builder().connections(&conns).scripted() else { return };
     r.type_text("SELECT 'on b';\nSELECT 'long ago';");
@@ -302,20 +297,18 @@ fn closing_finds_text_that_ran_long_ago_or_on_another_connection() {
     let tab_with = |app: &Rig, text: &str| app.tabs().iter().position(|t| t.editor().text() == text).unwrap_or_else(|| panic!("a tab has {text:?}"));
     let never = tab_with(&app, "SELECT 'on b';\nSELECT 'never ran';");
     app.chord(&(never + 1).to_string(), M::CONTROL);
-    app.chord("w", M::CONTROL);
-    assert!(asks_to_close(&app), "the history does not hold the statement that never ran");
-    app.key(NamedKey::Escape, NONE);
+    assert!(app.text_only_here(), "the history does not hold the statement that never ran");
     let ran = tab_with(&app, "SELECT 'on b';\nSELECT 'long ago';");
     app.chord(&(ran + 1).to_string(), M::CONTROL);
+    assert!(!app.text_only_here(), "the history holds each statement");
     app.chord("w", M::CONTROL);
-    assert!(app.no_modal(), "the history holds each statement");
     assert!(app.tabs().iter().all(|t| t.editor().text() != "SELECT 'on b';\nSELECT 'long ago';"), "closed");
 }
 
 /// B72: a run the history did not record (it has no file, or writing to it failed) does not
 /// count as keeping the text.
 #[test]
-fn a_run_the_history_did_not_record_still_asks_before_closing() {
+fn a_run_the_history_did_not_record_keeps_nothing() {
     let Some(mut r) = Rig::builder().connections(&sqlite_conn("a", "A", "a.sqlite", "")).scripted() else { return };
     let rec = r.rec.clone();
     let tab = r.tabs()[0].id();
@@ -324,41 +317,36 @@ fn a_run_the_history_did_not_record_still_asks_before_closing() {
     let run = last_run(&rec, tab);
     r.run_of(tab, run).send(&mut r, RunEvent::Started);
     r.run_of(tab, run).send(&mut r, RunEvent::Done { summary: Summary::default(), recorded: false });
-    r.chord("w", M::CONTROL);
-    assert!(asks_to_close(&r));
-    r.key(NamedKey::Escape, NONE);
+    assert!(r.text_only_here());
     r.key(NamedKey::Enter, M::CONTROL);
     let run = last_run(&rec, tab);
     r.run_of(tab, run).send(&mut r, RunEvent::Started);
     r.run_of(tab, run).run_done(&mut r, Summary::default(), true);
+    assert!(!r.text_only_here(), "recorded this time");
     r.chord("w", M::CONTROL);
-    assert!(r.no_modal(), "recorded this time");
 }
 
 /// B80: a run counts as kept only while the history file holds it. The file is capped by age
 /// and size, and a handle that opens it (Ctrl+R, the sidebar, another instance) prunes it: the
-/// tab counted a run as kept after it was gone, and closed without asking. Run again, the text
-/// is held again.
+/// tab counted a run as kept after it was gone. Run again, the text is held again.
 #[test]
-fn closing_asks_for_text_the_history_pruned_since_it_ran() {
+fn text_the_history_pruned_since_it_ran_is_only_in_its_tab() {
     let Some(mut r) = Rig::builder().connections(&sqlite_conn("a", "A", "a.sqlite", "")).start() else { return };
     sqlite_file(r.dir.path(), "a.sqlite");
     r.run_to_end("SELECT 'my untitled work'");
     // Another handle opens the file with limits that keep none of it.
     History::open(&history_path(r.dir.path()), HistoryLimits { max_bytes: 1, ..HistoryLimits::default() }).unwrap();
-    r.chord("w", M::CONTROL);
-    assert!(asks_to_close(&r), "the history no longer holds the text");
-    r.key(NamedKey::Escape, NONE);
+    assert!(r.text_only_here(), "the history no longer holds the text");
     r.run_to_end("SELECT 'my untitled work'");
+    assert!(!r.text_only_here(), "recorded again");
     r.chord("w", M::CONTROL);
-    assert!(r.no_modal(), "recorded again");
 }
 
-/// B79: the close reads the text in every dialect, and to MySQL `\!` and the rest of its line
-/// are a client command after the statement, outside what the statement sends: with only
-/// `SELECT 1` in the history, a SQLite tab with notes after a `\!` closed without asking.
+/// B79: the text is read in every dialect, and to MySQL `\!` and the rest of its line are a
+/// client command after the statement, outside what the statement sends: with only `SELECT 1`
+/// in the history, a SQLite tab with notes after a `\!` counted as kept.
 #[test]
-fn closing_asks_for_text_after_a_backslash() {
+fn text_after_a_backslash_is_in_no_history() {
     let Some(mut r) = Rig::builder().connections(&sqlite_conn("a", "A", "a.sqlite", "")).scripted() else { return };
     r.type_text("SELECT 1 \\! TODO: these notes never ran anywhere");
     r.save_session();
@@ -378,6 +366,5 @@ fn closing_asks_for_text_after_a_backslash() {
         .unwrap();
     }
     let mut app = r.next_run();
-    app.chord("w", M::CONTROL);
-    assert!(asks_to_close(&app), "the notes after `\\!` are in no history entry");
+    assert!(app.text_only_here(), "the notes after `\\!` are in no history entry");
 }

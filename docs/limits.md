@@ -35,10 +35,11 @@
     API, so the query may keep running on the backend.
   - Queries against Basic and Auxiliary tables may incur per-GB scan charges; Kvero does not warn
     before running them.
-  - All time ranges are in UTC.
+  - Time ranges are typed and sent in UTC. The grid and charts can show times in local time, for
+    display only.
   - Responses larger than `memory_budget_mb` are rejected rather than partially read.
-  - Authentication uses the Azure CLI only (no API keys or browser sign-in) and only supports the
-    public cloud (`endpoint` does not support other sovereign cloud APIs).
+  - Authentication uses the Azure CLI only (no API keys or browser sign-in). Global Azure and Azure
+    in China are supported (`cloud`), Azure Government is not; only global Azure has been tested.
   - MCP clients are restricted to one validated query at a time, with no saved functions, a fixed
     allowlist of `evaluate` plugins, and no cross-resource queries (see [`mcp.md`](mcp.md)).
 - **Temporary table uploads behind connection poolers:** Uploaded tables are created as temporary

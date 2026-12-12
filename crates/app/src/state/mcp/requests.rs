@@ -357,7 +357,7 @@ impl AppState {
             // the lane held is cancelled as a closed tab's is.
             self.mcp_tab_closed(tab);
         }
-        let id = self.open_tab(TabKind::Mcp, conn.clone()).id();
+        let id = self.open_tab(TabKind::Mcp, conn.clone(), crate::state::tabs::Place::End).id();
         self.mcp.lane(id, &conn.id);
         id
     }
@@ -424,7 +424,7 @@ impl AppState {
             };
             let run = self.new_id();
             let active = Active::new(RunSpec::new(&next, run, &conn, batches));
-            let range = next.pending.range;
+            let range = next.pending.range_ask();
             self.clear_loading_note(tab);
             self.send(Command::McpRun { tab, run, sql: next.sql.clone(), purpose, source: next.source, range });
             if let Some(t) = self.tabs.get_mut(tab) {
@@ -511,7 +511,7 @@ impl AppState {
         }
         text.push_str(sql.trim_end());
         text.push('\n');
-        let tab = self.open_tab(TabKind::User { proposed: true }, conn);
+        let tab = self.open_tab(TabKind::User { proposed: true }, conn, crate::state::tabs::Place::End);
         tab.editor.set_text(&text);
         if let Some(r) = timespan {
             tab.set_time_range(r);

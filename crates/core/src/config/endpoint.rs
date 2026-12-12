@@ -7,7 +7,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 
-use super::Cloud;
+use super::{Cloud, Connection};
 
 /// A host and port as a URL writes them after its scheme: `host`, `host:port`, `[v6]` or
 /// `[v6]:port`. Of the host only its brackets are checked; it may be empty, and the caller says
@@ -171,8 +171,7 @@ pub fn endpoint_problem(url: &str, cloud: Cloud) -> Option<String> {
         return Some("not an https:// URL of a host (and a path), without a user, query or fragment".to_string());
     };
     let host = endpoint.host.as_str();
-    let loopback = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if loopback || azure_monitor_hosts(cloud).contains(&host) {
+    if this_computer(host) || azure_monitor_hosts(cloud).contains(&host) {
         return None;
     }
     let other = Cloud::ALL.into_iter().find(|&c| c != cloud && azure_monitor_hosts(c).contains(&host));
@@ -187,9 +186,67 @@ pub fn endpoint_problem(url: &str, cloud: Cloud) -> Option<String> {
     ))
 }
 
+/// Whether `host` (as [`HttpsEndpoint::parse`] gives it) is this computer: `localhost`,
+/// `127.0.0.0/8` or `::1`, where the tests' fake server listens.
+fn this_computer(host: &str) -> bool {
+    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Where the Azure Resource Graph requests of profile `conn` go (the connection form's
+/// "Find…"), without a `/` at the end: its cloud's Resource Manager
+/// ([`Cloud::resource_manager`]), unless the profile connects directly and its `endpoint` is on
+/// this computer (the tests' fake server), which then takes them too, its port and path kept.
+/// Their token is for Azure Resource Manager, which can do whatever the account's roles allow,
+/// so nothing a profile can write sends it anywhere else. Behind an SSH host `localhost` is that
+/// host's own, not this computer, so a profile with `ssh` always goes to Resource Manager
+/// (through the SSH host). An endpoint that names a host of the query API leaves them at
+/// Resource Manager too, and one that names any other host is refused before a token is asked
+/// for ([`endpoint_problem`]), and gets Resource Manager here as well.
+pub fn resource_graph_base(conn: &Connection) -> String {
+    let direct = conn.ssh.is_none();
+    let local = conn.endpoint.as_deref().filter(|e| direct && HttpsEndpoint::parse(e).is_ok_and(|e| this_computer(&e.host)));
+    local.unwrap_or(conn.cloud.resource_manager()).trim().trim_end_matches('/').to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Resource Graph goes to the cloud's Resource Manager whatever host of the query API the
+    /// endpoint names, and to the endpoint only when that is this computer, its port and path
+    /// kept. An endpoint the profile's check refuses sends nothing anywhere else either. Behind
+    /// an SSH host a loopback endpoint is that host's: Resource Manager it is.
+    #[test]
+    fn resource_graph_goes_to_resource_manager_or_this_computer() {
+        let profile = |cloud: Cloud, endpoint: Option<&str>, ssh: Option<&str>| {
+            let mut c = Connection::new(crate::driver::Engine::AzureLogs);
+            (c.cloud, c.endpoint, c.ssh) = (cloud, endpoint.map(str::to_string), ssh.map(str::to_string));
+            c
+        };
+        for (cloud, endpoint, base) in [
+            (Cloud::Global, None, "https://management.azure.com"),
+            (Cloud::China, None, "https://management.chinacloudapi.cn"),
+            (Cloud::Global, Some("https://api.loganalytics.azure.com"), "https://management.azure.com"),
+            (Cloud::China, Some("https://api.loganalytics.azure.cn/"), "https://management.chinacloudapi.cn"),
+            (Cloud::Global, Some(" https://127.0.0.1:8443/azure/ "), "https://127.0.0.1:8443/azure"),
+            (Cloud::China, Some("HTTPS://LOCALHOST:9"), "HTTPS://LOCALHOST:9"),
+            (Cloud::Global, Some("https://[::1]:9"), "https://[::1]:9"),
+            (Cloud::Global, Some("https://evil.example"), "https://management.azure.com"),
+            (Cloud::Global, Some("https://localhost.evil.example"), "https://management.azure.com"),
+            (Cloud::Global, Some("https://u:p@localhost"), "https://management.azure.com"),
+            (Cloud::Global, Some("http://localhost:8443"), "https://management.azure.com"),
+        ] {
+            assert_eq!(resource_graph_base(&profile(cloud, endpoint, None)), base, "{endpoint:?}");
+        }
+        for (cloud, endpoint, base) in [
+            (Cloud::Global, Some("https://127.0.0.1:8443/azure"), "https://management.azure.com"),
+            (Cloud::Global, Some("https://localhost:8443"), "https://management.azure.com"),
+            (Cloud::China, Some("https://[::1]:9"), "https://management.chinacloudapi.cn"),
+            (Cloud::Global, None, "https://management.azure.com"),
+        ] {
+            assert_eq!(resource_graph_base(&profile(cloud, endpoint, Some("jump"))), base, "{endpoint:?} behind SSH");
+        }
+    }
 
     fn endpoint(host: &str, port: u16, path: &str) -> HttpsEndpoint {
         HttpsEndpoint { host: host.into(), port, path: path.into() }

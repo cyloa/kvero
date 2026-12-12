@@ -15,6 +15,8 @@ struct Sample {
     nested: bool,
     /// As many more members under the payload, as a large JSON value gives.
     members: usize,
+    /// The times of `created_at` read longer, with an offset after them: another look.
+    offsets: bool,
 }
 
 const COLUMNS: [(&str, Align); 9] = [
@@ -76,6 +78,9 @@ impl GridSource for Sample {
             }
             4 => {
                 let _ = write!(out, "2026-{:02}-{:02} {:02}:{:02}:00", row % 12 + 1, row % 28 + 1, row % 24, row % 60);
+                if self.offsets {
+                    out.push_str(".000+01:00");
+                }
                 CellKind::Text
             }
             5 => {
@@ -130,6 +135,10 @@ impl GridSource for Sample {
                 out.extend((0..self.members).map(|i| DetailLine { depth: 1, name: format!("m{i}"), value: i.to_string(), kind: CellKind::Number, col }));
             }
         }
+    }
+
+    fn look(&self) -> u64 {
+        u64::from(self.offsets)
     }
 }
 
@@ -197,7 +206,7 @@ fn view(w: u32, h: u32, scale: f32, theme: Theme) -> Option<(View, Offscreen<()>
         grid: Grid::new(),
         text: Text::for_test(14.0)?,
         theme,
-        src: Sample { rows: 200, generation: 1, nested: false, members: 0 },
+        src: Sample { rows: 200, generation: 1, nested: false, members: 0, offsets: false },
         now: Instant::now(),
         glide: false,
         rect: Rect::default(),
@@ -865,6 +874,54 @@ fn a_new_result_starts_over() {
     off.frame(&mut v, Instant::now());
     assert_eq!(v.grid.cursor().row, 5);
     assert_eq!(v.grid.runs_shaped(), shaped, "nothing shown changed");
+}
+
+/// Cells that read differently in the same columns (another look: times in another zone) are
+/// shaped again, and the widths, the cursor and the scroll stay; a column whose values grew is
+/// widened to fit them on asking, and never narrowed by it.
+#[test]
+fn another_look_keeps_the_place_and_widens_on_asking() {
+    let Some((mut v, mut off)) = view(800, 300, 1.0, Theme::default()) else { return };
+    key(&mut v, NamedKey::ArrowDown, 30);
+    let (cursor, scroll, widths) = (v.grid.cursor(), v.grid.scroll(), v.grid.column_widths().to_vec());
+    let row = cursor.row;
+    let before = v.grid.run(&v.src, &mut v.text, row, 4).0.width();
+    v.src.offsets = true;
+    off.frame(&mut v, Instant::now());
+    assert_eq!((v.grid.cursor(), v.grid.scroll(), v.grid.column_widths()), (cursor, scroll, widths.as_slice()));
+    let after = v.grid.run(&v.src, &mut v.text, row, 4).0.width();
+    assert!(after > before, "shaped again: {after} against {before}");
+    assert!(v.grid.widen_to_fit(4, &v.src, &mut v.text));
+    let wide = v.grid.column_widths()[4];
+    assert!(wide > widths[4] && wide as f32 >= after, "{wide} for {after}");
+    assert!(!v.grid.widen_to_fit(4, &v.src, &mut v.text), "it fits now");
+    v.src.offsets = false;
+    off.frame(&mut v, Instant::now());
+    assert!(!v.grid.widen_to_fit(4, &v.src, &mut v.text), "never narrower");
+    assert_eq!(v.grid.column_widths()[4], wide);
+    assert_eq!(v.grid.cursor(), cursor);
+}
+
+/// A column whose width the user dragged keeps it when its values come to read longer, until
+/// it is fitted to them (a double-click on its edge).
+#[test]
+fn a_dragged_width_is_not_widened() {
+    let Some((mut v, mut off)) = view(1400, 400, 1.0, Theme::default()) else { return };
+    let y = (v.grid.rect.y + 6) as f64;
+    let edge_x = (v.grid.body().x as i64 + v.grid.offsets[5] - v.grid.scroll().0) as f64 - 1.0;
+    off.event(&mut v, Event::PointerMoved { x: edge_x, y });
+    assert_eq!(v.grid.cursor_icon(), CursorIcon::ColResize);
+    off.event(&mut v, Event::Button { button: MouseButton::Left, pressed: true });
+    off.event(&mut v, Event::PointerMoved { x: edge_x - 20.0, y });
+    off.event(&mut v, Event::Button { button: MouseButton::Left, pressed: false });
+    let narrowed = v.grid.column_widths()[4];
+    v.src.offsets = true;
+    off.frame(&mut v, Instant::now());
+    assert!(!v.grid.widen_to_fit(4, &v.src, &mut v.text), "the user's width stays");
+    assert_eq!(v.grid.column_widths()[4], narrowed);
+    // Fitted to its values, the column is theirs again.
+    assert!(v.grid.autosize(4, &v.src, &mut v.text));
+    assert!(v.grid.column_widths()[4] > narrowed);
 }
 
 /// B17: a result drawn before its rows came takes its widths from the first rows that come,

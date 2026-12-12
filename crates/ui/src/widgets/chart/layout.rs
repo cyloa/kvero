@@ -594,9 +594,25 @@ impl Chart {
         }
     }
 
-    /// The line after the title: the data's note, then how many points a log axis leaves out.
+    /// The line after the title: the data's note, what the dashed lines of a run with a name
+    /// are, then how many points a log axis leaves out.
     pub(super) fn note(&self) -> String {
         let mut note = self.data.note.clone();
+        // A run under this one with a name says what its dashed lines are.
+        if let Some(name) = self.previous_name() {
+            let drawn = self.previous_series();
+            let what = match drawn.as_slice() {
+                [] => None,
+                [one] => Some(format!("Dashed: {one}.")),
+                _ => Some(format!("Dashed: each series {name}.")),
+            };
+            if let Some(what) = what {
+                if !note.is_empty() {
+                    note.push(' ');
+                }
+                note.push_str(&what);
+            }
+        }
         if self.shown.left_out > 0 {
             if !note.is_empty() {
                 note.push(' ');

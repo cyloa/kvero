@@ -59,6 +59,7 @@ fn main() {
         let tabs = (0..5)
             .map(|i| SavedTab {
                 connection: LOCAL_CONNECTION_ID.into(),
+                name: None,
                 text: format!("-- tab {i}\nSELECT {i} AS n,\n       'tab {i}' AS label;\n"),
                 caret: (1, 0),
                 file: None,
@@ -68,9 +69,10 @@ fn main() {
                 chart: None,
                 chart_columns: Default::default(),
                 range: None,
+                pinned: false,
             })
             .collect();
-        let s = Session { tabs, active: 0, sidebar: Some(270.0), editor: Some(260.0), folded: Vec::new(), export: None };
+        let s = Session { tabs, active: 0, sidebar: Some(270.0), editor: Some(260.0), folded: Vec::new(), export: None, closed: Vec::new() };
         let path = kvero_platform::paths::state_dir().join("session");
         s.save(&path).expect("write the session");
         println!("wrote {}", path.display());
