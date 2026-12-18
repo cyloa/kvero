@@ -324,6 +324,9 @@ mod tests {
         use rustls::NamedGroup;
 
         assert_eq!(super::provider().kx_groups.first().map(|g| g.name()), Some(NamedGroup::X25519MLKEM768));
+        // The call `mysql_async` makes (`io/tls/rustls_io.rs`), which rustls 0.23.49 deprecated
+        // for naming no provider; it is the one whose provider this checks.
+        #[allow(deprecated)]
         let mysql = rustls::ClientConfig::builder().with_root_certificates(rustls::RootCertStore::empty()).with_no_client_auth();
         assert_eq!(mysql.crypto_provider().kx_groups.first().map(|g| g.name()), Some(NamedGroup::X25519MLKEM768));
         for config in [super::verifying(None).unwrap(), super::unchecked().unwrap()] {

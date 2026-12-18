@@ -428,10 +428,10 @@ fn interrupted(e: &rusqlite::Error) -> bool {
 pub(crate) fn sqlite_error(e: &rusqlite::Error, base: usize) -> DbError {
     match e {
         rusqlite::Error::SqlInputError { error, msg, offset, .. } => DbError::new(Stage::Query, msg.clone())
-            .with_number(i64::from(error.extended_code))
+            .with_number(i64::from(error.extended_code.get()))
             .with_position(SqlPosition::Offset(base + (*offset).max(0) as usize)),
         rusqlite::Error::SqliteFailure(f, msg) => {
-            DbError::new(Stage::Query, msg.clone().unwrap_or_else(|| f.to_string())).with_number(i64::from(f.extended_code))
+            DbError::new(Stage::Query, msg.clone().unwrap_or_else(|| f.to_string())).with_number(i64::from(f.extended_code.get()))
         }
         other => DbError::new(Stage::Query, other.to_string()),
     }

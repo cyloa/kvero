@@ -18,7 +18,6 @@
 //! of exact text that compares and sorts as numbers, and the pin names it
 //! ([`PinInfo::exact_columns`]) so the user is told.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,7 +36,7 @@ use kvero_core::upload::{FRAC_DIGITS_FUNCTION, INT_DIGITS_FUNCTION, digits};
 use kvero_core::value::Cell;
 use rusqlite::OpenFlags;
 use rusqlite::functions::FunctionFlags;
-use rusqlite::types::{ToSqlOutput, Value, ValueRef};
+use rusqlite::types::{Value, ValueRef};
 use tokio::sync::oneshot;
 
 use crate::sqlite::{Options, open_connection};
@@ -396,14 +395,14 @@ struct Writer {
     current: HashMap<String, Current>,
 }
 
-fn to_sql(v: LocalValue<'_>) -> ToSqlOutput<'_> {
+/// The value `v` holds, to bind as a parameter: SQLite copies text and blobs as they are bound.
+fn to_sql<'a>(v: &'a LocalValue<'_>) -> ValueRef<'a> {
     match v {
-        LocalValue::Null => ToSqlOutput::Borrowed(ValueRef::Null),
-        LocalValue::Integer(i) => ToSqlOutput::Borrowed(ValueRef::Integer(i)),
-        LocalValue::Real(f) => ToSqlOutput::Borrowed(ValueRef::Real(f)),
-        LocalValue::Text(Cow::Borrowed(s)) => ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes())),
-        LocalValue::Text(Cow::Owned(s)) => ToSqlOutput::Owned(Value::Text(s)),
-        LocalValue::Blob(b) => ToSqlOutput::Borrowed(ValueRef::Blob(b)),
+        LocalValue::Null => ValueRef::Null,
+        LocalValue::Integer(i) => ValueRef::Integer(*i),
+        LocalValue::Real(f) => ValueRef::Real(*f),
+        LocalValue::Text(s) => ValueRef::Text(s.as_bytes()),
+        LocalValue::Blob(b) => ValueRef::Blob(b),
     }
 }
 
@@ -490,7 +489,8 @@ impl Writer {
                     st = self.conn.prepare(&cur.insert)?;
                 }
                 for (c, v) in row.drain(..).enumerate() {
-                    st.raw_bind_parameter(c + 1, to_sql(if cur.exact[c] { local_exact_value(v) } else { v }))?;
+                    let v = if cur.exact[c] { local_exact_value(v) } else { v };
+                    st.raw_bind_parameter(c + 1, to_sql(&v))?;
                 }
                 st.raw_execute()?;
             }

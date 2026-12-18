@@ -53,7 +53,7 @@ webpki-roots = "1"
 # `collation` and `functions` for Local's exact decimal columns (see `local::register`);
 # `column_metadata` for the table column a result column comes from, whose collation a pin from a
 # SQLite file keeps (`sqlite::result_columns`).
-rusqlite = { version = "0.42", default-features = false, features = ["bundled", "column_decltype", "collation", "functions", "column_metadata"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "column_decltype", "collation", "functions", "column_metadata"] }
 # MSSQL: tiberius 0.13, patched (see vendor/tiberius/Cargo.toml). SQL login everywhere, Windows
 # login through a security context of ours (`kvero-sspi`: `kvero_platform::sspi`, SSPI's
 # Negotiate, which only Windows has); TLS through `rustls` with our own configuration
@@ -102,6 +102,9 @@ kvero-core = { workspace = true, features = ["testing"] }
 # The Docker rig of the driver tests.
 kvero-testkit.workspace = true
 tempfile = "3"
+# The tests that run on two worker threads (`sqlite.rs`, `local/tests.rs`). Up to 0.66 russh
+# turned this on for every build; the app itself runs on current-thread runtimes.
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 # SSH servers inside the tests of the SSH secrets the engine keeps (`tests/ssh_secrets.rs`), and
 # of the HTTPS client through an SSH channel (`http/tests.rs`).
 russh.workspace = true

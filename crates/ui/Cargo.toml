@@ -22,7 +22,7 @@ softbuffer.workspace = true
 # feature: the font database is filled from `kvero_platform::fonts`, never by a system scan.
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 # The same fontdb cosmic-text uses, to build its database by hand.
-fontdb = { version = "0.23", default-features = false, features = ["std"] }
+fontdb = { version = "0.24", default-features = false, features = ["std"] }
 # Grapheme clusters for caret motion and deleting, as cosmic-text uses them.
 unicode-segmentation = "1"
 # Bidi levels of a whole long line, as cosmic-text resolves them, to cut it into pieces only
