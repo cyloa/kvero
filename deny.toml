@@ -24,12 +24,7 @@ feature-depth = 1
 # unsound API. One we accept is listed in `ignore`, with the reason.
 yanked = "deny"
 unmaintained = "all"
-ignore = [
-    # ttf-parser is unmaintained, with no successor fontdb uses yet. It parses the system's
-    # installed fonts (kvero_platform::fonts), not files a user or server sends. Look again when
-    # cosmic-text or fontdb move off it.
-    { id = "RUSTSEC-2026-0192", reason = "parses installed system fonts only; no replacement in fontdb" },
-]
+ignore = []
 
 [licenses]
 # The same list as contrib/about.toml: a new license is a decision, made in both files.

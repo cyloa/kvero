@@ -817,7 +817,9 @@ mod tests {
     }
 
     /// The key exchange of each connection is recorded once, however many requests it carries:
-    /// the hybrid post-quantum one for a client that prefers it, else the client's first.
+    /// the hybrid post-quantum one for a client that offers it, else the classical one it
+    /// offers. Since rustls 0.23.49 the server takes the most secure group a client offers, not
+    /// the client's first, so the second client offers no hybrid.
     #[test]
     fn records_the_key_exchange_of_each_connection() {
         let fake = FakeHttps::start(|_| Answer::new(204));
@@ -827,7 +829,7 @@ mod tests {
         let mut c = Client::connect_with(&fake, offering(&[hybrid, x25519]));
         c.ask("GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         c.ask("GET /2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        Client::connect_with(&fake, offering(&[x25519, hybrid])).ask("GET /3 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        Client::connect_with(&fake, offering(&[x25519])).ask("GET /3 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert_eq!(fake.key_exchanges(), [NamedGroup::X25519MLKEM768, NamedGroup::X25519]);
         assert_eq!(fake.requests().len(), 3);
     }
