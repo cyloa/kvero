@@ -646,6 +646,7 @@ pub fn staged_tls(t: &Target, plain: Option<&Target>) {
         ssh: vec![rig.ssh_profile()],
         scripts: Vec::new(),
         settings: h.default_settings(),
+        script_scopes: Vec::new(),
     });
     h.open(1, "v");
     assert_eq!(h.run(1, "SELECT 1", false).text(0, 0, 0), "1", "{n}");

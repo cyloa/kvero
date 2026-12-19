@@ -71,10 +71,13 @@ pub enum PromptKind {
     /// connection, or for the SSH profile `profile` when it is that profile's, and again once
     /// its `run` list changed. Answer with [`Answer::Allow`] to run it; anything else does not,
     /// and the connect fails. `kept` says whether the engine records the answer: not for a
-    /// connection test of a connection that is not saved yet, which asks each time.
+    /// connection test of a connection that is not saved yet, which asks each time. `scope` is
+    /// set for a script the Azure view set above the connection ("the databases of shop-sql"):
+    /// the answer is kept for all of them.
     RunScript {
         name: String,
         profile: Option<String>,
+        scope: Option<String>,
         script: String,
         /// The program and its arguments, as a command line.
         command: String,

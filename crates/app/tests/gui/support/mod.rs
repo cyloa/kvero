@@ -878,6 +878,11 @@ impl Rig {
     }
 
     /// Writes the last frame as `<name>.ppm` into the snapshot folder.
+    /// The listed App Insights resources and workspaces reach the fake server `fake`.
+    pub fn reach_azure_at(&mut self, fake: &kvero_testkit::FakeHttps) {
+        self.app.reach_azure_at(fake.url(), fake.ca_file().display().to_string());
+    }
+
     pub fn snap(&mut self, name: &str) {
         self.draw();
         let dir = std::env::var_os("KVERO_SNAPSHOT_DIR").map_or_else(|| std::env::temp_dir().join("kvero-app-snapshots"), PathBuf::from);
@@ -922,6 +927,7 @@ fn options(dir: &Path, settings: Settings, theme: Theme, secrets: Arc<Secrets>) 
         theme,
         history: Some(history_path(dir)),
         session: Some(dir.join("state").join("session")),
+        azure: Some(dir.join("state").join("azure")),
         base_dir: dir.to_path_buf(),
     }
 }

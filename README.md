@@ -75,6 +75,7 @@ Passwords are stored in the system keyring, not in `connections.toml`.
 - [Running](docs/running.md): `--exec`, Windows notes, environment variables
 - [Installing](docs/install.md): Linux and Windows setup, runtime dependencies
 - [Configuration](docs/configuration.md): connection options, settings, colors, file locations
+- [The Azure view](docs/azure.md): App Insights, workspaces and Azure SQL from what `az` is signed in to
 - [Keys, editor, and results](docs/keys.md) · [Charts](docs/charts.md)
 - [Export](docs/export.md) · [SSH](docs/ssh.md) · [Pre-connect scripts](docs/scripts.md) · [Local](docs/local.md) · [MCP](docs/mcp.md)
 - [Known limits](docs/limits.md) · [Contributing](CONTRIBUTING.md)

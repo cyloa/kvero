@@ -349,6 +349,12 @@ impl AppState {
         if let Some(i) = self.strip.tab_at(x, y) {
             return self.tab_tip(i);
         }
+        if let Some(tip) = self.activity.tip(x, y) {
+            return Some(tip);
+        }
+        if let Some(tip) = self.side_tip(x, y) {
+            return Some(tip);
+        }
         self.schema_tip(x, y).or_else(|| self.tabs.active().result_tabs().controls.tip(x, y))
     }
 

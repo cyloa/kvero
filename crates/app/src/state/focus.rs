@@ -39,13 +39,16 @@ pub(super) enum FocusTarget {
 
 impl AppState {
     /// The part of the window that has the keyboard under the modals: the one the user asked
-    /// for, or the editor while that is the results and the active tab has nothing in them.
+    /// for, or the editor while that is the results and the active tab has nothing in them, or
+    /// the sidebar folded away.
     /// The cell viewer shows a cell of the result that shows: over the messages it is not
     /// drawn, and they have the keyboard in its place.
     pub(super) fn focus_in_use(&self) -> Focus {
         let t = self.tabs.active();
         match self.focus {
             Focus::Results | Focus::Viewer if !t.results_focusable() => Focus::Editor,
+            // A sidebar folded away has nothing to type into.
+            Focus::Sidebar if self.panes.side_folded => Focus::Editor,
             Focus::Viewer if t.current_result().is_none() => Focus::Results,
             f => f,
         }

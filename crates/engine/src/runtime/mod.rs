@@ -97,6 +97,10 @@ pub struct EngineOptions {
     /// environment has them, none in a test unless it sets one.
     pub proxy: ProxyEnv,
     pub wake: Wake,
+    /// Where the Azure view's listing asks Azure Resource Manager, and the CA its certificate is
+    /// checked against: a test's fake server. Only a test sets it, and no file can.
+    #[cfg(feature = "testing")]
+    pub azure_base: Option<(String, Option<String>)>,
 }
 
 impl EngineOptions {
@@ -119,6 +123,8 @@ impl EngineOptions {
             paused_timeout: None,
             proxy: ProxyEnv::from_env(),
             wake,
+            #[cfg(feature = "testing")]
+            azure_base: None,
         }
     }
 
@@ -151,6 +157,8 @@ impl EngineOptions {
             paused_timeout: None,
             proxy: ProxyEnv::none(),
             wake: Arc::new(|| {}),
+            #[cfg(feature = "testing")]
+            azure_base: None,
         }
     }
 }

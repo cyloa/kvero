@@ -260,6 +260,11 @@ impl TabSet {
         (self.closed.len(), self.closed.iter().rev().take_while(|c| Some(c.batch) == last).count())
     }
 
+    /// The connections of the closed tabs that can be reopened.
+    pub(super) fn closed_connections(&self) -> impl Iterator<Item = &str> {
+        self.closed.iter().map(|c| c.saved.connection.as_str())
+    }
+
     /// The closed tabs as the session keeps them: without their results.
     fn closed_saved(&self) -> Vec<ClosedTab> {
         self.closed.iter().map(|c| ClosedTab { tab: c.saved.clone(), at: c.at, batch: c.batch, shown: c.shown }).collect()
@@ -439,6 +444,16 @@ impl AppState {
         if let Some(choices) = &saved.export {
             self.export_choices = choices.clone();
         }
+        // The view and the fold as they were, even without tabs; a view the settings now hide
+        // gives way to Connections.
+        if let Some(v) = saved.view.filter(|v| self.views().contains(v)) {
+            self.sidebar.set_view(v);
+        }
+        self.panes.side_folded = saved.side_folded;
+        self.sidebar.set_opened(&saved.azure_open);
+        if let Some(show) = saved.azure_show {
+            self.azure.show = show;
+        }
         if saved.tabs.is_empty() {
             return false;
         }
@@ -487,8 +502,7 @@ impl AppState {
     /// replacing it if it changed.
     fn restore_tab(&mut self, st: &SavedTab, place: Place) -> (TabId, Restored) {
         let mut found = Restored::default();
-        let conn = if st.connection == LOCAL_CONNECTION_ID { Some(kvero_engine::local_connection()) } else { self.conns.get(&st.connection) };
-        let conn = conn.unwrap_or_else(|| {
+        let conn = self.conns.standing_for(&st.connection).unwrap_or_else(|| {
             found.lost = true;
             kvero_engine::local_connection()
         });
@@ -550,6 +564,10 @@ impl AppState {
             sidebar: Some(self.panes.side_split.pos),
             editor: Some(self.panes.edit_split.pos),
             folded: self.sidebar.folded(),
+            view: Some(self.sidebar.view()),
+            side_folded: self.panes.side_folded,
+            azure_open: self.sidebar.opened(),
+            azure_show: Some(self.azure.show),
             export: Some(self.export_choices.clone()),
             closed: self.tabs.closed_saved(),
         }

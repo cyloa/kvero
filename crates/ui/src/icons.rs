@@ -85,6 +85,29 @@ pub enum Icon {
     More,
     /// A pinned tab: a push pin, its head on top and its point down.
     Pin,
+    /// The Connections view of the activity bar: a database's cylinder with a band.
+    Database,
+    /// The Azure view of the activity bar: a plain cloud's outline, not any vendor's logo.
+    Cloud,
+    /// An App Insights resource in the Azure view: a pulse, the telemetry it holds.
+    Telemetry,
+    /// A Log Analytics workspace: a sheet of log lines.
+    Workspace,
+    /// A SQL server or managed instance: two stacked units with a light each.
+    Server,
+    /// A resource group: a folder.
+    Folder,
+    /// Refresh: an open ring with an arrowhead at its end.
+    Refresh,
+    /// The Azure view's filter: a funnel.
+    Filter,
+    /// A paused database: two bars.
+    Paused,
+    /// A server reached only from its own network: a padlock.
+    Lock,
+    /// A subscription delegated to the tenant it is listed in (Azure Lighthouse): an arrow
+    /// leaving a bar.
+    Delegated,
 }
 
 /// How an icon is drawn.
@@ -133,9 +156,14 @@ enum Shape {
     Poly(&'static [(f32, f32)]),
     /// A filled disc: centre and radius.
     Disc(f32, f32, f32),
+    /// A one-pixel line along an ellipse: centre, the two radii, and the part drawn, from one
+    /// angle to the other in degrees, clockwise from the right as the grid's y grows downward
+    /// (0 to 360 is the whole of it, 0 to 180 its lower half). The angle is the ellipse's own
+    /// (its point at `t` is `cx + rx cos t, cy + ry sin t`); an end past 360 wraps.
+    Arc(f32, f32, f32, f32, f32, f32),
 }
 
-use Shape::{Disc, Line, Poly, Rect as Fill, Ring};
+use Shape::{Arc, Disc, Line, Poly, Rect as Fill, Ring};
 
 impl Icon {
     /// The size the icon is drawn at unless its caller says otherwise, logical pixels across.
@@ -231,6 +259,36 @@ impl Icon {
             ],
             Icon::More => &[Disc(2.0, 6.0, 1.2), Disc(6.0, 6.0, 1.2), Disc(10.0, 6.0, 1.2)],
             Icon::Pin => &[Fill(3.0, 0.0, 6.0, 2.0), Fill(4.0, 2.0, 4.0, 4.0), Fill(2.0, 6.0, 8.0, 2.0), Fill(5.5, 8.0, 1.0, 4.0)],
+            Icon::Database => &[
+                Arc(6.0, 2.5, 4.5, 1.8, 0.0, 360.0),
+                Line(1.5, 2.5, 1.5, 9.5, 1.0),
+                Line(10.5, 2.5, 10.5, 9.5, 1.0),
+                Arc(6.0, 6.0, 4.5, 1.8, 0.0, 180.0),
+                Arc(6.0, 9.5, 4.5, 1.8, 0.0, 180.0),
+            ],
+            // Three bumps over a flat bottom, each arc ending where the next one begins.
+            Icon::Cloud => &[
+                Line(3.2, 10.0, 9.0, 10.0, 1.0),
+                Arc(3.2, 7.6, 2.4, 2.4, 90.0, 273.0),
+                Arc(6.4, 5.6, 3.1, 3.1, 187.0, 357.0),
+                Arc(9.0, 7.7, 2.3, 2.3, 282.0, 450.0),
+            ],
+            Icon::Telemetry => &[
+                Line(0.5, 6.5, 3.0, 6.5, 1.0),
+                Line(3.0, 6.5, 4.6, 2.0, 1.0),
+                Line(4.6, 2.0, 7.2, 10.5, 1.0),
+                Line(7.2, 10.5, 8.8, 5.0, 1.0),
+                Line(8.8, 5.0, 9.6, 6.5, 1.0),
+                Line(9.6, 6.5, 11.5, 6.5, 1.0),
+            ],
+            Icon::Workspace => &[Ring(1.0, 0.0, 10.0, 12.0, 1.5), Fill(3.0, 3.0, 6.0, 1.0), Fill(3.0, 5.5, 6.0, 1.0), Fill(3.0, 8.0, 4.0, 1.0)],
+            Icon::Server => &[Ring(0.0, 0.5, 12.0, 5.0, 1.5), Ring(0.0, 6.5, 12.0, 5.0, 1.5), Disc(3.0, 3.0, 0.9), Disc(3.0, 9.0, 0.9)],
+            Icon::Folder => &[Ring(0.0, 3.0, 12.0, 8.5, 1.5), Fill(0.5, 1.5, 5.0, 1.5), Fill(0.5, 1.5, 1.0, 2.0), Fill(5.0, 2.5, 1.5, 1.0)],
+            Icon::Refresh => &[Arc(6.0, 6.0, 4.5, 4.5, 330.0, 630.0), Poly(&[(7.5, 0.0), (11.8, 1.8), (8.2, 4.6)])],
+            Icon::Filter => &[Poly(&[(0.0, 1.0), (12.0, 1.0), (7.5, 6.5), (7.5, 11.5), (4.5, 10.0), (4.5, 6.5)])],
+            Icon::Paused => &[Fill(2.5, 1.0, 2.5, 10.0), Fill(7.0, 1.0, 2.5, 10.0)],
+            Icon::Lock => &[Arc(6.0, 5.0, 3.0, 3.5, 180.0, 360.0), Ring(1.5, 5.5, 9.0, 6.5, 1.5), Disc(6.0, 8.6, 1.1)],
+            Icon::Delegated => &[Fill(0.0, 1.0, 1.5, 10.0), Line(3.0, 6.0, 8.0, 6.0, 1.2), Poly(&[(7.0, 2.5), (11.5, 6.0), (7.0, 9.5)])],
             Icon::Close | Icon::Plus | Icon::NewTab | Icon::Check | Icon::Chevron(_) => &[],
         }
     }
@@ -279,6 +337,19 @@ impl Shape {
                 inside
             }
             Disc(cx, cy, r) => (x - cx).powi(2) + (y - cy).powi(2) <= r * r,
+            Arc(cx, cy, rx, ry, from, to) => {
+                // The distance to the ellipse, to first order: how far off its equation is,
+                // over how fast that changes there. Exact on a circle, close enough on the
+                // flat ones an icon draws to keep the line one pixel wide.
+                let (dx, dy) = (x - cx, y - cy);
+                let f = (dx / rx).powi(2) + (dy / ry).powi(2) - 1.0;
+                let g = ((2.0 * dx / (rx * rx)).powi(2) + (2.0 * dy / (ry * ry)).powi(2)).sqrt().max(1e-6);
+                if (f / g).abs() > 0.5 {
+                    return false;
+                }
+                let a = (dy / ry).atan2(dx / rx).to_degrees().rem_euclid(360.0);
+                (from..=to).contains(&a) || (from..=to).contains(&(a + 360.0))
+            }
         }
     }
 }
@@ -477,6 +548,17 @@ mod tests {
             Icon::Maximize,
             Icon::More,
             Icon::Pin,
+            Icon::Database,
+            Icon::Cloud,
+            Icon::Telemetry,
+            Icon::Workspace,
+            Icon::Server,
+            Icon::Folder,
+            Icon::Refresh,
+            Icon::Filter,
+            Icon::Paused,
+            Icon::Lock,
+            Icon::Delegated,
         ] {
             for side in [12, 24] {
                 let cov = coverage(icon.shapes(), side);

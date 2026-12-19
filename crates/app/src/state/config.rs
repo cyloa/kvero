@@ -27,7 +27,7 @@ pub(super) struct SeenProfiles {
 impl SeenProfiles {
     /// The profiles as `conns` has them now.
     pub(super) fn of(conns: &Connections) -> SeenProfiles {
-        SeenProfiles { connections: conns.list().to_vec(), ssh: conns.file.ssh_profiles().to_vec() }
+        SeenProfiles { connections: conns.all().to_vec(), ssh: conns.file.ssh_profiles().to_vec() }
     }
 
     fn connection(&self, id: &str) -> Option<&Connection> {
@@ -41,12 +41,14 @@ impl SeenProfiles {
 }
 
 impl AppState {
+    /// Tells the engine of every connection: the profiles and those the Azure view built.
     pub(super) fn send_config(&self) {
         self.send(Command::SetConfig {
-            connections: self.conns.list().to_vec(),
+            connections: self.conns.all().to_vec(),
             ssh: self.conns.file.ssh_profiles().to_vec(),
             scripts: self.conns.file.scripts().to_vec(),
             settings: self.settings.clone(),
+            script_scopes: self.conns.script_scopes(),
         });
     }
 
@@ -74,7 +76,7 @@ impl AppState {
 
     /// Before a form changes the profiles: a file edited by hand meanwhile is read again (the
     /// tabs follow), and one that cannot be read refuses the change. The error says why.
-    fn prepare_config_write(&mut self, host: &mut dyn Host, now: Instant) -> Result<(), String> {
+    pub(super) fn prepare_config_write(&mut self, host: &mut dyn Host, now: Instant) -> Result<(), String> {
         if self.conns.prepare_write()? {
             self.config_changed(host, now);
         }
@@ -110,12 +112,14 @@ impl AppState {
         }
     }
 
-    /// The profiles changed: the engine, the sidebar and the tabs follow. A tab whose profile
-    /// now connects elsewhere (host, port, user, database, SSH, TLS, read only, engine) gets a
-    /// new session, or keeps the old profile until its run or transaction ends; its schema is
-    /// loaded again. Names, groups and environments apply at once. Returns what to add to the
-    /// notice about it.
-    fn config_changed(&mut self, host: &mut dyn Host, now: Instant) -> Option<String> {
+    /// The profiles or the Azure view's listing changed: the listed connections are built
+    /// again, and the engine, the sidebar and the tabs follow. A tab whose connection now
+    /// connects elsewhere (host, port, user, database, SSH, TLS, read only, engine) gets a new
+    /// session, or keeps the old one until its run or transaction ends; its schema is loaded
+    /// again. Names, groups and environments apply at once, also to a listed resource that
+    /// moved to a subscription set otherwise. Returns what to add to the notice about it.
+    pub(super) fn config_changed(&mut self, host: &mut dyn Host, now: Instant) -> Option<String> {
+        self.rebuild_azure();
         let old = std::mem::replace(&mut self.seen, SeenProfiles::of(&self.conns));
         self.send_config();
         self.rebuild_sidebar();
@@ -128,14 +132,14 @@ impl AppState {
         };
         // Schemas of a connection that moved or went are of somewhere else now, and a login
         // the engine found can write may be another one.
-        self.schemas.moved(self.conns.list(), |id| id == LOCAL_CONNECTION_ID || stays(id));
+        self.schemas.moved(self.conns.all(), |id| id == LOCAL_CONNECTION_ID || stays(id));
         self.dynamic_keys.keep(stays);
         self.mcp.keep_refusals(stays);
         let (mut reopened, mut kept) = (0, 0);
         let tabs: Vec<TabId> = self.tabs.iter().map(QueryTab::id).collect();
         for tab in tabs {
             let Some(t) = self.tabs.get_mut(tab) else { continue };
-            let Some(c) = self.conns.file.connection(&t.connection().id).cloned() else { continue };
+            let Some(c) = self.conns.find(&t.connection().id).cloned() else { continue };
             // Compared with where the session connects: while a change waits, `connection`
             // still holds the session's place and `session_ssh` its SSH profiles, which the
             // changes since may have left behind.
@@ -254,7 +258,7 @@ impl AppState {
         if let Err(e) = self.prepare_config_write(host, now) {
             return self.note(e, true, now);
         }
-        let members: Vec<Connection> = self.conns.list().iter().filter(|c| c.group.as_deref() == Some(group) && c.mcp != level).cloned().collect();
+        let members: Vec<Connection> = self.conns.profiles().iter().filter(|c| c.group.as_deref() == Some(group) && c.mcp != level).cloned().collect();
         let opened = members.iter().any(|c| c.mcp == kvero_core::config::McpAccess::Off);
         let count = members.len();
         let set = self.conns.edit(|f| {

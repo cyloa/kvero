@@ -100,10 +100,11 @@ fn ask(kind: &PromptKind) -> Answer {
             }
         }
         // The engine records "yes" itself, as the app does.
-        PromptKind::RunScript { name, profile, script, command, kept } => {
-            match profile {
-                Some(p) => eprintln!("The SSH profile {p} runs the script {script} on this computer before connecting to {name}:"),
-                None => eprintln!("{name} runs the script {script} on this computer before connecting:"),
+        PromptKind::RunScript { name, profile, scope, script, command, kept } => {
+            match (profile, scope) {
+                (Some(p), _) => eprintln!("The SSH profile {p} runs the script {script} on this computer before connecting to {name}:"),
+                (None, Some(s)) => eprintln!("The script {script} runs on this computer before connecting to {s}, here {name}:"),
+                (None, None) => eprintln!("{name} runs the script {script} on this computer before connecting:"),
             }
             eprintln!("  {command}");
             if !kept {

@@ -7,10 +7,10 @@ use super::*;
 #[test]
 fn config_reload() {
     let Some(mut r) = Rig::builder().connections(&sqlite_conn("a", "First", "a.sqlite", "")).start() else { return };
-    assert_eq!(r.conns().list().len(), 1);
+    assert_eq!(r.conns().profiles().len(), 1);
     let text = std::fs::read_to_string(connections_path(r.dir.path())).unwrap();
     r.rewrite_config(&format!("{text}\n{}", sqlite_conn("b", "Second", "b.sqlite", "group = \"G\"").replace("$DIR", "/tmp")));
-    assert_eq!(r.conns().list().len(), 2);
+    assert_eq!(r.conns().profiles().len(), 2);
     assert!(r.sidebar().rows.contains(&kvero::sidebar::Row::Group(kvero::sidebar::Group::Named("G".into()))));
 }
 

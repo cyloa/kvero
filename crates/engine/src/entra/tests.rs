@@ -525,9 +525,186 @@ echo "{{\"accessToken\": \"token-$((n))\", \"expires_on\": {}}}""#,
         let e = retry(|| rt.block_on(fake.entra(&tokens).for_connection(&conn(None, Some("bob@contoso.com")), false))).err().unwrap();
         assert_eq!(e.stage, Stage::Token);
         assert!(e.message.starts_with("the Azure CLI is signed in as Ann@Contoso.com, the connection expects bob@contoso.com"), "{}", e.message);
-        assert_eq!(fake.runs().len(), 2, "the kept token was for Ann, so az was asked for Bob's");
+        assert_eq!(fake.runs().len(), 2, "Bob's token is kept apart from Ann's, so az was asked for it");
+        retry(|| rt.block_on(fake.entra(&tokens).for_connection(&conn(None, Some("ann@contoso.com")), false))).unwrap();
+        assert_eq!(fake.runs().len(), 2, "Ann's is kept");
+        let e = retry(|| rt.block_on(fake.entra(&tokens).for_connection(&conn(None, Some("bob@contoso.com")), false))).err().unwrap();
+        assert!(e.message.contains("expects bob@contoso.com"), "{}", e.message);
+        assert_eq!(fake.runs().len(), 3, "the wrong token was not kept for Bob, so az runs again");
         retry(|| rt.block_on(fake.entra(&tokens).for_connection(&conn(None, None), false))).unwrap();
-        assert_eq!(fake.runs().len(), 2, "a connection without an account takes the kept one");
+        assert_eq!(fake.runs().len(), 4, "a connection without an account has a token of its own");
+    }
+
+    /// One whose token is for the account `az` keeps for the subscription asked by
+    /// `--subscription` (`ann` for subscriptions starting with `a`, else `bob`), in the tenant
+    /// `tid`, or for `--tenant`, `ann`'s; good for an hour, after `wait`.
+    fn by_subscription(tid: &str, wait: &str) -> Fake {
+        Fake::new(&format!(
+            r#"sleep {wait}
+case "$*" in *"--subscription a"*) who=ann ;; *"--subscription"*) who=bob ;; *) who=ann ;; esac
+n=$(wc -l < "$(dirname "$0")/runs")
+claims=$(printf '{{"upn":"%s@contoso.com","tid":"{tid}","exp":{}}}' "$who" | base64 | tr -d '\n=' | tr '+/' '-_')
+echo "{{\"accessToken\": \"x.$claims.$n\", \"expires_on\": {}}}""#,
+            later(),
+            later()
+        ))
+    }
+
+    const TID: &str = "11111111-1111-4111-8111-111111111111";
+    const SUB_ANN_1: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const SUB_ANN_2: &str = "aaaaaaaa-0000-4000-8000-000000000002";
+    const SUB_BOB: &str = "bbbbbbbb-0000-4000-8000-000000000001";
+
+    fn by_sub(tenant: Option<&str>, account: Option<&str>, subscription: &str) -> Connection {
+        let mut c = conn(tenant, account);
+        c.subscription = Some(subscription.into());
+        c
+    }
+
+    /// Two profiles in one tenant that name different subscriptions and no account get a token
+    /// each, also when they connect at once: two runs of `az`, each with its own
+    /// `--subscription`, and never `--tenant` beside it.
+    #[test]
+    fn two_subscriptions_without_an_account_get_two_tokens() {
+        let fake = by_subscription(TID, "0.3");
+        let tokens = Arc::new(Tokens::default());
+        let entra = fake.entra(&tokens);
+        let (ann, bob) = (by_sub(Some(TID), None, SUB_ANN_1), by_sub(Some(TID), None, SUB_BOB));
+        let (a, b) = retry(|| {
+            rt().block_on(async {
+                let (a, b) = tokio::join!(entra.for_connection(&ann, false), entra.for_connection(&bob, false));
+                Ok((a?, b?))
+            })
+        })
+        .unwrap();
+        assert_eq!((a.account(), b.account()), (Some("ann@contoso.com"), Some("bob@contoso.com")));
+        let mut runs = fake.runs();
+        runs.sort();
+        assert_eq!(
+            runs,
+            [
+                format!("account get-access-token --resource https://database.windows.net/ --output json --subscription {SUB_ANN_1}"),
+                format!("account get-access-token --resource https://database.windows.net/ --output json --subscription {SUB_BOB}"),
+            ]
+        );
+        // Each kept by its subscription.
+        retry(|| rt().block_on(entra.for_connection(&ann, false))).unwrap();
+        retry(|| rt().block_on(entra.for_connection(&bob, false))).unwrap();
+        assert_eq!(fake.runs().len(), 2);
+    }
+
+    /// Two subscriptions of one account in one tenant share its token, whichever asked first.
+    #[test]
+    fn two_subscriptions_of_one_account_share_a_token() {
+        let fake = by_subscription(TID, "0");
+        let tokens = Arc::new(Tokens::default());
+        let entra = fake.entra(&tokens);
+        let first = retry(|| rt().block_on(entra.for_connection(&by_sub(Some(TID), Some("ann@contoso.com"), SUB_ANN_1), false))).unwrap();
+        let second = retry(|| rt().block_on(entra.for_connection(&by_sub(Some(TID), Some("Ann@Contoso.com"), SUB_ANN_2), false))).unwrap();
+        assert_eq!(first.secret, second.secret);
+        assert_eq!(fake.runs().len(), 1);
+        // Bob's, in the same tenant, is his own.
+        retry(|| rt().block_on(entra.for_connection(&by_sub(Some(TID), Some("bob@contoso.com"), SUB_BOB), false))).unwrap();
+        assert_eq!(fake.runs().len(), 2);
+    }
+
+    /// A token of another tenant than the GUID asked for is an error and not kept: the next
+    /// connect runs `az` again. A tenant named by its domain is not compared.
+    #[test]
+    fn a_token_of_another_tenant_is_not_kept() {
+        let fake = by_subscription("33333333-3333-4333-8333-333333333333", "0");
+        let tokens = Arc::new(Tokens::default());
+        let entra = fake.entra(&tokens);
+        let c = by_sub(Some(TID), Some("ann@contoso.com"), SUB_ANN_1);
+        let e = retry(|| rt().block_on(entra.for_connection(&c, false))).err().unwrap();
+        assert!(
+            e.message.starts_with("the Azure CLI gave a token of tenant 33333333-3333-4333-8333-333333333333, the connection is for tenant 1111"),
+            "{}",
+            e.message
+        );
+        assert!(retry(|| rt().block_on(entra.for_connection(&c, false))).is_err());
+        assert_eq!(fake.runs().len(), 2, "nothing was kept");
+        assert!(tokens.kept.lock().unwrap().is_empty());
+        retry(|| rt().block_on(entra.for_connection(&by_sub(Some("contoso.com"), None, SUB_ANN_1), false))).unwrap();
+    }
+
+    /// A delegated subscription's database asks by its own tenant (`--tenant`, no
+    /// subscription), which `az` answers for its default subscription's account: another
+    /// account than the listing's fails saying how to make one of its subscriptions the default.
+    #[test]
+    fn a_delegated_database_asks_by_tenant() {
+        let fake = by_subscription(TID, "0");
+        let tokens = Arc::new(Tokens::default());
+        let entra = fake.entra(&tokens);
+        let c = conn(Some(TID), Some("bob@contoso.com"));
+        let e = retry(|| rt().block_on(entra.for_connection(&c, false))).err().unwrap();
+        assert!(e.message.starts_with("the Azure CLI answers for ann@contoso.com, the account of its default subscription"), "{}", e.message);
+        assert!(e.message.contains("az account set --subscription"), "{}", e.message);
+        assert_eq!(fake.runs(), [format!("account get-access-token --resource https://database.windows.net/ --output json --tenant {TID}")]);
+        retry(|| rt().block_on(entra.for_connection(&conn(Some(TID), Some("ann@contoso.com")), false))).unwrap();
+    }
+
+    /// A subscription that is not a GUID never reaches `az`'s arguments.
+    #[test]
+    fn a_subscription_must_be_a_guid() {
+        let fake = by_subscription(TID, "0");
+        for bad in ["--debug", "abc", "aaaaaaaa-0000-4000-8000-00000000000g"] {
+            let e = retry(|| rt().block_on(fake.cli().token_for(Resource::SQL, None, Some(bad)))).err().unwrap();
+            assert!(e.message.contains("is not a subscription's ID"), "{}", e.message);
+        }
+        assert!(fake.runs().is_empty());
+    }
+
+    /// Nor does a tenant that is none, also where the subscription decides and the tenant is no
+    /// argument: a message would name it in the `az login` to run.
+    #[test]
+    fn a_strange_tenant_beside_a_subscription_is_refused() {
+        let fake = by_subscription(TID, "0");
+        let e = retry(|| rt().block_on(fake.cli().token_for(Resource::SQL, Some("x; rm -rf ~"), Some(SUB_ANN_1)))).err().unwrap();
+        assert!(e.message.contains("is not a domain or a GUID"), "{}", e.message);
+        assert!(fake.runs().is_empty());
+    }
+
+    /// A token kept for a subscription was checked for the tenant its connection names: one
+    /// that names the same subscription and another tenant does not get it unchecked.
+    #[test]
+    fn a_kept_token_is_for_the_tenant_it_was_checked_for() {
+        let fake = by_subscription(TID, "0");
+        let tokens = Arc::new(Tokens::default());
+        let entra = fake.entra(&tokens);
+        retry(|| rt().block_on(entra.for_connection(&by_sub(Some(TID), None, SUB_ANN_1), false))).unwrap();
+        let other = by_sub(Some("33333333-3333-4333-8333-333333333333"), None, SUB_ANN_1);
+        let e = retry(|| rt().block_on(entra.for_connection(&other, false))).err().unwrap();
+        assert!(e.message.contains(&format!("gave a token of tenant {TID}, the connection is for tenant 3333")), "{}", e.message);
+    }
+
+    /// Two connections for one account and tenant that ask at once, one by its subscription and
+    /// one by the tenant, which `az` answers for another account: the one's refusal is not the
+    /// other's, whichever asked first.
+    #[test]
+    fn a_run_by_tenant_is_not_waited_for_by_subscription() {
+        let (tenant, sub) = (conn(Some(TID), Some("bob@contoso.com")), by_sub(Some(TID), Some("bob@contoso.com"), SUB_BOB));
+        for tenant_first in [true, false] {
+            let fake = by_subscription(TID, "0.3");
+            let tokens = Arc::new(Tokens::default());
+            let entra = fake.entra(&tokens);
+            let (by_tenant, by_sub) = rt().block_on(async {
+                if tenant_first {
+                    tokio::join!(entra.for_connection(&tenant, false), entra.for_connection(&sub, false))
+                } else {
+                    let (s, t) = tokio::join!(entra.for_connection(&sub, false), entra.for_connection(&tenant, false));
+                    (t, s)
+                }
+            });
+            // Another test's fork can hold a fake open for a moment; that run says nothing.
+            let busy = |r: &Result<Token, DbError>| r.as_ref().is_err_and(|e| e.message.contains("Text file busy"));
+            if busy(&by_tenant) || busy(&by_sub) {
+                continue;
+            }
+            assert_eq!(by_sub.unwrap().account(), Some("bob@contoso.com"));
+            assert!(by_tenant.err().unwrap().message.starts_with("the Azure CLI answers for ann@contoso.com"));
+            assert_eq!(fake.runs().len(), 2);
+        }
     }
 
     /// A token that does not say whose it is: a connection with an account is refused, one
@@ -718,4 +895,21 @@ echo "{{\"accessToken\": \"token-$((n))\", \"expires_on\": {}}}""#,
         let e = retry(|| rt().block_on(fake.cli().token(Resource::SQL, None))).err().unwrap();
         assert!(!e.message.contains(&token), "{}", e.message);
     }
+}
+
+/// Without a tenant the subscription decides whose token `az` gives: two of them never share
+/// one, also where both name the account. In one tenant they do.
+#[test]
+fn subscriptions_without_a_tenant_have_their_own_tokens() {
+    let of = |sub: &str, tenant: Option<&str>| {
+        let mut c = Connection::new(kvero_core::driver::Engine::Mssql);
+        c.account = Some("ann@contoso.com".into());
+        c.subscription = Some(sub.into());
+        c.tenant = tenant.map(str::to_string);
+        TokenFor::of(&c, Resource::LOG_ANALYTICS).key()
+    };
+    let (a, b) = ("22222222-2222-4222-8222-222222222222", "44444444-4444-4444-8444-444444444444");
+    assert_ne!(of(a, None), of(b, None));
+    assert_ne!(of(a, Some(" ")), of(b, Some(" ")));
+    assert_eq!(of(a, Some("contoso.com")), of(b, Some("contoso.com")));
 }

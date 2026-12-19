@@ -26,6 +26,17 @@ fn settings_default_and_validate() {
     assert_eq!(shown, ["[results], field \"colour\": unknown setting, ignored", "[results], field \"row_page\": 5 is outside 10 to 1000000; using 1000",]);
 }
 
+/// `[azure] view` hides the Azure view of the activity bar; it shows unless the file says so.
+#[test]
+fn the_azure_view_has_a_setting() {
+    assert!(Settings::default().azure_view);
+    let (s, problems) = Settings::parse("[azure]\nview = false\ncli = \"az\"\n").unwrap();
+    assert_eq!((s.azure_view, problems.len()), (false, 0));
+    let (s, problems) = Settings::parse("[azure]\nview = \"no\"\n").unwrap();
+    assert!(s.azure_view);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+}
+
 /// `[azure] cli` names the Azure CLI that Entra ID logins run; without it `az` is looked up.
 #[test]
 fn the_azure_cli_has_a_setting() {

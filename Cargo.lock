@@ -1690,6 +1690,7 @@ dependencies = [
  "kvero-platform",
  "kvero-testkit",
  "serde_json",
+ "sha2 0.11.3",
  "siphasher",
  "toml_edit",
  "unicode-normalization",

@@ -169,11 +169,34 @@ pub struct ConnForm {
     mcp_before: McpAccess,
     /// Why the engine refused MCP runs on this connection, if it did.
     mcp_problem: Option<String>,
+    /// The subscription `az` is asked by, with the account and tenant it came with: it goes with
+    /// them only ([`ConnForm::read`]).
+    subscription: Subscription,
     /// The Azure Monitor Logs target chosen, also while no ID is typed for it.
     target: AzureTargetKind,
     /// What the answer of "Find…" said under the ID field (nothing found, or why not), while
     /// it is there: typing an ID takes it away.
     find_said: Option<String>,
+}
+
+/// A profile's subscription with its cloud, account and tenant, as the form opened on them.
+struct Subscription {
+    id: Option<String>,
+    cloud: Cloud,
+    account: Option<String>,
+    tenant: Option<String>,
+}
+
+impl Subscription {
+    fn of(c: &Connection) -> Subscription {
+        Subscription { id: c.subscription.clone(), cloud: c.cloud, account: c.account.clone(), tenant: c.tenant.clone() }
+    }
+
+    /// The subscription, as long as `c` is still for its cloud, account and tenant.
+    fn for_profile(&self, c: &Connection) -> Option<String> {
+        let word = |s: &Option<String>| s.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+        self.id.clone().filter(|_| self.cloud == c.cloud && word(&self.account) == word(&c.account) && word(&self.tenant) == word(&c.tenant))
+    }
 }
 
 impl ConnForm {
@@ -204,7 +227,21 @@ impl ConnForm {
         if editing.is_some() {
             dialog.subtitle = c.name.clone();
         }
-        let mut f = ConnForm { dialog, draft: c, editing, fields, ssh_choices, scripts, test: None, mcp_before, mcp_problem: None, target, find_said: None };
+        let subscription = Subscription::of(&c);
+        let mut f = ConnForm {
+            dialog,
+            draft: c,
+            editing,
+            fields,
+            ssh_choices,
+            scripts,
+            test: None,
+            mcp_before,
+            mcp_problem: None,
+            subscription,
+            target,
+            find_said: None,
+        };
         f.notes_follow();
         f
     }
@@ -852,6 +889,10 @@ impl ConnForm {
         if let Some(cloud) = &fl.cloud {
             c.cloud = f.get(cloud);
         }
+        // The form has no field for the subscription, which `az` is asked by before the tenant
+        // and account: with another of these typed, or another cloud chosen, it would still
+        // bring the old ones' token.
+        c.subscription = self.subscription.for_profile(&c);
         if let Some(ts) = &fl.timespan {
             // As with TLS: a profile that names no range names one only once another is chosen.
             let chosen = f.get(ts);
@@ -1211,6 +1252,40 @@ mod tests {
         form.relayout();
         let other = form.to_save();
         assert_eq!((other.engine, other.account, other.tenant), (Engine::Postgres, None, None), "only SQL Server has them");
+    }
+
+    /// A listed resource saved as a profile names the subscription `az` is asked by, which the
+    /// form does not show: typing another tenant or account takes it out, as it would still
+    /// decide the token; typing the old one again brings it back.
+    #[test]
+    fn a_subscription_goes_with_its_tenant_and_account() {
+        let (tenant, sub) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222");
+        let mut c = Connection::new(Engine::AzureLogs);
+        c.name = "shop-ai".into();
+        c.app_id = Some("bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb".into());
+        (c.tenant, c.account, c.subscription) = (Some(tenant.into()), Some("ann@contoso.com".into()), Some(sub.into()));
+        let mut form = ConnForm::new(c, None, &file(), &[]);
+        assert_eq!(form.to_save().subscription.as_deref(), Some(sub), "untouched, it stays");
+        for (field, was, other) in [(ConnField::Tenant, tenant, "fabrikam.com"), (ConnField::Account, "ann@contoso.com", "bob@fabrikam.com")] {
+            let i = form.fields.at(field).unwrap();
+            for changed in [other, ""] {
+                form.dialog.form.set_value(i, changed);
+                // Laid out again, the form still knows it.
+                form.relayout();
+                assert_eq!(form.to_save().subscription, None, "{field:?} = {changed:?}");
+            }
+            form.dialog.form.set_value(i, &was.to_uppercase());
+            assert_eq!(form.to_save().subscription.as_deref(), Some(sub));
+            form.dialog.form.set_value(i, was);
+        }
+        let cloud = form.fields.cloud.as_ref().unwrap().field();
+        form.dialog.form.set_choice(cloud, 1);
+        form.relayout();
+        let other = form.to_save();
+        assert_eq!((other.cloud, other.subscription), (CLOUDS[1].0, None), "another cloud has other subscriptions");
+        let cloud = form.fields.cloud.as_ref().unwrap().field();
+        form.dialog.form.set_choice(cloud, 0);
+        assert_eq!(form.to_save().subscription.as_deref(), Some(sub));
     }
 
     /// Azure Monitor Logs, chosen as the engine of a form filled in for PostgreSQL: the server's

@@ -42,7 +42,7 @@ use tokio::sync::oneshot;
 use crate::sqlite::{Options, open_connection};
 
 /// The id of the built-in Local connection, usable wherever a connection id is.
-pub const LOCAL_CONNECTION_ID: &str = "local";
+pub const LOCAL_CONNECTION_ID: &str = kvero_core::config::LOCAL_ID;
 
 /// Whether the connection id `id` names Local, which is no profile of the user's: its sessions
 /// open the scratch file, and it is never a pin's source or an MCP client's. The engine tells

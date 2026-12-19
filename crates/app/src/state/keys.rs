@@ -121,6 +121,10 @@ impl AppState {
         if focus == Focus::Viewer {
             return self.set_focus(host, Focus::Results);
         }
+        // The Azure view's filter empties, and the tree is folded as it was.
+        if focus == Focus::Sidebar && self.sidebar.clear_filter() {
+            return self.rebuild_sidebar();
+        }
         if focus == Focus::Results && t.current_result().is_some_and(|r| r.chart.has_keys()) {
             return self.leave_chart();
         }

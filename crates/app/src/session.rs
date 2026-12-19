@@ -3,7 +3,8 @@
 //! (with the file's modification time and size and the hash of its bytes as the tab last knew
 //! them, so a file changed on disk meanwhile is noticed), the kind of chart picked for their
 //! results and, on Azure Monitor Logs, their time range as chosen, the active tab, the sizes of the
-//! sidebar and the editor, the sidebar's folded headers, the choices of the last export
+//! sidebar and the editor, the sidebar's folded headers, the view the activity bar shows in it
+//! and whether it is folded away, the choices of the last export
 //! ([`ExportChoices`]), and the closed tabs kept to be reopened ([`ClosedTab`]), kept in
 //! `session` in the state directory. It is written on exit and a few seconds after an edit, and read on start; the
 //! tabs come back without connecting until one is used.
@@ -22,6 +23,7 @@ use kvero_core::result::chart::{Choice, Combine, Kind};
 use kvero_platform::paths::NewFile;
 
 use crate::export::ExportChoices;
+use crate::sidebar::View;
 
 /// The first line, naming the format.
 const MAGIC: &str = "kvero session 1";
@@ -127,6 +129,14 @@ pub struct Session {
     pub editor: Option<f32>,
     /// The sidebar's headers folded shut, by key.
     pub folded: Vec<String>,
+    /// The view the sidebar's upper zone shows; `None` in a file from before views.
+    pub view: Option<View>,
+    /// The sidebar is folded away.
+    pub side_folded: bool,
+    /// The Azure view's headers that are open, by key: they start folded.
+    pub azure_open: Vec<String>,
+    /// How the Azure view groups and which kinds it shows; `None` in a file from before.
+    pub azure_show: Option<crate::azure_tree::AzShow>,
     /// What the next export dialog starts from; `None` in a file from before they were kept.
     pub export: Option<ExportChoices>,
     /// The closed tabs kept to be reopened, the latest last.
@@ -144,6 +154,18 @@ impl Session {
         }
         for key in &self.folded {
             s.push_str(&format!("fold {}\n", key.replace('\n', " ")));
+        }
+        if let Some(v) = self.view {
+            s.push_str(&format!("view {}\n", v.key()));
+        }
+        if self.side_folded {
+            s.push_str("side-folded\n");
+        }
+        for key in &self.azure_open {
+            s.push_str(&format!("azure-open {}\n", key.replace('\n', " ")));
+        }
+        if let Some(show) = &self.azure_show {
+            s.push_str(&format!("azure-show {}\n", show.encode()));
         }
         for (key, value) in self.export.iter().flat_map(ExportChoices::encode) {
             s.push_str(&format!("{key} {value}\n"));
@@ -196,6 +218,10 @@ impl Session {
                 "sidebar" => s.sidebar = value.parse().ok().filter(|v: &f32| v.is_finite()),
                 "editor" => s.editor = value.parse().ok().filter(|v: &f32| v.is_finite()),
                 "fold" => s.folded.push(value.to_string()),
+                "view" => s.view = View::parse(value),
+                "side-folded" => s.side_folded = true,
+                "azure-open" => s.azure_open.push(value.to_string()),
+                "azure-show" => s.azure_show = Some(crate::azure_tree::AzShow::decode(value)),
                 k if k.starts_with("export-") => {
                     s.export.get_or_insert_with(ExportChoices::default).decode(k, value);
                 }
@@ -503,6 +529,10 @@ mod tests {
             sidebar: Some(300.5),
             editor: Some(200.0),
             folded: vec!["connections".into(), "group ACME prod".into(), "schema".into()],
+            view: Some(View::Azure),
+            side_folded: true,
+            azure_open: vec!["az sub 22222222-2222-4222-8222-222222222222".into()],
+            azure_show: Some(crate::azure_tree::AzShow { by_group: true, apps: true, sql: false, workspaces: true }),
             export: Some(ExportChoices { format: crate::export::Format::Tsv, delimiter: '\t', header: false, bom: true, csv_null: "\\N", tsv_null: "" }),
             closed: vec![
                 ClosedTab {

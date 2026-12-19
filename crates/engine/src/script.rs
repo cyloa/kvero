@@ -152,16 +152,24 @@ pub(crate) struct Need {
 
 impl Need {
     fn key(&self) -> Key {
-        Key { name: self.script.name.clone(), run: self.script.run.clone() }
+        // A script the Azure view set on a subscription opens each server's firewall (it reads
+        // `KVERO_HOST`): the databases of one server share a run, two servers never do.
+        let host = match &self.owner {
+            Owner::Connection { id: Some(id), host, .. } if kvero_core::config::azure::is_built(id) => Some(host.to_ascii_lowercase()),
+            _ => None,
+        };
+        Key { name: self.script.name.clone(), run: self.script.run.clone(), host }
     }
 }
 
 /// What a script is kept by: its name and its program and arguments, so a script whose `run`
-/// was edited counts as one that never ran.
+/// was edited counts as one that never ran; for a connection the Azure view built, also the
+/// database's host.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
     name: String,
     run: Vec<String>,
+    host: Option<String>,
 }
 
 /// What a connect noted of its scripts in [`before`], for its [`retry`].
@@ -442,9 +450,18 @@ async fn allowed(ctx: &ConnectCtx, conn: &Connection, need: &Need) -> Result<(),
     let runs = &ctx.script_runs;
     let name = &need.script.name;
     let digest = trust::digest(&need.script.run);
-    let whose = match &need.owner {
-        Owner::Connection { id, .. } => id.clone().map(Whose::Connection),
-        Owner::Ssh { profile, .. } => Some(Whose::Ssh(profile.clone())),
+    // A built connection's script set on its server or subscription is let run there once,
+    // for every database under it.
+    let scope = match (&need.owner, &ctx.purpose) {
+        // A connection test's connection is the form's: what it was let run for stays its own.
+        (_, ConnectFor::Test { .. }) => None,
+        (Owner::Connection { id: Some(id), .. }, _) => ctx.script_scopes.get(id),
+        _ => None,
+    };
+    let whose = match (&need.owner, scope) {
+        (_, Some(s)) => Some(Whose::Scope(s.key.clone())),
+        (Owner::Connection { id, .. }, None) => id.clone().map(Whose::Connection),
+        (Owner::Ssh { profile, .. }, None) => Some(Whose::Ssh(profile.clone())),
     };
     let record = runs.trust.clone().zip(whose.clone());
     if let Some((path, whose)) = record.clone() {
@@ -458,6 +475,7 @@ async fn allowed(ctx: &ConnectCtx, conn: &Connection, need: &Need) -> Result<(),
     }
     let kind = PromptKind::RunScript {
         name: conn.name.clone(),
+        scope: scope.map(|s| s.label.clone()),
         profile: match &need.owner {
             Owner::Ssh { profile, .. } => Some(profile.clone()),
             Owner::Connection { .. } => None,

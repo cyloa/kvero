@@ -20,6 +20,8 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 | `Ctrl+T` / `Ctrl+W` | Open new tab on the same connection, right after the current one / close tab (asks about changes not saved to the tab's file and about an open transaction; text in no file closes without asking, as `Ctrl+Shift+T` brings it back; switching connection and quitting also ask about a transaction) |
 | `Ctrl+Shift+T` | Reopen the last closed tab where it was, with its text, file, name and the results it showed, on a new session. Tabs closed at once (Close others / to the right / all) come back at once. The last 20 closed tabs that held something are kept, also across a restart; their results only while Kvero runs, and only as many as fit the memory budget (`memory_budget_mb`). Results from before the tab's connection was changed to point elsewhere come back marked so: pinning them or exporting them in full waits for the query to run again |
 | `Ctrl+Shift+O` | Find a tab by typing its name, connection or file |
+| `Ctrl+B` | Fold the sidebar away, or bring it back |
+| `Ctrl+Shift+B` / `Ctrl+Shift+M` | Show the Connections view / the [Azure view](azure.md), with the keyboard in the sidebar |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1`..`Ctrl+8`, `Ctrl+9` | Next / previous tab, jump to tab 1–8, jump to last tab (in the order the tabs are in) |
 | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Move the current tab one place left / right |
 | `F2` | Outside the sidebar: rename the current tab |
@@ -49,6 +51,12 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 | `Enter` / `→` / `←` | In schema tree: insert table or column name at cursor / expand or collapse node |
 
 ## Sidebar and tabs
+
+The activity bar left of the sidebar switches its upper part between Connections and the
+[Azure view](azure.md); clicking the view already up folds the sidebar away, as `Ctrl+B` does.
+`F6` reaches the sidebar whichever view is up. In the Azure view, typing on a row filters the
+tree and `Esc` empties the filter; on a resource or database row, `Enter`, `Ctrl+Enter`, `Left`,
+`Right` and the Menu key work as on a connection row.
 
 Each connection in the sidebar has a dot colored by its environment: filled when a tab has an active
 session on that connection, hollow otherwise. A bar highlights the active tab's connection. If a

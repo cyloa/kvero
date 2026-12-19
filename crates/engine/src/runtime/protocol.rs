@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use kvero_core::assist::check::Purpose;
 use kvero_core::assist::shape::{Described, PlanStep};
-use kvero_core::config::{self, Connection, Settings};
+use kvero_core::config::azure::{AzAccounts, PartAnswer, ScriptScope};
+use kvero_core::config::{self, Cloud, Connection, Settings};
 use kvero_core::driver::{Column, DbError, Engine, FromSchema, Message, QueryStats, RangeAsk, RunRange, Stage, Summary};
 use kvero_core::export::{ExportFile, RowFormat};
 use kvero_core::result::chart::Render;
@@ -17,6 +18,7 @@ use kvero_core::sql::Batch;
 use kvero_core::upload::{Measure, UploadColumn};
 
 use crate::azure_logs::AzureResources;
+use crate::azure_view::ListScope;
 use crate::history::Source;
 #[cfg(doc)]
 use crate::local::LOCAL_CONNECTION_ID;
@@ -272,7 +274,17 @@ impl Refusal {
 pub enum Command {
     /// The profiles or settings changed (file reloaded, form saved). Sessions pick them up when
     /// they next connect.
-    SetConfig { connections: Vec<Connection>, ssh: Vec<config::SshProfile>, scripts: Vec<config::Script>, settings: Settings },
+    ///
+    /// `script_scopes` says, for a connection the Azure view built, where its script before
+    /// connecting was set (its server, its subscription): the user lets it run there once
+    /// for every database under it (PLAN-AZURE-VIEW section 7).
+    SetConfig {
+        connections: Vec<Connection>,
+        ssh: Vec<config::SshProfile>,
+        scripts: Vec<config::Script>,
+        settings: Settings,
+        script_scopes: Vec<(String, ScriptScope)>,
+    },
     /// The staged connection test of the connection form, for a profile that need not be saved:
     /// [`Event::TestStep`] for every stage that passed, then [`Event::TestDone`]. `password` is
     /// the database password typed in the form: the test logs in with it, and neither it nor
@@ -301,6 +313,15 @@ pub enum Command {
     /// Drops find `find` wherever it is (`az`, the SSH host, the request): its list was closed.
     /// No event of it comes after.
     CancelFindAzureTargets { find: u64 },
+    /// Lists what the Azure CLI is signed in to in `cloud` for the Azure view
+    /// (PLAN-AZURE-VIEW section 4): for [`ListScope::All`] `az account list` first
+    /// ([`Event::AzureListed`]), then Azure Resource Graph per tenant and account
+    /// ([`Event::AzurePartListed`] for each part as it answers), then [`Event::AzureListDone`].
+    /// For the user's view only: nothing of an MCP client's starts it. It goes direct (through
+    /// `HTTPS_PROXY` when set), never through SSH.
+    ListAzure { list: u64, cloud: Cloud, scope: ListScope },
+    /// Drops listing `list` wherever it is (`az`, the requests). No event of it comes after.
+    CancelListAzure { list: u64 },
     /// Opens a query tab on a connection (or [`LOCAL_CONNECTION_ID`]) as session `session`.
     /// Without `connect` the session is opened by the first run, so restored tabs cost nothing
     /// until used. On a tab that is open it replaces the tab's session: what runs there is
@@ -543,6 +564,22 @@ pub enum Event {
     AzureTargets {
         find: u64,
         result: Result<AzureResources, DbError>,
+    },
+    /// What `az account list` gave for [`Command::ListAzure`]: the subscriptions and tenants,
+    /// both empty when `az` is not signed in; or why it could not be run, which ends the
+    /// listing.
+    AzureListed {
+        list: u64,
+        result: Result<AzAccounts, DbError>,
+    },
+    /// One part of a listing: a query over some subscriptions of a tenant, as it answered.
+    AzurePartListed {
+        list: u64,
+        part: Box<PartAnswer>,
+    },
+    /// The listing is over.
+    AzureListDone {
+        list: u64,
     },
     Stopped,
 }

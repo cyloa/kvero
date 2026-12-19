@@ -6,6 +6,8 @@
 use kvero_ui::widgets::KeyInput;
 use kvero_ui::window::{Key, NamedKey};
 
+use crate::sidebar::View;
+
 /// Where the keyboard focus is in the main window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -118,6 +120,12 @@ pub enum Action {
     /// Ctrl+Shift+D: the list of time ranges (dates) of a tab on Azure Monitor Logs
     /// (PLAN-APPINSIGHTS section 3). Not Ctrl+Shift+T, which reopens a closed tab as browsers do.
     TimeRange,
+    /// Ctrl+B: the sidebar folded away, or back (PLAN-AZURE-VIEW section 3), as in VS Code.
+    ToggleSidebar,
+    /// Ctrl+Shift+B: the Connections view; Ctrl+Shift+M: the Azure view ("Monitor"), each
+    /// with the keyboard in the sidebar. Not VS Code's Ctrl+Shift+E, which IBus takes for its
+    /// emoji picker.
+    ShowView(View),
 }
 
 /// The action for `k` with the focus at `focus`, if the key is one of the application's.
@@ -154,6 +162,9 @@ pub fn action(k: &KeyInput, focus: Focus) -> Option<Action> {
                 "p" | "k" => Some(Action::Switcher),
                 "t" if shift => Some(Action::ReopenTab),
                 "d" if shift => Some(Action::TimeRange),
+                "b" if shift => Some(Action::ShowView(View::Connections)),
+                "m" if shift => Some(Action::ShowView(View::Azure)),
+                "b" => Some(Action::ToggleSidebar),
                 "t" => Some(Action::NewTab),
                 "w" if !shift => Some(Action::CloseTab),
                 "r" => Some(Action::History { all: shift }),
@@ -250,6 +261,11 @@ mod tests {
             (Input::chord("D", cs), e, Some(Action::TimeRange)),
             (Input::chord("D", cs), Focus::Results, Some(Action::TimeRange)),
             (Input::chord("D", cs), Focus::Sidebar, Some(Action::TimeRange)),
+            (Input::chord("b", ctrl), e, Some(Action::ToggleSidebar)),
+            (Input::chord("b", ctrl), Focus::Sidebar, Some(Action::ToggleSidebar)),
+            (Input::chord("B", cs), Focus::Results, Some(Action::ShowView(View::Connections))),
+            (Input::chord("M", cs), e, Some(Action::ShowView(View::Azure))),
+            (Input::chord("m", ctrl), e, None),
             (Input::chord("n", ctrl), Focus::Sidebar, Some(Action::NewConnection)),
             (Input::chord("d", ctrl), Focus::Sidebar, Some(Action::DuplicateConnection)),
             // Ctrl+N and Ctrl+D belong to the connection list only.

@@ -341,6 +341,26 @@ fn a_granted_run_moved_to_prod_waits_for_the_card() {
     assert!(history(r.dir.path()).iter().all(|(sql, _)| !sql.contains("second-run")));
 }
 
+/// A grant is for the target and login it was given for: a profile pointed at another database
+/// under a grant gets the card for its next run, and a granted run waiting for its tab goes to
+/// the card too; a card shown while it changes is shown again, saying so.
+#[test]
+fn a_grant_ends_when_the_profile_points_elsewhere() {
+    let Some(mut r) = shop_rig() else { return };
+    grant_dev(&mut r);
+    let (_, second) = two_granted(&mut r);
+    edit_profile(&mut r, "dev", |t| t.replacen("shop.sqlite\"", "./shop.sqlite\"", 1));
+    r.settle(Duration::from_millis(500));
+    assert!(r.answer_to(second).is_none() && r.mcp_queued().contains(&second), "it waits for the card");
+    r.open_card();
+    let card: Vec<(String, String)> = r.card().unwrap().card.facts.iter().map(|f| (f.label.clone(), f.value.clone())).collect();
+    assert!(!card.iter().any(|(l, _)| l == "Changed"), "the card is made after the change: {card:?}");
+    edit_profile(&mut r, "dev", |t| t.replacen("./shop.sqlite\"", "shop.sqlite\"", 1));
+    r.settle(Duration::from_millis(300));
+    let card: Vec<(String, String)> = r.card().unwrap().card.facts.iter().map(|f| (f.label.clone(), f.value.clone())).collect();
+    assert!(card.iter().any(|(l, v)| l == "Changed" && v.contains("account or target changed")), "{card:?}");
+}
+
 /// Runs under way on a connection closed to MCP are stopped and answered so, the one sent to
 /// the tab as well as the one waiting for it.
 #[test]
@@ -383,9 +403,54 @@ fn edit_profile(r: &mut Rig, id: &str, edit: impl Fn(&str) -> String) {
     r.window_focus_at(true, r.now());
 }
 
+/// A grant is gone for good once its profile could have none, or was closed to runs: back on
+/// dev and open again, a run gets a card.
+#[test]
+fn a_grant_does_not_come_back_with_the_profile() {
+    for (was, then) in [("env = \"dev\"", "env = \"prod\""), ("mcp = \"run\"", "mcp = \"schema\"")] {
+        let Some(mut r) = shop_rig() else { return };
+        grant_dev(&mut r);
+        edit_profile(&mut r, "dev", |t| t.replacen(was, then, 1));
+        edit_profile(&mut r, "dev", |t| t.replacen(then, was, 1));
+        let c = r.request(Request::Run { connection: "Shop dev".into(), sql: "SELECT id FROM orders".into(), note: String::new(), timespan: None });
+        r.settle(Duration::from_millis(300));
+        assert!(r.answer_to(c).is_none() && r.mcp_queued().contains(&c), "{then}, and back");
+    }
+}
+
+/// The SSH host a connection goes through is edited under its name: the grant given before ends
+/// with it, and an open card says that the connection changed.
+#[test]
+fn an_edited_ssh_host_ends_grants_and_is_told_on_the_card() {
+    use kvero::mcp_hub::GrantFor;
+    let file = "[ssh.jump]\nhost = \"a.example\"\n\n[[connection]]\nid = \"dev\"\nname = \"Shop dev\"\nengine = \"postgres\"\n\
+                env = \"dev\"\nhost = \"db\"\nssh = \"jump\"\nmcp = \"run\"\n";
+    let Some(mut r) = Rig::builder().connections(file).mcp("/home/me/shop-backend").scripted() else { return };
+    let dev = r.conns().get("dev").unwrap();
+    assert!(r.grant(&dev, GrantFor::Session));
+    let run = |r: &mut Rig| r.request(Request::Run { connection: "Shop dev".into(), sql: "SELECT 1".into(), note: String::new(), timespan: None });
+    let first = run(&mut r);
+    assert_eq!(r.mcp_waiting(), 0, "the grant covers it");
+    let host = |r: &mut Rig, was: &str, now: &str| {
+        let text = std::fs::read_to_string(connections_path(r.dir.path())).unwrap();
+        std::fs::write(connections_path(r.dir.path()), text.replace(was, now)).unwrap();
+        r.window_focus_at(true, r.now());
+    };
+    host(&mut r, "a.example", "b.example");
+    assert_eq!(r.mcp_queued(), [first], "not started yet, it goes back to the card");
+    let second = run(&mut r);
+    assert_eq!(r.mcp_queued(), [first, second], "another host on the way: it waits for the card");
+    r.open_card();
+    assert!(r.card().unwrap().card.facts.iter().all(|f| f.label != "Changed"));
+    host(&mut r, "b.example", "c.example");
+    let changed = r.card().unwrap().card.facts.iter().find(|f| f.label == "Changed").map(|f| f.value.clone());
+    assert!(changed.is_some_and(|v| v.contains("read again where it runs")), "the card says so");
+}
+
 /// B31: a paused result in the MCP tab keeps its session while the profile moves (another
 /// path to the file) and turns counts off: the next run's answer follows the profile as it is
-/// now, without counts.
+/// now, without counts. The move is another target: the grant ends with it
+/// (PLAN-AZURE-VIEW section 10), and the run waits for the card, which says so.
 #[test]
 fn a_waiting_profile_change_applies_the_mcp_keys_at_once() {
     let Some(mut r) = shop_rig() else { return };
@@ -398,6 +463,11 @@ fn a_waiting_profile_change_applies_the_mcp_keys_at_once() {
     assert!(tab.pending_profile().is_some(), "the paused result keeps the session");
     assert!(!tab.connection().mcp_counts, "the MCP keys apply at once");
     let c = r.request(Request::Run { connection: "Shop dev".into(), sql: "SELECT id FROM orders".into(), note: String::new(), timespan: None });
+    r.settle(Duration::from_millis(300));
+    assert!(r.answer_to(c).is_none() && r.mcp_queued().contains(&c), "the grant ended with the old target");
+    r.open_card();
+    r.wait_armed();
+    r.press("Run");
     let v = r.answer(c);
     let set = &v["statements"][0]["result_sets"][0];
     assert_eq!(set["columns"][0]["name"], "id", "{v}");

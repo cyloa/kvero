@@ -81,7 +81,7 @@ impl AppState {
             items.push(PaletteItem::new(&name, &format!("{connection} · open tab")));
             options.push(option(Target::Tab(t.id())));
         }
-        for c in self.conns.list().iter().filter(|c| c.engine != Engine::AzureLogs) {
+        for c in self.conns.profiles().iter().filter(|c| c.engine != Engine::AzureLogs) {
             let look = crate::colors::look(&self.theme, c);
             let secondary = if c.read_only { "read-only: copy as a VALUES table instead" } else { "in a new tab" };
             items.push(PaletteItem { color: look.colors.map(|e| e.env), ..PaletteItem::new(&c.name, secondary) });

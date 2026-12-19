@@ -2,6 +2,8 @@
 //! the widgets. `main.rs` is the binary; `gui` is the window around [`state::AppState`], which
 //! holds everything that can be tested without a window.
 
+pub mod activity;
+pub mod azure_tree;
 pub mod card;
 pub mod colors;
 pub mod complete;

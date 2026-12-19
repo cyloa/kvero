@@ -469,7 +469,13 @@ fn schema_introspection() {
     // database's schemas and tables by three-part names.
     let mut none = rig.other_connection("ms0", Other::Mssql);
     none.database = None;
-    h.send(Command::SetConfig { connections: vec![c_erp.clone(), none], ssh: vec![rig.ssh_profile()], scripts: Vec::new(), settings: h.default_settings() });
+    h.send(Command::SetConfig {
+        connections: vec![c_erp.clone(), none],
+        ssh: vec![rig.ssh_profile()],
+        scripts: Vec::new(),
+        settings: h.default_settings(),
+        script_scopes: Vec::new(),
+    });
     let load0 = |h: &mut Harness, request: SchemaRequest| common::schema(h, "ms0", request);
     let SchemaPart::Databases(dbs) = load0(&mut h, SchemaRequest::Databases) else { panic!() };
     assert!(dbs.contains(&"erp".to_string()) && dbs.contains(&"master".to_string()), "{dbs:?}");

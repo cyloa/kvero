@@ -1,9 +1,10 @@
 //! How each kind of row of the sidebar's list is drawn, in the rect and light
 //! [`Rows::draw_with`](kvero_ui::widgets::list::Rows::draw_with) gives it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::time::SystemTime;
 
+use kvero_core::config::Connection;
 use kvero_engine::local_connection;
 use kvero_ui::canvas::{Canvas, Rect};
 use kvero_ui::icons::{self, Dir, Icon};
@@ -14,10 +15,13 @@ use kvero_ui::text::Face;
 use kvero_ui::widgets::list::RowLit;
 use kvero_ui::widgets::{Ui, chip, chip_width, dot};
 
-use super::{Group, Note, Row, RowButtons, Section, SideContent, ZONE_GAP, coming};
+use super::azure::{AzLook, AzNode, filter_row};
+use super::{Group, Message, Note, Row, RowButtons, Section, SideContent, ZONE_GAP, coming};
 use crate::colors::look;
 use crate::fmt::ago;
 use crate::pins::{describe, describe_progress};
+use kvero_ui::widgets::ButtonKind;
+use kvero_ui::widgets::buttons::{ButtonLook, ButtonRow, button_width, draw_button};
 
 /// Where a hint starts, logical: in line with the rows around it, the pins' further in.
 pub(super) const NOTE_INDENT: f32 = 18.0;
@@ -34,6 +38,20 @@ const HEADER_LINE: Bar = Bar { least: 14.0, face: Face::Small, pad: 0.0 };
 const CONN_LINE: Bar = Bar { least: 16.0, face: Face::Bold, pad: 0.0 };
 const HEADER_GAP: f32 = 6.0;
 
+/// A connection's row: the connection, the name it shows (a database under its server shows
+/// its own), its dot `indent` in and filled when `live`, its name faint when `greyed`.
+pub(super) struct ConnLine<'c> {
+    pub conn: &'c Connection,
+    pub name: &'c str,
+    pub live: bool,
+    pub indent: f32,
+    pub greyed: bool,
+    /// What the right end says in place of the engine.
+    pub engine: Option<&'c str>,
+    /// Room left between the name and the right end, for marks.
+    pub marks: i32,
+}
+
 /// What the rows of a frame are drawn from.
 pub(super) struct Painter<'a> {
     pub content: SideContent<'a>,
@@ -47,6 +65,18 @@ pub(super) struct Painter<'a> {
     pub now: SystemTime,
     /// The buttons drawn, for a press to find.
     pub buttons: &'a mut Vec<RowButtons>,
+    /// How each row of the Azure view looks, and which of its headers are open.
+    pub azure: &'a HashMap<AzNode, AzLook>,
+    pub opened: &'a BTreeSet<String>,
+    /// The Azure view's filter, and its header's Refresh as drawn, for a press to find; lit
+    /// while a listing runs.
+    pub filter: &'a str,
+    pub refresh: &'a mut Rect,
+    pub listing: bool,
+    /// The list has the keyboard: what is typed goes to the filter.
+    pub keys: bool,
+    /// The button that stands as a row, as drawn, for a press to find.
+    pub button: &'a mut Rect,
 }
 
 impl Painter<'_> {
@@ -59,19 +89,41 @@ impl Painter<'_> {
         // Text and icons on the cursor's row in the focused pane are brighter.
         let ink = if lit.focused { t.fg } else { t.fg_muted };
         match &rows[i] {
+            Row::Section(Section::Azure) => {
+                view_header(c, ui, rr, Section::Azure.label(), ink);
+                // Refresh at the right, lit while a listing runs; none before the view is set up.
+                *self.refresh = Rect::default();
+                if rows.iter().any(|r| matches!(r, Row::Button(_))) {
+                    return;
+                }
+                let b = ui.px(SMALL_BUTTON);
+                let r = Rect::new(rr.right() - ui.px(BUTTONS_END) - b, rr.y + (rr.h - b) / 2, b, b);
+                if r.contains(self.pointer.0, self.pointer.1) {
+                    c.round_rect(r, ROW_RADIUS * ui.scale, t.lift_on(t.chrome));
+                }
+                icons::draw(c, ui, Icon::Refresh, r, if self.listing { t.accent } else { t.fg_muted });
+                *self.refresh = r;
+            }
+            Row::AzFilter => filter_row(c, ui, rr, self.filter, self.keys),
+            Row::Az(row) => self.az_row(c, ui, i, rr, lit, row),
             Row::Section(s) => {
                 let count = match s {
                     Section::Connections => conns.len() + 1,
-                    Section::History => history.len(),
+                    Section::Azure | Section::History => history.len(),
                 };
-                header(c, ui, rr, Header { label: s.label(), folded, count: Some(count), ink, level: Level::Section { rule: *s == Section::History } });
+                header(
+                    c,
+                    ui,
+                    rr,
+                    Header { label: s.label(), folded, count: Some(count), ink, level: Level::Section { rule: *s == Section::History }, icon: None },
+                );
             }
             Row::Group(g) => {
                 let (label, count) = match g {
                     Group::Named(g) => (g.as_str(), conns.iter().filter(|c| c.group.as_deref() == Some(g.as_str())).count()),
                     Group::Local => ("Local", 1 + pins.len() + coming(pins, pinning).count()),
                 };
-                header(c, ui, rr, Header { label, folded, count: Some(count), ink, level: Level::Group });
+                header(c, ui, rr, Header { label, folded, count: Some(count), ink, level: Level::Group, icon: None });
             }
             Row::Note(n) => {
                 // A hint lines up with the names of the rows around it.
@@ -82,6 +134,31 @@ impl Painter<'_> {
                 };
                 let x = rr.x + ui.px(indent);
                 ui.text.draw(c, (x, ui.text_y(rr, Face::Tiny)), text, Face::Tiny, t.fg_faint, rr.right() - ui.px(PANE_PAD) - x);
+            }
+            Row::Message(m) => {
+                // As wide as its height was worked out for, with a scrollbar beside it or not.
+                let (x, w) = (rr.x + ui.px(PANE_PAD), message_width(ui, self.side.w));
+                let step = ui.line_h(Face::Small) + ui.px(LINE_GAP);
+                let text = m.text();
+                let ink = if m.is_error() { t.error } else { t.fg_muted };
+                for (k, line) in kvero_ui::text::wrap(ui.text, text, Face::Small, w).into_iter().enumerate() {
+                    ui.text.draw(c, (x, rr.y + ui.px(GAP) + k as i32 * step), &text[line], Face::Small, ink, w);
+                }
+            }
+            // A button lit by the cursor as a focused button is, and under the pointer as any.
+            Row::Button(b) => {
+                let h = ButtonRow::<()>::height(ui);
+                let w = button_width(ui, b.label(), ButtonKind::Primary, None, 0.0).min(rr.w - ui.px(2.0 * PANE_PAD));
+                let r = Rect::new(rr.x + ui.px(PANE_PAD), rr.y + ui.px(GAP), w, h);
+                let hovered = r.contains(self.pointer.0, self.pointer.1);
+                *self.button = r;
+                draw_button(
+                    c,
+                    ui,
+                    r,
+                    b.label(),
+                    ButtonLook { kind: ButtonKind::Primary, hovered, focused: lit.focused, ..ButtonLook::plain(lit.under.unwrap_or(t.chrome)) },
+                );
             }
             row @ (Row::Conn { .. } | Row::Local) => self.conn(c, ui, i, rr, lit, row),
             Row::Pin(name) => self.pin(c, ui, rr, name, ink),
@@ -103,17 +180,40 @@ impl Painter<'_> {
     /// name (bold for this tab's), a tab mark where a tab works on it, and at the right the
     /// engine, or the two buttons on the row under the cursor or the pointer.
     fn conn(&mut self, c: &mut Canvas, ui: &mut Ui, i: usize, rr: Rect, lit: RowLit, row: &Row) {
-        let t = ui.theme;
-        let SideContent { conns, active, elsewhere, live, .. } = self.content;
+        let SideContent { conns, live, .. } = self.content;
         let local = local_connection();
-        let (conn, live, indent) = match row {
+        match row {
             Row::Conn { id, grouped } => {
                 let Some(conn) = conns.iter().find(|c| c.id == *id) else { return };
-                (conn, live.contains(&id.as_str()), if *grouped { PANE_PAD + INDENT } else { PANE_PAD })
+                let line = ConnLine {
+                    conn,
+                    name: &conn.name,
+                    live: live.contains(&id.as_str()),
+                    indent: if *grouped { PANE_PAD + INDENT } else { PANE_PAD },
+                    greyed: false,
+                    engine: None,
+                    marks: 0,
+                };
+                self.conn_row(c, ui, (i, rr, lit), line);
             }
-            _ => (&local, true, PANE_PAD + INDENT),
-        };
-        let (id, name, look) = (conn.id.as_str(), conn.name.as_str(), look(t, conn));
+            _ => {
+                self.conn_row(
+                    c,
+                    ui,
+                    (i, rr, lit),
+                    ConnLine { conn: &local, name: &local.name, live: true, indent: PANE_PAD + INDENT, greyed: false, engine: None, marks: 0 },
+                );
+            }
+        }
+    }
+
+    /// A connection's row `i` in `rr`, as `line` says. Where the name's room ends, and that of
+    /// the line's marks begins.
+    pub(super) fn conn_row(&mut self, c: &mut Canvas, ui: &mut Ui, (i, rr, lit): (usize, Rect, RowLit), line: ConnLine) -> i32 {
+        let ConnLine { conn, name, live, indent, greyed, engine, marks } = line;
+        let t = ui.theme;
+        let SideContent { active, elsewhere, .. } = self.content;
+        let (id, look) = (conn.id.as_str(), look(t, conn));
         let this_tab = active.is_some_and(|a| a.id == id);
         // The tab mark: bright when this tab works on the connection, faint when another does.
         let mark = if this_tab {
@@ -141,16 +241,20 @@ impl Painter<'_> {
             self.buttons.push(RowButtons { row: i, here, new_tab });
             here.x - ui.px(BUTTONS_ROOM)
         } else {
-            let ew = ui.text.measure(look.engine, Face::MonoTiny).ceil() as i32;
-            ui.text.draw(c, (right - ew, ui.text_y(rr, Face::MonoTiny)), look.engine, Face::MonoTiny, t.fg_faint, ew + 1);
+            let engine = engine.unwrap_or(look.engine);
+            let ew = ui.text.measure(engine, Face::MonoTiny).ceil() as i32;
+            ui.text.draw(c, (right - ew, ui.text_y(rr, Face::MonoTiny)), engine, Face::MonoTiny, t.fg_faint, ew + 1);
             right - ew - ui.px(GAP)
         };
+        let end = end - marks;
         let face = if this_tab { Face::Bold } else { Face::Sans };
         let mark_w = if mark.is_some() { ui.px(ICON_SIZE + MARK_GAP) } else { 0 };
-        let w = ui.text.draw(c, (x, ui.text_y(rr, face)), name, face, t.fg, (end - mark_w - x).max(0));
+        let ink = if greyed { t.fg_faint } else { t.fg };
+        let w = ui.text.draw(c, (x, ui.text_y(rr, face)), name, face, ink, (end - mark_w - x).max(0));
         if let Some(m) = mark {
             icons::draw_in(c, ui, Icon::Tab, rr, x + w + ui.px(MARK_GAP), m);
         }
+        end
     }
 
     /// A pin's row, in two lines a line gap apart: the table and how much of it, then where it
@@ -219,6 +323,27 @@ impl Painter<'_> {
     }
 }
 
+/// How wide a paragraph's lines are in a sidebar `width` wide: inside the pane's padding, in
+/// which a scrollbar fits.
+fn message_width(ui: &Ui, width: i32) -> i32 {
+    (width - ui.px(2.0 * PANE_PAD)).max(1)
+}
+
+/// A paragraph's height in a sidebar `width` wide: its lines, and the room above and under
+/// them.
+pub(super) fn message_height(ui: &mut Ui, m: &Message, width: i32) -> i32 {
+    let w = message_width(ui, width);
+    let lines = kvero_ui::text::wrap(ui.text, m.text(), Face::Small, w).len().max(1) as i32;
+    lines * ui.line_h(Face::Small) + (lines - 1) * ui.px(LINE_GAP) + ui.px(2.0 * GAP)
+}
+
+/// A view's header in `r`: its name in small capitals where a section's chevron would be, as a
+/// view's header does not fold.
+fn view_header(c: &mut Canvas, ui: &mut Ui, r: Rect, label: &str, ink: u32) {
+    let x = r.x + ui.px(PANE_PAD);
+    ui.text.draw(c, (x, ui.text_y(r, Face::Caps)), label, Face::Caps, ink, r.right() - ui.px(PANE_PAD) - x);
+}
+
 /// The tab's zone, from the row `rr` of its header across the sidebar `side`: the row but the
 /// chrome at its top.
 pub(super) fn zone(ui: &Ui, side: Rect, rr: Rect) -> Rect {
@@ -238,6 +363,8 @@ pub(super) struct Header<'s> {
     pub count: Option<usize>,
     pub ink: u32,
     pub level: Level,
+    /// An icon before the label: what a row of the Azure view stands for.
+    pub icon: Option<Icon>,
 }
 
 /// A header in `r`: the chevron, pointing down while the header is open and right while it is
@@ -262,9 +389,12 @@ pub(super) fn header(c: &mut Canvas, ui: &mut Ui, r: Rect, h: Header) {
         None => 0,
     };
     // A section's label after the chevron's box as a tree's, a group's quieter one nearer.
-    let (lx, face) = match section {
+    let (mut lx, face) = match section {
         true => (x + ui.px(CHEVRON_BOX + MARK_GAP), Face::Caps),
         false => (x + ui.px(CHEVRON_BOX + LABEL_GAP), Face::Small),
     };
+    if let Some(icon) = h.icon {
+        lx = icons::draw_in(c, ui, icon, r, lx, h.ink) + ui.px(MARK_GAP);
+    }
     ui.text.draw(c, (lx, ui.text_y(r, face)), h.label, face, h.ink, right - nw - lx);
 }

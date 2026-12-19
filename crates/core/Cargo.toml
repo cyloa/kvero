@@ -29,6 +29,7 @@ unicode-normalization = "0.1"
 # The hash the history file keeps of each text it holds (`sql::text_hash`): it must be the same
 # in every build, which std's `DefaultHasher` does not promise. Already in the tree.
 siphasher = "1"
+sha2 = { version = "0.11", default-features = false }
 
 # Secret Service over libdbus, with the session encrypted in Rust (no OpenSSL).
 [target.'cfg(target_os = "linux")'.dependencies]

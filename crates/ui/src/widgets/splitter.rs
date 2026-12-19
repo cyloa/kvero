@@ -146,6 +146,13 @@ impl Splitter {
         })
     }
 
+    /// Ends a drag and the light under the pointer: the divider goes out of sight, and no
+    /// release reaches it.
+    pub fn let_go(&mut self) {
+        self.drag = None;
+        self.hover = false;
+    }
+
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
     }

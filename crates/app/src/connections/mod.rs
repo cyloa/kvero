@@ -1,6 +1,6 @@
 //! Connections (PLAN section 8): `connections.toml` loaded and saved through core's
-//! [`ConnectionsFile`], reloaded when it changes on disk, and the recent list the switcher ranks
-//! by. The forms that edit the profiles are in the modules below: the connection form (engine
+//! [`ConnectionsFile`], reloaded when it changes on disk, the connections the Azure view builds
+//! from its listings (PLAN-AZURE-VIEW section 11), and the recent list the switcher ranks by. The forms that edit the profiles are in the modules below: the connection form (engine
 //! first, port prefilled, SSH profile or `~/.ssh/config` alias), the lines of its staged
 //! "Test", the SSH profile form, and the list of Azure Monitor Logs targets its "Find…" opens.
 
@@ -10,10 +10,12 @@ mod ssh_form;
 mod target_finder;
 mod test_view;
 
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use kvero_core::config::{Connection, ConnectionsFile, Problem, Reach, Severity};
+use kvero_core::config::azure::{self, AzAccounts, AzConn, Built, Listing, PartAnswer, Stamp};
+use kvero_core::config::{Cloud, Connection, ConnectionsFile, Problem, Reach, Severity};
 use kvero_engine::{LOCAL_CONNECTION_ID, local_connection};
 use kvero_ssh::SshConfig;
 use kvero_ui::theme::Theme;
@@ -92,7 +94,15 @@ pub enum EditError<E> {
     Unsaved(String),
 }
 
-/// The connection profiles, their file, and the recent list.
+/// The Azure view of one cloud: its listing as the cache and the answers since have it, and the
+/// connections built from it with `[azure.<cloud>]`'s settings.
+pub struct AzureCloud {
+    pub listing: Listing,
+    pub built: Built,
+}
+
+/// The connection profiles, their file, the connections the Azure view built, and the recent
+/// list.
 pub struct Connections {
     pub file: ConnectionsFile,
     pub path: PathBuf,
@@ -106,14 +116,47 @@ pub struct Connections {
     recent_path: Option<PathBuf>,
     /// `~/.ssh/config`, for the aliases the forms offer.
     pub ssh_config: Option<PathBuf>,
+    /// The Azure view of each cloud `connections.toml` sets one up for.
+    azure: Vec<AzureCloud>,
+    /// Where each cloud's listing is kept (`azure/<cloud>.json` of the state folder); None keeps
+    /// none.
+    azure_dir: Option<PathBuf>,
+    /// The profiles and the built connections, in that order: what the engine gets.
+    all: Vec<Connection>,
+    /// Each id's place in `all`.
+    index: HashMap<String, usize>,
+    /// Where each listed connection is, built or not, by its id; and by the profile that names
+    /// its resource ([`AzConn::saved_as`]): its cloud's place in `azure` and its own there.
+    listed: HashMap<String, (usize, usize)>,
+    saved: HashMap<String, (usize, usize)>,
+    /// A test's fake Azure Monitor Logs server and its CA, which the built connections of that
+    /// engine reach instead of Azure. Only a test sets it ([`Connections::reach_azure_at`]); no
+    /// file can.
+    #[cfg(feature = "testing")]
+    test_endpoint: Option<(String, String)>,
 }
 
 impl Connections {
     /// Reads `path` (a missing file is an empty list). Ids generated for hand-written entries
     /// are written back at once, so they stay what the keyring and history use.
     pub fn load(path: PathBuf, recent_path: Option<PathBuf>, ssh_config: Option<PathBuf>) -> Connections {
-        let mut c =
-            Connections { file: ConnectionsFile::default(), path, seen: Seen::default(), load_error: None, recent: Vec::new(), recent_path, ssh_config };
+        let mut c = Connections {
+            file: ConnectionsFile::default(),
+            path,
+            seen: Seen::default(),
+            load_error: None,
+            recent: Vec::new(),
+            recent_path,
+            ssh_config,
+            azure: Vec::new(),
+            azure_dir: None,
+            all: Vec::new(),
+            index: HashMap::new(),
+            listed: HashMap::new(),
+            saved: HashMap::new(),
+            #[cfg(feature = "testing")]
+            test_endpoint: None,
+        };
         let _ = c.reload();
         if let Some(p) = &c.recent_path
             && let Ok(text) = std::fs::read_to_string(p)
@@ -132,6 +175,7 @@ impl Connections {
             Ok(f) => {
                 self.file = f;
                 self.load_error = None;
+                self.follow_file();
                 if self.file.needs_save() {
                     let _ = self.save();
                 }
@@ -178,6 +222,7 @@ impl Connections {
         let mut file = std::mem::take(&mut self.file);
         let saved = self.write(&mut file);
         self.file = file;
+        self.follow_file();
         saved
     }
 
@@ -189,6 +234,7 @@ impl Connections {
         let out = change(&mut draft).map_err(EditError::Refused)?;
         self.write(&mut draft).map_err(EditError::Unsaved)?;
         self.file = draft;
+        self.follow_file();
         Ok(out)
     }
 
@@ -208,16 +254,180 @@ impl Connections {
         Ok(())
     }
 
-    pub fn list(&self) -> &[Connection] {
+    /// The file's profiles: what the Connections view, the forms, a group's MCP menu and the
+    /// upload's targets take.
+    pub fn profiles(&self) -> &[Connection] {
         self.file.connections()
     }
 
-    /// A connection by id, Local included.
+    /// The profiles and the connections the Azure view built, Local not among them: what the
+    /// engine, the MCP hub and the tabs following a change take.
+    pub fn all(&self) -> &[Connection] {
+        &self.all
+    }
+
+    /// A connection by id: a profile, a built one, or Local.
     pub fn get(&self, id: &str) -> Option<Connection> {
         if id == LOCAL_CONNECTION_ID {
             return Some(local_connection());
         }
-        self.file.connection(id).cloned()
+        self.find(id).cloned()
+    }
+
+    /// The connection that stands for `id` now, for what was kept by it (a closed tab, a line of
+    /// the history): itself, or the profile a listed resource was saved as since, when its
+    /// listed connection is no longer built.
+    pub fn standing_for(&self, id: &str) -> Option<Connection> {
+        self.get(id).or_else(|| self.get(self.built(id)?.saved_as.as_deref()?))
+    }
+
+    /// A profile or built connection by id, Local not.
+    pub fn find(&self, id: &str) -> Option<&Connection> {
+        self.index.get(id).map(|&i| &self.all[i])
+    }
+
+    /// Where the Azure view set its built connections' scripts, for the engine to keep the
+    /// user's word by (`Command::SetConfig`).
+    pub fn script_scopes(&self) -> Vec<(String, azure::ScriptScope)> {
+        let built = self.azure.iter().flat_map(|a| &a.built.conns).filter(|c| c.built);
+        built.filter_map(|c| Some((c.conn.id.clone(), c.before_scope.clone()?))).collect()
+    }
+
+    /// The built connection `id` with what the Azure view knows of it.
+    pub fn built(&self, id: &str) -> Option<&AzConn> {
+        self.at(*self.listed.get(id)?).map(|(_, c)| c)
+    }
+
+    /// The listed connection at a place of `listed` or `saved`, with its cloud.
+    fn at(&self, (cloud, conn): (usize, usize)) -> Option<(&AzureCloud, &AzConn)> {
+        let a = self.azure.get(cloud)?;
+        Some((a, a.built.conns.get(conn)?))
+    }
+
+    /// What the Azure view knows of the resource whose row opens `id`: the listed connection
+    /// `id`, or the one the profile `id` names.
+    pub fn listed(&self, id: &str) -> Option<&AzConn> {
+        self.built(id).or_else(|| self.at(*self.saved.get(id)?).map(|(_, c)| c))
+    }
+
+    /// Where the Azure view shows the built connection `id`: its tenant, subscription, resource
+    /// group and server, by name.
+    pub fn azure_path(&self, id: &str) -> Option<String> {
+        let (a, c) = self.at(*self.listed.get(id)?)?;
+        let item = &a.listing.entries.get(c.entry)?.item;
+        let sub = a.listing.subscription(&item.subscription);
+        let tenant = sub.and_then(|s| a.listing.tenant(&s.sub.tenant)).map(|t| t.label());
+        let words = [tenant, sub.map(|s| s.sub.name.as_str()), Some(item.resource_group.as_str()), item.server.as_deref()];
+        Some(words.into_iter().flatten().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
+    }
+
+    /// The Azure view of `cloud`, if `connections.toml` sets it up.
+    pub fn azure(&self, cloud: Cloud) -> Option<&AzureCloud> {
+        self.azure.iter().find(|a| a.listing.cloud == cloud)
+    }
+
+    /// Reads the listing each set-up cloud keeps in `dir` (a damaged or missing one is an empty
+    /// listing), to build their connections before the first `SetConfig` and the restore.
+    pub fn read_azure(&mut self, dir: Option<PathBuf>) {
+        self.azure_dir = dir;
+        self.azure.clear();
+        self.follow_file();
+    }
+
+    /// The clouds set up in the file are those with a view: one set up since is read from its
+    /// cache, one no longer set up goes with its connections. The built ones are not built
+    /// again here: [`Connections::build_azure`] follows, when the tabs say which ids they use.
+    fn follow_file(&mut self) {
+        let clouds: Vec<Cloud> = self.file.azure_clouds().iter().map(|c| c.cloud).collect();
+        self.azure.retain(|a| clouds.contains(&a.listing.cloud));
+        for cloud in clouds {
+            if self.azure(cloud).is_none() {
+                let listing =
+                    self.azure_file(cloud).and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(|| Listing::new(cloud), |t| Listing::decode(&t, cloud));
+                self.azure.push(AzureCloud { listing, built: Built::default() });
+            }
+        }
+        self.merge();
+    }
+
+    /// Where `cloud`'s listing is kept.
+    fn azure_file(&self, cloud: Cloud) -> Option<PathBuf> {
+        self.azure_dir.as_ref().map(|d| d.join(format!("{}.json", azure::cloud_key(cloud))))
+    }
+
+    /// Builds every cloud's connections again from its listing and `[azure.<cloud>]`. `used`
+    /// says which ids a tab or pin uses: those stay built when a profile names their resource.
+    pub fn build_azure(&mut self, used: &dyn Fn(&str) -> bool) {
+        let reserved = [kvero_engine::local_connection().name];
+        let reserved: Vec<&str> = reserved.iter().map(String::as_str).collect();
+        for a in &mut self.azure {
+            a.built = azure::build(&a.listing, self.file.azure(a.listing.cloud), self.file.connections(), &reserved, used);
+            #[cfg(feature = "testing")]
+            if let Some((url, ca)) = &self.test_endpoint {
+                for c in a.built.conns.iter_mut().filter(|c| c.conn.engine == kvero_core::driver::Engine::AzureLogs) {
+                    c.conn.endpoint = Some(url.clone());
+                    c.conn.tls_ca = Some(ca.clone());
+                }
+            }
+        }
+        self.merge();
+    }
+
+    /// The built Azure Monitor Logs connections reach `url`, checked against the CA in `ca`:
+    /// a test's fake server.
+    #[cfg(feature = "testing")]
+    pub fn reach_azure_at(&mut self, url: String, ca: String) {
+        self.test_endpoint = Some((url, ca));
+    }
+
+    /// `all` and the indexes from the profiles and the built connections as they are.
+    fn merge(&mut self) {
+        self.all.clear();
+        self.all.extend(self.file.connections().iter().cloned());
+        for a in &self.azure {
+            self.all.extend(a.built.conns.iter().filter(|c| c.built).map(|c| c.conn.clone()));
+        }
+        self.index = self.all.iter().enumerate().map(|(i, c)| (c.id.clone(), i)).collect();
+        (self.listed, self.saved) = (HashMap::new(), HashMap::new());
+        for (a, cloud) in self.azure.iter().enumerate() {
+            for (i, c) in cloud.built.conns.iter().enumerate() {
+                // The first of a profile that names two, as the tree has them in order.
+                self.listed.entry(c.conn.id.clone()).or_insert((a, i));
+                if let Some(p) = &c.saved_as {
+                    self.saved.entry(p.clone()).or_insert((a, i));
+                }
+            }
+        }
+    }
+
+    /// What `az account list` gave for `cloud`'s view. Nothing is built again here.
+    pub fn azure_accounts(&mut self, cloud: Cloud, accounts: AzAccounts, now: Stamp) {
+        if let Some(a) = self.azure.iter_mut().find(|a| a.listing.cloud == cloud) {
+            a.listing.apply_accounts(accounts, now);
+        }
+    }
+
+    /// A part of `cloud`'s listing answered. Nothing is built again here.
+    pub fn azure_part(&mut self, cloud: Cloud, part: PartAnswer, now: Stamp) {
+        if let Some(a) = self.azure.iter_mut().find(|a| a.listing.cloud == cloud) {
+            a.listing.apply(part, now);
+        }
+    }
+
+    /// A listing of `cloud` is over: what is gone for good is dropped (unless `used`), and the
+    /// listing is kept for the next start. The error says why it could not be written.
+    pub fn azure_done(&mut self, cloud: Cloud, now: Stamp, used: &dyn Fn(&str) -> bool) -> Result<(), String> {
+        let path = self.azure_file(cloud);
+        let Some(a) = self.azure.iter_mut().find(|a| a.listing.cloud == cloud) else { return Ok(()) };
+        let kept: HashSet<&str> = a.built.conns.iter().filter(|c| c.saved_as.is_some() && c.built).map(|c| c.conn.id.as_str()).collect();
+        let cloud_of = a.listing.cloud;
+        a.listing.drop_gone(now, |e| azure::item_id(cloud_of, &e.item).is_some_and(|id| used(&id) || kept.contains(id.as_str())));
+        let Some(path) = path else { return Ok(()) };
+        let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+        if let Some(dir) = path.parent() {
+            kvero_platform::paths::create_private_dir(dir).map_err(fail)?;
+        }
+        kvero_platform::paths::replace(&path, a.listing.encode().as_bytes(), kvero_platform::paths::NewFile::Private).map_err(fail)
     }
 
     /// `id` was opened: first in the recent list, which is saved (ids only, nothing else).
@@ -240,9 +450,12 @@ impl Connections {
     /// database is, each in a column; the group is matched but not shown, as the sidebar shows
     /// it and it often only repeats the environment.
     pub fn switcher_items(&self, theme: &Theme) -> (Vec<PaletteItem>, Vec<String>) {
-        let mut all: Vec<Connection> = self.list().to_vec();
+        // A hidden subscription's or resource's connection is built but not offered, nor one a
+        // profile names, which is offered as that profile.
+        let mut all: Vec<Connection> = self.all.iter().filter(|c| self.built(&c.id).is_none_or(|b| !b.hidden && b.saved_as.is_none())).cloned().collect();
         all.push(local_connection());
-        let rank = |c: &Connection| self.recent.iter().position(|r| *r == c.id).unwrap_or(usize::MAX);
+        let recent: HashMap<&str, usize> = self.recent.iter().enumerate().rev().map(|(i, id)| (id.as_str(), i)).collect();
+        let rank = |c: &Connection| recent.get(c.id.as_str()).copied().unwrap_or(usize::MAX);
         // A stable sort keeps the file order among those never opened.
         all.sort_by_key(rank);
         let items = all
@@ -250,11 +463,21 @@ impl Connections {
             .map(|c| {
                 // Azure Monitor Logs has no host or database: it is found by its target's kind and ID.
                 let target = c.azure_target();
-                let extra = [c.group.as_deref(), c.host.as_deref(), c.database.as_deref(), target.as_ref().map(|t| t.label()), target.as_ref().map(|t| t.id())]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                // A listed resource is matched by where the Azure view shows it, as a profile by
+                // its group.
+                let path = self.azure_path(&c.id);
+                let extra = [
+                    c.group.as_deref(),
+                    path.as_deref(),
+                    c.host.as_deref(),
+                    c.database.as_deref(),
+                    target.as_ref().map(|t| t.label()),
+                    target.as_ref().map(|t| t.id()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
                 // The environment as a word on its tint, not only as the dot's colour.
                 let look = look(theme, c);
                 let tag = look.word.zip(look.colors).map(|(w, e)| (w.to_string(), e.tinted()));
@@ -370,6 +593,21 @@ mod tests {
         assert_eq!(items[0].extra, "Log Analytics aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa");
     }
 
+    /// `local` is Local's id: a profile that has it is left out, as everything on that id runs on
+    /// the scratch database.
+    #[test]
+    fn a_profile_cannot_take_locals_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.toml");
+        std::fs::write(&path, "[[connection]]\nid = \"local\"\nname = \"Shop\"\nengine = \"sqlite\"\ndatabase = \"/tmp/shop.db\"\n").unwrap();
+        let conns = Connections::load(path, None, None);
+        assert_eq!(conns.get(LOCAL_CONNECTION_ID).map(|c| c.name), Some("Local".to_string()));
+        assert!(conns.profiles().is_empty() && conns.all().is_empty());
+        assert_eq!(conns.switcher_items(&Theme::default()).1, [LOCAL_CONNECTION_ID]);
+        let said: Vec<String> = conns.file.problems().iter().map(|p| p.to_string()).collect();
+        assert!(matches!(said.as_slice(), [p] if p.contains("Kvero's own Local connection")), "{said:?}");
+    }
+
     /// Recent first, then file order; the extra words carry group, host and database.
     #[test]
     fn switcher_by_recency() {
@@ -397,7 +635,7 @@ mod tests {
             .unwrap();
         assert!(c.changed_on_disk());
         c.reload().unwrap();
-        assert_eq!(c.list().len(), 3);
+        assert_eq!(c.profiles().len(), 3);
     }
 
     /// B42: an edit by hand that keeps the file's size, made within the file system's timestamp
@@ -420,7 +658,7 @@ mod tests {
         edit("shop-pg", "shop-PG");
         assert!(c.changed_on_disk(), "the same size and time, other bytes");
         c.reload().unwrap();
-        assert_eq!(c.list()[1].name, "shop-PG");
+        assert_eq!(c.profiles()[1].name, "shop-PG");
         assert!(!c.changed_on_disk());
 
         c.edit(|f| f.update_connection(Connection { name: "shop-pq".into(), ..f.connection("shop01").unwrap().clone() })).unwrap();
@@ -460,7 +698,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, file().to_toml()).unwrap();
         let mut c = Connections::load(path.clone(), None, None);
-        let before = c.list().to_vec();
+        let before = c.profiles().to_vec();
         let mut fresh = Connection::new(Engine::Sqlite);
         fresh.name = "Fresh".into();
         fresh.database = Some("/tmp/fresh.db".into());
@@ -479,7 +717,7 @@ mod tests {
         std::fs::write(&path, file().to_toml()).unwrap();
         let unsaved = c.edit(|f| f.add_connection(fresh.clone()));
         assert!(matches!(unsaved, Err(EditError::Unsaved(_))), "{unsaved:?}");
-        assert_eq!(c.list(), before);
+        assert_eq!(c.profiles(), before);
 
         // Read again, the next save writes only what is in the file.
         assert_eq!(c.prepare_write(), Ok(true));
@@ -488,7 +726,7 @@ mod tests {
         assert!(!saved.contains("Fresh") && !saved.contains("half"), "{saved}");
         c.edit(|f| f.add_connection(fresh.clone())).unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().contains("Fresh"));
-        assert_eq!(c.list().len(), before.len() + 1);
+        assert_eq!(c.profiles().len(), before.len() + 1);
     }
 
     /// A file that does not parse is never saved over, nor is one edited by hand since it was
@@ -501,7 +739,7 @@ mod tests {
         let broken = format!("{}\n[[connection]\nid = \"oops", file().to_toml());
         std::fs::write(&path, &broken).unwrap();
         let mut c = Connections::load(path.clone(), None, None);
-        assert!(c.load_error.is_some() && c.list().is_empty());
+        assert!(c.load_error.is_some() && c.profiles().is_empty());
         let mut new = Connection::new(Engine::Sqlite);
         new.name = "Fresh".into();
         new.database = Some("/tmp/fresh.db".into());
@@ -514,9 +752,10 @@ mod tests {
         // Fixed by hand: read again, and saving adds to it.
         std::fs::write(&path, file().to_toml()).unwrap();
         assert_eq!(c.prepare_write(), Ok(true));
-        assert_eq!(c.list().len(), 2);
+        assert_eq!(c.profiles().len(), 2);
         c.file.add_connection(new.clone()).unwrap();
         c.save().unwrap();
+        assert!(c.all().iter().any(|c| c.name == "Fresh"), "what the engine and the switcher take follows the file");
         // Edited by hand again: a save without reading it first is refused, one after keeps it.
         let edited = std::fs::read_to_string(&path).unwrap().replace("shop-pg", "shop-pg renamed");
         std::fs::write(&path, &edited).unwrap();

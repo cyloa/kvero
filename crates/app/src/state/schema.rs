@@ -131,9 +131,9 @@ impl AppState {
     }
 
     /// What the schema tree says on hover at (x, y): the description of the table or column
-    /// there, where the server gives one.
+    /// there, where the server gives one. Folded away, the tree is not where it was drawn last.
     pub(super) fn schema_tip(&self, x: f64, y: f64) -> Option<String> {
-        if !self.sidebar.over_tree(x, y) {
+        if self.panes.side_folded || !self.sidebar.over_tree(x, y) {
             return None;
         }
         let s = self.schemas.get(&self.tabs.active().connection().id)?;

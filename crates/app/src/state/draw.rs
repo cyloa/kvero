@@ -416,7 +416,7 @@ impl AppState {
         let elsewhere: Vec<&str> = self.tabs.iter().enumerate().filter(|(i, _)| *i != active_index).map(|(_, t)| t.connection().id.as_str()).collect();
         let tab_name = strip_tabs.get(active_index).map(|t| t.title.clone()).unwrap_or_default();
         let content = SideContent {
-            conns: self.conns.file.connections(),
+            conns: self.conns.profiles(),
             pins: self.pins.list(),
             pinning: self.pins.under_way(),
             active: Some(self.tabs.active().connection()),
@@ -425,9 +425,13 @@ impl AppState {
             live: &live,
             history: self.side_history.lines(),
         };
+        let views = crate::activity::ActivityBar::views(self.settings.azure_view);
+        self.activity.draw(c, &mut ui, l.activity, &views, self.sidebar.view(), self.panes.side_folded);
         let pane = self.schemas.pane(self.tabs.active());
-        self.sidebar.draw(c, &mut ui, l.sidebar, content, pane, wall);
-        self.panes.side_split.draw(c, &mut ui, l.body);
+        if !self.panes.side_folded {
+            self.sidebar.draw(c, &mut ui, l.sidebar, content, pane, wall);
+            self.panes.side_split.draw(c, &mut ui, l.body);
+        }
         self.strip.set_tabs(strip_tabs);
         // Tabs opened before the one that shows without showing (reopened at their places)
         // move it along: the strip follows, here, so no way of opening a tab can miss it. Only

@@ -17,7 +17,11 @@ use kvero_ui::widgets::{Host, Input, Reply, Ui};
 
 use crate::results::details::{self, At};
 use crate::results::{Messages, ResultKey, stale_note};
-use crate::sidebar::{Group, Row};
+use kvero_core::config::azure::{AzField, AzScope, AzValue, is_built};
+
+use super::azure::server_entry;
+use super::azure_menu::AzChoice;
+use crate::sidebar::{AzNode, Group, Row, Section};
 use crate::tab::{News, NoResult, QueryTab};
 
 use super::AppState;
@@ -76,6 +80,27 @@ pub(super) enum MenuCmd {
     LocalTab,
     /// Refreshes these pins; all of them when none is named.
     RefreshPins(Vec<String>),
+    /// Refresh on a row of the Azure view: its part, or everything for none.
+    RefreshAzure(Option<AzNode>),
+    /// A setting of the Azure view with choices, on a row (the view's own for none): the
+    /// second menu, at the same place.
+    AzureChoose {
+        node: Option<AzNode>,
+        choice: AzChoice,
+        at: (i32, i32),
+    },
+    /// Writes a setting of the Azure view; `what` is the note that says it was done.
+    AzureSet {
+        scope: AzScope,
+        field: AzField,
+        value: Option<AzValue>,
+        what: String,
+    },
+    AzureSignIn,
+    /// How the Azure view groups and which kinds it shows.
+    AzureShow(crate::azure_tree::AzShow),
+    /// The connection form, filled from a listed resource or database, for a profile of its own.
+    AzureSaveAs(String),
     QueryPin(String),
     /// Asks before dropping.
     DropPin(String),
@@ -303,6 +328,8 @@ impl AppState {
                 Entry::Separator,
                 item("Search the history…", "Ctrl+R", MenuCmd::SearchHistory),
             ],
+            Row::Section(Section::Azure) if self.conns.azure(kvero_core::config::Cloud::Global).is_some() => self.azure_header_menu(at),
+            Row::Az(r) => self.azure_menu(&r.node, at),
             Row::Pin(name) => vec![
                 item("Query in a Local tab", "Enter", MenuCmd::QueryPin(name.clone())),
                 item("Refresh", "", MenuCmd::RefreshPins(vec![name.clone()])),
@@ -319,6 +346,86 @@ impl AppState {
             _ => Scope::Window,
         };
         self.menu = Some(Menu::new(scoped(entries, scope), at));
+    }
+
+    /// The menu of a row of the Azure view: a resource opens as a connection; every row but a
+    /// kind's heading has the settings of its level; a tenant, a subscription and a server
+    /// refresh their part; each copies what names it in Azure.
+    fn azure_menu(&self, node: &AzNode, at: (i32, i32)) -> Vec<Entry<MenuCmd>> {
+        let mut v = self.azure_row_menu(node);
+        let settings = self.azure_settings_entries(node, at);
+        if !settings.is_empty() {
+            // After the opening items, before Refresh.
+            let at_refresh = v.iter().position(|e| matches!(e, Entry::Item(_, MenuCmd::RefreshAzure(_)))).unwrap_or(v.len());
+            let mut block = settings;
+            block.push(Entry::Separator);
+            v.splice(at_refresh..at_refresh, block);
+        }
+        v
+    }
+
+    /// [`AppState::azure_menu`] without the settings. A resource saved as a profile has the
+    /// profile's form in their place.
+    fn azure_row_menu(&self, node: &AzNode) -> Vec<Entry<MenuCmd>> {
+        let copy = |label: &str, text: String, what: &str| item(label, "", MenuCmd::CopyText { text, what: what.to_string() });
+        // The profile's form for a resource one names, else a profile made of the listed one.
+        let save = |id: &str| match is_built(id) {
+            true => item("Save as connection…", "", MenuCmd::AzureSaveAs(id.to_string())),
+            false => item("Edit the connection…", "", MenuCmd::EditConnection(id.to_string())),
+        };
+        let refresh = item("Refresh", "", MenuCmd::RefreshAzure(Some(node.clone())));
+        match node {
+            AzNode::Resource(id) => {
+                let mut v = vec![
+                    item("Open", "Enter", MenuCmd::OpenConnection { id: id.clone(), new_tab: false }),
+                    item("Open in a new tab", "Ctrl+Enter", MenuCmd::OpenConnection { id: id.clone(), new_tab: true }),
+                    Entry::Separator,
+                    refresh,
+                ];
+                if let Some(b) = self.conns.listed(id)
+                    && let Some(listed) = self.conns.azure(kvero_core::config::Cloud::Global).and_then(|a| a.listing.entries.get(b.entry)).map(|e| &e.item)
+                {
+                    v.push(Entry::Separator);
+                    match (&listed.target, &listed.server) {
+                        (Some(t), _) => v.push(copy("Copy ID", t.clone(), "the ID")),
+                        (None, Some(s)) => v.push(copy("Copy ID", s.clone(), "the server's name")),
+                        (None, None) => {}
+                    }
+                    v.push(copy("Copy resource ID", listed.arm_id.clone(), "the resource ID"));
+                    // A workspace-based App Insights resource's Log Analytics workspace, when the
+                    // listing has it.
+                    if let Some(ws) = self.azure_workspace_of(id) {
+                        v.insert(2, item("Open its workspace", "", MenuCmd::OpenConnection { id: ws, new_tab: true }));
+                    }
+                    v.push(Entry::Separator);
+                    v.push(save(id));
+                }
+                v
+            }
+            AzNode::Tenant(t) => vec![refresh, Entry::Separator, copy("Copy ID", t.clone(), "the tenant ID")],
+            AzNode::Subscription(s) => vec![refresh, Entry::Separator, copy("Copy ID", s.clone(), "the subscription ID")],
+            AzNode::Server(sub, host) => {
+                let mut v = Vec::new();
+                // A managed instance's row opens the whole instance.
+                let opens = self.sidebar.azure_look(node).and_then(|l| l.conn.as_ref()).map(|c| c.id.clone());
+                if let Some(id) = opens.clone() {
+                    v.push(item("Open", "Enter", MenuCmd::OpenConnection { id: id.clone(), new_tab: false }));
+                    v.push(item("Open in a new tab", "Ctrl+Enter", MenuCmd::OpenConnection { id, new_tab: true }));
+                    v.push(Entry::Separator);
+                }
+                v.extend([refresh, Entry::Separator, copy("Copy ID", host.clone(), "the server's name")]);
+                let listed = self.conns.azure(kvero_core::config::Cloud::Global).and_then(|a| server_entry(&a.listing, sub, host));
+                if let Some(e) = listed {
+                    v.push(copy("Copy resource ID", e.item.arm_id.clone(), "the resource ID"));
+                }
+                if let Some(id) = opens {
+                    v.push(Entry::Separator);
+                    v.push(save(&id));
+                }
+                v
+            }
+            AzNode::Kind(..) | AzNode::Group(..) => vec![refresh],
+        }
     }
 
     /// The menu of the tabs the strip has no room for, at `at`: each by its name and
@@ -619,6 +726,17 @@ impl AppState {
                 self.local_tab(host);
             }
             MenuCmd::RefreshPins(names) => self.refresh_pins(host, names, now),
+            MenuCmd::RefreshAzure(node) => self.refresh_azure(node.as_ref()),
+            MenuCmd::AzureChoose { node, choice, at } => self.azure_choices(node, choice, at),
+            MenuCmd::AzureSet { scope, field, value, what } => self.set_azure_setting(host, scope, field, value, &what, now),
+            MenuCmd::AzureSignIn => self.azure_sign_in(host, now),
+            MenuCmd::AzureShow(show) => {
+                self.azure.show = show;
+                self.rebuild_sidebar();
+                // The session keeps it.
+                self.touched();
+            }
+            MenuCmd::AzureSaveAs(id) => self.save_azure_as(host, &id, now),
             MenuCmd::QueryPin(name) => self.query_pin(host, &name),
             MenuCmd::DropPin(name) => self.confirm_drop(host, &name),
             MenuCmd::CancelPin(name) => self.cancel_pin(&name),

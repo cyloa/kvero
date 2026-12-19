@@ -36,7 +36,7 @@ const APP: &str = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
 const WS: &str = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
 
 /// The body of the first page's request, exactly.
-const FIRST: &str = r#"{"options":{"$top":1000,"resultFormat":"objectArray"},"query":"resources\n| where type in~ ('microsoft.insights/components', 'microsoft.operationalinsights/workspaces')\n| project id, name, type, resourceGroup, subscriptionId, location, appId = tostring(properties.AppId), customerId = tostring(properties.customerId)\n| order by name asc, id asc"}"#;
+const FIRST: &str = r#"{"options":{"$top":1000,"resultFormat":"objectArray"},"query":"resources\n| where type in~ ('microsoft.insights/components', 'microsoft.operationalinsights/workspaces')\n| project id, name, type, resourceGroup, subscriptionId, location, appId = tostring(properties.AppId), customerId = tostring(properties.customerId), workspaceResourceId = tostring(properties.WorkspaceResourceId)\n| order by name asc, id asc"}"#;
 
 // ---------------------------------------------------------------------------------------------
 // The fakes
@@ -334,7 +334,9 @@ fn a_refused_token_is_renewed_once() {
 }
 
 /// Refusals in words of their own: what Resource Graph lists, and that the ID can be typed;
-/// with its code and message, and never the token.
+/// with its code and message, and never the token. A refusal for the quota waits once and asks
+/// again (the answer names no wait, so the engine's own of a few seconds); the second is the
+/// error.
 #[test]
 fn refusals_say_what_resource_graph_lists() {
     for (answer, want) in [
@@ -362,7 +364,8 @@ fn refusals_say_what_resource_graph_lists() {
         let e = failed(find(&mut r.h, 1, c, Vec::new()));
         assert!(e.contains(want), "{e}\nwants {want}");
         assert!(!e.contains(&r.az.claims) && !e.contains("sig-"), "no token in {e}");
-        assert_eq!(r.fake.requests().len(), 1, "{e}: not asked again");
+        let asked = if e.contains("throttling") { 2 } else { 1 };
+        assert_eq!(r.fake.requests().len(), asked, "{e}: not asked again");
     }
 }
 

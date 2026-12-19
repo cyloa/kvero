@@ -106,6 +106,7 @@ impl Engine {
             ConnField::Database | ConnField::ReadOnly | ConnField::McpDetails => !https,
             ConnField::TlsCa => reach != Reach::File,
             ConnField::Tenant | ConnField::Account => self.logins().iter().any(|l| l.is_entra()),
+            ConnField::Subscription => self.logins().contains(&DbAuth::EntraCli),
             ConnField::AppId | ConnField::Workspace | ConnField::Cloud | ConnField::Timespan | ConnField::Wait | ConnField::Endpoint => https,
         }
     }
@@ -644,6 +645,11 @@ conn_fields! {
     /// Entra logins: the account the token has to be for, compared without case. `None` takes
     /// whichever account `az` is signed in as.
     Place   account: Option<String>                     => Account "account",        read string;
+    /// Entra logins through the Azure CLI: the subscription `az` is asked the token with
+    /// (`--subscription`), which brings the account `az` keeps for it and its tenant: two
+    /// accounts in one tenant are told apart so (PLAN-AZURE-VIEW section 4). A GUID; `None`
+    /// asks by the tenant.
+    Place   subscription: Option<String>                => Subscription "subscription", read string;
     /// Azure Monitor Logs: the Application ID of an App Insights resource, whose classic tables
     /// (`requests`, `traces`) the queries read. A profile names this or `workspace`
     /// ([`Connection::azure_target`]).
@@ -1022,6 +1028,10 @@ impl From<SshField> for Field {
         Field::Ssh(f)
     }
 }
+
+/// The id of the built-in Local connection, which no profile can have: a tab, a history line or a
+/// run on it means Local.
+pub const LOCAL_ID: &str = "local";
 
 /// Whether `id` can be a connection id: keyring entries and history are keyed by it, so it holds
 /// only plain characters.

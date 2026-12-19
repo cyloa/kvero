@@ -36,6 +36,9 @@ pub struct Settings {
     /// The Azure CLI that Entra ID logins run (`[azure] cli`); `None` looks for `az` on `PATH`.
     /// An app started from the desktop often has another `PATH` than the user's shell.
     pub azure_cli: Option<String>,
+    /// The Azure view in the activity bar (`[azure] view`, PLAN-AZURE-VIEW section 3); off
+    /// hides its icon for people without Azure.
+    pub azure_view: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +57,7 @@ impl Default for Settings {
             paused_timeout_minutes: 10,
             crash_dumps: false,
             azure_cli: None,
+            azure_view: true,
         }
     }
 }
@@ -117,6 +121,7 @@ fn read(text: &str, path: Option<&Path>) -> Result<(Settings, Vec<Problem>), Con
         keepalive_secs: ssh.number(Setting("keepalive_seconds"), 0.0..=3600.0, d.keepalive_secs as f64) as u64,
         crash_dumps: debug.bool_or(Setting("crash_dumps"), d.crash_dumps),
         azure_cli: azure.string(Setting("cli")),
+        azure_view: azure.bool_or(Setting("view"), d.azure_view),
     };
     Ok((s, problems(&doc, [font, results, ssh, debug, azure])))
 }

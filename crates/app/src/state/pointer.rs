@@ -49,6 +49,8 @@ pub(super) enum Capture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Region {
     Status,
+    /// The activity bar left of the sidebar: a click on a view's button.
+    Activity,
     /// The switch over an MCP tab's editor: whether the edited SQL goes back.
     McpSwitch,
     /// The box in the bar of the time range over the editor: its list.
@@ -87,6 +89,8 @@ impl AppState {
         let l = &self.panes.layout;
         if l.status.contains(x, y) {
             Region::Status
+        } else if l.activity.contains(x, y) {
+            Region::Activity
         } else if l.mcp_switch.contains(x, y) {
             Region::McpSwitch
         } else if l.range_box.contains(x, y) {
@@ -203,14 +207,21 @@ impl AppState {
                 // once it rests on one.
                 // So do the tabs, with their whole name and what they are doing, and a table or
                 // column of the schema tree, with what it holds.
+                // So does the activity bar's button, with its view's name and key.
                 let schema_tip = self.schema_tip(px, py).is_some();
+                redraw |= self.activity.pointer_move(px, py);
+                let bar_tip = self.activity.tip(px, py).is_some() || self.side_tip(px, py).is_some();
                 let controls = &mut self.tabs.active_mut().result_tabs_mut().controls;
                 redraw |= controls.pointer_move(px, py);
-                let tip = schema_tip || controls.tip(px, py).is_some() || self.strip.tab_at(px, py).is_some();
+                let tip = schema_tip || bar_tip || controls.tip(px, py).is_some() || self.strip.tab_at(px, py).is_some();
                 redraw |= if tip { self.tip.pointer_moved(px, py, now) } else { self.tip.hide() };
                 let mut ui = ui!(self, now);
                 redraw |= self.strip.handle(&mut ui, host, input).redraw();
-                redraw |= self.sidebar.handle(&mut ui, host, input, self.schemas.pane(self.tabs.active())).redraw();
+                // A sidebar folded away keeps the rects of its last draw, which lie under the
+                // editor now.
+                if !self.panes.side_folded {
+                    redraw |= self.sidebar.handle(&mut ui, host, input, self.schemas.pane(self.tabs.active())).redraw();
+                }
                 // The result body's panes: what lights under the pointer, and where the wheel
                 // goes.
                 redraw |= self.grid_input(host, input, now);
@@ -238,7 +249,7 @@ impl AppState {
                         // The result of the run before is only shown: it does not scroll.
                         View::Stale => false,
                     },
-                    Region::Status | Region::McpSwitch | Region::RangeBox | Region::Tabs | Region::ResultTabs | Region::Nothing => false,
+                    Region::Status | Region::Activity | Region::McpSwitch | Region::RangeBox | Region::Tabs | Region::ResultTabs | Region::Nothing => false,
                 }
             }
             _ => redraw,
@@ -255,6 +266,15 @@ impl AppState {
                     Reply::Action(StatusAction::Clicked(StatusCmd::McpCard)) => self.open_mcp_card(host, now),
                     Reply::Action(StatusAction::Clicked(StatusCmd::TimeRange)) => self.range_list(super::range::ListFrom::Status, now),
                     _ => {}
+                }
+                true
+            }
+            // A click, never a drag: the bar takes no capture.
+            Region::Activity => {
+                if button == MouseButton::Left
+                    && let Some(v) = self.activity.hit(x, y)
+                {
+                    self.activity_click(host, v, now);
                 }
                 true
             }
