@@ -305,9 +305,8 @@ pub(super) fn tree(r: &Rig) -> Vec<(AzNode, u8)> {
 
 /// A click on the Refresh of the view's header.
 pub(super) fn refresh(r: &mut Rig) {
-    let header = r.sidebar().row_rect(&Row::Section(kvero::sidebar::Section::Azure)).unwrap();
-    // Half the header's height from its end is on the button at every scale.
-    r.click(header.right() - header.h / 2, header.y + header.h / 2, MouseButton::Left);
+    let [button, _] = r.sidebar().header_buttons();
+    r.click(button.x + button.w / 2, button.y + button.h / 2, MouseButton::Left);
 }
 
 pub(super) fn click_row(r: &mut Rig, row: &Row) {
@@ -931,7 +930,8 @@ fn a_header_scrolled_away_takes_its_button_along() {
     let header = Row::Section(kvero::sidebar::Section::Azure);
     let h = r.sidebar().row_rect(&header).unwrap();
     // The button, beside the scrollbar: a click there lists everything.
-    let (x, y) = (268, h.y + h.h / 2);
+    let [button, _] = r.sidebar().header_buttons();
+    let (x, y) = (button.x + button.w / 2, button.y + button.h / 2);
     let before = listings(&r);
     r.click(x, y, MouseButton::Left);
     assert_eq!(listings(&r), before + 1, "the button is at {x},{y}");
@@ -1210,4 +1210,37 @@ fn a_servers_menu_has_what_its_row_can_do() {
     assert!(r.no_modal(), "saved; notice {:?}", r.notice());
     let labels = offered(&mut r, &mi);
     assert!(labels.ends_with(&["Edit the connection…".into()]), "{labels:?}");
+}
+
+/// With the last subscription hidden the view says so, and not that there is nothing to list,
+/// also while it lists again; the cursor goes to the header, whose menu shows it again: by the
+/// Menu key, and by the button beside Refresh.
+#[test]
+fn the_last_subscription_hidden_can_be_shown_again() {
+    use kvero::sidebar::{Message, Section};
+    let Some(mut r) = Rig::builder().connections(SET_UP).scripted() else { return };
+    r.chord("m", M::CONTROL | M::SHIFT);
+    one_subscription(&mut r, vec![app(SUB, "shop-ai", APP)], vec![]);
+    let sub = AzNode::Subscription(SUB.into());
+    let hidden = [Row::Message(Message::AllHidden)];
+
+    row_menu(&mut r, &sub);
+    r.menu_pick("Hide");
+    assert_eq!(upper(&r)[1..], hidden);
+    assert_eq!(r.sidebar().selected(), Some(&Row::Section(Section::Azure)));
+    r.key(NamedKey::ContextMenu, NONE);
+    r.menu_pick("Show Contoso Prod");
+    assert_eq!(tree(&r), [(sub.clone(), 1)]);
+
+    row_menu(&mut r, &sub);
+    r.menu_pick("Hide");
+    refresh(&mut r);
+    assert_eq!(upper(&r)[1..], hidden, "while it lists");
+    one_subscription(&mut r, vec![app(SUB, "shop-ai", APP)], vec![]);
+    assert_eq!(upper(&r)[1..], hidden);
+    let [_, more] = r.sidebar().header_buttons();
+    r.click(more.x + more.w / 2, more.y + more.h / 2, MouseButton::Left);
+    r.menu_pick("Show Contoso Prod");
+    assert_eq!(tree(&r), [(sub, 1)]);
+    assert!(!written(&r).contains("hide"), "{}", written(&r));
 }

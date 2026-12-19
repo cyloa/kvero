@@ -36,7 +36,8 @@ your other machines, as profiles do.
 
 The view uses the `az` that Azure SQL's `entra-cli` logins use (`cli` under `[azure]` in
 `settings.toml`, or `az` on `PATH`). Sign in with `az login` in a terminal; **How to sign in** in
-the header's menu copies the command.
+the header's menu copies the command. That menu opens with the three dots at the right of the
+**AZURE** header, or with a right-click on it.
 
 ## The tree
 
@@ -93,7 +94,8 @@ what the rows under it inherit:
 - **Go through SSH host ▸** and **Script before connecting ▸** on a subscription, a server and a
   SQL database. They apply to SQL only; App Insights and workspaces are reached over HTTPS.
 - **Hide** leaves a tenant, subscription, server or resource out of the tree, the switcher and
-  MCP, with everything under it. The header's menu lists what is hidden, to show it again.
+  MCP, with everything under it. The header's menu lists what is hidden under **Hidden**:
+  **Show …** brings it back, also when nothing else is left in the view.
 
 A row takes the closest setting: its own, its server's, its subscription's, its tenant's, the
 view's. Its tooltip says each setting and where it comes from ("Environment: dev, from Contoso

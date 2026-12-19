@@ -14,7 +14,8 @@ use super::AppState;
 use super::pointer::Capture;
 
 impl AppState {
-    /// What a row of the Azure view under (x, y) says: why it is greyed, or what failed.
+    /// What a row of the Azure view under (x, y) says (why it is greyed, or what failed), or a
+    /// button of its header.
     pub(super) fn side_tip(&self, x: f64, y: f64) -> Option<String> {
         if self.panes.side_folded || self.sidebar.view() != View::Azure {
             return None;

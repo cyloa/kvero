@@ -408,12 +408,18 @@ pub fn build(cloud: &AzureCloud, ask: &TreeAsk) -> AzureTree {
     tenants.sort_by_cached_key(|t| tenant_label(t).to_lowercase());
     let tenant_level = tenants.len() > 1;
 
-    if subs.is_empty() && out.notes.is_empty() {
-        out.notes.push(match listing.accounts_at {
-            _ if ask.listing => Message::Listing,
-            None => Message::NotListed,
-            Some(_) => Message::NothingListed,
-        });
+    if subs.is_empty() {
+        // One that would show if it were not hidden.
+        let holds = |s: &SubEntry| s.listed || listing.entries.iter().any(|e| e.item.subscription.eq_ignore_ascii_case(&s.sub.id));
+        if listing.subscriptions.iter().any(|s| is_hidden(ask.cfg, s) && holds(s)) {
+            out.notes.push(Message::AllHidden);
+        } else if out.notes.is_empty() {
+            out.notes.push(match listing.accounts_at {
+                _ if ask.listing => Message::Listing,
+                None => Message::NotListed,
+                Some(_) => Message::NothingListed,
+            });
+        }
         return out;
     }
 

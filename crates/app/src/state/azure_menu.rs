@@ -130,7 +130,8 @@ impl AppState {
         }
         if let Some(scope) = self.az_scope(Some(node), AzField::Hide) {
             let name = table_name(self.az_cloud().1, &scope);
-            v.push(item("Hide", "", MenuCmd::AzureSet { scope, field: AzField::Hide, value: Some(AzValue::Bool(true)), what: format!("Hid {name}") }));
+            let what = format!("Hid {name}: the menu at the top right of the view shows it again");
+            v.push(item("Hide", "", MenuCmd::AzureSet { scope, field: AzField::Hide, value: Some(AzValue::Bool(true)), what }));
         }
         v
     }

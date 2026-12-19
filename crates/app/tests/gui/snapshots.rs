@@ -936,6 +936,12 @@ fn azure_view_snapshots() {
         r.event(Event::AzureListDone { list });
         s(&mut r, "07-failed-and-gone");
 
+        let file = format!("{SET_UP}\n[azure.global.tenant.{TENANT}]\nhide = true\n\n[azure.global.tenant.{T2}]\nhide = true\n");
+        let Some(mut r) = Rig::builder().connections(&file).theme(theme.clone(), scale).scripted() else { return };
+        r.chord("m", M::CONTROL | M::SHIFT);
+        two_tenants(&mut r);
+        s(&mut r, "11-all-hidden");
+
         let Some(mut r) = Rig::builder().connections(SET_UP).theme(theme.clone(), scale).scripted() else { return };
         r.fix_wall_clock(SystemTime::now());
         r.chord("m", M::CONTROL | M::SHIFT);

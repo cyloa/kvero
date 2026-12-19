@@ -133,6 +133,8 @@ pub enum Message {
     NotSignedIn,
     /// Signed in, and nothing to list.
     NothingListed,
+    /// Every subscription listed is hidden: where to show them again.
+    AllHidden,
     /// The Azure CLI could not be run, or its list read: its words.
     Failed(String),
 }
@@ -149,6 +151,7 @@ impl Message {
             Message::NothingListed => {
                 "Nothing to list: the Azure CLI's subscriptions hold no App Insights resource or SQL database. A subscription granted since the last `az login` needs it again."
             }
+            Message::AllHidden => "Everything listed is hidden. The menu at the top right of this view shows it again.",
             Message::Failed(e) => e,
         }
     }
@@ -371,8 +374,9 @@ pub struct Sidebar {
     just_opened: Option<AzNode>,
     /// The Azure view's filter.
     filter: String,
-    /// The Azure view's header's Refresh, as of the last draw.
+    /// The Azure view's header's Refresh and menu buttons, as of the last draw.
     refresh: Rect,
+    more: Rect,
     /// The Azure view's button that stands as a row, as of the last draw.
     button: Rect,
     /// The row the cursor was on in each view, for coming back to it ([`View::slot`]).
@@ -480,8 +484,15 @@ impl Sidebar {
         Some(Row::Az(AzRow { node: AzNode::Resource(conn.id.clone()), depth: r.depth }))
     }
 
-    /// What the pointer resting at (x, y) on a row of the Azure view says.
+    /// What the pointer resting at (x, y) on a row of the Azure view or a button of its header
+    /// says.
     pub fn tip(&self, x: f64, y: f64) -> Option<String> {
+        if self.refresh.contains(x, y) {
+            return Some("List everything again".to_string());
+        }
+        if self.more.contains(x, y) {
+            return Some("What the view shows, what is hidden, and settings for everything listed".to_string());
+        }
         let i = self.list.row_at(x, y)?;
         let Some(Row::Az(r)) = self.rows.get(i) else { return None };
         self.azure_looks.get(&r.node)?.tip.clone()
@@ -570,7 +581,8 @@ fn connection_rows(conns: &[Connection], pins: &[PinInfo], pinning: &[Pinning]) 
 
 impl Sidebar {
     /// Shows the rows of [`Sidebar::all`] that no folded header hides, keeping the cursor on
-    /// `keep`, or on the header it went under, or else at its place.
+    /// `keep`, or on the header it went under, or else at its place, or the nearest above it
+    /// that takes the cursor: the keys go on from there when the last row of a view goes.
     fn refold(&mut self, keep: Option<Row>) {
         self.rows.clear();
         // The headers over the row at hand, by depth: where each is among the rows shown
@@ -593,7 +605,7 @@ impl Sidebar {
                 self.rows.push(row.clone());
             }
         }
-        let place = self.list.cursor.filter(|&c| self.rows.get(c).is_some_and(Row::selectable));
+        let place = self.list.cursor.and_then(|c| (0..self.rows.len().min(c + 1)).rev().find(|&i| self.rows[i].selectable()));
         self.list.cursor = keep.and_then(|k| self.rows.iter().position(|r| *r == k)).or(keep_under).or(place);
     }
 
@@ -666,6 +678,11 @@ impl Sidebar {
         self.list.cursor.and_then(|c| self.rows.get(c)).filter(|r| r.selectable())
     }
 
+    /// The Azure view's header's Refresh and menu buttons, as of the last draw.
+    pub fn header_buttons(&self) -> [Rect; 2] {
+        [self.refresh, self.more]
+    }
+
     /// The row under the pointer.
     pub fn hovered(&self) -> Option<&Row> {
         self.list.hover.and_then(|h| self.rows.get(h))
@@ -733,7 +750,7 @@ impl Sidebar {
         let look = Look { focused: self.focused && !self.tree_focused, inset: ROW_MARGIN, gap: false, marked };
         self.buttons.clear();
         // Drawn with the Azure view's header, which can be scrolled away.
-        self.refresh = Rect::default();
+        (self.refresh, self.more) = (Rect::default(), Rect::default());
         self.button = Rect::default();
         let hot = [self.list.cursor, self.list.hover];
         let mut painter = paint::Painter {
@@ -750,6 +767,7 @@ impl Sidebar {
             filter: &self.filter,
             keys: self.focused && !self.tree_focused,
             refresh: &mut self.refresh,
+            more: &mut self.more,
             button: &mut self.button,
             listing: self.azure_listing,
         };
@@ -801,6 +819,9 @@ impl Sidebar {
             }
             Input::Press { x, y, button: MouseButton::Left, .. } if self.view == View::Azure && self.refresh.contains(*x, *y) => {
                 Reply::Action(SideAction::Refresh(Row::Section(Section::Azure)))
+            }
+            Input::Press { x, y, button: MouseButton::Left, .. } if self.view == View::Azure && self.more.contains(*x, *y) => {
+                Reply::Action(SideAction::Menu(Row::Section(Section::Azure), (self.more.x, self.more.bottom())))
             }
             Input::Press { x, y, button: MouseButton::Left, clicks, .. } if self.schema_head.contains(*x, *y) => self.head_press(*clicks),
             Input::Press { x, y, .. } if self.tree_rect.contains(*x, *y) => self.tree_press(ui, host, input, schema),

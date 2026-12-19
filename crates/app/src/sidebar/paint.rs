@@ -68,10 +68,11 @@ pub(super) struct Painter<'a> {
     /// How each row of the Azure view looks, and which of its headers are open.
     pub azure: &'a HashMap<AzNode, AzLook>,
     pub opened: &'a BTreeSet<String>,
-    /// The Azure view's filter, and its header's Refresh as drawn, for a press to find; lit
-    /// while a listing runs.
+    /// The Azure view's filter, and its header's Refresh and menu as drawn, for a press to
+    /// find; Refresh is lit while a listing runs.
     pub filter: &'a str,
     pub refresh: &'a mut Rect,
+    pub more: &'a mut Rect,
     pub listing: bool,
     /// The list has the keyboard: what is typed goes to the filter.
     pub keys: bool,
@@ -91,18 +92,22 @@ impl Painter<'_> {
         match &rows[i] {
             Row::Section(Section::Azure) => {
                 view_header(c, ui, rr, Section::Azure.label(), ink);
-                // Refresh at the right, lit while a listing runs; none before the view is set up.
-                *self.refresh = Rect::default();
+                // Refresh and the view's menu at the right; neither before the view is set up.
+                (*self.refresh, *self.more) = (Rect::default(), Rect::default());
                 if rows.iter().any(|r| matches!(r, Row::Button(_))) {
                     return;
                 }
                 let b = ui.px(SMALL_BUTTON);
-                let r = Rect::new(rr.right() - ui.px(BUTTONS_END) - b, rr.y + (rr.h - b) / 2, b, b);
-                if r.contains(self.pointer.0, self.pointer.1) {
-                    c.round_rect(r, ROW_RADIUS * ui.scale, t.lift_on(t.chrome));
+                let more = Rect::new(rr.right() - ui.px(BUTTONS_END) - b, rr.y + (rr.h - b) / 2, b, b);
+                let refresh = Rect { x: more.x - ui.px(BUTTONS_GAP) - b, ..more };
+                let refresh_ink = if self.listing { t.accent } else { t.fg_muted };
+                for (icon, r, ink) in [(Icon::Refresh, refresh, refresh_ink), (Icon::More, more, t.fg_muted)] {
+                    if r.contains(self.pointer.0, self.pointer.1) {
+                        c.round_rect(r, ROW_RADIUS * ui.scale, t.lift_on(t.chrome));
+                    }
+                    icons::draw(c, ui, icon, r, ink);
                 }
-                icons::draw(c, ui, Icon::Refresh, r, if self.listing { t.accent } else { t.fg_muted });
-                *self.refresh = r;
+                (*self.refresh, *self.more) = (refresh, more);
             }
             Row::AzFilter => filter_row(c, ui, rr, self.filter, self.keys),
             Row::Az(row) => self.az_row(c, ui, i, rr, lit, row),
