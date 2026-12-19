@@ -9,7 +9,7 @@ use kvero::history::HistoryView;
 use kvero::pins::PinForm;
 use kvero::prompts::PromptDialog;
 use kvero::state::mcp::RequestCard;
-use kvero::state::{Choice, Confirm, Modal, TabFinder};
+use kvero::state::{Choice, Confirm, LogsList, Modal, StoreList, TabFinder};
 use kvero::time_range::RangeForm;
 use kvero::upload::{UploadForm, UploadPick};
 use kvero_ui::widgets::form_dialog::FormDialog;
@@ -140,6 +140,8 @@ modal_kinds! {
     UploadForm: Modal::Upload(x) => x,
     NameEdit: Modal::Rename { edit: x, .. } => x,
     TabFinder: Modal::TabFinder(x) => x,
+    StoreList: Modal::StoreList(x) => x,
+    LogsList: Modal::LogsList(x) => x,
     TargetFinder: Modal::FindTarget(x) => x,
 }
 
@@ -206,6 +208,8 @@ fn kind_name(m: &Modal) -> &'static str {
         Modal::Upload(_) => "the upload dialog",
         Modal::Rename { .. } => "a tab's name typed in place",
         Modal::TabFinder(_) => "the tab finder",
+        Modal::StoreList(_) => "the list over a Query Store",
+        Modal::LogsList(_) => "the connections to look for a query on",
         Modal::FindTarget(_) => "the list of Azure Monitor Logs targets",
     }
 }

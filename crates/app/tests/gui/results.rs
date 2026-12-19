@@ -187,6 +187,7 @@ fn results_carry_their_own_sql() {
         exact_columns: Vec::new(),
         range: None,
         columns: Vec::new(),
+        watch: None,
     };
     r.event(Event::Pins(vec![pin]));
     r.editor_mut(0).set_text("SELECT * FROM orders o JOIN x ON x.id = o.id");

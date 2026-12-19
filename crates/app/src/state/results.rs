@@ -68,21 +68,7 @@ impl AppState {
         let Some(at) = found.filter(|a| text.get(a.clone()) == Some(from)) else {
             return self.note("The statement changed in the editor since it ran: run it again to filter it", false, now);
         };
-        // Only what differs is replaced: what was added.
-        let (p, q) = common_ends(from, to);
-        let f = t.editor.field_mut();
-        let (a, b) = (f.pos_of(at.start + p), f.pos_of(at.end - q));
-        f.replace(a, b, &to[p..to.len() - q]);
-        let end = f.pos_of(at.start + to.len() - q);
-        f.set_cursor(end);
-        // It runs as Ctrl+Enter runs the statement there; a result of a selection inside one
-        // (part of a statement, a KQL block's first lines) has its new text selected to run
-        // alone, as it ran before.
-        let new = at.start..at.start + to.len();
-        if !query::run_at(engine, &f.text(), new.end - q).iter().any(|b| b.sql == new) {
-            let (a, b) = (f.pos_of(new.start), f.pos_of(new.end));
-            f.select(a, b);
-        }
+        replace_statement(t, at.start, from, to);
         self.run(host, false, now);
         self.note(format!("Added {written}: Ctrl+Z takes it out"), false, now);
     }
@@ -259,7 +245,10 @@ impl AppState {
         // the schema.
         self.explain_unresolved(tab, now);
         if let Some(e) = &summary.error {
+            self.explain_store_refusal(tab, e);
             self.hard_error(host, e);
+        } else {
+            self.explain_store_nobody(tab, now);
         }
         true
     }
@@ -629,6 +618,25 @@ impl AppState {
             self.ask_load_rest(host, tab, key, "Filtering");
         }
         Some(true)
+    }
+}
+
+/// Puts the statement `to` in the place of `from`, which starts at byte `start` of tab `t`'s
+/// text, as one edit that Ctrl+Z takes back, so that Ctrl+Enter runs it: only what differs is
+/// replaced, and the caret goes to its end. A part of a statement (what was selected and run, a
+/// KQL block's first lines) has its new text selected to run alone, as it ran before.
+pub(super) fn replace_statement(t: &mut QueryTab, start: usize, from: &str, to: &str) {
+    let engine = t.engine();
+    let (p, q) = common_ends(from, to);
+    let f = t.editor.field_mut();
+    let (a, b) = (f.pos_of(start + p), f.pos_of(start + from.len() - q));
+    f.replace(a, b, &to[p..to.len() - q]);
+    let end = f.pos_of(start + to.len() - q);
+    f.set_cursor(end);
+    let new = start..start + to.len();
+    if !query::run_at(engine, &f.text(), new.end - q).iter().any(|b| b.sql == new) {
+        let (a, b) = (f.pos_of(new.start), f.pos_of(new.end));
+        f.select(a, b);
     }
 }
 

@@ -52,11 +52,14 @@ pub struct PaletteItem {
     /// A short word in a column of its own before the secondary text (a connection's engine).
     /// Items that have one are laid out in columns.
     pub kind: String,
+    /// It cannot be used now, and its secondary text says why: drawn faint. It can be chosen
+    /// all the same, for the caller to say so.
+    pub dim: bool,
 }
 
 impl PaletteItem {
     pub fn new(text: &str, secondary: &str) -> PaletteItem {
-        PaletteItem { text: text.into(), secondary: secondary.into(), color: None, extra: String::new(), tag: None, kind: String::new() }
+        PaletteItem { text: text.into(), secondary: secondary.into(), color: None, extra: String::new(), tag: None, kind: String::new(), dim: false }
     }
 }
 
@@ -121,7 +124,7 @@ fn draw_columns(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &
     }
     // The matched characters are bolder, so wider than the column was measured: the text may
     // take half the gap after it.
-    let marked = Marked { text: &it.text, face: Face::Sans, marks, color: t.fg, mark: t.accent_text };
+    let marked = Marked { text: &it.text, face: Face::Sans, marks, color: if it.dim { t.fg_faint } else { t.fg }, mark: t.accent_text };
     draw_marked(c, ui, (x0 + cols.text, ui.text_y(r, Face::Sans)), marked, cols.tag - cols.text - ui.px(DETAIL_GAP / 2.0));
     if let Some((word, swatch)) = &it.tag {
         chip(c, ui, r, x0 + cols.tag, word, Face::Tiny, *swatch);
@@ -150,7 +153,7 @@ fn draw_item(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &[us
         x = dot(c, ui, r, x, DOT_SIZE, color, true) + ui.px(GAP);
     }
     let ty = ui.text_y(r, face);
-    let marked = Marked { text: &it.text, face, marks, color: t.fg, mark: t.accent_text };
+    let marked = Marked { text: &it.text, face, marks, color: if it.dim { t.fg_faint } else { t.fg }, mark: t.accent_text };
     let text_w = marked_width(ui, &marked).ceil() as i32;
     let tag_w = it.tag.as_ref().map_or(0, |(w, _)| chip_width(ui, w, Face::Tiny) + ui.px(GAP));
     let sec_face = Face::MonoTiny;
@@ -243,14 +246,15 @@ impl Palette {
     }
 
     /// Replaces the items (they arrived late, as a recent list read on a worker); the query
-    /// stays and the highlight stays on its item if it is still there. Items found past their
-    /// line before are dropped: they were the old items'.
+    /// stays and the highlight stays on its item if it is still there, or one with its text (its
+    /// detail changed). Items found past their line before are dropped: they were the old items'.
     pub fn set_items(&mut self, items: Vec<PaletteItem>) {
         let keep = self.current().map(|i| self.items[i].clone());
         self.items = items;
         self.past = None;
         self.rank();
-        if let Some(k) = keep.and_then(|it| self.ranked.iter().position(|(i, _)| self.items[*i] == it)) {
+        let at = |same: &dyn Fn(&PaletteItem) -> bool| self.ranked.iter().position(|(i, _)| same(&self.items[*i]));
+        if let Some(k) = keep.and_then(|it| at(&|i| *i == it).or_else(|| at(&|i| i.text == it.text))) {
             self.rows.cursor = Some(k);
         }
     }

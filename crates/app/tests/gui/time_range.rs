@@ -382,7 +382,7 @@ fn a_sql_tab_shows_no_time_range() {
     assert!(!r.status().iter().any(|s| s.contains("last") || s.contains("set in query")), "{:?}", r.status());
     r.chord("D", M::CONTROL | M::SHIFT);
     assert!(r.menu_items().is_none());
-    assert_eq!(r.notice(), Some("Only queries on Azure Monitor Logs are sent with a time range"));
+    assert_eq!(r.notice(), Some("Only queries on Azure Monitor Logs, and those over a Query Store, have a time range"));
     run_block(&mut r, "SELECT 1");
     assert_eq!(sent_ranges(&r, tab), [None]);
     assert_eq!(r.session().tabs[0].range, None);

@@ -17,6 +17,8 @@ keeps startup time and memory usage low.
   stop at a 256 MB memory limit by default (configurable) and show a notice when capped.
 - **Cross-server joins:** Pin results from different servers into a local scratch SQLite database
   (**Local**) and join them with SQL.
+- **Slow queries:** Ready queries and charts over SQL Server's Query Store, and ways to find the
+  login, program and computer behind a slow query.
 - **MCP server:** AI coding assistants can inspect schemas, validate queries, and propose SQL in a
   tab. Running a query requires your approval, and the client only receives metadata (column names,
   types, row counts, and status), not cell values.
@@ -76,6 +78,7 @@ Passwords are stored in the system keyring, not in `connections.toml`.
 - [Installing](docs/install.md): Linux and Windows setup, runtime dependencies
 - [Configuration](docs/configuration.md): connection options, settings, colors, file locations
 - [The Azure view](docs/azure.md): App Insights, workspaces and Azure SQL from what `az` is signed in to
+- [Query Store](docs/query-store.md): slow queries on SQL Server and Azure SQL, and who ran them
 - [Keys, editor, and results](docs/keys.md) · [Charts](docs/charts.md)
 - [Export](docs/export.md) · [SSH](docs/ssh.md) · [Pre-connect scripts](docs/scripts.md) · [Local](docs/local.md) · [MCP](docs/mcp.md)
 - [Known limits](docs/limits.md) · [Contributing](CONTRIBUTING.md)

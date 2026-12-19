@@ -63,6 +63,8 @@ mod operation;
 mod panes;
 mod pins;
 mod pointer;
+mod query_store;
+mod query_watch;
 mod range;
 mod results;
 mod schema;
@@ -79,6 +81,7 @@ mod upload;
 mod views;
 
 pub use modal::{Choice, Confirm, Modal, Modals};
+pub use query_store::{LogsList, StoreList};
 pub use tab_menu::TabFinder;
 pub use tabs::TabSet;
 #[cfg(feature = "testing")]
@@ -257,6 +260,10 @@ pub struct AppState {
     /// The Azure view's listings under way, and whether the engine is yet to be told of what
     /// they built.
     azure: azure::AzureRuns,
+    /// What waits for the answers about a Query Store.
+    store: query_store::StoreState,
+    /// The watch of who runs a database's queries.
+    watch: query_watch::Watch,
 }
 
 impl AppState {
@@ -323,6 +330,8 @@ impl AppState {
             starters: Default::default(),
             activity: Default::default(),
             azure: Default::default(),
+            store: Default::default(),
+            watch: Default::default(),
         };
         s.panes.bar = s.views().len() > 1;
         s.send_config();
@@ -605,6 +614,8 @@ impl AppState {
                 true
             }
             Event::Upload { upload, event } => self.upload_event(host, *upload, event, now),
+            Event::Watching { watch, event } => self.watch_event(host, *watch, event, now),
+            Event::QueryHashed { job, result } => self.query_hashed(host, *job, result, now),
             Event::ExportProgress { export, rows } => self.export_progress(*export, *rows),
             Event::ExportDone { export, end } => self.export_done(*export, end, now),
             Event::Error(error) => {
@@ -615,6 +626,7 @@ impl AppState {
                 if self.schema_arrived(connection, request, result, now) {
                     self.mcp_tables_arrived(connection, request, result, now);
                 }
+                self.store_answered(host, connection, request, result.as_ref().err(), now);
                 true
             }
             Event::Script(e) => self.script_event(e, now),
@@ -720,6 +732,7 @@ impl AppState {
             Action::Copy { headers } => self.copy_cells(host, RowFormat::SpreadsheetTsv { header: headers }, now),
             Action::McpRequests => self.open_mcp_card(host, now),
             Action::TimeRange => self.range_list(range::ListFrom::Bar, now),
+            Action::QueryStore => self.open_store_list(host, now),
             Action::ToggleSidebar => self.toggle_sidebar(host, now),
             Action::ShowView(v) => self.show_view(host, v, true),
         }

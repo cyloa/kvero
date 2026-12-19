@@ -28,6 +28,8 @@ pub(super) enum StatusCmd {
     McpCard,
     /// The time range (Azure Monitor Logs): the list of ranges.
     TimeRange,
+    /// The watch that runs, or why it ended: its menu.
+    Watch,
 }
 
 /// What the pointer is dragging.
@@ -264,6 +266,7 @@ impl AppState {
                 match self.status.handle(&mut ui, host, input) {
                     Reply::Action(StatusAction::Clicked(StatusCmd::Switcher)) => self.open_switcher(host, now),
                     Reply::Action(StatusAction::Clicked(StatusCmd::McpCard)) => self.open_mcp_card(host, now),
+                    Reply::Action(StatusAction::Clicked(StatusCmd::Watch)) => self.watch_menu(),
                     Reply::Action(StatusAction::Clicked(StatusCmd::TimeRange)) => self.range_list(super::range::ListFrom::Status, now),
                     _ => {}
                 }

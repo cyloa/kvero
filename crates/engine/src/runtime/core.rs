@@ -11,6 +11,7 @@ use kvero_core::assist::refusal;
 use kvero_core::config::azure::ScriptScope;
 use kvero_core::config::{self, Cloud, Connection, Settings};
 use kvero_core::driver::{DbError, Stage};
+use kvero_core::query_store::hash_text;
 use kvero_core::secrets::{Secret, Secrets};
 use kvero_ssh::{SshManager, SshOptions};
 use tokio::sync::mpsc;
@@ -18,7 +19,8 @@ use tokio::sync::mpsc;
 use super::export::ExportJob;
 use super::job::{Registry, Ticket};
 use super::pins::PinRegistry;
-use super::protocol::{Command, Event};
+use super::protocol::{Command, Event, WatchEnd};
+use super::query_watch::WatchJob;
 use super::run::{McpRun, UserRun};
 use super::schema::SchemaJob;
 use super::tab::{Tab, TabCmd, TabKind};
@@ -89,6 +91,10 @@ pub(super) struct Core {
     local: Result<Local, DbError>,
     pub(super) history: RefCell<Recorder>,
     pub(super) pins: PinRegistry,
+    /// The watch that runs, if one does ([`Command::Watch`]).
+    pub(super) watch: RefCell<Option<Rc<WatchJob>>>,
+    /// How long one runs at most ([`EngineOptions::watch_for`]).
+    pub(super) watch_for: Duration,
     /// The exports under way, by the application's number.
     pub(super) exports: Registry<ExportJob>,
     /// The uploads from their preparing to their end, by the application's number.
@@ -144,6 +150,8 @@ impl Core {
             local,
             history: RefCell::new(history),
             pins: PinRegistry::default(),
+            watch: RefCell::default(),
+            watch_for: opts.watch_for.unwrap_or(super::query_watch::AT_MOST),
             exports: Registry::default(),
             uploads: Registry::default(),
             kept,
@@ -224,6 +232,7 @@ impl Core {
         for job in self.exports.all() {
             job.stop();
         }
+        self.stop_watch(None, WatchEnd::Stopped);
         self.schema.borrow_mut().clear();
         // `az` and the requests of a listing or a find end now, not after the waits below.
         self.lists.borrow_mut().clear();
@@ -319,6 +328,11 @@ impl Core {
                 tokio::task::spawn_local(async move { core.refresh(refresh, names).await });
             }
             Command::DropPin { name } => self.drop_pin(&name),
+            Command::Watch { watch, what } => self.start_watch(watch, what),
+            Command::StopWatch { watch } => self.stop_watch(Some(watch), WatchEnd::Stopped),
+            Command::HashQuery { job, connection, database, query, server } => {
+                self.schema_job(connection, SchemaJob::HashQuery { job, sql: hash_text(&database, query, server) })
+            }
             Command::Export { export, source, format, file } => self.export(export, source, format, file),
             Command::CancelExport { export } => self.cancel_export(export),
             Command::PrepareUpload { upload, source, target } => self.prepare_upload(upload, source, target),
@@ -346,6 +360,9 @@ impl Core {
     /// again before the old one answered it from the old target. A connection that went ends
     /// its task once its queue is done.
     ///
+    /// A watch on a profile that changed ends: it never connects again, and what it looks at is no
+    /// longer where the connection goes.
+    ///
     /// A script whose `run` changed counts as one that never ran; a run going on finishes, and
     /// the next connect reads the new list.
     ///
@@ -365,6 +382,10 @@ impl Core {
                 }
                 by_id.contains_key(id.as_str()) && tx.send(SchemaJob::Reset).is_ok()
             });
+        }
+        let moved = self.watch.borrow().as_ref().is_some_and(|w| changed.contains(w.connection()) || *self.ssh_profiles.borrow() != ssh);
+        if moved {
+            self.stop_watch(None, WatchEnd::ProfileChanged);
         }
         for t in self.tabs.borrow().values() {
             let id = t.connection.borrow().id.clone();

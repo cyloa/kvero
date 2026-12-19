@@ -48,12 +48,12 @@ pub use history::{History, HistoryEntry, HistoryLimits, HistoryRun, NewHistoryEn
 pub use http::ProxyEnv;
 /// The SSH types that appear in [`PromptKind`] and [`Answer`].
 pub use kvero_ssh::{ChainHop, Destination, HopChain, HostKeyDecision, KeyboardInteractive, LoginTarget, SshEnv, UnknownHostKey};
-pub use local::{LOCAL_CONNECTION_ID, PinColumn, PinInfo, Pinned, local_connection};
+pub use local::{LOCAL_CONNECTION_ID, PinColumn, PinInfo, Pinned, Watched, local_connection};
 pub use prompt::{Answer, PromptKind};
 pub use runtime::{
     Command, Delivery, Engine, EngineOptions, Estimate, Event, ExportId, ExportSource, JobEnd, PinRequest, PinStage, RefreshId, Refusal, RunEvent, RunId,
     SessionId, Split, TabEvent, TabId, TabState, TargetColumn, TemporaryEvent, UploadEvent, UploadId, UploadPrepared, UploadSource, UploadSpec, UploadStage,
-    Uploaded, Wake,
+    Uploaded, Wake, WatchEnd, WatchEvent, WatchId, WatchRequest,
 };
 pub use script::{ScriptEvent, ScriptReason};
 pub use session::{SessionInfo, SignedIn, TxState};

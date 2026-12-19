@@ -22,6 +22,9 @@
     Only the public cloud has been tested.
   - Azure SQL's `Redirect` connection policy is not followed; if connecting through a jump host
     inside Azure, set the server's connection policy to `Proxy`.
+  - [Query Store](query-store.md) is tested with SQL Server 2017, 2022 and 2025. SQL Server 2016 and
+    Azure SQL get the texts written for them, which have not run there yet. Plans are shown as XML,
+    without a drawing.
   - Named instances behind SSH require an explicit port because SSH does not forward UDP for the
     SQL Server Browser service.
 - **Azure Monitor Logs (Application Insights and Log Analytics):**

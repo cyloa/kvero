@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use kvero_core::driver::{Engine, RunRange};
 use kvero_core::query::first_table;
-use kvero_engine::{PinInfo, PinStage};
+use kvero_engine::{PinInfo, PinStage, Watched};
 use kvero_ui::widgets::ButtonKind;
 use kvero_ui::widgets::dialog::{Block, Body};
 use kvero_ui::widgets::form::Form;
@@ -18,7 +18,8 @@ use crate::panel::{ModalReply, form_overlay};
 /// A pin's rows and age, the time range it was sent with, and its columns of exact text; the
 /// sidebar shows where it came from on a line of its own.
 pub fn describe(p: &PinInfo, now: SystemTime) -> String {
-    let mut s = format!("{} rows · {}", thousands(p.rows), age(p.pinned_at, now));
+    let of = if p.watch.is_some() { "seen" } else { "rows" };
+    let mut s = format!("{} {of} · {}", thousands(p.rows), age(p.pinned_at, now));
     if let Some(r) = &p.range {
         s.push_str(&format!(" · {}", r.label()));
     }
@@ -26,6 +27,16 @@ pub fn describe(p: &PinInfo, now: SystemTime) -> String {
         s.push_str(&format!(" · exact text: {}", p.exact_columns.join(", ")));
     }
     s
+}
+
+/// Where a pin's rows came from, for its second line: its connection, and for a watch what it
+/// looked at there.
+pub fn source(p: &PinInfo) -> String {
+    match &p.watch {
+        Some(Watched { database, query: Some(q) }) => format!("watch: who ran query {q} of {database} on {}", p.connection_name),
+        Some(Watched { database, query: None }) => format!("watch: who ran what in {database} on {}", p.connection_name),
+        None => format!("from {}", p.connection_name),
+    }
 }
 
 /// What the status bar says when a pin is in place. The time range it was sent with is said
@@ -302,6 +313,7 @@ mod tests {
             exact_columns: Vec::new(),
             range: None,
             columns: Vec::new(),
+            watch: None,
         };
         assert_eq!(describe(&p, t), "3 rows · just now");
         p.exact_columns = vec!["total".into()];

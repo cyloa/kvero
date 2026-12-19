@@ -120,6 +120,9 @@ pub enum Action {
     /// Ctrl+Shift+D: the list of time ranges (dates) of a tab on Azure Monitor Logs
     /// (PLAN-APPINSIGHTS section 3). Not Ctrl+Shift+T, which reopens a closed tab as browsers do.
     TimeRange,
+    /// Ctrl+Shift+Q: the ready queries over SQL Server's Query Store (PLAN-QUERY-STORE.md
+    /// section 3).
+    QueryStore,
     /// Ctrl+B: the sidebar folded away, or back (PLAN-AZURE-VIEW section 3), as in VS Code.
     ToggleSidebar,
     /// Ctrl+Shift+B: the Connections view; Ctrl+Shift+M: the Azure view ("Monitor"), each
@@ -162,6 +165,7 @@ pub fn action(k: &KeyInput, focus: Focus) -> Option<Action> {
                 "p" | "k" => Some(Action::Switcher),
                 "t" if shift => Some(Action::ReopenTab),
                 "d" if shift => Some(Action::TimeRange),
+                "q" if shift => Some(Action::QueryStore),
                 "b" if shift => Some(Action::ShowView(View::Connections)),
                 "m" if shift => Some(Action::ShowView(View::Azure)),
                 "b" => Some(Action::ToggleSidebar),
@@ -261,6 +265,9 @@ mod tests {
             (Input::chord("D", cs), e, Some(Action::TimeRange)),
             (Input::chord("D", cs), Focus::Results, Some(Action::TimeRange)),
             (Input::chord("D", cs), Focus::Sidebar, Some(Action::TimeRange)),
+            (Input::chord("Q", cs), e, Some(Action::QueryStore)),
+            (Input::chord("Q", cs), Focus::Sidebar, Some(Action::QueryStore)),
+            (Input::chord("q", ctrl), e, None),
             (Input::chord("b", ctrl), e, Some(Action::ToggleSidebar)),
             (Input::chord("b", ctrl), Focus::Sidebar, Some(Action::ToggleSidebar)),
             (Input::chord("B", cs), Focus::Results, Some(Action::ShowView(View::Connections))),

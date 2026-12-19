@@ -335,7 +335,7 @@ impl Asked {
 
 /// A connect context over `dir`, with `scripts` and `ssh` profiles and nothing to connect to,
 /// whose questions are answered "Run".
-fn ctx(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> ConnectCtx {
+pub(crate) fn ctx(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> ConnectCtx {
     asking(dir, scripts, ssh).0
 }
 

@@ -248,6 +248,15 @@ impl DriverSession {
         dispatch!(self, s => driver::quiet(s, sql).await)
     }
 
+    /// The rows of a query of the engine's own, as text, where the session is SQL Server's: what
+    /// a watch asks (`runtime/query_watch.rs`).
+    pub async fn texts(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>, DbError> {
+        match self {
+            DriverSession::Mssql(s) => s.query_text(sql).await,
+            _ => Err(DbError::new(Stage::Driver, "only SQL Server has a Query Store")),
+        }
+    }
+
     pub fn cancel_handle(&self) -> CancelHandle {
         dispatch!(self, s => s.cancel_handle())
     }

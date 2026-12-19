@@ -19,7 +19,7 @@ use super::azure::{AzLook, AzNode, filter_row};
 use super::{Group, Message, Note, Row, RowButtons, Section, SideContent, ZONE_GAP, coming};
 use crate::colors::look;
 use crate::fmt::ago;
-use crate::pins::{describe, describe_progress};
+use crate::pins::{describe, describe_progress, source};
 use kvero_ui::widgets::ButtonKind;
 use kvero_ui::widgets::buttons::{ButtonLook, ButtonRow, button_width, draw_button};
 
@@ -272,10 +272,10 @@ impl Painter<'_> {
         let lh = ui.line_h(Face::MonoSmall);
         let top = Rect::new(rr.x, rr.y + (rr.h - lh - ui.px(LINE_GAP) - ui.line_h(Face::Tiny)) / 2, rr.w, lh);
         icons::draw_in(c, ui, Icon::Table, top, x, ink);
-        let (sec, source) = match pinning.iter().find(|j| j.name.eq_ignore_ascii_case(name)) {
-            Some(j) => (describe_progress(j), j.connection_name.clone()),
+        let (sec, from) = match pinning.iter().find(|j| j.name.eq_ignore_ascii_case(name)) {
+            Some(j) => (describe_progress(j), format!("from {}", j.connection_name)),
             None => match pins.iter().find(|p| p.name == *name) {
-                Some(p) => (describe(p, self.now), p.connection_name.clone()),
+                Some(p) => (describe(p, self.now), source(p)),
                 None => return,
             },
         };
@@ -285,7 +285,7 @@ impl Painter<'_> {
         ui.text.draw(c, (nx, top.y), name, Face::MonoSmall, t.fg, name_room);
         let sx = (right - sw).max(nx + name_room + ui.px(GAP));
         ui.text.draw(c, (sx, ui.text_y(top, Face::Tiny)), &sec, Face::Tiny, t.fg_faint, right - sx);
-        ui.text.draw(c, (nx, top.bottom() + ui.px(LINE_GAP)), &format!("from {source}"), Face::Tiny, ink, right - nx);
+        ui.text.draw(c, (nx, top.bottom() + ui.px(LINE_GAP)), &from, Face::Tiny, ink, right - nx);
     }
 
     /// The header of the tab's zone, under a line in the environment's colour: THIS TAB and

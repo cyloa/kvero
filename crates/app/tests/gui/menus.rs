@@ -29,6 +29,7 @@ fn pin(name: &str) -> kvero_engine::PinInfo {
         exact_columns: Vec::new(),
         range: None,
         columns: Vec::new(),
+        watch: None,
     }
 }
 

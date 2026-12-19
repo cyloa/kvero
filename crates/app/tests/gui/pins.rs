@@ -190,6 +190,7 @@ fn running_a_write_again_asks_first() {
         exact_columns: Vec::new(),
         range: None,
         columns: Vec::new(),
+        watch: None,
     };
     s.event(Event::Pins(vec![pin]));
     s.sidebar_select(kvero::sidebar::Row::Pin("gone".into()));
@@ -301,6 +302,7 @@ fn a_pin_name_is_free_again_after_a_refresh_or_a_refusal() {
         exact_columns: Vec::new(),
         range: None,
         columns: Vec::new(),
+        watch: None,
     };
     r.event(Event::Pins(vec![pin("first"), pin("second")]));
 
@@ -345,6 +347,7 @@ fn pin(name: &str) -> PinInfo {
         exact_columns: Vec::new(),
         range: None,
         columns: Vec::new(),
+        watch: None,
     }
 }
 

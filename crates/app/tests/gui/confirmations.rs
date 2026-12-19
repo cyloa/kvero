@@ -39,6 +39,7 @@ fn confirmations_start_on_cancel() {
         exact_columns: Vec::new(),
         range: None,
         columns: Vec::new(),
+        watch: None,
     };
     r.event(Event::Pins(vec![pin("gone", "SELECT 1"), pin("queue", "DELETE FROM queue RETURNING *")]));
     r.sidebar_select(kvero::sidebar::Row::Pin("gone".into()));

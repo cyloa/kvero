@@ -3,7 +3,8 @@
 
 use std::sync::LazyLock;
 
-use kvero_core::driver::{ColumnKind, DbError, Engine};
+use kvero_core::driver::{ColumnKind, DbError, Engine, ErrorCode};
+use kvero_core::query_store::Status;
 use kvero_core::schema::{
     ColumnExtra, ColumnInfo, ForeignKey, IndexInfo, IndexPart, KeyKind, RoutineInfo, RoutineKind, SchemaPath, TableExtra, TableInfo, TableKind, TriggerInfo,
 };
@@ -11,6 +12,7 @@ use kvero_core::sql::{Dialect, string_literal};
 
 use super::MssqlSession;
 use crate::catalog::{Catalog, cell, fold, opt_cell};
+use crate::driver::Driver;
 
 /// `SERVERPROPERTY('EngineEdition')` of Azure SQL Database (Managed Instance is 8, a whole
 /// server like any other).
@@ -279,12 +281,48 @@ impl Catalog for MssqlSession {
         }
         Ok(out)
     }
+
+    /// The state, the version and the rights, which every login may ask; then how far the store
+    /// goes back, which needs the right to read it.
+    async fn query_store(&mut self, database: Option<&str>) -> Result<Status, DbError> {
+        let db = self.named(database);
+        let rows = match self.query_text(&Status::state_text(&db)).await {
+            Ok(rows) => rows,
+            // Invalid object name: a server from before Query Store (SQL Server 2014).
+            Err(e) if e.code == Some(ErrorCode::Number(208)) => return Ok(Status::absent(&db)),
+            Err(e) => return Err(e),
+        };
+        let mut status = Status::read(&db, rows.first().map(Vec::as_slice).unwrap_or_default());
+        if status.may_read {
+            let rows = self.query_text(&Status::reach_text(&db)).await?;
+            status.reach(rows.first().map(Vec::as_slice).unwrap_or_default());
+        }
+        // Azure SQL Database wants more for these two views than for the requests on its small
+        // tiers, and has no function that says so: they are tried.
+        if status.server.azure && status.may_see_others {
+            for view in ["sys.dm_exec_connections", "sys.dm_os_waiting_tasks"] {
+                let tried = self.query_text(&format!("SELECT TOP (1) 1 FROM {view}")).await;
+                if tried.is_err() {
+                    if !self.is_alive() {
+                        return tried.map(|_| status);
+                    }
+                    status.server.sees_waiting = false;
+                }
+            }
+        }
+        Ok(status)
+    }
 }
 
 impl MssqlSession {
     /// The database part of a three-part name, quoted: the one asked for, else the current one.
     fn catalog(&self, database: Option<&str>) -> String {
-        Engine::Mssql.quote(database.or(self.database.as_deref()).unwrap_or("master"))
+        Engine::Mssql.quote(&self.named(database))
+    }
+
+    /// `database`, else the one the session works in.
+    fn named(&self, database: Option<&str>) -> String {
+        database.or(self.database.as_deref()).unwrap_or("master").to_string()
     }
 }
 

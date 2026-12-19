@@ -9,6 +9,7 @@ use std::time::Instant;
 use kvero_core::config::{McpAccess, scripts_before};
 use kvero_core::export::{CsvOptions, RowFormat};
 use kvero_core::query::refine::{How, Value, path_text, refine};
+use kvero_core::query_store::Span;
 use kvero_core::upload::Dialect;
 use kvero_core::value::Cell;
 use kvero_engine::{TabId, TxState};
@@ -27,6 +28,7 @@ use crate::tab::{News, NoResult, QueryTab};
 use super::AppState;
 use super::chart::ChartCmd;
 use super::operation::operation_query;
+use super::query_store::{Ask, StoreOf};
 use super::tab_menu::Closing;
 
 /// What a menu item's command acts on, which still has to show when the item is chosen. A menu
@@ -121,6 +123,9 @@ pub(super) enum MenuCmd {
     /// Node `.0` of the schema tree: its name into the editor, or onto the clipboard.
     InsertName(u64),
     CopyName(u64),
+    /// Node `.0` of the schema tree, a line of a Query Store: its query opened and run, or its
+    /// script written into a tab.
+    OpenStoreNode(u64),
     RefreshSchema,
     CopyCells(RowFormat),
     CopyColumnName,
@@ -190,6 +195,31 @@ pub(super) enum MenuCmd {
     /// "Show this operation" on a row of a result on Azure Monitor Logs: the query that lists
     /// the items of the row's operation, made when the menu opened.
     ShowOperation(String),
+    /// What is asked about the query of a row of a result over a Query Store.
+    AskStore(StoreOf, Ask),
+    /// "Catch every run…" for the query a watch looks at, whatever result the tab shows.
+    CatchWatched(StoreOf, i64),
+    /// The recorded text of query `query`, in a tab of its own.
+    OpenStoreText {
+        of: StoreOf,
+        query: i64,
+        text: String,
+    },
+    /// Who ran it, from the watch in this table of Local.
+    WhoRan(String),
+    StopWatch,
+    /// Clears the message that a watch ended.
+    WatchRead,
+    /// Shows that message whole.
+    WatchReason,
+    /// Searches for `piece` of a statement in the telemetry of a connection still to be chosen.
+    FindInLogs {
+        query: i64,
+        piece: String,
+        ago: String,
+    },
+    /// The range over a Query Store that stands in the statement under the caret, picked anew.
+    StoreRange(Span),
     /// A starter query from the editor's menu, by its text.
     InsertStarter(&'static str),
 }
@@ -221,7 +251,7 @@ fn written_label(written: &str, how: How) -> (String, Option<String>) {
 }
 
 /// An item labelled `label`, with the key that does the same, doing `cmd`.
-fn item(label: &str, hint: &str, cmd: MenuCmd) -> Entry<MenuCmd> {
+pub(super) fn item(label: &str, hint: &str, cmd: MenuCmd) -> Entry<MenuCmd> {
     Entry::Item(MenuItem::new(label, hint), cmd)
 }
 
@@ -330,6 +360,11 @@ impl AppState {
             ],
             Row::Section(Section::Azure) if self.conns.azure(kvero_core::config::Cloud::Global).is_some() => self.azure_header_menu(at),
             Row::Az(r) => self.azure_menu(&r.node, at),
+            Row::Pin(name) if self.pins.get(&name).is_some_and(|p| p.watch.is_some()) => {
+                let label = if takes_upload { "Upload into this tab…" } else { "Upload to…" };
+                let upload = item(label, "", MenuCmd::UploadPin { name: name.clone(), here: takes_upload });
+                self.watch_pin_menu(&name, upload)
+            }
             Row::Pin(name) => vec![
                 item("Query in a Local tab", "Enter", MenuCmd::QueryPin(name.clone())),
                 item("Refresh", "", MenuCmd::RefreshPins(vec![name.clone()])),
@@ -453,12 +488,17 @@ impl AppState {
     }
 
     /// The menu of node `node` of the schema tree of `connection` at `at`; a table's starts
-    /// with its first rows (`first_rows`, what that entry is called), which it highlights.
-    pub(super) fn schema_menu(&mut self, connection: &str, node: u64, first_rows: Option<&str>, named: bool, at: (i32, i32)) {
+    /// with its first rows (`first_rows`, what that entry is called), which it highlights, and
+    /// that of a line of a Query Store with what Enter does there (`opens`).
+    pub(super) fn schema_menu(&mut self, connection: &str, node: u64, first_rows: Option<&str>, opens: Option<&str>, named: bool, at: (i32, i32)) {
         let mut entries = Vec::new();
         let is_table = first_rows.is_some();
         if let Some(label) = first_rows {
             entries.push(item(label, "", MenuCmd::SelectFirstRows(node)));
+        }
+        if let Some(label) = opens {
+            entries.push(item(label, "Enter", MenuCmd::OpenStoreNode(node)));
+            entries.push(Entry::Separator);
         }
         if named {
             entries.push(item("Insert the name", "Enter", MenuCmd::InsertName(node)));
@@ -546,6 +586,10 @@ impl AppState {
             if let Some((_, query)) = r.row_at(r.grid.cursor().row).and_then(|row| operation_query(self.tabs.active(), row, self.wall())) {
                 entries.push(item("Show this operation", "", MenuCmd::ShowOperation(query)));
             }
+            // SQL Server's Query Store: the questions about the cursor's row's query.
+            if let Some(row) = r.row_at(r.grid.cursor().row) {
+                entries.extend(self.store_entries(row, &mut tips));
+            }
             entries.push(Entry::Separator);
         }
         // A Local result goes to a server's temporary table (PLAN-UPLOAD).
@@ -589,6 +633,10 @@ impl AppState {
                 // On the line of the operation's id (Azure Monitor Logs): its items, in a new tab.
                 if let Some((_, query)) = operation_query(t, result_row, self.wall()).filter(|(id_col, _)| *id_col == col) {
                     entries.push(item("Show this operation", "", MenuCmd::ShowOperation(query)));
+                }
+                // On the line of a query's number: what can be asked about it.
+                if r.set.columns()[col].name.eq_ignore_ascii_case("query_id") {
+                    entries.extend(self.store_entries(result_row, &mut tips));
                 }
             }
             At::Inner(path) => {
@@ -746,6 +794,9 @@ impl AppState {
             MenuCmd::SelectFirstRows(node) => self.select_first_rows(host, node, now),
             MenuCmd::InsertName(node) => self.insert_schema_name(host, node),
             MenuCmd::CopyName(node) => self.copy_schema_name(host, node, now),
+            MenuCmd::OpenStoreNode(node) => {
+                self.store_node_chosen(host, node, now);
+            }
             MenuCmd::RefreshSchema => self.refresh_schema(now),
             MenuCmd::CopyCells(format) => self.copy_cells(host, format, now),
             MenuCmd::CopyColumnName => self.copy_column_name(host, now),
@@ -795,6 +846,15 @@ impl AppState {
             MenuCmd::CopyText { text, what } => self.copy_and_note(host, &text, &what, now),
             MenuCmd::Refine { from, to, written } => self.refine_query(host, &from, &to, &written, now),
             MenuCmd::ShowOperation(query) => self.show_operation(host, &query, now),
+            MenuCmd::AskStore(of, ask) => self.store_item_chosen(host, of, ask, now),
+            MenuCmd::CatchWatched(of, query) => self.ask_of_store(host, of, Ask::Catch(query), now),
+            MenuCmd::OpenStoreText { of, query, text } => self.open_recorded_text(host, &of, query, &text, now),
+            MenuCmd::WhoRan(table) => self.open_who_ran(host, &table, now),
+            MenuCmd::StopWatch => self.stop_watch(),
+            MenuCmd::WatchRead => self.watch_read(),
+            MenuCmd::WatchReason => self.show_watch_reason(host),
+            MenuCmd::FindInLogs { query, piece, ago } => self.find_in_logs(host, query, piece, ago, now),
+            MenuCmd::StoreRange(span) => self.pick_store_range(host, span, now),
             MenuCmd::InsertStarter(text) => self.insert_starter(host, text),
         }
     }

@@ -853,4 +853,4 @@ impl Drop for Child {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

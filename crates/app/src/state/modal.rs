@@ -80,6 +80,8 @@ pub enum Confirm {
         upload: kvero_engine::UploadId,
         decided: Box<Decided>,
     },
+    /// Looking up who runs a database's queries, which records people.
+    Watch(Box<kvero_engine::WatchRequest>),
     /// Refreshing pins whose SQL does more than read: refreshing runs it again.
     RefreshPins {
         names: Vec<String>,
@@ -173,6 +175,11 @@ pub enum Modal {
     },
     /// A tab found by typing (Ctrl+Shift+O).
     TabFinder(Box<super::tab_menu::TabFinder>),
+    /// The ready queries over a SQL Server database's Query Store (Ctrl+Shift+Q).
+    StoreList(Box<super::query_store::StoreList>),
+    /// The Azure Monitor Logs connections, one of which a query of a Query Store is looked for
+    /// on.
+    LogsList(Box<super::query_store::LogsList>),
     /// The Azure Monitor Logs targets the account can read, over the connection form that
     /// opened it ("Find…").
     FindTarget(Box<TargetFinder>),
@@ -200,6 +207,8 @@ impl Modal {
             Modal::Upload(f) => f.as_mut(),
             Modal::Rename { edit, .. } => edit.as_mut(),
             Modal::TabFinder(f) => f.palette.as_mut(),
+            Modal::StoreList(l) => l.palette.as_mut(),
+            Modal::LogsList(l) => l.palette.as_mut(),
             Modal::FindTarget(f) => f.palette.as_mut(),
         }
     }
@@ -216,6 +225,8 @@ impl Modal {
             Modal::History(h) => h.palette.animating(),
             Modal::UploadPick(p) => p.palette.animating(),
             Modal::TabFinder(f) => f.palette.animating(),
+            Modal::StoreList(l) => l.palette.animating(),
+            Modal::LogsList(l) => l.palette.animating(),
             Modal::FindTarget(f) => f.palette.animating(),
             _ => false,
         }
@@ -383,6 +394,10 @@ enum Then {
     Renamed(TabId, String),
     /// A tab found by typing, to show.
     GoToTab(TabId),
+    /// A line of the list over a Query Store.
+    StoreLine(usize),
+    /// A line of the connections to look for a query on.
+    LogsLine(usize),
     /// An Azure Monitor Logs target chosen from the list of "Find…", for the form under it.
     TargetChosen(Box<kvero_engine::AzureResource>),
 }
@@ -437,6 +452,16 @@ impl AppState {
             },
             Modal::TabFinder(f) => match f.palette.handle(&mut ui, host, input) {
                 Reply::Action(PaletteAction::Chosen { index, .. }) => f.tab(index).map_or(Then::Close, Then::GoToTab),
+                Reply::Action(PaletteAction::Closed) => Then::Close,
+                r => Then::Redraw(r.redraw()),
+            },
+            Modal::StoreList(l) => match l.palette.handle(&mut ui, host, input) {
+                Reply::Action(PaletteAction::Chosen { index, .. }) => Then::StoreLine(index),
+                Reply::Action(PaletteAction::Closed) => Then::Close,
+                r => Then::Redraw(r.redraw()),
+            },
+            Modal::LogsList(l) => match l.palette.handle(&mut ui, host, input) {
+                Reply::Action(PaletteAction::Chosen { index, .. }) => Then::LogsLine(index),
                 Reply::Action(PaletteAction::Closed) => Then::Close,
                 r => Then::Redraw(r.redraw()),
             },
@@ -526,6 +551,8 @@ impl AppState {
                 self.pop_modal(host);
                 self.activate(host, tab);
             }
+            Then::StoreLine(index) => self.store_line_chosen(host, index, now),
+            Then::LogsLine(index) => self.logs_line_chosen(host, index, now),
             Then::TargetChosen(r) => {
                 self.pop_modal(host);
                 self.target_chosen(host, &r);
@@ -599,6 +626,10 @@ impl AppState {
             p.name_problem("a pin of this name is still being made: wait for it, or stop it in the list first");
             return p.focus_problem(host);
         }
+        if self.pins.is_watch(&name) {
+            p.name_problem("a watch keeps what it saw under this name: choose another one");
+            return p.focus_problem(host);
+        }
         let pin = PinRequest { name: p.name(), connection: p.connection.clone(), sql: p.sql.clone(), trim_trailing_spaces: p.trim(), range: p.range };
         let tab = p.tab;
         self.pop_modal(host);
@@ -616,6 +647,7 @@ impl AppState {
         match what {
             Confirm::Transaction(then) => self.transaction_chosen(host, then, choice == Choice::Commit, now),
             Confirm::RefreshPins { names, then } => self.send_refresh(names, then),
+            Confirm::Watch(what) => self.start_watch(*what, now),
             Confirm::Run { tab, run } => {
                 self.send_run(tab, run);
             }

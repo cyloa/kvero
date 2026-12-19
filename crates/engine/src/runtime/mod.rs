@@ -29,7 +29,8 @@
 //! kinds, the user's and the client's, with `grid` taking their output to the UI; `schema` is
 //! the schema session's task; `pins` pins results into Local and refreshes them; `export` writes
 //! results into files; `upload` sends the rows of a Local query into a temporary table of a
-//! server tab's session. `job` is what those jobs share: the ticket that cancels one, how one
+//! server tab's session; `query_watch` looks once a second who runs the queries of a SQL Server
+//! database, while the user has it watch. `job` is what those jobs share: the ticket that cancels one, how one
 //! stops and ends ([`JobEnd`]), its progress, and the sessions of their own.
 
 mod core;
@@ -38,6 +39,7 @@ mod grid;
 mod job;
 mod pins;
 mod protocol;
+mod query_watch;
 mod run;
 mod schema;
 mod tab;
@@ -63,7 +65,8 @@ use crate::http::ProxyEnv;
 
 pub use protocol::{
     Command, Delivery, Estimate, Event, ExportId, ExportSource, JobEnd, PinRequest, PinStage, RefreshId, Refusal, RunEvent, RunId, SessionId, Split, TabEvent,
-    TabId, TabState, TargetColumn, TemporaryEvent, UploadEvent, UploadId, UploadPrepared, UploadSource, UploadSpec, UploadStage, Uploaded, Wake,
+    TabId, TabState, TargetColumn, TemporaryEvent, UploadEvent, UploadId, UploadPrepared, UploadSource, UploadSpec, UploadStage, Uploaded, Wake, WatchEnd,
+    WatchEvent, WatchId, WatchRequest,
 };
 
 /// How to start the engine.
@@ -93,6 +96,8 @@ pub struct EngineOptions {
     pub scratch_dir: PathBuf,
     /// Overrides [`Settings::paused_timeout`], whose unit is minutes, for tests.
     pub paused_timeout: Option<Duration>,
+    /// Overrides how long a watch runs at most ([`Command::Watch`]), an hour, for tests.
+    pub watch_for: Option<Duration>,
     /// The proxy for HTTPS (Azure Monitor Logs): `HTTPS_PROXY` and `NO_PROXY` as the app's
     /// environment has them, none in a test unless it sets one.
     pub proxy: ProxyEnv,
@@ -121,6 +126,7 @@ impl EngineOptions {
             history_limits: HistoryLimits::default(),
             scratch_dir: kvero_platform::paths::runtime_dir(),
             paused_timeout: None,
+            watch_for: None,
             proxy: ProxyEnv::from_env(),
             wake,
             #[cfg(feature = "testing")]
@@ -155,6 +161,7 @@ impl EngineOptions {
             history_limits: HistoryLimits::default(),
             scratch_dir: dir.join("run"),
             paused_timeout: None,
+            watch_for: None,
             proxy: ProxyEnv::none(),
             wake: Arc::new(|| {}),
             #[cfg(feature = "testing")]

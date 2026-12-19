@@ -148,13 +148,14 @@ impl AppState {
             SideAction::Activate(Row::Pin(name), _) if self.pins.get(&name).is_none() => {
                 self.note(format!("{name} is still being pinned"), false, now);
             }
+            SideAction::Activate(Row::Pin(name), _) if self.pins.get(&name).is_some_and(|p| p.watch.is_some()) => self.open_who_ran(host, &name, now),
             SideAction::Activate(Row::Pin(name), _) => self.query_pin(host, &name),
             SideAction::Activate(Row::History(id), new_tab) => self.side_history_chosen(host, id, new_tab, now),
             SideAction::Delete(Row::Conn { id, .. }) => self.confirm_delete(host, &id),
             SideAction::Delete(Row::Pin(name)) if self.pins.is_pinning(&name) => self.cancel_pin(&name),
             SideAction::Delete(Row::Pin(name)) => self.confirm_drop(host, &name),
             SideAction::Edit(Row::Conn { id, .. }) => self.edit_connection(host, &id, false),
-            SideAction::Tree(a) => self.tree_action(host, a),
+            SideAction::Tree(a) => self.tree_action(host, a, now),
             SideAction::LoadSchema => self.load_schema_roots(true),
             SideAction::Activate(Row::Az(AzRow { node: AzNode::Resource(id), .. }), alt) => self.open_connection(host, &id, alt),
             SideAction::Folded => {

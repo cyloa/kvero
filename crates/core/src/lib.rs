@@ -12,6 +12,7 @@ pub mod export;
 pub mod kql;
 pub mod local;
 pub mod query;
+pub mod query_store;
 pub mod result;
 pub mod schema;
 pub mod secrets;

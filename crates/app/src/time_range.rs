@@ -8,6 +8,7 @@ use std::time::SystemTime;
 
 use kvero_core::driver::{AbsoluteRange, TimeRange, UtcTime};
 use kvero_core::kql::InQuery;
+use kvero_core::query_store::InText;
 use kvero_engine::TabId;
 use kvero_ui::canvas::{Canvas, Rect};
 use kvero_ui::icons::{self, Dir, Icon};
@@ -230,6 +231,16 @@ pub fn bar_text(chosen: TimeRange, filtered: Option<InQuery>) -> BarText {
             from_query: false,
         },
         None => BarText { label: title(&chosen), why: None, from_query: false },
+    }
+}
+
+/// What the bar shows over a statement that reads SQL Server's Query Store, whose range stands in
+/// its text (PLAN-QUERY-STORE.md section 3): the one it has, or that it sets its times itself,
+/// where there is nothing to pick.
+pub fn store_bar_text(here: InText) -> BarText {
+    match here {
+        InText::Last(span) => BarText { label: span.label(), why: None, from_query: false },
+        InText::Own => BarText { label: title(&TimeRange::Query), why: Some("its times are in its text".to_string()), from_query: true },
     }
 }
 

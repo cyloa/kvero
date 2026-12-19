@@ -97,6 +97,7 @@ fn pin_info(name: &str) -> PinInfo {
         exact_columns: Vec::new(),
         range: None,
         columns: Vec::new(),
+        watch: None,
     }
 }
 

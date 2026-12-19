@@ -25,6 +25,7 @@ use kvero_core::config::{Connection, SshProfile};
 use kvero_core::driver::{Engine, RangeAsk, RunRange, Summary, TimeRange};
 use kvero_core::kql::InQuery;
 use kvero_core::query::{self, Kept};
+use kvero_core::query_store::{self, InText};
 use kvero_core::result::ResultState;
 use kvero_engine::{RunId, SessionId, SessionInfo, Split, TabId, TabState, TxState};
 use kvero_ui::widgets::editor::Editor;
@@ -148,6 +149,9 @@ pub struct QueryTab {
     /// as read for the editor's version, caret and selection then: read again only when one of
     /// them changed, not at every frame.
     in_query: Cell<Option<(InQueryAt, Option<InQuery>)>>,
+    /// The range over a Query Store that stands in the statement Run would send
+    /// ([`QueryTab::store_range_here`]), kept as `in_query` is.
+    store_range: Cell<Option<(InQueryAt, Option<InText>)>>,
     /// Whether the tab's results open as charts, and the kind last picked for them.
     pub(crate) chart: crate::results::chart::TabChart,
     /// A run of a zoomed chart's block over its zoom (Alt+Enter), the place among the run's
@@ -443,6 +447,7 @@ impl QueryTab {
             kind,
             time_range: profile_range(&connection),
             in_query: Cell::new(None),
+            store_range: Cell::new(None),
             connection,
             editor,
             output: TabOutput::default(),
@@ -575,8 +580,7 @@ impl QueryTab {
         if self.time_range.is_none_or(|r| r == TimeRange::Query) {
             return None;
         }
-        let field = self.editor.field();
-        let at = (field.version(), field.offset_of(field.cursor()), field.selection().map(|(a, b)| (field.offset_of(a), field.offset_of(b))));
+        let at = self.in_query_at();
         if let Some((was, column)) = self.in_query.get()
             && was == at
         {
@@ -590,6 +594,34 @@ impl QueryTab {
             kvero_core::kql::time_filters(batches.iter().filter_map(|b| b.sent(&r.sql)))
         });
         self.in_query.set(Some((at, found)));
+        found
+    }
+
+    /// Where the editor stands now, for what is read off the text Run would send.
+    fn in_query_at(&self) -> InQueryAt {
+        let field = self.editor.field();
+        (field.version(), field.offset_of(field.cursor()), field.selection().map(|(a, b)| (field.offset_of(a), field.offset_of(b))))
+    }
+
+    /// The time range that stands in the statement under the caret (or in the selection), where
+    /// it reads SQL Server's Query Store ([`query_store::range_of`]): what the bar over the
+    /// editor shows, and its list changes in the text. `None` on an MCP tab, whose text is the
+    /// agent's, and where the statement has none.
+    pub fn store_range_here(&self) -> Option<InText> {
+        if self.engine() != Engine::Mssql || self.is_mcp() {
+            return None;
+        }
+        let at = self.in_query_at();
+        if let Some((was, range)) = self.store_range.get()
+            && was == at
+        {
+            return range;
+        }
+        // Reading the statements of a long script takes a while: most name no such view.
+        let text = self.editor.field().text().to_ascii_lowercase();
+        let found = text.contains("query_store_").then(|| self.run_text(false)).flatten();
+        let found = found.filter(|r| query_store::reads(&r.sql).is_some()).and_then(|r| query_store::range_of(&r.sql));
+        self.store_range.set(Some((at, found)));
         found
     }
 

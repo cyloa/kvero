@@ -10,6 +10,7 @@ use kvero_core::config::azure::{AzAccounts, PartAnswer, ScriptScope};
 use kvero_core::config::{self, Cloud, Connection, Settings};
 use kvero_core::driver::{Column, DbError, Engine, FromSchema, Message, QueryStats, RangeAsk, RunRange, Stage, Summary};
 use kvero_core::export::{ExportFile, RowFormat};
+use kvero_core::query_store::{QueryHash, Server};
 use kvero_core::result::chart::Render;
 use kvero_core::result::{Chunk, ResultSet, ResultState};
 use kvero_core::schema::{SchemaPart, SchemaRequest};
@@ -46,6 +47,9 @@ pub type ExportId = u64;
 /// One upload (PLAN-UPLOAD), numbered by the application in [`Command::PrepareUpload`]; every
 /// [`Event::Upload`] of it carries the number back.
 pub type UploadId = u64;
+/// One watch of who runs a database's queries, numbered by the application in
+/// [`Command::Watch`]; every [`Event::Watching`] of it carries the number back.
+pub type WatchId = u64;
 /// Called after every event, from the core thread: wakes the UI's event loop.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -64,6 +68,46 @@ pub struct PinRequest {
     /// the same fixed range, so it gets the rows the grid shows, and a refresh makes a new one
     /// from the range as chosen. `None` for the other engines.
     pub range: Option<RunRange>,
+}
+
+/// What a watch looks at ([`Command::Watch`], PLAN-QUERY-STORE.md section 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchRequest {
+    /// The id of a SQL Server connection.
+    pub connection: String,
+    pub database: String,
+    /// The one Query Store query it looks for, or else everything that runs in the database.
+    pub query: Option<i64>,
+    /// What the server is, as its Query Store's state said.
+    pub server: Server,
+}
+
+/// Something of a watch ([`Event::Watching`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchEvent {
+    /// Its session is open and its tables are in Local, the samples' under this name; it is
+    /// among the pins from now on ([`PinInfo::watch`]).
+    Started { table: String },
+    /// It looked `samples` times by now and saw `rows` requests, which are in its table as soon
+    /// as nothing else writes into Local.
+    Sampled { samples: u64, rows: u64 },
+    /// It is over; nothing more of it comes. Its tables stay, if it got to make them.
+    Ended(WatchEnd),
+}
+
+/// Why a watch is over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchEnd {
+    /// [`Command::StopWatch`], another [`Command::Watch`], or its table was dropped.
+    Stopped,
+    /// It ran for as long as a watch does, an hour.
+    TimeUp,
+    /// Its connection's profile changed or went: what it connected with is no longer what the
+    /// connection says.
+    ProfileChanged,
+    /// Its session could not be opened or was lost, the server did not answer in time, or Local
+    /// could not keep what it saw.
+    Failed(DbError),
 }
 
 /// Where the rows of an upload come from ([`Command::PrepareUpload`]).
@@ -363,6 +407,16 @@ pub enum Command {
     /// Drops a pinned table. A pin or refresh of it under way is stopped first, and its
     /// [`Event::PinDone`] says the table was dropped.
     DropPin { name: String },
+    /// Looks once a second who runs the queries of a SQL Server database, on a session of its own,
+    /// and keeps what it saw in two tables of Local, until [`Command::StopWatch`], for an hour at
+    /// most: [`Event::Watching`]. It ends when its session is lost or its profile changes, and
+    /// never connects a second time. There is one at a time: a second ends the first.
+    Watch { watch: WatchId, what: WatchRequest },
+    /// Ends watch `watch`; its tables stay.
+    StopWatch { watch: WatchId },
+    /// Asks the connection's schema session for the hash of a Query Store query, which the
+    /// script of an event session names: [`Event::QueryHashed`].
+    HashQuery { job: u64, connection: String, database: String, query: i64, server: Server },
     /// Writes the rows of `source` as `format` into `file`, the export's temporary file, which
     /// takes its target's place once they are all there. The application creates the file, so
     /// that one that cannot be made is said in the export dialog. A writer thread formats and
@@ -519,6 +573,16 @@ pub enum Event {
     RefreshDone {
         refresh: RefreshId,
         end: JobEnd<()>,
+    },
+    /// Something of watch `watch`.
+    Watching {
+        watch: WatchId,
+        event: WatchEvent,
+    },
+    /// The answer to [`Command::HashQuery`]; `None` for a query the store does not have.
+    QueryHashed {
+        job: u64,
+        result: Result<Option<QueryHash>, DbError>,
     },
     /// The rows export `export` has written so far, told about ten times a second while they
     /// come.

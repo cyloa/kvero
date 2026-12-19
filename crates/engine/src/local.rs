@@ -31,12 +31,13 @@ use kvero_core::driver::{Column, ColumnKind, DbError, Engine, Flow, FromSchema, 
 use kvero_core::local::{
     LOCAL_EXACT_FUNCTION, LOCAL_EXACT_TYPE, LocalValue, local_column_type_of, local_exact_text, local_exact_value, local_may_need_exact, local_value,
 };
+use kvero_core::query_store::watch::{self, Seen};
 use kvero_core::result::Chunk;
 use kvero_core::upload::{FRAC_DIGITS_FUNCTION, INT_DIGITS_FUNCTION, digits};
 use kvero_core::value::Cell;
-use rusqlite::OpenFlags;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
+use rusqlite::{OpenFlags, TransactionBehavior};
 use tokio::sync::oneshot;
 
 use crate::sqlite::{Options, open_connection};
@@ -153,7 +154,36 @@ const TMP_PREFIX: &str = "_kvero_pin_tmp_";
 /// ASCII letters, and two pins whose names differ only in it would otherwise write into one.
 static PIN_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// A pinned result: where it came from, so it can be refreshed, and what it holds.
+/// What a watch looked at ([`crate::Command::Watch`]), whose table stands among the pins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Watched {
+    pub database: String,
+    /// The one query it looked for; `None` for all that ran in the database.
+    pub query: Option<i64>,
+}
+
+/// What a watch saw at one look, and what it learned since of the statements it saw before, for
+/// its tables ([`Local::keep_watched`]).
+#[derive(Debug, Default)]
+pub(crate) struct Look {
+    /// When it looked, in UTC as SQLite writes a time, and the seconds the look stands for.
+    pub time_utc: String,
+    pub seconds: f64,
+    /// Each request, with the number of its statement and its query where that is known.
+    pub seen: Vec<(Seen, i64, Option<i64>)>,
+    /// The statements seen for the first time, by their number.
+    pub statements: Vec<(i64, String)>,
+    /// Which query a statement of an earlier look is.
+    pub queries: Vec<(i64, i64)>,
+}
+
+/// The index of a watch's samples `table` by their statement.
+fn watch_index(table: &str) -> String {
+    format!("{table}_statement")
+}
+
+/// A pinned result: where it came from, so it can be refreshed, and what it holds. A watch's
+/// table is one too, of a kind of its own ([`PinInfo::watch`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinInfo {
     /// The table name in Local.
@@ -174,6 +204,9 @@ pub struct PinInfo {
     /// The table's columns with their types on the source server, in their order: an upload
     /// of the pin to a server of the source's engine offers those types (PLAN-UPLOAD section 4).
     pub columns: Vec<PinColumn>,
+    /// The table holds what a watch saw: it has no SQL to run again, so no refresh, and a second
+    /// table beside it has the statements ([`kvero_core::query_store::watch::texts_table`]).
+    pub watch: Option<Watched>,
 }
 
 /// A column of a pinned table: its name in Local and its type as the source server named it.
@@ -228,8 +261,21 @@ enum WriteOp {
         reply: oneshot::Sender<Result<Pinned, DbError>>,
     },
     Drop {
-        name: String,
+        names: Vec<String>,
         reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    /// Makes the tables of a watch of `database` under the first name that is free, and says it.
+    Watch {
+        database: String,
+        taken: Vec<String>,
+        reply: oneshot::Sender<Result<String, DbError>>,
+    },
+    /// Adds what a watch saw to its tables.
+    Looks {
+        table: String,
+        looks: Vec<Look>,
+        wait: Duration,
+        reply: oneshot::Sender<Result<Vec<Look>, DbError>>,
     },
 }
 
@@ -308,10 +354,28 @@ impl Local {
         })
     }
 
-    /// Drops a pinned table.
-    pub async fn drop_table(&self, name: &str) -> Result<(), DbError> {
+    /// Drops the tables of a pin or a watch.
+    pub async fn drop_tables(&self, names: Vec<String>) -> Result<(), DbError> {
+        self.written(|reply| WriteOp::Drop { names, reply }).await
+    }
+
+    /// Makes the two tables of a watch of `database`: the samples' is named as the result says,
+    /// the first of its names that is no table yet and not among `taken`, the pins' under way.
+    pub(crate) async fn begin_watch(&self, database: &str, taken: Vec<String>) -> Result<String, DbError> {
+        self.written(|reply| WriteOp::Watch { database: database.to_string(), taken, reply }).await
+    }
+
+    /// Adds what a watch saw at `looks` to its tables, all of them or none. Returns those that are
+    /// still to be added: all of them where something else writes into Local and does not end
+    /// within `wait`, so that a watch neither stops for it nor loses them.
+    pub(crate) async fn keep_watched(&self, table: &str, looks: Vec<Look>, wait: Duration) -> Result<Vec<Look>, DbError> {
+        self.written(|reply| WriteOp::Looks { table: table.to_string(), looks, wait, reply }).await
+    }
+
+    /// Has the writer do `op` and waits for its answer.
+    async fn written<T>(&self, op: impl FnOnce(oneshot::Sender<Result<T, DbError>>) -> WriteOp) -> Result<T, DbError> {
         let (reply, rx) = oneshot::channel();
-        if !self.send(WriteOp::Drop { name: name.to_string(), reply }) {
+        if !self.send(op(reply)) {
             return Err(writer_gone());
         }
         rx.await.map_err(|_| writer_gone())?
@@ -347,6 +411,11 @@ fn remove_logs(path: &Path) {
 
 fn writer_gone() -> DbError {
     DbError::new(Stage::Driver, "the Local writer has stopped")
+}
+
+/// Whether `e` says that another session writes into the file, which ends.
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
 }
 
 fn sql_error(e: rusqlite::Error) -> DbError {
@@ -431,9 +500,20 @@ impl Writer {
                 WriteOp::Finish { table, name, cancelled, late, reply } => {
                     let _ = reply.send(self.finish(&table, &name, cancelled, late.as_deref()));
                 }
-                WriteOp::Drop { name, reply } => {
-                    let sql = format!("DROP TABLE IF EXISTS {}", Engine::Sqlite.quote_ident(&name));
+                WriteOp::Drop { names, reply } => {
+                    let sql: String = names.iter().map(|n| format!("DROP TABLE IF EXISTS {};", Engine::Sqlite.quote_ident(n))).collect();
                     let _ = reply.send(self.conn.execute_batch(&sql).map_err(sql_error));
+                }
+                WriteOp::Watch { database, taken, reply } => {
+                    let _ = reply.send(self.begin_watch(&database, &taken).map_err(sql_error));
+                }
+                WriteOp::Looks { table, looks, wait, reply } => {
+                    let left = match self.keep_watched(&table, &looks, wait) {
+                        Ok(()) => Ok(Vec::new()),
+                        Err(e) if is_busy(&e) => Ok(looks),
+                        Err(e) => Err(sql_error(e)),
+                    };
+                    let _ = reply.send(left);
                 }
             }
         }
@@ -508,6 +588,70 @@ impl Writer {
                 false
             }
         }
+    }
+
+    /// [`Local::begin_watch`]. The statements stand in a table of their own, each once: a sample
+    /// a second of a long one would fill the file with its text. A failure leaves no transaction
+    /// open behind it, which the writer's next one would be part of.
+    fn begin_watch(&mut self, database: &str, taken: &[String]) -> rusqlite::Result<String> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut n = 0;
+        let table = loop {
+            n += 1;
+            let name = watch::table_name(database, n);
+            let texts = watch::texts_table(&name);
+            let there: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name COLLATE NOCASE IN (?1, ?2, ?3))",
+                [&name, &texts, &watch_index(&name)],
+                |r| r.get(0),
+            )?;
+            if !there && !taken.iter().any(|t| t.eq_ignore_ascii_case(&name) || t.eq_ignore_ascii_case(&texts)) {
+                break name;
+            }
+        };
+        let q = |s: &str| Engine::Sqlite.quote_ident(s).into_owned();
+        let (samples, texts, index) = (q(&table), q(&watch::texts_table(&table)), q(&watch_index(&table)));
+        tx.execute_batch(&format!(
+            "CREATE TABLE {samples} (time_utc TEXT, seconds REAL, login TEXT, original_login TEXT, computer TEXT, program TEXT, address TEXT, \
+             context TEXT, session INTEGER, query_id INTEGER, statement INTEGER, request_ms INTEGER, wait TEXT, blocked_by TEXT); \
+             CREATE INDEX {index} ON {samples} (statement); CREATE TABLE {texts} (statement INTEGER PRIMARY KEY, query_id INTEGER, text TEXT);"
+        ))?;
+        tx.commit()?;
+        Ok(table)
+    }
+
+    /// [`Local::keep_watched`]: it waits for another writer as long as `wait`, and the writer's
+    /// own wait is as before afterwards.
+    fn keep_watched(&mut self, table: &str, looks: &[Look], wait: Duration) -> rusqlite::Result<()> {
+        let usual: u32 = self.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+        self.conn.busy_timeout(wait)?;
+        let r = self.add_looks(table, looks);
+        self.conn.busy_timeout(Duration::from_millis(usual.into()))?;
+        r
+    }
+
+    fn add_looks(&mut self, table: &str, looks: &[Look]) -> rusqlite::Result<()> {
+        let q = |s: &str| Engine::Sqlite.quote_ident(s).into_owned();
+        let (samples, texts) = (q(table), q(&watch::texts_table(table)));
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for look in looks {
+            let mut add = tx.prepare(&format!("INSERT INTO {texts} (statement, text) VALUES (?1, ?2)"))?;
+            for (statement, text) in &look.statements {
+                add.execute(rusqlite::params![statement, text])?;
+            }
+            let mut add = tx.prepare(&format!("INSERT INTO {samples} VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"))?;
+            for (s, statement, query) in &look.seen {
+                add.execute(rusqlite::params![
+                    look.time_utc, look.seconds, s.login, s.original_login, s.computer, s.program, s.address, s.context, s.session, query, statement,
+                    s.request_ms, s.wait, s.blocked_by
+                ])?;
+            }
+            for (statement, query) in &look.queries {
+                tx.execute(&format!("UPDATE {texts} SET query_id = ?2 WHERE statement = ?1"), [statement, query])?;
+                tx.execute(&format!("UPDATE {samples} SET query_id = ?2 WHERE statement = ?1 AND query_id IS NULL"), [statement, query])?;
+            }
+        }
+        tx.commit()
     }
 
     fn finish(&mut self, table: &str, name: &str, cancelled: bool, late: Option<&[FromSchema]>) -> Result<Pinned, DbError> {

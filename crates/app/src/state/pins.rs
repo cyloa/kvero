@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use kvero_core::driver::DbError;
 use kvero_core::query::is_plain_read;
+use kvero_core::query_store::watch::texts_table;
 use kvero_engine::{Command, JobEnd, LOCAL_CONNECTION_ID, PinInfo, PinStage, RefreshId, RunId, SessionId, TabId};
 use kvero_ui::widgets::{ButtonKind, Host};
 
@@ -63,9 +64,26 @@ impl Pins {
         self.list.iter().find(|p| p.name == name)
     }
 
-    /// The pinned tables, as they are after a change.
+    /// The pinned tables, as they are after a change. The engine counts what a watch saw when it
+    /// is over; until then the window does ([`Pins::watch_saw`]).
     fn changed(&mut self, pins: &[PinInfo]) {
-        self.list = pins.to_vec();
+        let old = std::mem::replace(&mut self.list, pins.to_vec());
+        for p in self.list.iter_mut().filter(|p| p.watch.is_some()) {
+            p.rows = old.iter().find(|o| o.name == p.name).map_or(p.rows, |o| o.rows.max(p.rows));
+        }
+    }
+
+    /// The watch that writes into `table` saw `rows` requests by now.
+    pub(super) fn watch_saw(&mut self, table: &str, rows: u64) {
+        if let Some(p) = self.list.iter_mut().find(|p| p.name == table) {
+            p.rows = rows;
+        }
+    }
+
+    /// Whether `name` is one of a watch's two tables, which no pin takes.
+    pub(super) fn is_watch(&self, name: &str) -> bool {
+        let is = |n: &str| n.eq_ignore_ascii_case(name.trim());
+        self.list.iter().any(|p| p.watch.is_some() && (is(&p.name) || is(&texts_table(&p.name))))
     }
 
     /// A pin or refresh started or got further. Whether it is new: its row shows from now on.
@@ -152,7 +170,8 @@ impl AppState {
     /// Re-runs pins from their sources; refreshing all from a Local tab runs its query after.
     /// A pin whose SQL does more than read does that again: it is asked about first.
     pub(super) fn refresh_pins(&mut self, host: &mut dyn Host, names: Vec<String>, now: Instant) {
-        if self.pins.list().is_empty() {
+        // A watch is no query to run again.
+        if self.pins.list().iter().all(|p| p.watch.is_some()) {
             return self.note("Nothing is pinned yet", false, now);
         }
         let mut then = None;
@@ -168,7 +187,7 @@ impl AppState {
             .pins
             .list()
             .iter()
-            .filter(|p| names.is_empty() || names.contains(&p.name))
+            .filter(|p| p.watch.is_none() && (names.is_empty() || names.contains(&p.name)))
             .filter(|p| self.conns.get(&p.connection).is_some_and(|c| !is_plain_read(c.engine, &p.sql)))
             .map(|p| format!("{} (from {}): {}", p.name, p.connection_name, crate::safety::sql_excerpt(&p.sql).lines().next().unwrap_or("")))
             .collect();
@@ -287,12 +306,12 @@ impl AppState {
     }
 
     pub(super) fn confirm_drop(&mut self, host: &mut dyn Host, name: &str) {
-        let dialog = confirmation(
-            &format!("Drop the pinned table \"{name}\"?"),
-            "Its rows go from Local. Pinning the query again brings them back.",
-            "Drop",
-            ButtonKind::Destructive,
-        );
+        let says = match self.pins.get(name).is_some_and(|p| p.watch.is_some()) {
+            true if self.watch.writes(name) => "The watch that writes into it ends, and what it saw goes from Local.",
+            true => "What the watch saw goes from Local. Nothing brings it back.",
+            false => "Its rows go from Local. Pinning the query again brings them back.",
+        };
+        let dialog = confirmation(&format!("Drop the pinned table \"{name}\"?"), says, "Drop", ButtonKind::Destructive);
         self.ask(host, dialog, Confirm::DropPin(name.to_string()));
     }
 }

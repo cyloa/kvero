@@ -3,10 +3,14 @@
 //! status line or with Ctrl+Shift+D; what an item of the list does; the form behind "Custom…";
 //! and a range an entry of the history brings, which the bar lights up for a moment. What the
 //! bar, the list and the form look like is `time_range`'s.
+//!
+//! The same bar and list serve a statement over SQL Server's Query Store, whose range is no
+//! setting of the tab but stands in the text: `query_store` reads and changes it there.
 
 use std::time::{Duration, Instant};
 
 use kvero_core::driver::{RunRange, TimeRange};
+use kvero_core::query_store::InText;
 use kvero_engine::TabId;
 use kvero_ui::canvas::Rect;
 use kvero_ui::widgets::Host;
@@ -40,14 +44,24 @@ impl AppState {
     pub(super) fn range_list(&mut self, from: ListFrom, now: Instant) {
         let t = self.tabs.active();
         let Some(current) = t.time_range() else {
-            return self.note("Only queries on Azure Monitor Logs are sent with a time range", false, now);
+            return match t.store_range_here() {
+                Some(InText::Last(span)) => self.hang_ranges(AppState::store_ranges(span), from),
+                Some(InText::Own) => self.note("This query sets its times itself: change them in its text", false, now),
+                None => self.note("Only queries on Azure Monitor Logs, and those over a Query Store, have a time range", false, now),
+            };
         };
-        let tab = t.id();
         let item = |range: TimeRange| Entry::Item(MenuItem::new(&time_range::title(&range), "").checked(range == current), MenuCmd::TimeRange(range));
         let mut entries: Vec<Entry<MenuCmd>> = time_range::listed(current).into_iter().map(item).collect();
         entries.push(Entry::Separator);
         entries.push(item(TimeRange::Query));
         entries.push(Entry::Item(MenuItem::new("Custom…", "").checked(matches!(current, TimeRange::Between(_))), MenuCmd::CustomRange));
+        self.hang_ranges(entries, from);
+    }
+
+    /// Shows `entries` as the list of ranges of the active tab, the ticked one lit, hanging from
+    /// where it was asked for.
+    fn hang_ranges(&mut self, entries: Vec<Entry<MenuCmd>>, from: ListFrom) {
+        let tab = self.tabs.active().id();
         let ticked = entries.iter().position(|e| matches!(e, Entry::Item(it, _) if it.checked == Some(true)));
         let anchor = match from {
             ListFrom::Bar => Some(self.panes.layout.range_box),
@@ -74,7 +88,8 @@ impl AppState {
     /// Whether the list of the tab that shows hangs from the bar's box now.
     fn range_list_open(&self) -> bool {
         let tab = Scope::Tab(self.tabs.active().id());
-        self.menu.as_ref().is_some_and(|m| m.entries().iter().any(|e| matches!(e, Entry::Item(_, (s, MenuCmd::CustomRange)) if *s == tab)))
+        let listed = |e: &Entry<_>| matches!(e, Entry::Item(_, (s, MenuCmd::CustomRange | MenuCmd::StoreRange(_))) if *s == tab);
+        self.menu.as_ref().is_some_and(|m| m.entries().iter().any(listed))
     }
 
     /// Tab `tab` sends its runs with `range` from the next one on: an item of the list, the
@@ -132,10 +147,14 @@ impl AppState {
     }
 
     /// What the bar over the active tab's editor says, if it has one: the box's label, and why
-    /// the query sets the range when it does ([`time_range::bar_text`]).
+    /// the query sets the range when it does ([`time_range::bar_text`]); or the range that stands
+    /// in a statement over a Query Store.
     pub(super) fn range_bar_text(&self) -> Option<time_range::BarText> {
         let t = self.tabs.active();
-        Some(time_range::bar_text(t.time_range()?, t.time_filter_here()))
+        match t.time_range() {
+            Some(range) => Some(time_range::bar_text(range, t.time_filter_here())),
+            None => t.store_range_here().map(time_range::store_bar_text),
+        }
     }
 
     /// How the box in the active tab's bar shows at `now`. It is lit only while the tab still

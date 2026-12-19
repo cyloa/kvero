@@ -164,7 +164,7 @@ fn routine(name: &str, kind: RoutineKind, arguments: Option<&str>) -> RoutineInf
 /// A schema's objects by kind in the design's order (Tables, Views, Procedures, Functions),
 /// SQL Server's table-valued functions among the functions; under a table its columns, then
 /// Indexes and Triggers. Kinds with nothing have no heading, and overloads show their
-/// arguments.
+/// arguments. The database's Query Store stands after its schemas.
 #[test]
 fn routines_indexes_and_triggers_get_headings() {
     let mut s = ConnSchema::new(&conn(Engine::Mssql, Some("erp")));
@@ -188,7 +188,7 @@ fn routines_indexes_and_triggers_get_headings() {
     let tables = vec![TableInfo::new("orders", TableKind::Table), TableInfo::new("open_orders", TableKind::Function)];
     s.apply(&reqs[0], &Ok(SchemaPart::Tables(tables)));
     let shown: Vec<String> = s.tree.shown().into_iter().map(|(_, l)| l).collect();
-    assert_eq!(shown, ["erp", "dbo", "Tables", "orders", "Procedures", "usp_close_month", "Functions", "open_orders", "vat"]);
+    assert_eq!(shown, ["erp", "dbo", "Tables", "orders", "Procedures", "usp_close_month", "Functions", "open_orders", "vat", "Query Store"]);
     let open_orders = s.items.iter().find(|(_, it)| matches!(it, Item::Table { info, .. } if info.name == "open_orders")).map(|(id, _)| *id).unwrap();
     assert_eq!(s.first_rows(open_orders), None, "a function takes arguments");
     let close = s.items.iter().find(|(_, it)| matches!(it, Item::Routine { .. })).map(|(id, _)| *id).unwrap();

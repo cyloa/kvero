@@ -142,7 +142,7 @@ impl MssqlSession {
     /// Runs a query of the driver's own and returns the first result set as text. Its messages
     /// are read by the run's rule ([`Verdict`]): the first that fails it is its error, and any of
     /// severity 20 or more gives the session up.
-    async fn query_text(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>, DbError> {
+    pub(crate) async fn query_text(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>, DbError> {
         let mut stream = match self.client.batch(sql).await {
             Ok(s) => s,
             Err(e) => return Err(failed(&mut self.shell, &e, Stage::Schema)),
