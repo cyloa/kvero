@@ -25,6 +25,12 @@ const ENVS: [(Option<Env>, &str); 4] = [(None, "None"), (Some(Env::Dev), "dev"),
 /// The MCP levels as the form offers them (PLAN-MCP section 9), in the order of [`McpAccess::ALL`].
 const MCP_LABELS: [&str; 3] = ["off: not shown to MCP clients", "schema: describe, check and propose", "run: also explain and run, each approved here"];
 
+/// What an MCP level lets a client do, as the form says it after the level's name.
+pub fn mcp_says(level: McpAccess) -> &'static str {
+    let label = McpAccess::ALL.into_iter().zip(MCP_LABELS).find(|(a, _)| *a == level).map_or("", |(_, l)| l);
+    label.split_once(": ").map_or(label, |(_, says)| says)
+}
+
 /// A server's logins as the form offers them, in the order of [`DbAuth::ALL`]: the "Login"
 /// choice has those of the engine ([`Engine::logins`]), and only an engine with more than one,
 /// which is SQL Server.

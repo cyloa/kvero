@@ -20,8 +20,10 @@ fn ui_for<'a>(text: &'a mut Text, theme: &'a Theme) -> Ui<'a> {
 /// The rows laid out in `r` as a draw lays them out.
 fn lay_out(s: &mut Sidebar, ui: &mut Ui, r: Rect) {
     s.width = r.w;
-    let heights = s.heights(ui);
-    s.list.layout_sized(ui, r, wheel_line(ui), heights);
+    let (heights, parts) = (s.heights(ui), s.parts());
+    s.list.set_rows(wheel_line(ui), &heights, &parts);
+    let rects = s.part_rects(ui, r, &parts, &heights);
+    s.list.layout(ui, wheel_line(ui), &heights, &rects);
 }
 
 fn group(g: &str) -> Row {
@@ -310,7 +312,7 @@ fn the_wheel_scrolls_a_row_a_line_at_any_font() {
         assert_eq!(row, Tree::row_height(&ui), "a connection's row is a tree's at {px} px");
         s.handle(&mut ui, &mut host, &Input::PointerMove { x: 60.0, y: 100.0 }, None);
         s.handle(&mut ui, &mut host, &Input::WheelLines { x: 0.0, y: -1.0, mods: ModifiersState::empty() }, None);
-        assert_eq!(s.list.offset(), 3 * row as i64, "a notch at {px} px");
+        assert_eq!(s.list.offset_of(0), 3 * row as i64, "a notch at {px} px");
     }
 }
 
@@ -325,7 +327,7 @@ fn a_view_shows_its_rows_and_keeps_its_cursor() {
     s.set_view(View::Azure);
     s.rebuild(&conns, &[], &[], None);
     assert_eq!(s.rows, [Row::Section(Section::Azure), Row::Message(Message::AzureNotSetUp), Row::Button(Button::UseAzureCli), Row::ThisTab]);
-    assert_eq!(s.selected(), Some(&Row::Section(Section::Azure)));
+    assert_eq!(s.selected(), Some(&Row::Button(Button::UseAzureCli)), "Enter presses what the view is for");
     // Set up, the opt-in goes.
     s.set_azure_set_up(true);
     s.rebuild(&conns, &[], &[], None);
@@ -366,7 +368,7 @@ fn the_filter_leaves_what_is_open_as_it_was() {
     let mut s = Sidebar::new();
     s.set_view(View::Azure);
     s.set_azure_set_up(true);
-    s.set_azure(vec![(sub.clone(), AzLook::default()), (app.clone(), AzLook::default())], Vec::new(), false);
+    s.set_azure(vec![(sub.clone(), AzLook::default()), (app.clone(), AzLook::default())], Vec::new(), false, None);
     s.set_opened(&[sub.node.open_key().unwrap()]);
     let at = |s: &Sidebar| s.rows.iter().position(|r| *r == Row::Az(sub.clone())).unwrap();
     let shown = |s: &Sidebar| s.rows.contains(&Row::Az(app.clone()));
@@ -394,4 +396,24 @@ fn a_paragraph_keeps_its_lines_beside_a_scrollbar() {
         assert!(h >= lines * line, "{lines} lines in {h} at {width}");
     }
     const { assert!(kvero_ui::widgets::scrollbar::GUTTER <= kvero_ui::metrics::PANE_PAD) };
+}
+
+/// A name that does not fit leaves out the parts it starts with like the row beside it, only as
+/// many as it has to; what tells it apart stays, and one that shares nothing is left to be cut
+/// at its end.
+#[test]
+fn a_long_name_keeps_what_tells_it_apart() {
+    let (prod, stage) = ("sqldb-contoso-billing-prod", "sqldb-contoso-billing-stage");
+    let shared = shared_start(prod, stage);
+    assert_eq!(&prod[..shared], "sqldb-contoso-billing-");
+    assert_eq!(shared_start("orders", "orders2"), 0, "a part that is not whole is not shared");
+    let (Some(mut text), theme) = (Text::for_test(13.0), Theme::default()) else { return };
+    let mut ui = ui_for(&mut text, &theme);
+    let width = |ui: &mut Ui, s: &str| ui.text.measure(s, Face::Sans).ceil() as i32;
+    let all = width(&mut ui, prod);
+    let mut cut = |room: i32, shared: usize| azure::told_apart(&mut ui, prod, Face::Sans, shared, room).into_owned();
+    assert_eq!(cut(all, shared), prod);
+    assert_eq!(cut(all - 1, shared), "…contoso-billing-prod");
+    assert_eq!(cut(1, shared), "…prod", "no more goes than what is shared");
+    assert_eq!(cut(1, 0), prod);
 }

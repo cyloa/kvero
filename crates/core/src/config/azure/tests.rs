@@ -1123,3 +1123,64 @@ fn the_writer_keeps_the_files_shape() {
         assert!(f.to_toml().ends_with("[azure.global]\n"), "{text:?} gave {:?}", f.to_toml());
     }
 }
+
+/// What "Inherit" comes to at each level of the tree, without what the level's own table sets:
+/// the closest table over it, a server's only for the tenant it names, and the view's MCP level
+/// for the tenants it was set for.
+#[test]
+fn what_a_level_inherits() {
+    let l = listed(&[SUB_A], vec![]);
+    let s = l.subscription(SUB_A);
+    let host = "shop-sql.database.windows.net";
+    let f = ConnectionsFile::parse(&format!(
+        "[ssh.jump]\nhost = \"jump.example\"\n\n[azure.global]\nmcp = \"schema\"\nmcp_tenants = [\"{TENANT}\"]\n\n\
+         [azure.global.tenant.{TENANT}]\nenv = \"dev\"\n\n[azure.global.subscription.{SUB_A}]\nmcp = \"run\"\n\n\
+         [azure.global.resource.\"{host}\"]\ntenant = \"{TENANT}\"\nssh = \"jump\"\nenv = \"prod\"\n"
+    ))
+    .unwrap();
+    let cfg = f.azure(Cloud::Global).unwrap();
+    let from = |scope: AzScope, field: AzField| inherited(cfg, &scope, s, field);
+    let server = |tenant: &str| AzScope::Server { host: host.into(), tenant: tenant.into() };
+    let db = |tenant: &str| AzScope::Database { host: host.into(), database: "orders".into(), tenant: tenant.into() };
+
+    assert_eq!(from(AzScope::View, AzField::Mcp), None, "nothing is over the view");
+    assert_eq!(from(AzScope::Tenant(TENANT.into()), AzField::Mcp), Some((AzValue::Mcp(McpAccess::Schema), Level::View)));
+    assert_eq!(from(AzScope::Tenant(OTHER_TENANT.into()), AzField::Mcp), None, "not set for this tenant");
+    assert_eq!(from(AzScope::Tenant(TENANT.into()), AzField::Env), None, "its own table does not count");
+    let sub = AzScope::Subscription(SUB_A.into());
+    assert_eq!(from(sub.clone(), AzField::Mcp), Some((AzValue::Mcp(McpAccess::Schema), Level::View)), "not its own run");
+    assert_eq!(from(sub, AzField::Env), Some((AzValue::Env(Env::Dev), Level::Tenant(TENANT.into()))));
+    assert_eq!(from(server(TENANT), AzField::Mcp), Some((AzValue::Mcp(McpAccess::Run), Level::Subscription(SUB_A.into()))));
+    assert_eq!(from(server(TENANT), AzField::Ssh), None);
+    assert_eq!(from(db(TENANT), AzField::Ssh), Some((AzValue::Text("jump".into()), Level::Server(host.into()))));
+    assert_eq!(from(db(TENANT), AzField::Env), Some((AzValue::Env(Env::Prod), Level::Server(host.into()))));
+    assert_eq!(from(db(OTHER_TENANT), AzField::Ssh), None, "the server's table is another tenant's");
+    let target = AzScope::Target { id: APP.into(), name: "shop-ai".into() };
+    assert_eq!(from(target, AzField::Mcp), Some((AzValue::Mcp(McpAccess::Run), Level::Subscription(SUB_A.into()))));
+}
+
+/// What a menu says a row inherits is what the row has once its own setting goes.
+#[test]
+fn inherited_is_what_the_build_gives_without_the_own_table() {
+    let l = listed(&[SUB_A], vec![app(APP, "shop-ai", SUB_A), server("shop-sql", SUB_A), database("shop-sql", "orders", SUB_A)]);
+    for file in [
+        "[azure.global]\n".to_string(),
+        "[azure.global]\nmcp = \"run\"\n".to_string(),
+        format!("[azure.global]\nmcp = \"run\"\nmcp_tenants = [\"{OTHER_TENANT}\"]\n\n[azure.global.tenant.{TENANT}]\nenv = \"dev\"\n"),
+        format!("[azure.global]\n\n[azure.global.subscription.{SUB_A}]\nmcp = \"schema\"\nenv = \"staging\"\n"),
+    ] {
+        let f = ConnectionsFile::parse(&file).unwrap();
+        let (b, cfg, s) = (built(&l, &file), f.azure(Cloud::Global).unwrap(), l.subscription(SUB_A));
+        let host = "shop-sql.database.windows.net".to_string();
+        for (name, scope) in [
+            ("shop-ai", AzScope::Target { id: APP.into(), name: "shop-ai".into() }),
+            ("shop-sql/orders", AzScope::Database { host, database: "orders".into(), tenant: TENANT.into() }),
+        ] {
+            let c = conn(&b, name);
+            let mcp = inherited(cfg, &scope, s, AzField::Mcp);
+            assert_eq!(mcp, c.mcp_from.clone().map(|from| (AzValue::Mcp(c.mcp_set), from)), "{name} in {file}");
+            let env = inherited(cfg, &scope, s, AzField::Env);
+            assert_eq!(env, c.env_from.clone().map(|from| (AzValue::Env(c.conn.env.unwrap()), from)), "{name} in {file}");
+        }
+    }
+}

@@ -107,7 +107,7 @@ impl AppState {
         let m = self.menu.as_ref()?;
         let lines = m.entries().iter().enumerate().filter_map(|(i, e)| match e {
             Entry::Item(it, _) => Some(MenuLine { label: it.label.clone(), ticked: it.checked == Some(true), lit: m.hovered() == Some(i) }),
-            Entry::Separator | Entry::Title(_) => None,
+            Entry::Separator | Entry::Title(_) | Entry::About(_) => None,
         });
         Some(lines.collect())
     }

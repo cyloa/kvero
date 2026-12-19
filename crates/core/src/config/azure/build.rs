@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use super::super::model::{ConnField, Connection, DbAuth, McpAccess, Reach, TlsMode};
 use super::listing::{AzItem, Entry, ItemKind, Listing, Outcome, PUBLIC_ENDPOINT_PORT, Stamp, SubEntry, public_endpoint};
 use super::tables::cloud_key;
-use super::tables::{AzSettings, CloudConfig, ResourceKey};
+use super::tables::{AzField, AzScope, AzSettings, AzValue, CloudConfig, ResourceKey};
 use super::{ID_PREFIX, item_id};
 use crate::driver::Engine;
 
@@ -299,12 +299,61 @@ fn chain<'a>(cfg: &'a CloudConfig, item: &AzItem, sub: &SubEntry, instance_only:
     if let Some(s) = cfg.subscription(&sub.sub.id) {
         links.push((Level::Subscription(sub.sub.id.to_ascii_lowercase()), s));
     }
+    up_from_tenant(cfg, tenant, links)
+}
+
+/// `links` with the tables over a subscription after them: its tenant's and the view's.
+fn up_from_tenant<'a>(cfg: &'a CloudConfig, tenant: String, mut links: Vec<(Level, &'a AzSettings)>) -> Chain<'a> {
     if let Some(s) = cfg.tenant(&tenant) {
         links.push((Level::Tenant(tenant.clone()), s));
     }
     links.push((Level::View, &cfg.view));
     let view_mcp = cfg.mcp_tenants.as_ref().is_none_or(|ts| ts.contains(&tenant));
     Chain { links, view_mcp }
+}
+
+/// What `field` is at `scope` while its own table does not set it, and where that comes from:
+/// what a menu's "Inherit" comes to. `sub` is the subscription `scope` is or is listed in (a
+/// tenant has none). `None` when nothing over it sets the field, as for the view's own table,
+/// and for a field the menus do not offer.
+pub fn inherited(cfg: &CloudConfig, scope: &AzScope, sub: Option<&SubEntry>, field: AzField) -> Option<(AzValue, Level)> {
+    let tenant = match scope {
+        AzScope::View => return None,
+        AzScope::Tenant(_) => None,
+        AzScope::Server { tenant, .. } | AzScope::Database { tenant, .. } => Some(tenant.to_ascii_lowercase()),
+        AzScope::Subscription(_) | AzScope::Target { .. } => Some(sub?.sub.tenant.to_ascii_lowercase()),
+    };
+    let mut links = Vec::new();
+    if let AzScope::Database { host, tenant, .. } = scope
+        && let Some(s) = cfg.resource(&ResourceKey::Server(host.to_ascii_lowercase()))
+        && s.tenant.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tenant))
+    {
+        links.push((Level::Server(host.to_ascii_lowercase()), s));
+    }
+    if !matches!(scope, AzScope::Tenant(_) | AzScope::Subscription(_))
+        && let Some(id) = sub.map(|s| s.sub.id.to_ascii_lowercase())
+        && let Some(s) = cfg.subscription(&id)
+    {
+        links.push((Level::Subscription(id), s));
+    }
+    let chain = match (tenant, scope) {
+        (Some(t), _) => up_from_tenant(cfg, t, links),
+        // Over a tenant there is the view alone, whose MCP level holds for some tenants only.
+        (None, AzScope::Tenant(t)) => {
+            Chain { links: vec![(Level::View, &cfg.view)], view_mcp: cfg.mcp_tenants.as_ref().is_none_or(|ts| ts.iter().any(|x| x.eq_ignore_ascii_case(t))) }
+        }
+        (None, _) => return None,
+    };
+    match field {
+        AzField::Env => chain.find(|s| s.env).map(|(v, l)| (AzValue::Env(v), l)),
+        AzField::Mcp => match chain.mcp() {
+            (m, Some(l)) => Some((AzValue::Mcp(m), l)),
+            (_, None) => None,
+        },
+        AzField::Ssh => chain.find(|s| s.ssh.clone()).map(|(v, l)| (AzValue::Text(v), l)),
+        AzField::Before => chain.find(|s| s.before.clone()).map(|(v, l)| (AzValue::Text(v), l)),
+        _ => None,
+    }
 }
 
 /// Names unique among every connection's, case ignored (section 7, "Suffixed until unique"): a

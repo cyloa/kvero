@@ -11,14 +11,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
 
 use kvero_core::config::azure::{
-    AzConn, AzItem, AzSettings, CloudConfig, Entry, EntryState, ItemKind, Level, Listing, Outcome, Query, ResourceKey, Stamp, SubEntry,
+    AzConn, AzItem, AzSettings, CloudConfig, Entry, EntryState, ItemKind, Level, Listing, Outcome, Part, Query, ResourceKey, Stamp, SubEntry,
 };
 use kvero_core::config::{Connection, McpAccess};
 use kvero_ui::fuzzy::Matcher;
 use kvero_ui::icons::Icon;
 
 use crate::connections::AzureCloud;
-use crate::sidebar::{AzKind, AzLook, AzMark, AzNode, AzRow, Message};
+use crate::sidebar::{AzKind, AzLook, AzMark, AzNode, AzRow, Message, shared_start};
 
 /// What the view shows of a cloud: its rows with their looks, and the paragraphs over them.
 #[derive(Default)]
@@ -245,7 +245,6 @@ const PRIVATE: &str =
 fn delegated_tip(listing: &Listing, s: &SubEntry) -> String {
     let home = listing.tenant(&s.sub.home_tenant).map_or(s.sub.home_tenant.as_str(), |t| t.label());
     let account = s.sub.account.checked().unwrap_or("its account");
-    // In lines short enough for a tooltip, which cuts a line at the window's edge.
     format!(
         "Delegated to this tenant (Azure Lighthouse)\n\
 Its databases log in with a token of their own tenant, {home}, which the Azure CLI gives for the account of its default subscription\n\
@@ -274,14 +273,63 @@ fn sql_marks(public: Option<bool>, ssh: bool, paused: bool, delegated: Option<&s
     (marks, tips)
 }
 
-/// `first` and `more` as one tooltip, a line each.
-fn tip_of(first: Option<String>, more: Vec<String>) -> Option<String> {
-    let lines: Vec<String> = first.into_iter().chain(more).collect();
-    (!lines.is_empty()).then(|| lines.join("\n"))
+/// `name`, `first` and `more` as one tooltip, a line each: the whole name leads, as the row may
+/// have no room for it.
+fn tip_of(name: &str, first: Option<String>, more: Vec<String>) -> Option<String> {
+    Some(std::iter::once(name.to_string()).chain(first).chain(more).collect::<Vec<_>>().join("\n"))
+}
+
+/// Notes in each row that opens something how well `matcher`'s filter matches its name, a
+/// database's with its server's: the filter takes what has its letters in order, also far apart,
+/// and the cursor goes to the best of it.
+fn score_rows(rows: &mut [(AzRow, AzLook)], matcher: &mut Matcher) {
+    // The server's row the databases after it are on, with its depth.
+    let mut server: Option<(u8, String)> = None;
+    for (row, look) in rows {
+        server = server.take().filter(|(depth, _)| row.depth > *depth);
+        look.matched = match (&row.node, &server) {
+            (AzNode::Resource(_), Some((_, s))) => matcher.score(&format!("{s}/{}", look.label)),
+            (AzNode::Resource(_), None) => matcher.score(&look.label),
+            (AzNode::Server(..), _) if look.conn.is_some() => matcher.score(&look.label),
+            _ => None,
+        };
+        if matches!(row.node, AzNode::Server(..)) {
+            server = Some((row.depth, look.label.clone()));
+        }
+    }
+}
+
+/// `text` with a capital first letter: an error's message starts a line here.
+pub(crate) fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+}
+
+/// The command that signs the Azure CLI in to `tenant`.
+fn sign_in_to(tenant: &str) -> String {
+    format!("az login --tenant {tenant}")
+}
+
+/// Notes in each row how much of its name's start the row before or after it under the same
+/// header has too: the painter leaves that out first where a name does not fit.
+fn share_starts(rows: &mut [(AzRow, AzLook)]) {
+    // The last row at each depth, under the headers the pass is in.
+    let mut last: Vec<Option<usize>> = Vec::new();
+    for i in 0..rows.len() {
+        let depth = usize::from(rows[i].0.depth);
+        last.resize(depth + 1, None);
+        if let Some(before) = last[depth].replace(i)
+            && !matches!(rows[i].0.node, AzNode::Kind(..))
+        {
+            let n = shared_start(&rows[before].1.label, &rows[i].1.label);
+            rows[before].1.shared = rows[before].1.shared.max(n);
+            rows[i].1.shared = n;
+        }
+    }
 }
 
 /// Where a setting comes from, as a tooltip says it ("from Contoso Prod").
-fn from_level(listing: &Listing, level: &Level) -> String {
+pub(crate) fn from_level(listing: &Listing, level: &Level) -> String {
     match level {
         Level::View => "from the whole account".to_string(),
         Level::Tenant(t) => format!("from {}", listing.tenant(t).map_or(t.as_str(), |x| x.label())),
@@ -342,7 +390,7 @@ fn set_here(s: Option<&AzSettings>) -> Option<String> {
 
 /// Whether `tenant` came after MCP was set for the whole account, which holds for the tenants it
 /// was set for only (PLAN-AZURE-VIEW section 10).
-fn new_tenant(cfg: Option<&CloudConfig>, tenant: &str) -> bool {
+pub(crate) fn new_tenant(cfg: Option<&CloudConfig>, tenant: &str) -> bool {
     cfg.is_some_and(|c| {
         c.view.mcp.is_some_and(|m| m != McpAccess::Off) && c.mcp_tenants.as_ref().is_some_and(|ts| !ts.iter().any(|t| t.eq_ignore_ascii_case(tenant)))
     })
@@ -430,6 +478,7 @@ pub fn build(cloud: &AzureCloud, ask: &TreeAsk) -> AzureTree {
         let tenant_open = !tenant_level || filtering || (ask.open)(&tenant_node);
         let mut tenant_rows: Vec<(AzRow, AzLook)> = Vec::new();
         let (mut tenant_count, mut tenant_warn, mut tenant_shows) = (0, false, false);
+        let mut tenant_signs_in = false;
         let depth = if tenant_level { 2 } else { 1 };
         for s in subs.iter().filter(|s| s.sub.tenant.eq_ignore_ascii_case(tenant)) {
             let sub_id = s.sub.id.to_ascii_lowercase();
@@ -446,6 +495,7 @@ pub fn build(cloud: &AzureCloud, ask: &TreeAsk) -> AzureTree {
             tenant_count += held.count();
             let failed = failure(listing, &sub_id);
             tenant_warn |= failed.is_some();
+            tenant_signs_in |= failed.as_deref().is_some_and(Part::needs_sign_in);
             if !tenant_open {
                 continue;
             }
@@ -466,15 +516,26 @@ pub fn build(cloud: &AzureCloud, ask: &TreeAsk) -> AzureTree {
         }
         if tenant_level {
             let env = ask.cfg.and_then(|c| c.tenant(tenant)).and_then(|t| t.env);
-            let warn_tip = tenant_warn.then(|| format!("A subscription of it could not be listed: sign in again with `az login --tenant {tenant}`"));
+            let sign_in = tenant_signs_in.then(|| sign_in_to(tenant));
+            let warn_tip = tenant_warn.then(|| match &sign_in {
+                Some(c) => format!("A subscription of it could not be listed: sign in again with `{c}`, then Refresh. Its menu copies the command"),
+                None => "A subscription of it could not be listed: open it to see which".to_string(),
+            });
             let fresh = new_tenant(ask.cfg, tenant).then(|| "New since MCP was set for the whole account: MCP is off here until it is set".to_string());
-            let tip = tip_of(warn_tip, fresh.into_iter().chain(set_here(ask.cfg.and_then(|c| c.tenant(tenant)))).collect());
+            let tip = tip_of(&tname, warn_tip, fresh.into_iter().chain(set_here(ask.cfg.and_then(|c| c.tenant(tenant)))).collect());
             out.rows.push((
                 AzRow { node: tenant_node, depth: 1 },
-                AzLook { label: tname, count: Some(tenant_count), env, warn: tenant_warn, tip, ..AzLook::default() },
+                AzLook { label: tname, count: Some(tenant_count), env, warn: tenant_warn, tip, sign_in, ..AzLook::default() },
             ));
         }
         out.rows.extend(tenant_rows);
+    }
+    if out.rows.is_empty() {
+        out.notes.push(Message::NoMatch);
+    }
+    share_starts(&mut out.rows);
+    if filtering {
+        score_rows(&mut out.rows, &mut matcher);
     }
     out
 }
@@ -502,8 +563,15 @@ impl SubRows<'_> {
         let own = ask.cfg.and_then(|c| c.subscription(self.sub_id));
         let env = own.and_then(|s| s.env).or_else(|| ask.cfg.and_then(|c| c.tenant(tenant)).and_then(|t| t.env));
         let warn = failed.is_some();
+        // Signing in again helps only where that is what failed: not where the account may not
+        // read, or Azure did not answer.
+        let sign_in = failed.as_deref().is_some_and(Part::needs_sign_in).then(|| sign_in_to(tenant));
         let tip = match (failed, s.listed) {
-            (Some(e), _) => Some(format!("{e}\nSign in again with `az login --tenant {tenant}`, then Refresh")),
+            (Some(e), _) => Some(match &sign_in {
+                // What failed names the command.
+                Some(_) => format!("{}\nIts menu copies the command; then Refresh", sentence(&e)),
+                None => sentence(&e),
+            }),
             (None, false) => Some(match s.missing_since {
                 Some(at) => format!("Not in the Azure CLI since {}", since(at, ask.now)),
                 None => "Not in the Azure CLI".to_string(),
@@ -519,7 +587,8 @@ impl SubRows<'_> {
             env,
             greyed: !s.listed || listing.signed_out,
             warn,
-            tip: tip_of(tip, self.delegated.map(str::to_string).into_iter().chain(set_here(own)).collect()),
+            sign_in,
+            tip: tip_of(&s.sub.name, tip, self.delegated.map(str::to_string).into_iter().chain(set_here(own)).collect()),
             marks: self.delegated.iter().map(|_| AzMark::Delegated).collect(),
             ..AzLook::default()
         }
@@ -566,7 +635,10 @@ impl SubRows<'_> {
             let n = leaves.len() + servers.iter().map(|n| n.count()).sum::<usize>();
             let node = AzNode::Group(self.sub_id.to_string(), key);
             let open = self.open(&node);
-            out.push((AzRow { node, depth }, AzLook { label: rg.to_string(), count: Some(n), icon: Some(Icon::Folder), ..AzLook::default() }));
+            out.push((
+                AzRow { node, depth },
+                AzLook { label: rg.to_string(), count: Some(n), icon: Some(Icon::Folder), tip: tip_of(rg, None, Vec::new()), ..AzLook::default() },
+            ));
             if open {
                 out.extend(leaves.iter().map(|l| self.leaf(l, depth + 1)));
                 for n in servers {
@@ -577,7 +649,10 @@ impl SubRows<'_> {
     }
 
     fn leaf(&self, l: &Leaf, depth: u8) -> (AzRow, AzLook) {
-        leaf_row(self.listing, self.ask.profiles, l, depth, self.ask.now, self.delegated, self.new)
+        let (row, mut look) = leaf_row(self.listing, self.ask.profiles, l, depth, self.ask.now, self.delegated, self.new);
+        // What it is shows only where kinds stand side by side: else the heading says it.
+        look.kind = look.kind.filter(|_| self.ask.show.by_group);
+        (row, look)
     }
 
     /// A server's or managed instance's row at `depth`, with its databases under it while it
@@ -607,7 +682,7 @@ impl SubRows<'_> {
             count: Some(n.dbs.len()),
             icon: Some(Icon::Server),
             greyed,
-            tip: tip_of(state.or_else(|| n.instance.and_then(|i| i.problem.clone())), more),
+            tip: tip_of(n.host, state.or_else(|| n.instance.and_then(|i| i.problem.clone())), more),
             conn: saved.or(n.instance.map(|i| &i.conn)).cloned(),
             marks,
             ..AzLook::default()
@@ -653,6 +728,9 @@ fn leaf_row(listing: &Listing, profiles: &[Connection], leaf: &Leaf, depth: u8, 
         }
         _ => (Vec::new(), Vec::new()),
     };
+    // A database says at once which server it is on.
+    let on = item.server.as_ref().and(item.host.as_ref()).map(|h| format!("on {h}"));
+    let state = [on, state_tip(&c.state, now)].into_iter().flatten().reduce(|a, b| format!("{a}\n{b}"));
     // Saved as a profile: the row is that profile's, which has its own settings.
     if let Some(p) = saved {
         marks.push(AzMark::Saved);
@@ -660,7 +738,7 @@ fn leaf_row(listing: &Listing, profiles: &[Connection], leaf: &Leaf, depth: u8, 
         let look = AzLook {
             label: item.name.clone(),
             greyed: c.state != EntryState::Live,
-            tip: tip_of(state_tip(&c.state, now), more),
+            tip: tip_of(&item.name, state, more),
             conn: Some(p.clone()),
             marks,
             kind,
@@ -671,14 +749,12 @@ fn leaf_row(listing: &Listing, profiles: &[Connection], leaf: &Leaf, depth: u8, 
     more.extend(settings_lines(listing, c, new_tenant));
     // Under its server a database is its own name; its connection's is the server's and its.
     let label = item.server.as_deref().and_then(|s| c.conn.name.strip_prefix(&format!("{s}/"))).unwrap_or(&c.conn.name).to_string();
-    let look = AzLook {
-        label,
-        greyed: c.state != EntryState::Live,
-        tip: tip_of(state_tip(&c.state, now).or_else(|| c.problem.clone()), more),
-        conn: Some(c.conn.clone()),
-        marks,
-        kind,
-        ..AzLook::default()
-    };
+    if c.state == EntryState::Live
+        && let Some(p) = &c.problem
+    {
+        more.insert(0, p.clone());
+    }
+    let look =
+        AzLook { greyed: c.state != EntryState::Live, tip: tip_of(&label, state, more), label, conn: Some(c.conn.clone()), marks, kind, ..AzLook::default() };
     (AzRow { node: AzNode::Resource(c.conn.id.clone()), depth }, look)
 }

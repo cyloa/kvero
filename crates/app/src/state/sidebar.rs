@@ -2,7 +2,7 @@
 //! and the Ctrl+R search.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use kvero_core::driver::RunRange;
 use kvero_engine::{History, HistoryLimits};
@@ -104,7 +104,8 @@ impl AppState {
                 show: self.azure.show,
             };
             let tree = crate::azure_tree::build(a, &ask);
-            self.sidebar.set_azure(tree.rows, tree.notes, running);
+            let at = a.listing.oldest(None).map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+            self.sidebar.set_azure(tree.rows, tree.notes, running, at);
         }
         let history = self.history.path().map(|_| self.side_history.lines());
         self.sidebar.rebuild(self.conns.profiles(), self.pins.list(), self.pins.under_way(), history);
@@ -142,6 +143,7 @@ impl AppState {
         match a {
             SideAction::Activate(Row::Conn { id, .. }, alt) => self.open_connection(host, &id, alt),
             SideAction::Activate(Row::Button(crate::sidebar::Button::UseAzureCli), _) => self.use_azure_cli(host, kvero_core::config::Cloud::Global, now),
+            SideAction::Activate(Row::Button(crate::sidebar::Button::CopySignIn), _) => self.azure_sign_in(host, now),
             SideAction::Activate(Row::Local, _) => {
                 self.local_tab(host);
             }
@@ -170,6 +172,7 @@ impl AppState {
             }
             SideAction::Refresh(Row::Az(r)) => self.refresh_azure(Some(&r.node)),
             SideAction::Refresh(_) => self.refresh_azure(None),
+            SideAction::StopListing => self.stop_azure(host, now),
             SideAction::Filter => self.rebuild_sidebar(),
             SideAction::Menu(row, at) => self.side_menu(row, at),
             _ => {}

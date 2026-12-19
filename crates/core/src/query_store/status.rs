@@ -141,7 +141,7 @@ impl Status {
         match &self.mode {
             Mode::Absent => "Needs SQL Server 2016 or later".to_string(),
             Mode::Off => "Off".to_string(),
-            Mode::Error => "Damaged, not recording".to_string(),
+            Mode::Error => "Not recording: damaged".to_string(),
             Mode::ReadOnly => "Set to read only".to_string(),
             Mode::Stopped(reason) => {
                 let mut said: Vec<String> = Vec::new();
@@ -152,11 +152,8 @@ impl Status {
                 if said.is_empty() {
                     said.push(format!("reason {reason}"));
                 }
-                // Why comes first: the tree cuts the end off.
-                let mut why = said.join("; ");
-                let first = why.chars().next().map_or(0, char::len_utf8);
-                why[..first].make_ascii_uppercase();
-                format!("{why}, not recording{}", self.newest.as_ref().map(|t| format!(" since {t} UTC")).unwrap_or_default())
+                // That it does not record comes first, then why: the tree cuts the end off.
+                format!("Not recording: {}{}", said.join("; "), self.newest.as_ref().map(|t| format!(", since {t} UTC")).unwrap_or_default())
             }
             Mode::Other(state) => format!("State {state}"),
             // What is recorded cannot be read: said before how it is recorded.
@@ -165,6 +162,11 @@ impl Status {
             Mode::Recording => format!("Recording, {}", self.reaches()),
             Mode::SecondaryOnly => format!("Recording secondary replicas only, {}", self.reaches()),
         }
+    }
+
+    /// Whether it stopped recording though it is to record: the tree marks its line.
+    pub fn warns(&self) -> bool {
+        matches!(self.mode, Mode::Stopped(_) | Mode::Error)
     }
 
     /// How far back it goes.
@@ -368,12 +370,16 @@ mod tests {
         assert_eq!(line("READ_WRITE", "READ_WRITE", 0), "Recording, 30 days");
         assert_eq!(line("OFF", "OFF", 0), "Off");
         assert_eq!(line("READ_ONLY", "READ_ONLY", 0), "Set to read only");
-        assert_eq!(line("READ_ONLY", "READ_WRITE", 65536), "Full (1,000 of 1,000 MB), not recording since 2026-12-18 14:00 UTC");
+        assert_eq!(line("READ_ONLY", "READ_WRITE", 65536), "Not recording: full (1,000 of 1,000 MB), since 2026-12-18 14:00 UTC");
         // The reason is a set of bits.
-        assert_eq!(line("READ_ONLY", "READ_WRITE", 9), "The database is read only; this is a secondary replica, not recording since 2026-12-18 14:00 UTC");
-        assert!(line("READ_ONLY", "READ_WRITE", 262144).starts_with("Too many different queries at once, for the moment, not recording since"));
-        assert!(line("READ_ONLY", "READ_WRITE", 1 << 30).starts_with("Reason 1073741824, "));
-        assert_eq!(line("ERROR", "READ_WRITE", 0), "Damaged, not recording");
+        assert_eq!(line("READ_ONLY", "READ_WRITE", 9), "Not recording: the database is read only; this is a secondary replica, since 2026-12-18 14:00 UTC");
+        assert!(line("READ_ONLY", "READ_WRITE", 262144).starts_with("Not recording: too many different queries at once, for the moment, since"));
+        assert!(line("READ_ONLY", "READ_WRITE", 1 << 30).starts_with("Not recording: reason 1073741824, "));
+        assert_eq!(line("ERROR", "READ_WRITE", 0), "Not recording: damaged");
+        // Marked where it should record and does not: not where it is switched off.
+        let warns = |state: &str, wanted: &str, reason: i64| status(state, wanted, reason).warns();
+        assert!(warns("READ_ONLY", "READ_WRITE", 65536) && warns("ERROR", "READ_WRITE", 0));
+        assert!(!warns("READ_WRITE", "READ_WRITE", 0) && !warns("OFF", "OFF", 0) && !warns("READ_ONLY", "READ_ONLY", 0));
         assert_eq!(Status::absent("shop").line(), "Needs SQL Server 2016 or later");
     }
 

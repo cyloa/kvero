@@ -2,19 +2,21 @@
 //! settings (environment, MCP, hiding, the SSH host and the script before connecting) are
 //! written at the row's own level of `[azure.<cloud>]` (section 8), where everything under it
 //! inherits them; a host's table names the tenant the server is listed in. A setting with
-//! choices opens a second menu at the same place, each choice checked as it is set there.
+//! choices opens a second menu at the same place, each choice checked as it is set there and
+//! "Inherit" with what it comes to; its first item goes back.
 
 use std::time::Instant;
 
-use kvero_core::config::azure::{AzField, AzScope, AzSettings, AzValue, CloudConfig, ItemKind, Listing, ResourceKey, is_built};
+use kvero_core::config::azure::{AzField, AzScope, AzSettings, AzValue, CloudConfig, ItemKind, Listing, ResourceKey, SubEntry, inherited, is_built};
 use kvero_core::config::{Cloud, Env, McpAccess};
 use kvero_ui::widgets::Host;
 use kvero_ui::widgets::menu::{Entry, Menu, MenuItem};
 
 use super::AppState;
 use super::menu::{MenuCmd, Scope, scoped};
-use crate::connections::EditError;
-use crate::sidebar::AzNode;
+use crate::azure_tree::{from_level, new_tenant};
+use crate::connections::{EditError, mcp_says};
+use crate::sidebar::{AzNode, AzRow, Row, Section};
 
 /// Which setting a second menu chooses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +27,38 @@ pub(super) enum AzChoice {
     Before,
 }
 
+impl AzChoice {
+    /// The key of a table it writes.
+    fn field(self) -> AzField {
+        match self {
+            AzChoice::Env => AzField::Env,
+            AzChoice::Mcp => AzField::Mcp,
+            AzChoice::Ssh => AzField::Ssh,
+            AzChoice::Before => AzField::Before,
+        }
+    }
+
+    /// The second menu's title.
+    fn title(self) -> &'static str {
+        match self {
+            AzChoice::Env => "Environment",
+            AzChoice::Mcp => "MCP access",
+            AzChoice::Ssh => "SSH host",
+            AzChoice::Before => "Script before connecting",
+        }
+    }
+
+    /// What holds where nothing sets it.
+    fn unset(self) -> &'static str {
+        match self {
+            AzChoice::Env => "no environment",
+            AzChoice::Mcp => "off",
+            AzChoice::Ssh => "no SSH host: it connects directly",
+            AzChoice::Before => "no script",
+        }
+    }
+}
+
 /// A menu item.
 fn item(label: &str, hint: &str, cmd: MenuCmd) -> Entry<MenuCmd> {
     Entry::Item(MenuItem::new(label, hint), cmd)
@@ -32,7 +66,12 @@ fn item(label: &str, hint: &str, cmd: MenuCmd) -> Entry<MenuCmd> {
 
 /// A choice, checked when it is what is set.
 fn checked(label: &str, on: bool, cmd: MenuCmd) -> Entry<MenuCmd> {
-    Entry::Item(MenuItem::new(label, "").checked(on), cmd)
+    checked_why(label, on, "", cmd)
+}
+
+/// A choice with a line under it saying what it comes to.
+fn checked_why(label: &str, on: bool, why: &str, cmd: MenuCmd) -> Entry<MenuCmd> {
+    Entry::Item(MenuItem::new(label, "").checked(on).why(why), cmd)
 }
 
 /// The table `scope` writes, as the file has it now.
@@ -141,7 +180,7 @@ impl AppState {
     pub(super) fn azure_header_menu(&self, at: (i32, i32)) -> Vec<Entry<MenuCmd>> {
         let choose = |label: &str, choice: AzChoice| item(label, "", MenuCmd::AzureChoose { node: None, choice, at });
         let mut v = vec![
-            item("Refresh", "", MenuCmd::RefreshAzure(None)),
+            if self.azure.running(Cloud::Global) { item("Stop listing", "", MenuCmd::StopAzure) } else { item("Refresh", "", MenuCmd::RefreshAzure(None)) },
             Entry::Separator,
             choose("MCP for the whole account ▸", AzChoice::Mcp),
             choose("Environment for everything listed ▸", AzChoice::Env),
@@ -194,8 +233,58 @@ impl AppState {
         v.push(checked("SQL", show.sql, MenuCmd::AzureShow(crate::azure_tree::AzShow { sql: !show.sql, ..show })));
         v.push(checked("Log Analytics workspaces", show.workspaces, MenuCmd::AzureShow(crate::azure_tree::AzShow { workspaces: !show.workspaces, ..show })));
         v.push(Entry::Separator);
-        v.push(item("How to sign in", "", MenuCmd::AzureSignIn));
+        let when = "Run it in a terminal to sign in, and again after you were given a new subscription";
+        v.push(Entry::Item(MenuItem::new("Copy `az login`", "").why(when), MenuCmd::AzureSignIn));
         v
+    }
+
+    /// Back from a second menu to the one of `node` (`None`: the view header's) at `at`, on the
+    /// item that opened it.
+    pub(super) fn azure_back(&mut self, node: Option<AzNode>, choice: AzChoice, at: (i32, i32)) {
+        let row = node.map_or(Row::Section(Section::Azure), |node| Row::Az(AzRow { node, depth: 0 }));
+        self.side_menu(row, at);
+        if let Some(menu) = &mut self.menu {
+            let from = |e: &Entry<_>| matches!(e, Entry::Item(_, (_, MenuCmd::AzureChoose { choice: c, .. })) if *c == choice);
+            menu.set_hovered(menu.entries().iter().position(from));
+        }
+    }
+
+    /// The listed subscription `node` is or is in.
+    fn az_subscription(&self, node: &AzNode) -> Option<&SubEntry> {
+        let listing = self.az_cloud().1?;
+        match node {
+            AzNode::Tenant(_) => None,
+            AzNode::Subscription(s) | AzNode::Kind(s, _) | AzNode::Group(s, _) | AzNode::Server(s, _) => listing.subscription(s),
+            AzNode::Resource(id) => listing.subscription(&listing.entries.get(self.conns.built(id)?.entry)?.item.subscription),
+        }
+    }
+
+    /// What `choice` is at `scope`, the level of `node`, while it is not set there: the value
+    /// and where it comes from, or what holds where nothing sets it.
+    fn az_inherits(&self, node: Option<&AzNode>, scope: &AzScope, choice: AzChoice) -> String {
+        let (Some(node), (Some(cfg), Some(listing))) = (node, self.az_cloud()) else {
+            let closer = if choice == AzChoice::Mcp { ", but where it is set closer" } else { "" };
+            return format!("{}{closer}", choice.unset());
+        };
+        let sub = self.az_subscription(node);
+        if let Some((value, level)) = inherited(cfg, scope, sub, choice.field()) {
+            let value = match &value {
+                AzValue::Env(e) => e.key(),
+                AzValue::Mcp(m) => m.key(),
+                AzValue::Text(t) => t,
+                // No menu offers a field of another kind.
+                _ => "",
+            };
+            return format!("{value}, {}", from_level(listing, &level));
+        }
+        let tenant = match scope {
+            AzScope::Tenant(t) => Some(t.as_str()),
+            _ => sub.map(|s| s.sub.tenant.as_str()),
+        };
+        if choice == AzChoice::Mcp && tenant.is_some_and(|t| new_tenant(Some(cfg), t)) {
+            return "off: its tenant came after MCP was set for the whole account".to_string();
+        }
+        choice.unset().to_string()
     }
 
     /// What opens the Log Analytics workspace a workspace-based App Insights resource `id`
@@ -212,12 +301,7 @@ impl AppState {
 
     /// The second menu of `choice` on `node` (`None`: the view's own), at `at`.
     pub(super) fn azure_choices(&mut self, node: Option<AzNode>, choice: AzChoice, at: (i32, i32)) {
-        let field = match choice {
-            AzChoice::Env => AzField::Env,
-            AzChoice::Mcp => AzField::Mcp,
-            AzChoice::Ssh => AzField::Ssh,
-            AzChoice::Before => AzField::Before,
-        };
+        let field = choice.field();
         let Some(scope) = self.az_scope(node.as_ref(), field) else { return };
         let (cfg, listing) = self.az_cloud();
         let set = cfg.and_then(|c| settings_at(c, &scope));
@@ -225,37 +309,42 @@ impl AppState {
         let cmd = |value: Option<AzValue>, what: String| MenuCmd::AzureSet { scope: scope.clone(), field, value, what };
         // Over the whole account there is nothing to inherit from.
         let (inherit, unset) = if scope == AzScope::View { ("Not set", "not set") } else { ("Inherit", "inherited") };
-        let mut v: Vec<Entry<MenuCmd>> = Vec::new();
+        let inherits = self.az_inherits(node.as_ref(), &scope, choice);
+        // A managed instance's databases share the instance's MCP access.
+        let shared = matches!((&node, &scope), (Some(AzNode::Resource(id)), AzScope::Server { .. })
+            if self.conns.built(id).is_some_and(|b| b.conn.database.is_some()));
+        let about = match &scope {
+            AzScope::View => "The whole Azure account".to_string(),
+            _ if shared => format!("The whole instance {name}: its databases share it"),
+            AzScope::Tenant(_) | AzScope::Subscription(_) | AzScope::Server { .. } if matches!(choice, AzChoice::Ssh | AzChoice::Before) => {
+                format!("The SQL databases of {name}")
+            }
+            _ => name.clone(),
+        };
+        let mut v: Vec<Entry<MenuCmd>> = vec![
+            item("◂ Back", "Esc", MenuCmd::AzureBack { node: node.clone(), choice, at }),
+            Entry::Separator,
+            Entry::Title(choice.title().to_string()),
+            Entry::About(about),
+        ];
         match choice {
             AzChoice::Env => {
-                v.push(Entry::Title(format!("Environment of {name}")));
                 let now = set.and_then(|s| s.env);
-                v.push(checked(inherit, now.is_none(), cmd(None, format!("Environment of {name}: {unset}"))));
+                v.push(checked_why(inherit, now.is_none(), &inherits, cmd(None, format!("Environment of {name}: {unset}"))));
                 for e in [Env::Dev, Env::Staging, Env::Prod] {
                     v.push(checked(e.key(), now == Some(e), cmd(Some(AzValue::Env(e)), format!("Environment of {name}: {}", e.key()))));
                 }
             }
             AzChoice::Mcp => {
-                // A managed instance's databases share the instance's access: the menu says so.
-                let shared = matches!((&node, &scope), (Some(AzNode::Resource(_)), AzScope::Server { .. }))
-                    && node
-                        .as_ref()
-                        .and_then(|n| match n {
-                            AzNode::Resource(id) => self.conns.built(id),
-                            _ => None,
-                        })
-                        .is_some_and(|b| b.conn.database.is_some());
-                v.push(Entry::Title(if shared { format!("MCP for the whole instance {name}: its databases share it") } else { format!("MCP for {name}") }));
                 let now = set.and_then(|s| s.mcp);
-                v.push(checked(inherit, now.is_none(), cmd(None, format!("MCP for {name}: {unset}"))));
+                v.push(checked_why(inherit, now.is_none(), &inherits, cmd(None, format!("MCP for {name}: {unset}"))));
                 for a in McpAccess::ALL {
-                    v.push(checked(a.key(), now == Some(a), cmd(Some(AzValue::Mcp(a)), format!("MCP for {name}: {}", a.key()))));
+                    v.push(checked_why(a.key(), now == Some(a), mcp_says(a), cmd(Some(AzValue::Mcp(a)), format!("MCP for {name}: {}", a.key()))));
                 }
             }
             AzChoice::Ssh => {
-                v.push(Entry::Title(format!("SSH host for the SQL databases of {name}")));
                 let now = set.and_then(|s| s.ssh.clone());
-                v.push(checked(inherit, now.is_none(), cmd(None, format!("SSH host for {name}: {unset}"))));
+                v.push(checked_why(inherit, now.is_none(), &inherits, cmd(None, format!("SSH host for {name}: {unset}"))));
                 for p in self.conns.file.ssh_profiles() {
                     v.push(checked(
                         &p.name,
@@ -268,9 +357,8 @@ impl AppState {
                 }
             }
             AzChoice::Before => {
-                v.push(Entry::Title(format!("Script before connecting to the SQL databases of {name}")));
                 let now = set.and_then(|s| s.before.clone());
-                v.push(checked(inherit, now.is_none(), cmd(None, format!("Script for {name}: {unset}"))));
+                v.push(checked_why(inherit, now.is_none(), &inherits, cmd(None, format!("Script for {name}: {unset}"))));
                 for s in self.conns.file.scripts() {
                     v.push(checked(
                         &s.name,
@@ -344,10 +432,8 @@ impl AppState {
         self.push_modal(host, super::Modal::Conn(Box::new(form)));
     }
 
-    /// "How to sign in": the view lists what `az` knew at its last sign-in.
+    /// "Copy `az login`", in the header's menu and under the message that nobody is signed in.
     pub(super) fn azure_sign_in(&mut self, host: &mut dyn Host, now: Instant) {
-        let what = "Copied `az login`: run it in a terminal, then Refresh. The view lists what the Azure CLI knew at its last sign-in, \
-so a subscription granted since needs `az login` again. A new resource shows within about a minute of its creation";
-        self.copy_and_note(host, "az login", what, now);
+        self.copy_and_note(host, "az login", "Copied `az login`: run it in a terminal, then Refresh", now);
     }
 }

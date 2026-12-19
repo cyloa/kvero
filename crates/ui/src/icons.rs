@@ -108,6 +108,12 @@ pub enum Icon {
     /// A subscription delegated to the tenant it is listed in (Azure Lighthouse): an arrow
     /// leaving a bar.
     Delegated,
+    /// Something needs a look (a listing that failed, a store that stopped recording): a
+    /// triangle with an exclamation mark. Not the error's disc, whose × reads as a button that
+    /// removes the row.
+    Warning,
+    /// Stop what runs: a square.
+    Stop,
 }
 
 /// How an icon is drawn.
@@ -289,6 +295,14 @@ impl Icon {
             Icon::Paused => &[Fill(2.5, 1.0, 2.5, 10.0), Fill(7.0, 1.0, 2.5, 10.0)],
             Icon::Lock => &[Arc(6.0, 5.0, 3.0, 3.5, 180.0, 360.0), Ring(1.5, 5.5, 9.0, 6.5, 1.5), Disc(6.0, 8.6, 1.1)],
             Icon::Delegated => &[Fill(0.0, 1.0, 1.5, 10.0), Line(3.0, 6.0, 8.0, 6.0, 1.2), Poly(&[(7.0, 2.5), (11.5, 6.0), (7.0, 9.5)])],
+            Icon::Warning => &[
+                Line(6.0, 1.2, 11.3, 10.9, 1.1),
+                Line(11.3, 10.9, 0.7, 10.9, 1.1),
+                Line(0.7, 10.9, 6.0, 1.2, 1.1),
+                Fill(5.4, 4.5, 1.2, 3.2),
+                Fill(5.4, 8.4, 1.2, 1.2),
+            ],
+            Icon::Stop => &[Fill(2.0, 2.0, 8.0, 8.0)],
             Icon::Close | Icon::Plus | Icon::NewTab | Icon::Check | Icon::Chevron(_) => &[],
         }
     }
@@ -559,6 +573,8 @@ mod tests {
             Icon::Paused,
             Icon::Lock,
             Icon::Delegated,
+            Icon::Warning,
+            Icon::Stop,
         ] {
             for side in [12, 24] {
                 let cov = coverage(icon.shapes(), side);

@@ -94,10 +94,12 @@ pub enum Item {
     QueryStore {
         database: Option<String>,
     },
-    /// Its state, one line; `tip` is the line whole and what there is to say beyond it.
+    /// Its state, one line, marked with a warning when it `warns`; `tip` is the line whole and
+    /// what there is to say beyond it.
     StoreState {
         database: Option<String>,
         line: String,
+        warns: bool,
         tip: String,
     },
     /// The line that writes the script which would help.
@@ -740,6 +742,7 @@ impl ConnSchema {
             Item::TemporaryHeading => Node::heading(id, "Temporary", Icon::Table, Vec::new()),
             Item::Temporary { table, .. } => Node::branch(id, table, Vec::new()).with_icon(Icon::Table),
             Item::QueryStore { .. } => Node::lazy(id, "Query Store", "").with_icon(Icon::Telemetry),
+            Item::StoreState { line, warns: true, .. } => Node::leaf(id, line, "").warning(),
             Item::StoreState { line, .. } => Node::leaf(id, line, ""),
             Item::StoreScript { fix, .. } => Node::leaf(id, fix.label, ""),
             Item::StoreWatch { .. } => Node::leaf(id, "Watch who runs what…", ""),
@@ -778,7 +781,11 @@ impl ConnSchema {
                 let presets = Preset::ALL.into_iter().filter(|p| status.refuses(*p).is_none());
                 let presets: Vec<Item> = presets.map(|preset| Item::Preset { database: database.clone(), preset }).collect();
                 let watch = status.refuses_watch(false).is_none().then(|| Item::StoreWatch { database: database.clone() });
-                std::iter::once(Item::StoreState { database: database.clone(), line, tip }).chain(fix).chain(presets).chain(watch).collect()
+                std::iter::once(Item::StoreState { database: database.clone(), line, warns: status.warns(), tip })
+                    .chain(fix)
+                    .chain(presets)
+                    .chain(watch)
+                    .collect()
             }
             // A schema's objects come under a heading per kind, each heading holding its own.
             SchemaRequest::Tables { path } => {
@@ -1071,7 +1078,7 @@ impl ConnSchema {
 /// How many rows the first entry of a table's menu shows.
 const FIRST_ROWS: usize = 100;
 
-/// The characters a line of a description's tooltip holds at most: a tooltip does not wrap.
+/// The characters a line of a description's tooltip holds at most.
 const TIP_WIDTH: usize = 64;
 
 /// `text` in lines of at most `width` characters, broken between words; a word longer than a

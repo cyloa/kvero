@@ -56,8 +56,10 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 The activity bar left of the sidebar switches its upper part between Connections and the
 [Azure view](azure.md); clicking the view already up folds the sidebar away, as `Ctrl+B` does.
 `F6` reaches the sidebar whichever view is up. In the Azure view, typing on a row filters the
-tree and `Esc` empties the filter; on a resource or database row, `Enter`, `Ctrl+Enter`, `Left`,
-`Right` and the Menu key work as on a connection row.
+tree and selects the best match, `Ctrl+V` pastes into the filter and `Esc` empties it; on a
+resource or database row, `Enter`, `Ctrl+Enter`, `Left`, `Right` and the Menu key work as on a
+connection row. In a row's menu, `Right` opens the second menu of an item with a **▸**, and `Esc`
+or `Left` goes back.
 
 Each connection in the sidebar has a dot colored by its environment: filled when a tab has an active
 session on that connection, hollow otherwise. A bar highlights the active tab's connection. If a

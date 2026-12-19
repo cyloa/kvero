@@ -35,9 +35,10 @@ once. If `connections.toml` is in a synced folder, the setup and every setting b
 your other machines, as profiles do.
 
 The view uses the `az` that Azure SQL's `entra-cli` logins use (`cli` under `[azure]` in
-`settings.toml`, or `az` on `PATH`). Sign in with `az login` in a terminal; **How to sign in** in
-the header's menu copies the command. That menu opens with the three dots at the right of the
-**AZURE** header, or with a right-click on it.
+`settings.toml`, or `az` on `PATH`). Sign in with `az login` in a terminal; **Copy `az login`** in
+the header's menu copies the command, as does the button the view shows while nobody is signed
+in. That menu opens with the three dots at the right of the **AZURE** header, or with a
+right-click on it.
 
 ## The tree
 
@@ -50,8 +51,14 @@ the header's menu copies the command. That menu opens with the three dots at the
   databases and also opens on its own, on the whole instance.
 - Every level starts folded. Opening one shows what the last listing found under it.
 - Type on a row to filter: the field under the header matches the name, the server, the resource
-  group, the subscription and the tenant, and shows each match with the rows above it. `Esc`
+  group, the subscription and the tenant, and shows each match with the rows above it. The best
+  match is selected, so `Enter` opens it. `Ctrl+V` pastes into the field; `Esc` or its **✕**
   empties it.
+- The header, the field and the part about the current tab stay in place while a long tree
+  scrolls between them.
+- Names that do not fit leave out the start they share with the row beside them
+  ("…billing-prod"). A row's tooltip starts with the whole name, a database's with its server's
+  address.
 
 A resource or database row opens as a connection row does: `Enter` or `Ctrl` with a double click
 in the current tab, `Ctrl+Enter` or a double click in a new tab, or the two buttons under the
@@ -83,11 +90,14 @@ connections are there at the next start before anything is asked again.
 - Opening a subscription or server whose rows are older than that asks for them alone.
 - **Refresh** in the header, or in a row's menu, lists everything again, or that subscription or
   server alone.
+- The header says how old the list is: the age of its oldest part. While a listing runs it says
+  "listing…", and the Refresh button stops it. What came so far is kept, and so is what was
+  listed before.
 
 ## Settings from the tree
 
-Right-click a row for its menu. Besides Open, Refresh, Hide, Copy ID and Copy resource ID it sets
-what the rows under it inherit:
+Right-click a row for its menu. Besides Open, Refresh, Hide and the Copy items (the ID, on SQL rows
+the server's address, and the resource ID) it sets what the rows under it inherit:
 
 - **Environment ▸** and **MCP ▸** on a tenant, a subscription, a server and a resource; on the
   view as a whole from the header's menu ("for everything listed", "for the whole account").
@@ -96,6 +106,9 @@ what the rows under it inherit:
 - **Hide** leaves a tenant, subscription, server or resource out of the tree, the switcher and
   MCP, with everything under it. The header's menu lists what is hidden under **Hidden**:
   **Show …** brings it back, also when nothing else is left in the view.
+
+An item with a **▸** opens a second menu in its place. Its **Inherit** says what the row gets
+without a setting of its own, and from where. `Esc` or `Left` goes back.
 
 A row takes the closest setting: its own, its server's, its subscription's, its tenant's, the
 view's. Its tooltip says each setting and where it comes from ("Environment: dev, from Contoso
@@ -155,10 +168,11 @@ subscription out, and the profile signs in by the tenant.
 
 - **`az` not found:** install the Azure CLI, or set `cli` under `[azure]` in `settings.toml`.
 - **Not signed in:** run `az login` in a terminal, then Refresh.
-- **A tenant or subscription with a warning:** its listing failed, often because the tenant asks
-  you to sign in again (multi-factor authentication, Conditional Access). The tooltip has the
-  message and the `az login --tenant …` to run. Its rows from the last listing stay, greyed and
-  closed to MCP.
+- **A tenant or subscription with a warning:** its listing failed, and the tooltip has the
+  message. Where the tenant asks you to sign in again (multi-factor authentication, Conditional
+  Access), **Copy sign-in command** in the row's menu copies the `az login --tenant …` to run.
+  Other failures, such as a missing right or no answer from Azure, do not go away by signing in.
+  The rows from the last listing stay, greyed and closed to MCP.
 - **A subscription granted since your last sign-in:** the view lists what `az` knew when you
   signed in. Run `az login` again. Kvero does not run `az account list --refresh`, which
   rewrites the Azure CLI's own files.

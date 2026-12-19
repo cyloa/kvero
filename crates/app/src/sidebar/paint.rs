@@ -15,8 +15,8 @@ use kvero_ui::text::Face;
 use kvero_ui::widgets::list::RowLit;
 use kvero_ui::widgets::{Ui, chip, chip_width, dot};
 
-use super::azure::{AzLook, AzNode, filter_row};
-use super::{Group, Message, Note, Row, RowButtons, Section, SideContent, ZONE_GAP, coming};
+use super::azure::{AzLook, AzNode, filter_row, told_apart};
+use super::{Button, Group, Message, Note, Row, RowButtons, Section, SideContent, ZONE_GAP, coming};
 use crate::colors::look;
 use crate::fmt::ago;
 use crate::pins::{describe, describe_progress, source};
@@ -46,10 +46,12 @@ pub(super) struct ConnLine<'c> {
     pub live: bool,
     pub indent: f32,
     pub greyed: bool,
-    /// What the right end says in place of the engine.
+    /// What the right end says in place of the engine; nothing when empty.
     pub engine: Option<&'c str>,
     /// Room left between the name and the right end, for marks.
     pub marks: i32,
+    /// How much of the name's start a row beside it has too ([`told_apart`]).
+    pub shared: usize,
 }
 
 /// What the rows of a frame are drawn from.
@@ -69,11 +71,14 @@ pub(super) struct Painter<'a> {
     pub azure: &'a HashMap<AzNode, AzLook>,
     pub opened: &'a BTreeSet<String>,
     /// The Azure view's filter, and its header's Refresh and menu as drawn, for a press to
-    /// find; Refresh is lit while a listing runs.
+    /// find: while a listing runs Refresh is Stop, and the header says so where it else says how
+    /// old what is listed is. With them the button that empties the filter.
     pub filter: &'a str,
     pub refresh: &'a mut Rect,
     pub more: &'a mut Rect,
+    pub clear: &'a mut Rect,
     pub listing: bool,
+    pub listed_at: Option<SystemTime>,
     /// The list has the keyboard: what is typed goes to the filter.
     pub keys: bool,
     /// The button that stands as a row, as drawn, for a press to find.
@@ -91,25 +96,36 @@ impl Painter<'_> {
         let ink = if lit.focused { t.fg } else { t.fg_muted };
         match &rows[i] {
             Row::Section(Section::Azure) => {
-                view_header(c, ui, rr, Section::Azure.label(), ink);
+                let x = view_header(c, ui, rr, Section::Azure.label(), ink);
                 // Refresh and the view's menu at the right; neither before the view is set up.
                 (*self.refresh, *self.more) = (Rect::default(), Rect::default());
-                if rows.iter().any(|r| matches!(r, Row::Button(_))) {
+                if rows.contains(&Row::Button(Button::UseAzureCli)) {
                     return;
                 }
                 let b = ui.px(SMALL_BUTTON);
                 let more = Rect::new(rr.right() - ui.px(BUTTONS_END) - b, rr.y + (rr.h - b) / 2, b, b);
                 let refresh = Rect { x: more.x - ui.px(BUTTONS_GAP) - b, ..more };
-                let refresh_ink = if self.listing { t.accent } else { t.fg_muted };
-                for (icon, r, ink) in [(Icon::Refresh, refresh, refresh_ink), (Icon::More, more, t.fg_muted)] {
+                let act = if self.listing { Icon::Stop } else { Icon::Refresh };
+                for (icon, r) in [(act, refresh), (Icon::More, more)] {
                     if r.contains(self.pointer.0, self.pointer.1) {
                         c.round_rect(r, ROW_RADIUS * ui.scale, t.lift_on(t.chrome));
                     }
-                    icons::draw(c, ui, icon, r, ink);
+                    icons::draw(c, ui, icon, r, t.fg_muted);
                 }
                 (*self.refresh, *self.more) = (refresh, more);
+                // Beside Refresh what it is about: that a listing runs, or how old the last is;
+                // left out where the sidebar is too narrow for all of it.
+                let said = if self.listing { Some("listing…".to_string()) } else { self.listed_at.map(|at| ago(at, self.now)) };
+                if let Some(said) = said {
+                    let w = ui.text.measure(&said, Face::Tiny).ceil() as i32;
+                    let at = refresh.x - ui.px(BUTTONS_ROOM) - w;
+                    if at >= x + ui.px(GAP) {
+                        let ink = if self.listing { t.fg_muted } else { t.fg_faint };
+                        ui.text.draw(c, (at, ui.text_y(rr, Face::Tiny)), &said, Face::Tiny, ink, w + 1);
+                    }
+                }
             }
-            Row::AzFilter => filter_row(c, ui, rr, self.filter, self.keys),
+            Row::AzFilter => *self.clear = filter_row(c, ui, rr, self.filter, self.keys, self.pointer),
             Row::Az(row) => self.az_row(c, ui, i, rr, lit, row),
             Row::Section(s) => {
                 let count = match s {
@@ -120,7 +136,7 @@ impl Painter<'_> {
                     c,
                     ui,
                     rr,
-                    Header { label: s.label(), folded, count: Some(count), ink, level: Level::Section { rule: *s == Section::History }, icon: None },
+                    Header { label: s.label(), folded, count: Some(count), ink, level: Level::Section { rule: *s == Section::History }, icon: None, shared: 0 },
                 );
             }
             Row::Group(g) => {
@@ -128,7 +144,7 @@ impl Painter<'_> {
                     Group::Named(g) => (g.as_str(), conns.iter().filter(|c| c.group.as_deref() == Some(g.as_str())).count()),
                     Group::Local => ("Local", 1 + pins.len() + coming(pins, pinning).count()),
                 };
-                header(c, ui, rr, Header { label, folded, count: Some(count), ink, level: Level::Group, icon: None });
+                header(c, ui, rr, Header { label, folded, count: Some(count), ink, level: Level::Group, icon: None, shared: 0 });
             }
             Row::Note(n) => {
                 // A hint lines up with the names of the rows around it.
@@ -153,17 +169,13 @@ impl Painter<'_> {
             // A button lit by the cursor as a focused button is, and under the pointer as any.
             Row::Button(b) => {
                 let h = ButtonRow::<()>::height(ui);
-                let w = button_width(ui, b.label(), ButtonKind::Primary, None, 0.0).min(rr.w - ui.px(2.0 * PANE_PAD));
+                // The opt-in is what the view is for until it is pressed; the other only helps.
+                let kind = if *b == Button::UseAzureCli { ButtonKind::Primary } else { ButtonKind::Normal };
+                let w = button_width(ui, b.label(), kind, None, 0.0).min(rr.w - ui.px(2.0 * PANE_PAD));
                 let r = Rect::new(rr.x + ui.px(PANE_PAD), rr.y + ui.px(GAP), w, h);
                 let hovered = r.contains(self.pointer.0, self.pointer.1);
                 *self.button = r;
-                draw_button(
-                    c,
-                    ui,
-                    r,
-                    b.label(),
-                    ButtonLook { kind: ButtonKind::Primary, hovered, focused: lit.focused, ..ButtonLook::plain(lit.under.unwrap_or(t.chrome)) },
-                );
+                draw_button(c, ui, r, b.label(), ButtonLook { kind, hovered, focused: lit.focused, ..ButtonLook::plain(lit.under.unwrap_or(t.chrome)) });
             }
             row @ (Row::Conn { .. } | Row::Local) => self.conn(c, ui, i, rr, lit, row),
             Row::Pin(name) => self.pin(c, ui, rr, name, ink),
@@ -198,6 +210,7 @@ impl Painter<'_> {
                     greyed: false,
                     engine: None,
                     marks: 0,
+                    shared: 0,
                 };
                 self.conn_row(c, ui, (i, rr, lit), line);
             }
@@ -206,7 +219,7 @@ impl Painter<'_> {
                     c,
                     ui,
                     (i, rr, lit),
-                    ConnLine { conn: &local, name: &local.name, live: true, indent: PANE_PAD + INDENT, greyed: false, engine: None, marks: 0 },
+                    ConnLine { conn: &local, name: &local.name, live: true, indent: PANE_PAD + INDENT, greyed: false, engine: None, marks: 0, shared: 0 },
                 );
             }
         }
@@ -215,7 +228,7 @@ impl Painter<'_> {
     /// A connection's row `i` in `rr`, as `line` says. Where the name's room ends, and that of
     /// the line's marks begins.
     pub(super) fn conn_row(&mut self, c: &mut Canvas, ui: &mut Ui, (i, rr, lit): (usize, Rect, RowLit), line: ConnLine) -> i32 {
-        let ConnLine { conn, name, live, indent, greyed, engine, marks } = line;
+        let ConnLine { conn, name, live, indent, greyed, engine, marks, shared } = line;
         let t = ui.theme;
         let SideContent { active, elsewhere, .. } = self.content;
         let (id, look) = (conn.id.as_str(), look(t, conn));
@@ -231,6 +244,8 @@ impl Painter<'_> {
         let right = rr.right() - ui.px(PANE_PAD);
         let x = dot(c, ui, rr, rr.x + ui.px(indent), DOT_SIZE, look.dot(t.fg_faint), live) + ui.px(MARK_GAP);
         // The right end first: two buttons, or the engine.
+        let engine = engine.unwrap_or(look.engine);
+        let ew = if engine.is_empty() { 0 } else { ui.text.measure(engine, Face::MonoTiny).ceil() as i32 + ui.px(GAP) };
         let end = if self.hot.contains(&Some(i)) {
             let b = ui.px(SMALL_BUTTON);
             let edge = rr.right() - ui.px(BUTTONS_END);
@@ -246,16 +261,19 @@ impl Painter<'_> {
             self.buttons.push(RowButtons { row: i, here, new_tab });
             here.x - ui.px(BUTTONS_ROOM)
         } else {
-            let engine = engine.unwrap_or(look.engine);
-            let ew = ui.text.measure(engine, Face::MonoTiny).ceil() as i32;
-            ui.text.draw(c, (right - ew, ui.text_y(rr, Face::MonoTiny)), engine, Face::MonoTiny, t.fg_faint, ew + 1);
-            right - ew - ui.px(GAP)
+            if ew > 0 {
+                let w = ew - ui.px(GAP);
+                ui.text.draw(c, (right - w, ui.text_y(rr, Face::MonoTiny)), engine, Face::MonoTiny, t.fg_faint, w + 1);
+            }
+            right - ew
         };
         let end = end - marks;
         let face = if this_tab { Face::Bold } else { Face::Sans };
         let mark_w = if mark.is_some() { ui.px(ICON_SIZE + MARK_GAP) } else { 0 };
-        let ink = if greyed { t.fg_faint } else { t.fg };
-        let w = ui.text.draw(c, (x, ui.text_y(rr, face)), name, face, ink, (end - mark_w - x).max(0));
+        let ink = if greyed { greyed_ink(ui, lit) } else { t.fg };
+        // Cut for the room beside the buttons of a lit row: its end is what tells it apart.
+        let name = told_apart(ui, name, face, shared, end - mark_w - x);
+        let w = ui.text.draw(c, (x, ui.text_y(rr, face)), &name, face, ink, (end - mark_w - x).max(0));
         if let Some(m) = mark {
             icons::draw_in(c, ui, Icon::Tab, rr, x + w + ui.px(MARK_GAP), m);
         }
@@ -343,10 +361,16 @@ pub(super) fn message_height(ui: &mut Ui, m: &Message, width: i32) -> i32 {
 }
 
 /// A view's header in `r`: its name in small capitals where a section's chevron would be, as a
-/// view's header does not fold.
-fn view_header(c: &mut Canvas, ui: &mut Ui, r: Rect, label: &str, ink: u32) {
+/// view's header does not fold. Where the name ends.
+fn view_header(c: &mut Canvas, ui: &mut Ui, r: Rect, label: &str, ink: u32) -> i32 {
     let x = r.x + ui.px(PANE_PAD);
-    ui.text.draw(c, (x, ui.text_y(r, Face::Caps)), label, Face::Caps, ink, r.right() - ui.px(PANE_PAD) - x);
+    x + ui.text.draw(c, (x, ui.text_y(r, Face::Caps)), label, Face::Caps, ink, r.right() - ui.px(PANE_PAD) - x)
+}
+
+/// The ink of a row nothing vouches for: faint, and where the row is lit brighter, as faint text
+/// does not read on the highlight.
+pub(super) fn greyed_ink(ui: &Ui, lit: RowLit) -> u32 {
+    if lit.under.is_some() { ui.theme.fg_muted } else { ui.theme.fg_faint }
 }
 
 /// The tab's zone, from the row `rr` of its header across the sidebar `side`: the row but the
@@ -370,6 +394,8 @@ pub(super) struct Header<'s> {
     pub level: Level,
     /// An icon before the label: what a row of the Azure view stands for.
     pub icon: Option<Icon>,
+    /// How much of the label's start a row beside it has too ([`told_apart`]).
+    pub shared: usize,
 }
 
 /// A header in `r`: the chevron, pointing down while the header is open and right while it is
@@ -401,5 +427,6 @@ pub(super) fn header(c: &mut Canvas, ui: &mut Ui, r: Rect, h: Header) {
     if let Some(icon) = h.icon {
         lx = icons::draw_in(c, ui, icon, r, lx, h.ink) + ui.px(MARK_GAP);
     }
-    ui.text.draw(c, (lx, ui.text_y(r, face)), h.label, face, h.ink, right - nw - lx);
+    let label = told_apart(ui, h.label, face, h.shared, right - nw - lx);
+    ui.text.draw(c, (lx, ui.text_y(r, face)), &label, face, h.ink, right - nw - lx);
 }

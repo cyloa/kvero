@@ -19,7 +19,7 @@ mod tests;
 
 use sha2::{Digest, Sha256};
 
-pub use build::{AzConn, Built, EntryState, Level, ScriptScope, base_name, build};
+pub use build::{AzConn, Built, EntryState, Level, ScriptScope, base_name, build, inherited};
 pub use listing::{
     AccountKind, AzAccount, AzAccounts, AzItem, AzSubscription, AzTenant, DROP_AFTER_MISSES, DROP_AFTER_SECS, Entry, ItemKind, Listing, Outcome,
     PUBLIC_ENDPOINT_PORT, Part, PartAnswer, Query, Stamp, SubEntry, public_endpoint, sql_domain, sql_host, text_ok, under_server,

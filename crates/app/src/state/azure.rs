@@ -229,7 +229,8 @@ impl AppState {
             }
             Err(e) => {
                 self.azure.failed.retain(|(c, _)| *c != cloud);
-                self.azure.failed.push((cloud, e.to_string()));
+                // Without the stage an error names before its message: the view says what it was doing.
+                self.azure.failed.push((cloud, crate::azure_tree::sentence(&e.message)));
                 self.rebuild_sidebar();
             }
         }
@@ -259,6 +260,18 @@ impl AppState {
             self.list_azure(cloud, scope);
         }
         true
+    }
+
+    /// Stop on the view's header: the listing that runs is given up and what waited for it is
+    /// dropped. What answered so far is kept, as at a listing's end.
+    pub(super) fn stop_azure(&mut self, host: &mut dyn Host, now: Instant) {
+        let cloud = Cloud::Global;
+        let Some(list) = self.azure.running.iter().find(|r| r.cloud == cloud).map(|r| r.list) else { return };
+        self.azure.queued.retain(|(c, _)| *c != cloud);
+        self.send(Command::CancelListAzure { list });
+        self.note("Stopped listing: what came so far is kept", false, now);
+        // The engine says nothing more of a listing that was given up.
+        self.azure_list_done(host, list, now);
     }
 
     /// The listing changed: the connections are built again, and the engine and the tabs

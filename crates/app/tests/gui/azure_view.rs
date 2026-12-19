@@ -388,7 +388,7 @@ fn the_filter_shows_matches_with_their_rows_above() {
 }
 
 /// A complete answer without a resource leaves it greyed, saying since when; one failed part
-/// marks its subscription with why and how to sign in again, and removes nothing.
+/// marks its subscription with why, and removes nothing.
 #[test]
 fn gone_and_failed_parts_are_shown_and_remove_nothing() {
     let Some(mut r) = Rig::builder().connections(SET_UP).scripted() else { return };
@@ -410,10 +410,12 @@ fn gone_and_failed_parts_are_shown_and_remove_nothing() {
     assert!(r.sidebar().azure_look(&AzNode::Subscription(SUB2.into())).is_none_or(|l| l.greyed), "not in the Azure CLI: greyed");
     let gone = r.sidebar().azure_look(&AzNode::Resource(APP_CONN.into())).expect("shop-ai is kept");
     assert!(gone.greyed);
-    assert!(gone.tip.as_deref().is_some_and(|t| t.starts_with("Not listed since")), "{:?}", gone.tip);
+    assert!(gone.tip.as_deref().is_some_and(|t| t.starts_with("shop-ai\nNot listed since")), "{:?}", gone.tip);
     let sub = r.sidebar().azure_look(&AzNode::Subscription(SUB.into())).unwrap();
     assert!(sub.warn);
-    assert!(sub.tip.as_deref().is_some_and(|t| t.contains("403") && t.contains(&format!("az login --tenant {TENANT}"))), "{:?}", sub.tip);
+    // Signing in again gives no rights: nothing says to.
+    assert!(sub.tip.as_deref().is_some_and(|t| t.starts_with("Contoso Prod\n") && t.contains("403") && !t.contains("az login")), "{:?}", sub.tip);
+    assert_eq!(sub.sign_in, None);
     assert!(r.conns().get(&db_id(&r, "shop-sql/orders")).is_some(), "the databases stay built");
     assert!(configured(&r).contains(&APP_CONN.to_string()), "a gone resource's connection still reaches the engine");
 }
@@ -585,10 +587,10 @@ fn sql_rows_carry_what_the_listing_tells_before_a_connect() {
 
     let server = look(&r, AzNode::Server(SUB.into(), "shop-sql.database.windows.net".into()));
     assert_eq!(server.marks, [AzMark::Private, AzMark::Delegated]);
-    assert!(server.tip.unwrap().starts_with("No public access"), "the marks' lines, in order");
+    assert!(server.tip.unwrap().starts_with("shop-sql.database.windows.net\nNo public access"), "its host, then the marks' lines in order");
     let orders = look(&r, AzNode::Resource(db_id(&r, "shop-sql/orders")));
     assert_eq!(orders.marks, [AzMark::Paused, AzMark::Private, AzMark::Delegated]);
-    assert!(orders.tip.unwrap().starts_with("Paused when it was listed: the first connect wakes it"));
+    assert!(orders.tip.unwrap().starts_with("orders\non shop-sql.database.windows.net\nPaused when it was listed: the first connect wakes it"));
 
     // The instance has its public endpoint: no lock. Its database is delegated as well.
     let mi = look(&r, AzNode::Server(SUB.into(), "shop-mi.abc123def456.database.windows.net".into()));
@@ -754,7 +756,7 @@ fn a_resource_saved_as_a_connection_shows_as_the_profile() {
     assert!(node(&r, &AzNode::Resource(listed)).is_none(), "shown once");
     let Row::Az(a) = &row else { unreachable!() };
     let look = r.sidebar().azure_look(&a.node).cloned().unwrap();
-    assert!(look.tip.unwrap().starts_with("Saved as the connection shop-ai"));
+    assert!(look.tip.unwrap().starts_with("shop-ai\nSaved as the connection shop-ai"));
     click_row(&mut r, &row);
     r.key(NamedKey::Enter, NONE);
     assert_eq!(r.tab().connection().id, profile.id, "the row opens the profile");
@@ -909,45 +911,280 @@ fn a_saved_rows_menu_is_the_profiles() {
     assert_eq!(r.modal::<ConnForm>().field("Name").map(|f| f.0).as_deref(), Some("shop-ai"));
 }
 
-/// The header's Refresh button goes with the header: scrolled away, a click where it was lands
-/// on the row there now.
-#[test]
-fn a_header_scrolled_away_takes_its_button_along() {
-    let Some(mut r) = Rig::builder().connections(SET_UP).scripted() else { return };
-    r.chord("m", M::CONTROL | M::SHIFT);
-    let list = listing(&r);
-    r.event(Event::AzureListed { list, result: Ok(accounts()) });
-    let items: Vec<AzItem> = (0..80).flat_map(|i| [server(SUB, &format!("srv{i:02}")), database(SUB, &format!("srv{i:02}"), "db")]).collect();
-    r.event(Event::AzurePartListed { list, part: Box::new(answered(TENANT, Query::Sql, SUB, items)) });
-    r.event(Event::AzureListDone { list });
+/// Plays a listing of `SUB` with 80 servers of a database each, and opens their heading.
+fn many_servers(r: &mut Rig) {
+    let items = (0..80).flat_map(|i| [server(SUB, &format!("srv{i:02}")), database(SUB, &format!("srv{i:02}"), "db")]).collect();
+    one_subscription(r, vec![], items);
     for n in [AzNode::Subscription(SUB.into()), AzNode::Kind(SUB.into(), AzKind::SqlServers)] {
-        open(&mut r, &n);
+        open(r, &n);
     }
     // Opening the subscription listed it again: over, so that a listing shows as one asked now.
-    let running = listing(&r);
+    let running = listing(r);
     r.event(Event::AzureListDone { list: running });
     r.draw();
-    let header = Row::Section(kvero::sidebar::Section::Azure);
-    let h = r.sidebar().row_rect(&header).unwrap();
-    // The button, beside the scrollbar: a click there lists everything.
-    let [button, _] = r.sidebar().header_buttons();
-    let (x, y) = (button.x + button.w / 2, button.y + button.h / 2);
-    let before = listings(&r);
-    r.click(x, y, MouseButton::Left);
-    assert_eq!(listings(&r), before + 1, "the button is at {x},{y}");
-    let running = listing(&r);
-    r.event(Event::AzureListDone { list: running });
-    r.draw();
+}
 
-    r.send(Input::PointerMove { x: f64::from(h.x + 60), y: f64::from(h.y + 120) });
+/// Whether all of `row` is in the part of the list it is drawn in, and that part in the window.
+fn in_sight(r: &Rig, row: &Row) -> bool {
+    let (rr, view) = (r.sidebar().row_rect(row).unwrap(), r.sidebar().row_view(row).unwrap());
+    rr.h > 0 && rr.y >= view.y && rr.bottom() <= view.bottom()
+}
+
+/// A long tree scrolls by itself: the header with its buttons, the filter and the tab's header
+/// stay where they are, the history keeps room, and what is typed into the filter shows.
+#[test]
+fn the_tree_scrolls_between_headers_that_stay() {
+    let Some(mut r) = Rig::builder().connections(SET_UP).scripted() else { return };
+    r.chord("m", M::CONTROL | M::SHIFT);
+    many_servers(&mut r);
+    let stay = [Row::Section(kvero::sidebar::Section::Azure), Row::AzFilter, Row::ThisTab];
+    let before: Vec<_> = stay.iter().map(|row| r.sidebar().row_rect(row).unwrap()).collect();
+    assert!(stay.iter().all(|row| in_sight(&r, row)), "{before:?}");
+    let buttons = r.sidebar().header_buttons();
+    let first = node(&r, &AzNode::Subscription(SUB.into())).unwrap();
+    assert!(in_sight(&r, &first));
+
+    // Over the headers the wheel moves nothing, over the tree the tree.
+    for at in &before {
+        r.send(Input::PointerMove { x: f64::from(at.x + 60), y: f64::from(at.y + at.h / 2) });
+        r.send(Input::WheelLines { x: 0.0, y: -30.0, mods: NONE });
+    }
+    r.pass(Duration::from_millis(1000));
+    r.wake(r.now());
+    r.draw();
+    assert_eq!(stay.iter().map(|row| r.sidebar().row_rect(row).unwrap()).collect::<Vec<_>>(), before);
+    let rr = r.sidebar().row_rect(&first).unwrap();
+    r.send(Input::PointerMove { x: f64::from(rr.x + 60), y: f64::from(rr.y + 60) });
     r.send(Input::WheelLines { x: 0.0, y: -30.0, mods: NONE });
     r.pass(Duration::from_millis(1000));
     r.wake(r.now());
     r.draw();
-    assert!(r.sidebar().row_rect(&header).is_none_or(|q| q.bottom() <= 0), "scrolled away");
+    assert!(!in_sight(&r, &first), "the tree scrolled");
+    assert_eq!(stay.iter().map(|row| r.sidebar().row_rect(row).unwrap()).collect::<Vec<_>>(), before);
+    assert_eq!(r.sidebar().header_buttons(), buttons);
+    let asked = listings(&r);
+    refresh(&mut r);
+    assert_eq!(listings(&r), asked + 1, "Refresh where it was");
+
+    // End goes to the last row of the history's part, Home to the header, each in sight.
+    r.focus(Focus::Sidebar);
+    r.key(NamedKey::End, NONE);
+    let last = r.sidebar().selected().cloned().unwrap();
+    r.key(NamedKey::Home, NONE);
+    assert_eq!(r.sidebar().selected(), Some(&stay[0]), "from {last:?}");
+    // Down goes over from the header into the tree, past the filter, and the tree follows.
+    r.key(NamedKey::ArrowDown, NONE);
+    assert_eq!(r.sidebar().selected(), Some(&first));
+    r.pass(Duration::from_millis(1000));
+    r.wake(r.now());
+    r.draw();
+    assert!(in_sight(&r, &first));
+}
+
+/// What the filter finds gets the cursor: Enter opens the best match, whatever headers are
+/// over it and whatever else has the letters in order (srv07 for "srv70"). Esc leaves the cursor on it, in sight, where it has a row without the filter.
+#[test]
+fn enter_opens_what_the_filter_found() {
+    let Some(mut r) = Rig::builder().connections(SET_UP).scripted() else { return };
+    r.chord("m", M::CONTROL | M::SHIFT);
+    two_tenants(&mut r);
+    r.type_text("orders");
+    let orders = db_id(&r, "shop-sql/orders");
+    assert_eq!(r.sidebar().selected(), node(&r, &AzNode::Resource(orders.clone())).as_ref());
+    r.key(NamedKey::Enter, NONE);
+    assert_eq!(r.tab().connection().id, orders);
+
+    // In a long tree the match is far down without the filter: Esc shows it there.
+    let Some(mut r) = Rig::builder().connections(SET_UP).scripted() else { return };
+    r.chord("m", M::CONTROL | M::SHIFT);
+    many_servers(&mut r);
+    open(&mut r, &AzNode::Server(SUB.into(), "srv01.database.windows.net".into()));
+    let running = listing(&r);
+    r.event(Event::AzureListDone { list: running });
+    r.focus(Focus::Sidebar);
+    r.type_text("srv70");
+    let found = r.sidebar().selected().cloned().unwrap();
+    assert_eq!(Some(&found), node(&r, &AzNode::Resource(db_id(&r, "srv70/db"))).as_ref());
+    // The server itself stays, the cursor on it, as its databases are folded again.
+    r.key(NamedKey::ArrowUp, NONE);
+    let row = node(&r, &AzNode::Server(SUB.into(), "srv70.database.windows.net".into())).unwrap();
+    assert_eq!(r.sidebar().selected(), Some(&row));
+    r.key(NamedKey::Escape, NONE);
+    assert_eq!((r.sidebar().filter(), r.sidebar().selected()), ("", Some(&row)));
+    assert!(in_sight(&r, &row), "{:?}", r.sidebar().row_rect(&row));
+}
+
+/// A filter that takes nothing says so; its button empties it, and Ctrl+V puts the first line
+/// of the clipboard in.
+#[test]
+fn the_filter_says_that_nothing_matches_and_is_emptied_and_pasted_into() {
+    use kvero::sidebar::Message;
+    let Some(mut r) = Rig::builder().connections(SET_UP).scripted() else { return };
+    r.chord("m", M::CONTROL | M::SHIFT);
+    two_tenants(&mut r);
+    assert!(r.sidebar().clear_button().is_empty(), "nothing to empty");
+    r.type_text("zzz");
+    assert_eq!(upper(&r)[1..], [Row::AzFilter, Row::Message(Message::NoMatch)]);
+    assert_eq!(r.sidebar().selected(), Some(&Row::Section(kvero::sidebar::Section::Azure)), "not on the history under it");
+    let b = r.sidebar().clear_button();
+    assert_eq!(r.rest_on(b.x + b.w / 2, b.y + b.h / 2).as_deref(), Some("Empty the filter (Esc)"));
+    r.click(b.x + b.w / 2, b.y + b.h / 2, MouseButton::Left);
+    assert_eq!((r.sidebar().filter(), tree(&r).len()), ("", 2));
+    r.host.clipboard = Some("  billing\nnot this".into());
+    r.chord("v", M::CONTROL);
+    assert_eq!(r.sidebar().filter(), "billing");
+    assert_eq!(r.sidebar().selected(), node(&r, &AzNode::Resource(db_id(&r, "shop-sql/billing"))).as_ref());
+}
+
+/// The first time the view shows the cursor is on what there is to do: the opt-in, and once
+/// something is listed the first row of the tree.
+#[test]
+fn the_first_visit_starts_on_what_there_is_to_do() {
+    let Some(mut r) = Rig::builder().scripted() else { return };
+    r.chord("m", M::CONTROL | M::SHIFT);
+    assert_eq!(r.sidebar().selected(), Some(&Row::Button(Button::UseAzureCli)));
+    r.key(NamedKey::Enter, NONE);
+    assert!(written(&r).contains("[azure.global]"), "Enter presses it");
+    one_subscription(&mut r, vec![app(SUB, "shop-ai", APP)], vec![]);
+    assert_eq!(r.sidebar().selected(), node(&r, &AzNode::Subscription(SUB.into())).as_ref());
+}
+
+/// Names that start alike are told apart: each row knows how much of its start the one beside
+/// it has too, which is what goes when there is no room, and its tooltip has it whole.
+#[test]
+fn names_that_start_alike_are_told_apart() {
+    let Some(mut r) = Rig::builder().connections(SET_UP).scripted() else { return };
+    r.chord("m", M::CONTROL | M::SHIFT);
+    let server_name = "sql-contoso-platform-prod-weu-001";
+    let names = ["sqldb-contoso-platform-billing-prod", "sqldb-contoso-platform-orders-prod", "telemetry"];
+    let mut items = vec![server(SUB, server_name)];
+    items.extend(names.iter().map(|n| database(SUB, server_name, n)));
+    one_subscription(&mut r, vec![], items);
+    let host = format!("{server_name}.database.windows.net");
+    for n in [AzNode::Subscription(SUB.into()), AzNode::Kind(SUB.into(), AzKind::SqlServers), AzNode::Server(SUB.into(), host.clone())] {
+        open(&mut r, &n);
+    }
+    let of = |name: &str| look(&r, &AzNode::Resource(db_id(&r, &format!("{server_name}/{name}"))));
+    let start = "sqldb-contoso-platform-".len();
+    assert_eq!(names.map(|n| of(n).shared), [start, start, 0]);
+    let row = node(&r, &AzNode::Resource(db_id(&r, &format!("{server_name}/{}", names[0])))).unwrap();
+    assert_eq!(of(names[0]).kind, None, "its heading says what it is");
+    let rr = r.sidebar().row_rect(&row).unwrap();
+    let tip = r.rest_on(rr.x + 60, rr.y + rr.h / 2).expect("its tooltip");
+    assert!(tip.starts_with(&format!("{}\non {host}\n", names[0])), "{tip}");
+}
+
+/// Where the Azure CLI has to sign in again, the rows of the subscription and its tenant say so
+/// and their menus copy the command for that tenant.
+#[test]
+fn a_sign_in_that_ended_is_mended_from_the_menu() {
+    let Some(mut r) = Rig::builder().connections(SET_UP).scripted() else { return };
+    r.chord("m", M::CONTROL | M::SHIFT);
+    two_tenants(&mut r);
+    let command = format!("az login --tenant {TENANT}");
+    refresh(&mut r);
+    let list = listing(&r);
+    let mut failed = answered(TENANT, Query::Sql, SUB, vec![]);
+    failed.named.clear();
+    failed.error = Some(format!("the Azure CLI could not get a token (AADSTS700082, tenant {TENANT}): run `{command}`, then try again"));
+    r.event(Event::AzurePartListed { list, part: Box::new(failed) });
+    r.event(Event::AzureListDone { list });
+    let (tenant, other) = (AzNode::Tenant(TENANT.into()), AzNode::Tenant(T2.into()));
+    assert!(!offered(&mut r, &other).contains(&"Copy sign-in command".to_string()), "nothing failed there");
+    r.key(NamedKey::Escape, NONE);
+    open(&mut r, &tenant);
+    for n in [tenant, AzNode::Subscription(SUB.into())] {
+        let l = look(&r, &n);
+        assert!(l.warn && l.tip.as_deref().is_some_and(|t| t.contains(&command) && t.contains("menu copies the command")), "{:?}", l.tip);
+        r.host.clipboard = None;
+        row_menu(&mut r, &n);
+        r.menu_pick("Copy sign-in command");
+        assert_eq!(r.host.clipboard.as_deref(), Some(command.as_str()));
+    }
+}
+
+/// Nobody signed in: the message has the command under it, to copy.
+#[test]
+fn not_signed_in_offers_the_command() {
+    use kvero::sidebar::Message;
+    let Some(mut r) = Rig::builder().connections(SET_UP).scripted() else { return };
+    r.chord("m", M::CONTROL | M::SHIFT);
+    let list = listing(&r);
+    r.event(Event::AzureListed { list, result: Ok(AzAccounts::default()) });
+    r.event(Event::AzureListDone { list });
+    assert_eq!(upper(&r)[1..], [Row::Message(Message::NotSignedIn), Row::Button(Button::CopySignIn)]);
+    assert!(!r.sidebar().header_buttons()[0].is_empty(), "with Refresh over it, for when that is done");
+    r.sidebar_select(Row::Button(Button::CopySignIn));
+    r.key(NamedKey::Enter, NONE);
+    assert_eq!(r.host.clipboard.as_deref(), Some("az login"));
+}
+
+/// A second menu says what "Inherit" comes to and where from, and what each MCP level lets a
+/// client do. Esc and Left go back to the menu it came from, on the same item; Right opens it.
+#[test]
+fn a_second_menu_says_what_is_inherited_and_goes_back() {
+    let file = format!("{SET_UP}\n[azure.global.tenant.{TENANT}]\nmcp = \"run\"\n");
+    let Some(mut r) = Rig::builder().connections(&file).scripted() else { return };
+    r.chord("m", M::CONTROL | M::SHIFT);
+    two_tenants(&mut r);
+    open(&mut r, &AzNode::Tenant(TENANT.into()));
+    let sub = AzNode::Subscription(SUB.into());
+    let why = |r: &Rig, label: &str| r.menu_entries().into_iter().find(|e| e.label == label).map(|e| e.why).unwrap_or_default();
+
+    row_menu(&mut r, &sub);
+    r.menu_pick("MCP ▸");
+    assert_eq!(r.menu_lit().as_deref(), Some("Inherit"), "by key it starts on what is set");
+    assert_eq!(why(&r, "Inherit"), "run, from Contoso");
+    assert_eq!(why(&r, "schema"), "describe, check and propose");
+    r.key(NamedKey::Escape, NONE);
+    assert_eq!(r.menu_lit().as_deref(), Some("MCP ▸"), "back on the item it came from");
+    r.key(NamedKey::ArrowUp, NONE);
+    r.key(NamedKey::ArrowRight, NONE);
+    assert_eq!(why(&r, "Inherit"), "no environment");
+    r.key(NamedKey::ArrowLeft, NONE);
+    assert_eq!(r.menu_lit().as_deref(), Some("Environment ▸"));
+    r.key(NamedKey::Escape, NONE);
+    assert!(r.menu_items().is_none(), "Esc closes the first menu");
+
+    header_menu(&mut r);
+    r.menu_pick("MCP for the whole account ▸");
+    assert_eq!(why(&r, "Not set"), "off, but where it is set closer");
+    r.menu_pick("◂ Back");
+    assert_eq!(r.menu_lit().as_deref(), Some("MCP for the whole account ▸"));
+}
+
+/// While a listing runs the header's Refresh is Stop: the engine gives the listing up, what
+/// waited for it goes, and what came so far stays. A double click on Refresh does not stop it.
+#[test]
+fn a_listing_can_be_stopped() {
+    let Some(mut r) = Rig::builder().connections(SET_UP).scripted() else { return };
+    r.chord("m", M::CONTROL | M::SHIFT);
+    two_tenants(&mut r);
+    let [b, _] = r.sidebar().header_buttons();
+    let (x, y) = (b.x + b.w / 2, b.y + b.h / 2);
+    r.double_click(x, y, NONE);
+    let list = listing(&r);
+    assert!(commands(&r.rec, "CancelListAzure").is_empty(), "the second press of a double click stops nothing");
+    assert!(r.rest_on(x, y).is_some_and(|t| t.starts_with("Stop listing")));
+    r.event(Event::AzureListed { list, result: Ok(accounts()) });
+    r.event(Event::AzurePartListed {
+        list,
+        part: Box::new(answered(TENANT, Query::Monitor, SUB, vec![app(SUB, "new-ai", "7f2d0000-0000-4000-8000-000000000000")])),
+    });
+    // One more waits: it goes with the listing it waits for.
+    r.chord("r", NONE);
+    let before = listings(&r);
+    r.pass(Duration::from_millis(1000));
     r.click(x, y, MouseButton::Left);
-    let asked = commands(&r.rec, "ListAzure");
-    assert!(asked[before + 1..].iter().all(|c| !c.contains("scope: All")), "a click on a row listed everything: {asked:?}");
+    assert_eq!(commands(&r.rec, "CancelListAzure"), [format!("CancelListAzure {{ list: {list} }}")]);
+    assert_eq!(listings(&r), before, "nothing starts after it");
+    assert!(r.notice().is_some_and(|n| n.starts_with("Stopped listing")), "{:?}", r.notice());
+    assert!(r.conns().all().iter().any(|c| c.name == "new-ai"), "what came stays");
+    assert!(r.conns().all().iter().any(|c| c.name == "shop-sql/orders"), "and what was there");
+    r.event(Event::AzureListDone { list });
+    assert_eq!(r.rest_on(x, y).as_deref(), Some("List everything again"));
+    refresh(&mut r);
+    assert_eq!(listings(&r), before + 1, "and it can be listed again");
 }
 
 /// `[azure.china]` alone sets up no view: it offers the set-up, and nothing is listed unseen.
@@ -1104,7 +1341,7 @@ fn a_saved_database_keeps_its_marks_and_its_state() {
     let l = look(&r, &row);
     assert_eq!(l.marks, [AzMark::Paused, AzMark::Private, AzMark::Delegated, AzMark::Saved]);
     let tip = l.tip.unwrap();
-    assert!(tip.starts_with("Saved as the connection Orders") && tip.contains("Paused when it was listed") && tip.contains("No public access"), "{tip}");
+    assert!(tip.contains("\nSaved as the connection Orders") && tip.contains("Paused when it was listed") && tip.contains("No public access"), "{tip}");
     assert!(look(&r, &host).marks.contains(&AzMark::Private));
 
     r.rewrite_config(&file("ssh = \"jump\"\n"));
@@ -1114,7 +1351,7 @@ fn a_saved_database_keeps_its_marks_and_its_state() {
     refresh(&mut r);
     one_subscription(&mut r, vec![], vec![server(SUB, "shop-sql"), database(SUB, "shop-sql", "billing")]);
     let l = look(&r, &row);
-    assert!(l.greyed && l.tip.as_deref().is_some_and(|t| t.starts_with("Not listed since")), "{:?}", l.tip);
+    assert!(l.greyed && l.tip.as_deref().is_some_and(|t| t.contains("\nNot listed since")), "{:?}", l.tip);
 }
 
 /// "Open its workspace" opens the profile the workspace was saved as, and goes with a hidden
@@ -1189,7 +1426,7 @@ fn a_resource_shown_again_leaves_no_empty_table() {
     assert!(text.contains("name = \"Telemetry\"") && !text.contains("hide"), "{text}");
 }
 
-/// A server's row copies its resource ID; a managed instance's, which opens as a connection,
+/// A server's row copies its address, whole, and its resource ID; a managed instance's, which opens as a connection,
 /// is saved as one from its menu too, and then has the profile's form there.
 #[test]
 fn a_servers_menu_has_what_its_row_can_do() {
@@ -1197,9 +1434,15 @@ fn a_servers_menu_has_what_its_row_can_do() {
     r.chord("m", M::CONTROL | M::SHIFT);
     sql_tree(&mut r);
     let labels = offered(&mut r, &AzNode::Server(SUB.into(), "shop-sql.database.windows.net".into()));
-    assert!(labels.ends_with(&["Copy ID".into(), "Copy resource ID".into()]), "{labels:?}");
+    assert!(labels.ends_with(&["Copy server address".into(), "Copy resource ID".into()]), "{labels:?}");
     r.menu_pick("Copy resource ID");
     assert_eq!(r.host.clipboard.as_deref(), Some(server(SUB, "shop-sql").arm_id.as_str()));
+    // A database's row gives the same address as its server's.
+    let orders = AzNode::Resource(db_id(&r, "shop-sql/orders"));
+    row_menu(&mut r, &orders);
+    r.menu_pick("Copy server address");
+    assert_eq!(r.host.clipboard.as_deref(), Some("shop-sql.database.windows.net"));
+    assert_eq!(r.notice(), Some("Copied the server's address"));
     let mi = AzNode::Server(SUB.into(), "shop-mi.abc123def456.database.windows.net".into());
     let labels = offered(&mut r, &mi);
     assert!(labels.ends_with(&["Copy resource ID".into(), "Save as connection…".into()]), "{labels:?}");

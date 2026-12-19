@@ -322,9 +322,15 @@ impl Palette {
                 Some((found_for, found)) if *found_for == q => found.iter().copied().filter(|&i| !lined.get(i).copied().unwrap_or(true)).collect(),
                 _ => Vec::new(),
             };
-            // Ties go to the shorter text, then to the caller's order (recent first): the extra
-            // words' length says nothing about the item.
-            scored.sort_by(|a, b| b.1.cmp(&a.1).then(self.items[a.0].text.len().cmp(&self.items[b.0].text.len())).then(a.0.cmp(&b.0)));
+            // A greyed item comes after all that can be chosen, however well it matches: Enter
+            // takes the first. Ties go to the shorter text, then to the caller's order (recent
+            // first): the extra words' length says nothing about the item.
+            scored.sort_by(|a, b| {
+                (self.items[a.0].dim.cmp(&self.items[b.0].dim))
+                    .then(b.1.cmp(&a.1))
+                    .then(self.items[a.0].text.len().cmp(&self.items[b.0].text.len()))
+                    .then(a.0.cmp(&b.0))
+            });
             scored.truncate(MAX_RESULTS);
             let mut ranked: Vec<(usize, Vec<usize>)> = scored
                 .into_iter()
@@ -483,6 +489,23 @@ mod tests {
     use crate::widgets::MemoryHost;
     use crate::window::{ModifiersState, MouseButton};
     use std::time::Instant;
+
+    /// An item that cannot be chosen comes after those that can, however well it matches: Enter
+    /// takes the first.
+    #[test]
+    fn greyed_items_rank_last() {
+        let (Some(mut text), theme, mut host) = (Text::for_test(14.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let greyed = PaletteItem { dim: true, ..PaletteItem::new("Who runs what", "needs a right") };
+        let mut p = Palette::new(vec![greyed, PaletteItem::new("Slow queries, and who ran them", "")], "");
+        p.set_query("who");
+        let names: Vec<String> = p.results().map(|(it, _)| it.text.clone()).collect();
+        assert_eq!(names, ["Slow queries, and who ran them", "Who runs what"]);
+        let enter = Input::named(NamedKey::Enter, ModifiersState::empty());
+        assert_eq!(p.handle(&mut ui, &mut host, &enter), Reply::Action(PaletteAction::Chosen { index: 1, alt: false }));
+        p.set_query("");
+        assert_eq!(p.results().next().unwrap().0.text, "Who runs what", "without a query the caller's order stays");
+    }
 
     /// Typing ranks; empty keeps the caller's order; keys move; Enter and Ctrl+Enter choose; a
     /// click outside closes.

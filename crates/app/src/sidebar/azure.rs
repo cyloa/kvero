@@ -4,16 +4,18 @@
 //! the sidebar lays them out in its one list and paints them here, a resource or database as a
 //! connection row.
 
+use std::borrow::Cow;
+
 use kvero_core::config::{Connection, Env};
 use kvero_ui::canvas::{Canvas, Rect};
 use kvero_ui::icons::{self, Icon};
-use kvero_ui::metrics::{GAP, ICON_SIZE, INDENT, MARK_GAP, PANE_PAD};
+use kvero_ui::metrics::{GAP, ICON_SIZE, INDENT, MARK_GAP, PANE_PAD, ROW_RADIUS, SMALL_BUTTON};
 use kvero_ui::text::Face;
 use kvero_ui::widgets::buttons::control_box;
 use kvero_ui::widgets::list::RowLit;
 use kvero_ui::widgets::{Ui, chip, chip_width};
 
-use super::paint::{ConnLine, Header, Level, Painter, header};
+use super::paint::{ConnLine, Header, Level, Painter, greyed_ink, header};
 use crate::colors::env_colors;
 
 /// A kind's heading under a subscription.
@@ -133,9 +135,57 @@ pub struct AzLook {
     pub conn: Option<Connection>,
     /// The marks of section 6, in the order they are drawn from the right.
     pub marks: Vec<AzMark>,
-    /// What a resource's row says at its right in place of the engine: its kind, as App
-    /// Insights and workspaces share an engine and stand side by side under a resource group.
+    /// What a resource's row says at its right: its kind where App Insights resources and
+    /// workspaces stand side by side under a resource group, and nothing under a heading that
+    /// says it.
     pub kind: Option<&'static str>,
+    /// How many bytes of the label's start a row beside it has too, up to and with the last
+    /// separator of what they share ([`shared_start`]).
+    pub shared: usize,
+    /// How well the filter matches the name of a row that opens something; nothing where what is
+    /// over it matched, or its resource group.
+    pub matched: Option<i32>,
+    /// The command that signs in again, where that is what its listing lacks.
+    pub sign_in: Option<String>,
+}
+
+/// What the parts of a name in Azure stand between.
+const SEPARATORS: [char; 5] = ['-', '_', '.', '/', ' '];
+
+/// How many bytes of their starts `a` and `b` share, up to and with the last separator: the
+/// parts of `sqldb-contoso-billing-prod` it has in common with `sqldb-contoso-orders-prod`.
+pub fn shared_start(a: &str, b: &str) -> usize {
+    let same = a.chars().zip(b.chars()).take_while(|(x, y)| x == y);
+    let (mut at, mut shared) = (0, 0);
+    for (c, _) in same {
+        at += c.len_utf8();
+        if SEPARATORS.contains(&c) {
+            shared = at;
+        }
+    }
+    shared
+}
+
+/// `label` for `room` pixels: whole where it fits; else without as many of its first parts as
+/// have to go for the rest to fit, of those a row beside it has too (`shared` bytes). Names in
+/// Azure start alike by convention, and cut at their end they would all read the same.
+pub(super) fn told_apart<'l>(ui: &mut Ui, label: &'l str, face: Face, shared: usize, room: i32) -> Cow<'l, str> {
+    let fits = |ui: &mut Ui, s: &str| ui.text.measure(s, face).ceil() as i32 <= room;
+    if shared == 0 || fits(ui, label) {
+        return label.into();
+    }
+    let mut cut = Cow::Borrowed(label);
+    for (i, c) in label.char_indices().take_while(|(i, _)| *i < shared).filter(|(_, c)| SEPARATORS.contains(c)) {
+        let rest = &label[i + c.len_utf8()..];
+        if rest.is_empty() {
+            break;
+        }
+        cut = format!("…{rest}").into();
+        if fits(ui, &cut) {
+            break;
+        }
+    }
+    cut
 }
 
 /// The room `marks` take at the right of a row.
@@ -153,15 +203,45 @@ fn draw_marks(c: &mut Canvas, ui: &mut Ui, rr: Rect, mut x: i32, marks: &[AzMark
     x
 }
 
-/// The filter's field: its text, or what it filters while empty.
-pub(super) fn filter_row(c: &mut Canvas, ui: &mut Ui, rr: Rect, text: &str, focused: bool) {
+/// The room between the button that empties the filter and the field's end.
+const BUTTON_INSET: f32 = 2.0;
+
+/// The caret's width in the filter's field, as a text field's.
+const CARET_W: f32 = 2.0;
+
+/// The filter's field: its text and a button that empties it, or what it filters while empty.
+/// It is lit and shows the caret while it holds text and the list has the keys: the cursor's
+/// row has them all along. Where the button is.
+pub(super) fn filter_row(c: &mut Canvas, ui: &mut Ui, rr: Rect, text: &str, focused: bool, pointer: (f64, f64)) -> Rect {
     let t = ui.theme;
     let h = ui.line_h(Face::Small) + ui.px(2.0 * GAP);
     let r = Rect::new(rr.x + ui.px(PANE_PAD), rr.y + (rr.h - h) / 2, rr.w - ui.px(2.0 * PANE_PAD), h);
-    control_box(c, ui, r, if focused { t.accent } else { t.line_strong }, t.field);
+    let typing = focused && !text.is_empty();
+    control_box(c, ui, r, if typing { t.accent } else { t.line_strong }, t.field);
     let x = icons::draw_in(c, ui, Icon::Filter, r, r.x + ui.px(GAP), t.fg_faint) + ui.px(MARK_GAP);
-    let (shown, ink) = if text.is_empty() { ("Type to filter", t.fg_faint) } else { (text, t.fg) };
-    ui.text.draw(c, (x, ui.text_y(r, Face::Small)), shown, Face::Small, ink, r.right() - ui.px(GAP) - x);
+    let y = ui.text_y(r, Face::Small);
+    if text.is_empty() {
+        ui.text.draw(c, (x, y), "Type to filter", Face::Small, t.fg_faint, r.right() - ui.px(GAP) - x);
+        return Rect::default();
+    }
+    let b = ui.px(SMALL_BUTTON).min(r.h);
+    let clear = Rect::new(r.right() - b - ui.px(BUTTON_INSET), r.y + (r.h - b) / 2, b, b);
+    if clear.contains(pointer.0, pointer.1) {
+        c.round_rect(clear, ROW_RADIUS * ui.scale, t.lift_on(t.field));
+    }
+    icons::draw(c, ui, Icon::Close, clear, t.fg_muted);
+    // The end of a long text shows, where the caret is.
+    let caret = ui.px(CARET_W).max(1);
+    let room = Rect::new(x, r.y, (clear.x - ui.px(MARK_GAP) - x).max(0), r.h);
+    let w = ui.text.measure(text, Face::Small).ceil() as i32;
+    let x = x - (w + caret - room.w).max(0);
+    let was = c.narrow_clip(room);
+    ui.text.draw(c, (x, y), text, Face::Small, t.fg, w + 1);
+    if typing {
+        c.fill(Rect::new(x + w, y, caret, ui.line_h(Face::Small)), t.accent);
+    }
+    c.set_clip(was);
+    clear
 }
 
 impl Painter<'_> {
@@ -177,14 +257,18 @@ impl Painter<'_> {
             let live = self.content.live.contains(&conn.id.as_str());
             let indent = PANE_PAD + f32::from(row.depth.saturating_sub(1)) * INDENT + INDENT / 2.0;
             let marks = marks_width(ui, &look.marks);
-            let line = ConnLine { conn, name: &look.label, live, indent, greyed: look.greyed, engine: look.kind, marks };
+            // The headers over a row say what it is; only side by side do kinds say it themselves.
+            let engine = Some(look.kind.unwrap_or_default());
+            let line = ConnLine { conn, name: &look.label, live, indent, greyed: look.greyed, engine, marks, shared: look.shared };
             let end = self.conn_row(c, ui, (i, rr, lit), line);
             draw_marks(c, ui, rr, end + ui.px(GAP), &look.marks);
             return;
         }
+        // What has a name of its own is as bright as a connection, so that a greyed one shows as
+        // one; a kind's heading is quieter.
         let ink = if look.greyed {
-            t.fg_faint
-        } else if lit.focused {
+            greyed_ink(ui, lit)
+        } else if lit.focused || !matches!(row.node, AzNode::Kind(..)) {
             t.fg
         } else {
             t.fg_muted
@@ -202,12 +286,12 @@ impl Painter<'_> {
             c,
             ui,
             Rect::new(hr.x, hr.y, hr.w - right, hr.h),
-            Header { label: &look.label, folded, count: look.count, ink, level: Level::Group, icon: look.icon },
+            Header { label: &look.label, folded, count: look.count, ink, level: Level::Group, icon: look.icon, shared: look.shared },
         );
         let mut x = rr.right() - ui.px(PANE_PAD) - right + ui.px(GAP);
         x = draw_marks(c, ui, rr, x, &look.marks);
         if look.warn {
-            icons::draw_in(c, ui, Icon::Error, rr, x, t.error);
+            icons::draw_in(c, ui, Icon::Warning, rr, x, t.error);
             x += ui.px(ICON_SIZE + GAP);
         }
         if let Some(e) = look.env {

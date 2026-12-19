@@ -15,6 +15,7 @@ use kvero_core::value::Cell;
 use kvero_engine::{TabId, TxState};
 use kvero_ui::widgets::menu::{Entry, Menu, MenuAction, MenuItem};
 use kvero_ui::widgets::{Host, Input, Reply, Ui};
+use kvero_ui::window::{Key, NamedKey};
 
 use crate::results::details::{self, At};
 use crate::results::{Messages, ResultKey, stale_note};
@@ -91,6 +92,14 @@ pub(super) enum MenuCmd {
         choice: AzChoice,
         at: (i32, i32),
     },
+    /// Back from that second menu to the one it was chosen in, at the same place.
+    AzureBack {
+        node: Option<AzNode>,
+        choice: AzChoice,
+        at: (i32, i32),
+    },
+    /// Gives up the listing that runs.
+    StopAzure,
     /// Writes a setting of the Azure view; `what` is the note that says it was done.
     AzureSet {
         scope: AzScope,
@@ -261,6 +270,7 @@ pub(super) fn scoped(entries: Vec<Entry<MenuCmd>>, scope: impl Fn(&MenuCmd) -> S
         Entry::Item(it, cmd) => Entry::Item(it, (scope(&cmd), cmd)),
         Entry::Separator => Entry::Separator,
         Entry::Title(t) => Entry::Title(t),
+        Entry::About(t) => Entry::About(t),
     };
     entries.into_iter().map(scoped).collect()
 }
@@ -275,17 +285,44 @@ pub(super) fn on_result(tab: TabId, key: ResultKey, entries: Vec<Entry<MenuCmd>>
     scoped(entries, |_| Scope::Result(tab, key))
 }
 
+/// What a key does between a menu and the second one a choice of it opens: Right opens the one
+/// the highlighted item stands for, and Esc and Left go back from it.
+fn between_menus(menu: &Menu<Scoped>, input: &Input) -> Option<Scoped> {
+    let Input::Key(k) = input else { return None };
+    let mut items = menu.entries().iter().enumerate().filter_map(|(i, e)| match e {
+        Entry::Item(_, chosen) => Some((i, chosen)),
+        _ => None,
+    });
+    let found = match &k.key {
+        Key::Named(NamedKey::Escape | NamedKey::ArrowLeft) => items.find(|(_, (_, cmd))| matches!(cmd, MenuCmd::AzureBack { .. })),
+        Key::Named(NamedKey::ArrowRight) => items.find(|(i, (_, cmd))| menu.hovered() == Some(*i) && matches!(cmd, MenuCmd::AzureChoose { .. })),
+        _ => None,
+    };
+    found.map(|(_, chosen)| chosen.clone())
+}
+
 impl AppState {
     pub(super) fn menu_input(&mut self, host: &mut dyn Host, input: &Input, now: Instant) -> bool {
         let mut ui = ui!(self, now);
         let Some(menu) = &mut self.menu else { return false };
-        match menu.handle(&mut ui, host, input) {
+        let reply = match between_menus(menu, input) {
+            Some(chosen) => Reply::Action(MenuAction::Chosen(chosen)),
+            None => menu.handle(&mut ui, host, input),
+        };
+        match reply {
             Reply::Action(MenuAction::Chosen((scope, cmd))) => {
                 self.menu = None;
                 self.menu_tips.clear();
                 match self.scope_gone(&scope) {
                     Some(why) => self.note(why, false, now),
                     None => self.menu_chosen(host, cmd, now),
+                }
+                // A menu a key opened out of this one goes on by key: from what is set.
+                if matches!(input, Input::Key(_))
+                    && let Some(menu) = &mut self.menu
+                    && menu.hovered().is_none()
+                {
+                    menu.set_hovered(menu.entries().iter().position(|e| matches!(e, Entry::Item(it, _) if it.checked == Some(true))));
                 }
                 true
             }
@@ -402,7 +439,12 @@ impl AppState {
     /// [`AppState::azure_menu`] without the settings. A resource saved as a profile has the
     /// profile's form in their place.
     fn azure_row_menu(&self, node: &AzNode) -> Vec<Entry<MenuCmd>> {
-        let copy = |label: &str, text: String, what: &str| item(label, "", MenuCmd::CopyText { text, what: what.to_string() });
+        let copy = |label: &str, text: String, what: &str| item(label, "", MenuCmd::CopyText { text, what: format!("Copied {what}") });
+        // Where the listing failed as the Azure CLI has to sign in again.
+        let sign_in = || {
+            let command = self.sidebar.azure_look(node).and_then(|l| l.sign_in.clone());
+            command.map(|c| item("Copy sign-in command", "", MenuCmd::CopyText { what: format!("Copied `{c}`: run it in a terminal, then Refresh"), text: c }))
+        };
         // The profile's form for a resource one names, else a profile made of the listed one.
         let save = |id: &str| match is_built(id) {
             true => item("Save as connection…", "", MenuCmd::AzureSaveAs(id.to_string())),
@@ -421,9 +463,9 @@ impl AppState {
                     && let Some(listed) = self.conns.azure(kvero_core::config::Cloud::Global).and_then(|a| a.listing.entries.get(b.entry)).map(|e| &e.item)
                 {
                     v.push(Entry::Separator);
-                    match (&listed.target, &listed.server) {
+                    match (&listed.target, &listed.host) {
                         (Some(t), _) => v.push(copy("Copy ID", t.clone(), "the ID")),
-                        (None, Some(s)) => v.push(copy("Copy ID", s.clone(), "the server's name")),
+                        (None, Some(h)) => v.push(copy("Copy server address", h.clone(), "the server's address")),
                         (None, None) => {}
                     }
                     v.push(copy("Copy resource ID", listed.arm_id.clone(), "the resource ID"));
@@ -437,8 +479,12 @@ impl AppState {
                 }
                 v
             }
-            AzNode::Tenant(t) => vec![refresh, Entry::Separator, copy("Copy ID", t.clone(), "the tenant ID")],
-            AzNode::Subscription(s) => vec![refresh, Entry::Separator, copy("Copy ID", s.clone(), "the subscription ID")],
+            AzNode::Tenant(t) => {
+                [Some(refresh), sign_in(), Some(Entry::Separator), Some(copy("Copy ID", t.clone(), "the tenant ID"))].into_iter().flatten().collect()
+            }
+            AzNode::Subscription(s) => {
+                [Some(refresh), sign_in(), Some(Entry::Separator), Some(copy("Copy ID", s.clone(), "the subscription ID"))].into_iter().flatten().collect()
+            }
             AzNode::Server(sub, host) => {
                 let mut v = Vec::new();
                 // A managed instance's row opens the whole instance.
@@ -448,7 +494,7 @@ impl AppState {
                     v.push(item("Open in a new tab", "Ctrl+Enter", MenuCmd::OpenConnection { id, new_tab: true }));
                     v.push(Entry::Separator);
                 }
-                v.extend([refresh, Entry::Separator, copy("Copy ID", host.clone(), "the server's name")]);
+                v.extend([refresh, Entry::Separator, copy("Copy server address", host.clone(), "the server's address")]);
                 let listed = self.conns.azure(kvero_core::config::Cloud::Global).and_then(|a| server_entry(&a.listing, sub, host));
                 if let Some(e) = listed {
                     v.push(copy("Copy resource ID", e.item.arm_id.clone(), "the resource ID"));
@@ -776,6 +822,8 @@ impl AppState {
             MenuCmd::RefreshPins(names) => self.refresh_pins(host, names, now),
             MenuCmd::RefreshAzure(node) => self.refresh_azure(node.as_ref()),
             MenuCmd::AzureChoose { node, choice, at } => self.azure_choices(node, choice, at),
+            MenuCmd::AzureBack { node, choice, at } => self.azure_back(node, choice, at),
+            MenuCmd::StopAzure => self.stop_azure(host, now),
             MenuCmd::AzureSet { scope, field, value, what } => self.set_azure_setting(host, scope, field, value, &what, now),
             MenuCmd::AzureSignIn => self.azure_sign_in(host, now),
             MenuCmd::AzureShow(show) => {

@@ -388,6 +388,13 @@ impl Part {
         self.servers.iter().find(|(s, _)| under_server(arm_id, s)).map(|(_, m)| m.as_str())
     }
 
+    /// Whether `failure` is of the sign-in, which signing in again mends: the messages of the
+    /// engine name the command to run where it helps, and only there. A refusal to read (403), a
+    /// throttled or an unanswered request is none.
+    pub fn needs_sign_in(failure: &str) -> bool {
+        failure.contains("`az login")
+    }
+
     /// Why the part is marked as failed: its own last answer, else a server's of it.
     pub fn failure(&self) -> Option<&str> {
         match &self.outcome {

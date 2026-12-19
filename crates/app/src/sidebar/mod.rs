@@ -21,11 +21,14 @@
 //!
 //! Each row is as tall as the design has its kind, or as its text needs with a larger font
 //! ([`Rows`] lays rows of different heights out). `paint` draws each kind of row, and
-//! `schema_pane` is the pane under the list. The list and the tree each scroll on their own.
-//! With the focus in the sidebar, Tab moves it between them, as does Down past the list's last
-//! row and Up past the tree's first.
+//! `schema_pane` is the pane under the list. The list and the tree each scroll on their own. In
+//! the Azure view the list is in parts ([`stack`]): its header with the filter stays at the top
+//! and the tab's header under it, and the tree and the history scroll between and under them.
+//! With the focus in the sidebar, Tab moves it between list and tree, as does Down past the
+//! list's last row and Up past the tree's first.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::time::SystemTime;
 
 use kvero_core::config::Connection;
@@ -33,7 +36,7 @@ use kvero_engine::{HistoryRun, LOCAL_CONNECTION_ID, PinInfo};
 use kvero_ui::canvas::{Canvas, Rect};
 use kvero_ui::metrics::{ACCENT_LINE, Bar, ROW_MARGIN, SECTION, TAB_BAR};
 use kvero_ui::text::Face;
-use kvero_ui::widgets::list::{ListAction, Look, Rows};
+use kvero_ui::widgets::list::{ListAction, Look};
 use kvero_ui::widgets::tree::{Tree, TreeAction};
 use kvero_ui::widgets::{Host, Input, KeyInput, Reply, Ui};
 use kvero_ui::window::{Key, MouseButton, NamedKey};
@@ -43,9 +46,11 @@ use crate::pins::Pinning;
 mod azure;
 mod paint;
 mod schema_pane;
+mod stack;
 
-pub use azure::{AzKind, AzLook, AzMark, AzNode, AzRow};
+pub use azure::{AzKind, AzLook, AzMark, AzNode, AzRow, shared_start};
 pub use schema_pane::SchemaPane;
+use stack::Stack;
 
 /// What the sidebar's upper zone shows, as the activity bar picks it. The tab's zone under it
 /// is the same in every view.
@@ -135,6 +140,8 @@ pub enum Message {
     NothingListed,
     /// Every subscription listed is hidden: where to show them again.
     AllHidden,
+    /// The filter takes nothing that is listed.
+    NoMatch,
     /// The Azure CLI could not be run, or its list read: its words.
     Failed(String),
 }
@@ -148,6 +155,7 @@ impl Message {
             Message::Listing => "Asking the Azure CLI and Azure Resource Graph…",
             Message::NotListed => "Nothing is listed yet. Refresh asks the Azure CLI and Azure Resource Graph.",
             Message::NotSignedIn => "The Azure CLI is not signed in. Run `az login` in a terminal, then Refresh.",
+            Message::NoMatch => "Nothing listed matches. Esc empties the filter.",
             Message::NothingListed => {
                 "Nothing to list: the Azure CLI's subscriptions hold no App Insights resource or SQL database. A subscription granted since the last `az login` needs it again."
             }
@@ -167,12 +175,15 @@ impl Message {
 pub enum Button {
     /// The opt-in (PLAN-AZURE-VIEW section 3): sets the view up and lists at once.
     UseAzureCli,
+    /// Copies the command that signs the Azure CLI in, under the message that it is not.
+    CopySignIn,
 }
 
 impl Button {
     pub fn label(self) -> &'static str {
         match self {
             Button::UseAzureCli => "Use the Azure CLI",
+            Button::CopySignIn => "Copy az login",
         }
     }
 }
@@ -281,6 +292,9 @@ fn wheel_line(ui: &Ui) -> i32 {
     Tree::row_height(ui)
 }
 
+/// The most characters the Azure view's filter holds.
+const FILTER_LONGEST: usize = 200;
+
 /// The chrome between the rows above the tab's header and the tab's zone, in logical pixels:
 /// the top of that header's row.
 const ZONE_GAP: f32 = 6.0;
@@ -288,6 +302,12 @@ const ZONE_GAP: f32 = 6.0;
 /// A pin's row of two lines, and the tab's header with the chrome over it.
 const PIN_ROW: Bar = Bar { least: 38.0, face: Face::Sans, pad: 22.0 };
 const THIS_TAB_ROW: Bar = Bar { least: ZONE_GAP + ACCENT_LINE + 52.0, face: Face::Bold, pad: 44.0 };
+
+/// The room under the list's last row, in logical pixels.
+const LIST_END: f32 = 6.0;
+
+/// How many rows of the history a long Azure tree leaves room for, under the history's header.
+const HISTORY_LEAST: i32 = 3;
 
 /// The pins under way that are no table yet. A pin's name stands for its table whatever its
 /// case, as in SQLite: `orders` under way replaces `Orders`.
@@ -316,6 +336,8 @@ pub enum SideAction {
     Folded,
     /// Refresh on the Azure view's header, or asked on a row of its tree.
     Refresh(Row),
+    /// Stop on the Azure view's header, where Refresh is while nothing is listed.
+    StopListing,
     /// The Azure view's filter changed.
     Filter,
 }
@@ -366,17 +388,25 @@ pub struct Sidebar {
     azure_rows: Vec<Row>,
     azure_looks: HashMap<AzNode, AzLook>,
     azure_notes: Vec<Message>,
-    /// A listing runs: the header's Refresh is lit.
+    /// A listing runs: the header says so, with Stop in Refresh's place.
     azure_listing: bool,
+    /// How old what is listed is: when the oldest part of it answered.
+    azure_at: Option<SystemTime>,
     /// The keys of the Azure view's headers that are open: they start folded.
     opened: BTreeSet<String>,
     /// The header opened last, for the app to refresh its part if it is stale.
     just_opened: Option<AzNode>,
     /// The Azure view's filter.
     filter: String,
-    /// The Azure view's header's Refresh and menu buttons, as of the last draw.
+    /// The cursor goes to the Azure view's first row that opens something (with a filter, the
+    /// best match) once there is one: the view shows for the first time, or the filter changed.
+    /// A key that moves the cursor and a click end it.
+    seek: bool,
+    /// The Azure view's header's Refresh and menu buttons, and the one that empties the filter,
+    /// as of the last draw.
     refresh: Rect,
     more: Rect,
+    clear: Rect,
     /// The Azure view's button that stands as a row, as of the last draw.
     button: Rect,
     /// The row the cursor was on in each view, for coming back to it ([`View::slot`]).
@@ -389,7 +419,7 @@ pub struct Sidebar {
     all: Vec<Row>,
     /// The keys of the headers folded shut ([`Row::fold_key`], and the schema pane's).
     folded: BTreeSet<String>,
-    list: Rows,
+    list: Stack,
     pub focused: bool,
     /// Within the sidebar, the tree has the keys rather than the list.
     pub tree_focused: bool,
@@ -419,9 +449,10 @@ impl Sidebar {
         self.azure_set_up = set_up;
     }
 
-    /// The Azure view's rows, how each looks, the paragraphs over them, and whether a listing
-    /// runs. The rows are the caller's to build again ([`Sidebar::rebuild`]).
-    pub fn set_azure(&mut self, rows: Vec<(AzRow, AzLook)>, notes: Vec<Message>, listing: bool) {
+    /// The Azure view's rows, how each looks, the paragraphs over them, whether a listing runs,
+    /// and since when what is listed stands. The rows are the caller's to build again
+    /// ([`Sidebar::rebuild`]).
+    pub fn set_azure(&mut self, rows: Vec<(AzRow, AzLook)>, notes: Vec<Message>, listing: bool, at: Option<SystemTime>) {
         self.azure_looks.clear();
         self.azure_rows.clear();
         for (row, look) in rows {
@@ -430,6 +461,7 @@ impl Sidebar {
         }
         self.azure_notes = notes;
         self.azure_listing = listing;
+        self.azure_at = at;
     }
 
     /// How the Azure view's row of `node` looks, as the app last built it.
@@ -453,6 +485,9 @@ impl Sidebar {
             return false;
         }
         self.filter.clear();
+        self.seek = false;
+        // The row it found is under its header now, wherever that is.
+        self.list.show_cursor();
         true
     }
 
@@ -488,7 +523,10 @@ impl Sidebar {
     /// says.
     pub fn tip(&self, x: f64, y: f64) -> Option<String> {
         if self.refresh.contains(x, y) {
-            return Some("List everything again".to_string());
+            return Some(if self.azure_listing { "Stop listing: what came so far stays" } else { "List everything again" }.to_string());
+        }
+        if self.clear.contains(x, y) {
+            return Some("Empty the filter (Esc)".to_string());
         }
         if self.more.contains(x, y) {
             return Some("What the view shows, what is hidden, and settings for everything listed".to_string());
@@ -503,9 +541,10 @@ impl Sidebar {
         self.view
     }
 
-    /// Shows `view` in the upper zone, the cursor where it was when that view last showed (on its
-    /// header the first time). The rows are the caller's to build again
-    /// ([`Sidebar::rebuild`]).
+    /// Shows `view` in the upper zone, the cursor where it was when that view last showed. The
+    /// first time it goes to the view's header, and in the Azure view on to what opens
+    /// something: the opt-in, or the first row once something is listed. The rows are the
+    /// caller's to build again ([`Sidebar::rebuild`]).
     pub fn set_view(&mut self, view: View) {
         if view == self.view {
             return;
@@ -513,10 +552,13 @@ impl Sidebar {
         self.cursors[self.view.slot()] = self.selected().cloned();
         self.view = view;
         self.list.cursor = None;
-        self.pending_cursor = Some(self.cursors[view.slot()].clone().unwrap_or(Row::Section(match view {
+        let header = Row::Section(match view {
             View::Connections => Section::Connections,
             View::Azure => Section::Azure,
-        })));
+        });
+        let was = self.cursors[view.slot()].clone().unwrap_or(header.clone());
+        self.seek = view == View::Azure && was == header;
+        self.pending_cursor = Some(was);
     }
 
     /// Lays the rows out again for `conns`, `pins`, the pins under way that are no table yet,
@@ -524,6 +566,7 @@ impl Sidebar {
     /// cursor on its row. The upper zone holds the rows of the view that shows.
     pub fn rebuild(&mut self, conns: &[Connection], pins: &[PinInfo], pinning: &[Pinning], history: Option<&[HistoryLine]>) {
         let keep = self.pending_cursor.take().or_else(|| self.selected().cloned());
+        let on_button = matches!(keep, Some(Row::Button(_)));
         let mut rows = match self.view {
             View::Connections => connection_rows(conns, pins, pinning),
             View::Azure if !self.azure_set_up => vec![Row::Section(Section::Azure), Row::Message(Message::AzureNotSetUp), Row::Button(Button::UseAzureCli)],
@@ -532,7 +575,12 @@ impl Sidebar {
                 if !self.azure_rows.is_empty() || !self.filter.is_empty() {
                     rows.push(Row::AzFilter);
                 }
-                rows.extend(self.azure_notes.iter().cloned().map(Row::Message));
+                for note in &self.azure_notes {
+                    rows.push(Row::Message(note.clone()));
+                    if *note == Message::NotSignedIn {
+                        rows.push(Row::Button(Button::CopySignIn));
+                    }
+                }
                 rows.extend(self.azure_rows.iter().cloned());
                 rows
             }
@@ -547,6 +595,31 @@ impl Sidebar {
         }
         self.all = rows;
         self.refold(keep);
+        // A button pressed for good makes way for what it brought.
+        self.seek |= on_button && !matches!(self.selected(), Some(Row::Button(_)));
+        if self.seek && self.view == View::Azure {
+            match self.first_to_open() {
+                Some(i) => {
+                    self.list.put(i);
+                    self.seek = false;
+                }
+                // Nothing matches: on the view's header, not on what came into the row's place.
+                None if self.filtering() => self.list.put(0),
+                None => {}
+            }
+        }
+    }
+
+    /// The Azure view's row that Enter opens what is looked for on: with a filter the best match,
+    /// the first of equals and not the headers over it, else the first row of the tree, or a
+    /// button where there is none.
+    fn first_to_open(&self) -> Option<usize> {
+        let opens = |r: &Row| matches!(r, Row::Az(AzRow { node: AzNode::Resource(_), .. })) || self.opens(r).is_some();
+        let matched = |r: &Row| if let Row::Az(a) = r { self.azure_looks.get(&a.node).and_then(|l| l.matched) } else { None };
+        // The last of equals from the end is the first of them.
+        let best = || self.rows.iter().enumerate().rev().filter(|(_, r)| opens(r)).max_by_key(|(_, r)| matched(r)).map(|(i, _)| i);
+        let found = if self.filtering() { best() } else { None };
+        found.or_else(|| self.rows.iter().position(|r| matches!(r, Row::Az(_)))).or_else(|| self.rows.iter().position(|r| matches!(r, Row::Button(_))))
     }
 }
 
@@ -683,6 +756,12 @@ impl Sidebar {
         [self.refresh, self.more]
     }
 
+    /// The button that empties the Azure view's filter, as of the last draw; empty while there
+    /// is nothing to empty.
+    pub fn clear_button(&self) -> Rect {
+        self.clear
+    }
+
     /// The row under the pointer.
     pub fn hovered(&self) -> Option<&Row> {
         self.list.hover.and_then(|h| self.rows.get(h))
@@ -692,6 +771,12 @@ impl Sidebar {
     /// no such row).
     pub fn row_rect(&self, row: &Row) -> Option<Rect> {
         self.rows.iter().position(|r| r == row).map(|i| self.list.row_rect(i))
+    }
+
+    /// The part of the list `row` is drawn in: where its rect reaches out of it, the row is out
+    /// of sight.
+    pub fn row_view(&self, row: &Row) -> Option<Rect> {
+        self.rows.iter().position(|r| r == row).map(|i| self.list.view_of(i))
     }
 
     /// Puts the cursor on `row`.
@@ -714,9 +799,40 @@ impl Sidebar {
         if self.schema_folded() {
             return (r.h - head).max(0);
         }
-        let need = rows_h + ui.px(6.0);
+        let need = rows_h + ui.px(LIST_END);
         let pane_min = head + 6 * Tree::row_height(ui);
         need.min((r.h - pane_min).max(r.h / 2)).max(0)
+    }
+
+    /// The parts of the list that scroll on their own, by their rows. In the Azure view: the
+    /// header with the filter, the tree, the tab's header, and the history. The Connections
+    /// view's list is one.
+    fn parts(&self) -> Vec<Range<usize>> {
+        let n = self.rows.len();
+        let tab = self.rows.iter().position(|r| *r == Row::ThisTab);
+        let (View::Azure, Some(tab)) = (self.view, tab) else { return std::iter::once(0..n).collect() };
+        let head = self.rows[..tab].iter().take_while(|r| matches!(r, Row::Section(_) | Row::AzFilter)).count();
+        vec![0..head, head..tab, tab..tab + 1, tab + 1..n]
+    }
+
+    /// Where the `parts` go in `r`, under each other: the headers as tall as they are, and the
+    /// rest to the tree as far as it needs it, which leaves the history a few rows.
+    fn part_rects(&self, ui: &Ui, r: Rect, parts: &[Range<usize>], heights: &[i32]) -> Vec<Rect> {
+        let tall = |at: &Range<usize>| heights[at.clone()].iter().sum::<i32>();
+        let [head, tree, tab, history] = parts else { return vec![r] };
+        let room = (r.h - tall(head) - tall(tab)).max(0);
+        let least = section_h(ui) + HISTORY_LEAST * Tree::row_height(ui);
+        let tail = (tall(history) + ui.px(LIST_END)).min(least).min(room / 2);
+        let tree_h = tall(tree).min(room - tail);
+        let mut y = r.y;
+        [tall(head), tree_h, tall(tab), room - tree_h]
+            .into_iter()
+            .map(|h| {
+                let part = Rect::new(r.x, y, r.w, h);
+                y += h;
+                part.intersect(&r)
+            })
+            .collect()
     }
 
     pub fn draw(&mut self, c: &mut Canvas, ui: &mut Ui, r: Rect, content: SideContent, schema: Option<SchemaPane>, now: SystemTime) {
@@ -728,7 +844,10 @@ impl Sidebar {
         let heights = self.heights(ui);
         let list_h = self.list_height(ui, r, heights.iter().sum());
         let list_r = Rect::new(r.x, r.y, r.w, list_h);
-        self.list.layout_sized(ui, list_r, wheel_line(ui), heights);
+        let parts = self.parts();
+        self.list.set_rows(wheel_line(ui), &heights, &parts);
+        let rects = self.part_rects(ui, list_r, &parts, &heights);
+        self.list.layout(ui, wheel_line(ui), &heights, &rects);
         c.narrow_clip(list_r);
         // Everything from the tab's header down is on the editor's surface.
         if let Some(i) = self.rows.iter().position(|row| *row == Row::ThisTab) {
@@ -749,8 +868,8 @@ impl Sidebar {
         });
         let look = Look { focused: self.focused && !self.tree_focused, inset: ROW_MARGIN, gap: false, marked };
         self.buttons.clear();
-        // Drawn with the Azure view's header, which can be scrolled away.
-        (self.refresh, self.more) = (Rect::default(), Rect::default());
+        // Drawn with the Azure view's header and its filter.
+        (self.refresh, self.more, self.clear) = (Rect::default(), Rect::default(), Rect::default());
         self.button = Rect::default();
         let hot = [self.list.cursor, self.list.hover];
         let mut painter = paint::Painter {
@@ -768,8 +887,10 @@ impl Sidebar {
             keys: self.focused && !self.tree_focused,
             refresh: &mut self.refresh,
             more: &mut self.more,
+            clear: &mut self.clear,
             button: &mut self.button,
             listing: self.azure_listing,
+            listed_at: self.azure_at,
         };
         self.list.draw_with(c, ui, look, |c, ui, i, rr, lit| painter.row(c, ui, i, rr, lit));
         c.set_clip(was);
@@ -788,7 +909,8 @@ impl Sidebar {
 
     pub fn handle(&mut self, ui: &mut Ui, host: &mut dyn Host, input: &Input, mut schema: Option<SchemaPane>) -> Reply<SideAction> {
         // Rows rebuilt since the last frame are laid out at the font in use, as a draw would.
-        self.list.set_heights(wheel_line(ui), self.heights(ui));
+        let heights = self.heights(ui);
+        self.list.set_rows(wheel_line(ui), &heights, &self.parts());
         if let Some(p) = pointer_of(input) {
             self.pointer = p;
         } else if matches!(input, Input::PointerLeft) {
@@ -806,7 +928,7 @@ impl Sidebar {
                 Reply::Redraw
             }
             Input::Key(k) if self.tree_focused => self.pane_key(ui, host, k, input, schema),
-            Input::Key(k) => self.list_key(ui, k, schema),
+            Input::Key(k) => self.list_key(ui, host, k, schema),
             // A connection row's buttons: open here, or in a new tab.
             Input::Press { x, y, button: MouseButton::Left, .. } if self.buttons.iter().any(|b| b.here.contains(*x, *y) || b.new_tab.contains(*x, *y)) => {
                 let b = *self.buttons.iter().find(|b| b.here.contains(*x, *y) || b.new_tab.contains(*x, *y)).expect("found");
@@ -817,8 +939,16 @@ impl Sidebar {
                     None => Reply::Redraw,
                 }
             }
-            Input::Press { x, y, button: MouseButton::Left, .. } if self.view == View::Azure && self.refresh.contains(*x, *y) => {
-                Reply::Action(SideAction::Refresh(Row::Section(Section::Azure)))
+            // The second press of a double click on Refresh lands on Stop: it does nothing.
+            Input::Press { x, y, button: MouseButton::Left, clicks, .. } if self.view == View::Azure && self.refresh.contains(*x, *y) => match clicks {
+                0 | 1 if self.azure_listing => Reply::Action(SideAction::StopListing),
+                0 | 1 => Reply::Action(SideAction::Refresh(Row::Section(Section::Azure))),
+                _ => Reply::Handled,
+            },
+            Input::Press { x, y, button: MouseButton::Left, .. } if self.view == View::Azure && self.clear.contains(*x, *y) => {
+                self.tree_focused = false;
+                self.clear_filter();
+                Reply::Action(SideAction::Filter)
             }
             Input::Press { x, y, button: MouseButton::Left, .. } if self.view == View::Azure && self.more.contains(*x, *y) => {
                 Reply::Action(SideAction::Menu(Row::Section(Section::Azure), (self.more.x, self.more.bottom())))
@@ -841,15 +971,16 @@ impl Sidebar {
 
     /// A key while the list has the keys: the cursor keys over the rows it may rest on (Down
     /// past the last on into the tree), and on a header Enter, Left and Right fold.
-    fn list_key(&mut self, ui: &Ui, k: &KeyInput, mut schema: Option<SchemaPane>) -> Reply<SideAction> {
+    fn list_key(&mut self, ui: &Ui, host: &mut dyn Host, k: &KeyInput, mut schema: Option<SchemaPane>) -> Reply<SideAction> {
         if self.view == View::Azure
             && self.azure_set_up
-            && let Some(r) = self.filter_key(k)
+            && let Some(r) = self.filter_key(host, k)
         {
             return r;
         }
         let rows = &self.rows;
         if let Some(moved) = self.list.key_in(ui, &k.key, &|i| rows.get(i).is_some_and(Row::selectable)) {
+            self.seek = false;
             if !moved && k.key == Key::Named(NamedKey::ArrowDown) && schema.is_some() {
                 self.focus_tree(schema.as_mut(), ui.now);
                 return Reply::Redraw;
@@ -866,7 +997,7 @@ impl Sidebar {
             Key::Named(NamedKey::ArrowLeft) if self.folds(&row) && !self.is_folded(&row) => self.turn(i, Some(true)),
             Key::Named(NamedKey::ArrowLeft) => match self.header_of(i) {
                 Some(h) => {
-                    self.list.move_to(h as isize, ui.now);
+                    self.list.move_to(h, ui.now);
                     Reply::Redraw
                 }
                 None => Reply::Ignored,
@@ -883,24 +1014,32 @@ impl Sidebar {
         }
     }
 
-    /// A key the Azure view's filter takes: what it types (without Ctrl or Alt), Backspace
-    /// while it holds text, and Esc, which empties it.
-    fn filter_key(&mut self, k: &KeyInput) -> Option<Reply<SideAction>> {
+    /// A key the Azure view's filter takes: what it types (without Ctrl or Alt), Ctrl+V,
+    /// Backspace while it holds text, and Esc, which empties it. What it finds gets the cursor.
+    fn filter_key(&mut self, host: &mut dyn Host, k: &KeyInput) -> Option<Reply<SideAction>> {
         let plain = !k.mods.control_key() && !k.mods.alt_key() && !k.mods.super_key();
         match &k.key {
             Key::Named(NamedKey::Backspace) if !self.filter.is_empty() => {
                 self.filter.pop();
             }
-            Key::Named(NamedKey::Escape) if !self.filter.is_empty() => self.filter.clear(),
+            Key::Named(NamedKey::Escape) if self.clear_filter() => return Some(Reply::Action(SideAction::Filter)),
+            Key::Character(c) if k.mods.control_key() && !k.mods.alt_key() && c.eq_ignore_ascii_case("v") => {
+                let pasted = host.paste_text()?;
+                self.filter_more(pasted.trim().lines().next().unwrap_or_default());
+            }
             _ => {
                 let text = k.text.as_deref().filter(|t| plain && !t.is_empty() && t.chars().all(|c| !c.is_control()))?;
-                if self.filter.chars().count() >= 200 {
-                    return Some(Reply::Redraw);
-                }
-                self.filter.push_str(text);
+                self.filter_more(text);
             }
         }
+        self.seek = self.filtering();
         Some(Reply::Action(SideAction::Filter))
+    }
+
+    /// Adds `text` to the Azure view's filter, as far as it takes it.
+    fn filter_more(&mut self, text: &str) {
+        let room = FILTER_LONGEST.saturating_sub(self.filter.chars().count());
+        self.filter.extend(text.chars().filter(|c| !c.is_control()).take(room));
     }
 
     /// The pointer and the wheel off the buttons, the schema pane's header and a press in the
@@ -920,6 +1059,7 @@ impl Sidebar {
         }
         if matches!(input, Input::Press { .. }) {
             self.tree_focused = false;
+            self.seek = false;
         }
         let before = self.list.cursor;
         let header = |i: usize| self.rows.get(i).is_some_and(|r| r.fold_key().is_some());

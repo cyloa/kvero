@@ -157,7 +157,15 @@ impl Sidebar {
             c,
             ui,
             head,
-            Header { label: "Schema", folded, count: None, ink: if head_lit { t.fg } else { t.fg_muted }, level: Level::Section { rule: true }, icon: None },
+            Header {
+                label: "Schema",
+                folded,
+                count: None,
+                ink: if head_lit { t.fg } else { t.fg_muted },
+                level: Level::Section { rule: true },
+                icon: None,
+                shared: 0,
+            },
         );
         let tree_r = Rect::new(pane.x, head.bottom(), pane.w, (pane.bottom() - head.bottom()).max(0));
         self.tree_rect = if folded { Rect::default() } else { tree_r };

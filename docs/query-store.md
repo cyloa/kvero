@@ -205,8 +205,8 @@ its own for every user.
 | State | Means |
 | --- | --- |
 | Off | The default before SQL Server 2022. The line under it writes the script that switches it on |
-| Full (…), not recording since … | It reached its largest size. The line under it writes the script for more room |
-| Too many different queries at once, for the moment | The server pauses the recording and goes on by itself |
+| Not recording: full (…), since … | It reached its largest size. The line under it writes the script for more room |
+| Not recording: too many different queries at once, for the moment | The server pauses the recording and goes on by itself |
 | Set to read only | Somebody switched the recording off and kept what is there |
 
 | To | SQL Server 2022 and later | Before | Azure SQL Database |
@@ -215,6 +215,8 @@ its own for every user.
 | See who runs what, and watch | `VIEW SERVER PERFORMANCE STATE` | `VIEW SERVER STATE` | `VIEW DATABASE STATE` |
 | See names of procedures | `VIEW DEFINITION` | `VIEW DEFINITION` | `VIEW DEFINITION` |
 | Create the event session | `CREATE ANY EVENT SESSION`, and `ALTER ANY EVENT SESSION ENABLE` to start it | `ALTER ANY EVENT SESSION` | `ALTER ANY DATABASE EVENT SESSION` |
+
+A store that should record and does not has a warning triangle before its line.
 
 Where a right is missing, Kvero names it, with the `GRANT` for an administrator to run. On small
 tiers and in elastic pools of Azure SQL Database, the addresses and blocking sessions need the

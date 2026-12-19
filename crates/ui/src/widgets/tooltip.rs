@@ -5,11 +5,13 @@
 //!
 //! Moving the pointer hides a tooltip and starts the wait over; a key, a click or a scroll
 //! ([`Tooltip::hide`]) ends it until the pointer moves again.
+//!
+//! A line wider than a tooltip should be, or than the window, wraps: a long error is read whole.
 
 use super::{Ui, panel};
 use crate::canvas::{Canvas, Rect};
 use crate::metrics::{MENU_RADIUS, SMALL_LINE_GAP, TEXT_INSET};
-use crate::text::Face;
+use crate::text::{Face, wrap};
 use std::time::{Duration, Instant};
 
 /// How long the pointer rests before a tooltip shows.
@@ -21,6 +23,9 @@ const PAD_Y: f32 = 5.0;
 const MARGIN: f32 = 6.0;
 const BELOW: f32 = 22.0;
 const ABOVE: f32 = 8.0;
+/// The widest a line gets before it wraps: a comfortable line to read, as wide as the schema
+/// tree folds its descriptions to.
+const MAX_LINE: f32 = 460.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct Tooltip {
@@ -90,15 +95,20 @@ impl Tooltip {
         self.text = Some(text.to_string());
     }
 
-    /// Draws the tooltip below the pointer (above it near the bottom), inside `window`. Its
-    /// first line is what it is about, the rest details in the dim colour.
+    /// Draws the tooltip below the pointer (above it near the bottom), inside `window`, its lines
+    /// wrapped. Its first line is what it is about, the rest details in the dim colour.
     pub fn draw(&self, c: &mut Canvas, ui: &mut Ui, window: Rect) {
         let (Some(text), Some((_, (mx, my)))) = (&self.text, self.rest) else { return };
         let t = ui.theme;
         let (pad_x, pad_y, margin) = (ui.px(TEXT_INSET), ui.px(PAD_Y), ui.px(MARGIN));
         let line_h = ui.line_h(Face::Sans) + ui.px(SMALL_LINE_GAP);
-        let lines: Vec<&str> = text.lines().collect();
-        let widest = lines.iter().map(|s| ui.text.measure(s, Face::Sans).ceil() as i32).max().unwrap_or(0);
+        let room = ui.px(MAX_LINE).min(window.w - 2 * margin - 2 * pad_x).max(1);
+        // Each with whether it is of the first line, which may wrap too.
+        let mut lines: Vec<(&str, bool)> = Vec::new();
+        for (k, line) in text.lines().enumerate() {
+            lines.extend(wrap(ui.text, line, Face::Sans, room).into_iter().map(|part| (&line[part], k == 0)));
+        }
+        let widest = lines.iter().map(|(s, _)| ui.text.measure(s, Face::Sans).ceil() as i32).max().unwrap_or(0);
         let w = (widest + 2 * pad_x).min(window.w - 2 * margin).max(1);
         let h = lines.len() as i32 * line_h - ui.px(SMALL_LINE_GAP) + 2 * pad_y;
         let (mx, my) = (mx as i32, my as i32);
@@ -108,8 +118,8 @@ impl Tooltip {
         let r = Rect::new(x, y.max(window.y + margin), w, h);
         let was = c.narrow_clip(window);
         panel(c, ui, r, MENU_RADIUS * ui.scale);
-        for (k, line) in lines.iter().enumerate() {
-            let color = if k == 0 { t.fg } else { t.fg_muted };
+        for (k, (line, first)) in lines.iter().enumerate() {
+            let color = if *first { t.fg } else { t.fg_muted };
             ui.text.draw(c, (r.x + pad_x, r.y + pad_y + k as i32 * line_h), line, Face::Sans, color, r.w - 2 * pad_x);
         }
         c.set_clip(was);
@@ -119,6 +129,28 @@ impl Tooltip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long line wraps within the window and keeps all its words.
+    #[test]
+    fn a_long_line_wraps_inside_the_window() {
+        let (Some(mut text), theme) = (crate::text::Text::for_test(13.0), crate::theme::Theme::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: false };
+        let mut tip = Tooltip::new();
+        let drawn = |tip: &Tooltip, ui: &mut Ui, w: i32| {
+            let mut buf = vec![0u32; (w * 300) as usize];
+            tip.draw(&mut Canvas::new(&mut buf, w, 300), ui, Rect::new(0, 0, w, 300));
+            let lit = |x: i32| (0..300).any(|y| buf[(y * w + x) as usize] != 0);
+            let rows = (0..300).filter(|y| (0..w).any(|x| buf[(y * w + x) as usize] != 0)).count() as i32;
+            ((0..w).filter(|&x| lit(x)).count() as i32, rows)
+        };
+        tip.show_at(4.0, 4.0, "orders");
+        let (_, one) = drawn(&tip, &mut ui, 1400);
+        tip.show_at(4.0, 4.0, &"No public access: it is reached only from its own network. ".repeat(4));
+        let (wide, rows) = drawn(&tip, &mut ui, 1400);
+        assert!(wide < 560 && rows > one + 2 * ui.line_h(Face::Sans), "{wide} wide, {rows} high, one line is {one}");
+        let (_, narrow) = drawn(&tip, &mut ui, 300);
+        assert!(narrow > rows, "a narrow window wraps it sooner");
+    }
 
     /// It waits, shows once due and only with something to say, goes with a move, and nothing
     /// is waited for once it shows or after a key.

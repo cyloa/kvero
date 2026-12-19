@@ -26,7 +26,7 @@ use kvero_ui::widgets::palette::PaletteItem;
 use crate::colors::{look, place};
 use crate::files::Seen;
 
-pub use conn_form::{ConnForm, FormButton, MCP_SETUP_NOTE, SshChoice};
+pub use conn_form::{ConnForm, FormButton, MCP_SETUP_NOTE, SshChoice, mcp_says};
 pub use script_form::{ScriptButton, ScriptForm};
 pub use ssh_form::{SshButton, SshForm};
 pub use target_finder::TargetFinder;
