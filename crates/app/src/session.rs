@@ -1,5 +1,6 @@
 //! Session restore (PLAN section 10): the open tabs in their order with their text, connection,
-//! the name the user gave them, whether they are pinned, caret and file
+//! the name the user gave them, whether they are pinned, caret and file, a Query Store's page
+//! ([`SavedPage`]),
 //! (with the file's modification time and size and the hash of its bytes as the tab last knew
 //! them, so a file changed on disk meanwhile is noticed), the kind of chart picked for their
 //! results and, on Azure Monitor Logs, their time range as chosen, the active tab, the sizes of the
@@ -19,11 +20,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use kvero_core::driver::TimeRange;
+use kvero_core::query_store::page::{Measure, Window};
+use kvero_core::query_store::{Span, Unit};
 use kvero_core::result::chart::{Choice, Combine, Kind};
 use kvero_platform::paths::NewFile;
 
 use crate::export::ExportChoices;
 use crate::sidebar::View;
+use crate::store_page::{Pane, measure_key, parse_measure};
 
 /// The first line, naming the format.
 const MAGIC: &str = "kvero session 1";
@@ -107,6 +111,24 @@ pub struct SavedTab {
     pub range: Option<TimeRange>,
     /// Kept at the left of the strip.
     pub pinned: bool,
+    /// The tab is a Query Store's page.
+    pub page: Option<SavedPage>,
+}
+
+/// A Query Store's page as it is saved: its store, and what it shows, not its numbers. After a
+/// restart it asks once it first shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedPage {
+    /// The database, as statements name it, and as the tree's level names it (`None`: the
+    /// profile's).
+    pub name: String,
+    pub database: Option<String>,
+    pub span: Option<Span>,
+    pub measure: Option<Measure>,
+    pub window: Option<Window>,
+    /// The query chosen, by its number, and its tab.
+    pub query: Option<i64>,
+    pub pane: Option<Pane>,
 }
 
 /// A closed tab kept to be reopened (Ctrl+Shift+T): the tab as it is saved, the place it was
@@ -280,6 +302,16 @@ impl Session {
                         t.range = TimeRange::parse(value);
                     }
                 }
+                "page" => {
+                    if let Some(t) = tab_of(&mut s, closed) {
+                        t.page = Some(SavedPage { name: value.to_string(), ..SavedPage::default() });
+                    }
+                }
+                k if k.starts_with("page-") => {
+                    if let Some(p) = tab_of(&mut s, closed).and_then(|t| t.page.as_mut()) {
+                        decode_page(p, k, value);
+                    }
+                }
                 "text" => {
                     // The text's length in bytes, then the text and a line break. One cut short,
                     // or not ending where its length says (a damaged file), loses its tab and
@@ -335,9 +367,9 @@ fn tab_of(s: &mut Session, closed: bool) -> Option<&mut SavedTab> {
 const CLOSED: &str = "closed-";
 
 /// The keys of a tab's lines but its text, which a closed tab's lines have too.
-const TAB_KEYS: [&str; 16] = [
+const TAB_KEYS: [&str; 23] = [
     "tab", "name", "pinned", "caret", "file", "modified", "stamp", "digest", "chart", "chart-x", "chart-y", "chart-series", "chart-no-series", "chart-combine",
-    "chart-accumulate", "range",
+    "chart-accumulate", "range", "page", "page-db", "page-range", "page-measure", "page-window", "page-query", "page-pane",
 ];
 
 /// Writes tab `t` but its text, each key with `pre` before it.
@@ -371,6 +403,57 @@ fn encode_tab(s: &mut String, pre: &str, t: &SavedTab) {
     if let Some(range) = t.range {
         s.push_str(&format!("{pre}range {}\n", range.key()));
     }
+    if let Some(p) = &t.page {
+        s.push_str(&format!("{pre}page {}\n", p.name.replace('\n', " ")));
+        if let Some(db) = &p.database {
+            s.push_str(&format!("{pre}page-db {}\n", db.replace('\n', " ")));
+        }
+        if let Some(span) = p.span {
+            s.push_str(&format!("{pre}page-range {}\n", span.kql()));
+        }
+        if let Some(m) = p.measure {
+            s.push_str(&format!("{pre}page-measure {}\n", measure_key(m)));
+        }
+        if let Some(w) = p.window {
+            s.push_str(&format!("{pre}page-window {} {}\n", w.from, w.to));
+        }
+        if let Some(q) = p.query {
+            s.push_str(&format!("{pre}page-query {q}\n"));
+        }
+        if let Some(pane) = p.pane {
+            s.push_str(&format!("{pre}page-pane {}\n", pane.key()));
+        }
+    }
+}
+
+/// A line `key value` of a page's: what it does not know it skips.
+fn decode_page(p: &mut SavedPage, key: &str, value: &str) {
+    match key {
+        "page-db" => p.database = Some(value.to_string()),
+        "page-range" => p.span = parse_span(value),
+        "page-measure" => p.measure = parse_measure(value),
+        "page-window" => {
+            let v: Vec<i64> = value.split(' ').filter_map(|v| v.parse().ok()).collect();
+            if let [from, to] = v.as_slice() {
+                p.window = Some(Window::new(*from, *to));
+            }
+        }
+        "page-query" => p.query = value.parse().ok(),
+        "page-pane" => p.pane = Pane::parse(value),
+        _ => {}
+    }
+}
+
+/// A span as KQL's `ago` writes it, `24h` or `7d`: one the page's box offers, as only those
+/// are written. Anything else is not the page's, and it keeps its own.
+fn parse_span(s: &str) -> Option<Span> {
+    let (n, unit) = match (s.strip_suffix('h'), s.strip_suffix('d')) {
+        (Some(n), _) => (n, Unit::Hour),
+        (_, Some(n)) => (n, Unit::Day),
+        _ => return None,
+    };
+    let span = Span { n: n.parse().ok()?, unit };
+    kvero_core::query_store::OFFERED.contains(&span).then_some(span)
 }
 
 /// `text` on one line: a backslash, a line break and a carriage return written as `\\`, `\n`
@@ -439,6 +522,17 @@ fn decode_column(c: &mut Choice, key: &str, value: &str) {
 mod tests {
     use super::*;
 
+    /// A page's range comes back only as the box offers it: a session edited by hand, or one
+    /// with a character of more than a byte where the unit stands, gives the page its own.
+    #[test]
+    fn a_page_range_is_one_the_box_offers() {
+        assert_eq!(parse_span("24h"), Some(Span { n: 24, unit: Unit::Hour }));
+        assert_eq!(parse_span("7d"), Some(Span { n: 7, unit: Unit::Day }));
+        for odd in ["", "h", "0h", "5h", "1000d", "7 d", "7dd", "24é", "é", "-7d"] {
+            assert_eq!(parse_span(odd), None, "{odd:?}");
+        }
+    }
+
     /// A change puts the save a few seconds off, and each further change puts it off again;
     /// saving leaves nothing due. Without a session file nothing is ever due.
     #[test]
@@ -495,6 +589,7 @@ mod tests {
                     },
                     range: Some(TimeRange::default()),
                     pinned: true,
+                    page: None,
                 },
                 SavedTab {
                     connection: "local".into(),
@@ -509,6 +604,7 @@ mod tests {
                     chart_columns: Choice::default(),
                     range: TimeRange::parse("2026-12-01T00:00:00Z/2026-12-02T00:00:30Z"),
                     pinned: false,
+                    page: None,
                 },
                 SavedTab {
                     connection: "b".into(),
@@ -523,7 +619,24 @@ mod tests {
                     chart_columns: Choice { series: Some(vec!["host".into(), "region".into()]), ..Choice::default() },
                     range: Some(TimeRange::Query),
                     pinned: false,
+                    page: None,
                 },
+                // A Query Store's page, with all it keeps.
+                SavedTab {
+                    connection: "b".into(),
+                    page: Some(SavedPage {
+                        name: "shop".into(),
+                        database: Some("Shop".into()),
+                        span: Some(Span { n: 7, unit: Unit::Day }),
+                        measure: Some(Measure::Waits),
+                        window: Some(Window::new(1_797_602_400, 1_797_606_000)),
+                        query: Some(1187),
+                        pane: Some(Pane::Who),
+                    }),
+                    ..SavedTab::default()
+                },
+                // One that keeps only its database.
+                SavedTab { connection: "b".into(), page: Some(SavedPage { name: "Sales".into(), ..SavedPage::default() }), ..SavedTab::default() },
             ],
             active: 1,
             sidebar: Some(300.5),
@@ -549,6 +662,7 @@ mod tests {
                         chart_columns: Choice { x_column: Some("day".into()), ..Choice::default() },
                         range: Some(TimeRange::Query),
                         pinned: true,
+                        page: None,
                     },
                     at: 3,
                     batch: 2,

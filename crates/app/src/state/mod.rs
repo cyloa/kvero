@@ -72,6 +72,7 @@ mod scripts;
 pub use scripts::OUTPUT_LINES as SCRIPT_OUTPUT_LINES;
 mod sidebar;
 mod starters;
+mod store_page;
 mod tab_menu;
 mod tabs;
 #[cfg(feature = "testing")]
@@ -442,13 +443,15 @@ impl AppState {
         // chart's picture being made for the clipboard.
         let views = (self.tabs.iter().any(|t| t.results().iter().any(|r| r.view_work().is_some()))
             || self.viewer.waiting()
+            || self.tabs.iter().filter_map(|t| t.page()).any(|p| p.viewer.waiting() || p.view_work())
             || self.modals.iter().any(|m| matches!(m, Modal::History(h) if h.searching()))
             || self.picture_pending())
         .then(|| Instant::now() + VIEW_POLL);
         let card = self.modals.card_deadline(Instant::now());
         let lit = self.range_lit.map(|(_, until)| until);
         let tip = self.tip.deadline();
-        [self.notice.as_ref().map(|n| n.until), self.session_file.due(), views, card, self.clock_due, lit, tip].into_iter().flatten().min()
+        let page = self.page_deadline();
+        [self.notice.as_ref().map(|n| n.until), self.session_file.due(), views, card, self.clock_due, lit, tip, page].into_iter().flatten().min()
     }
 
     /// A deadline came: an old notice goes, a session due is saved, sorts and filters on their
@@ -470,6 +473,16 @@ impl AppState {
                 }
             }
             redraw |= s.viewer.poll();
+            // The page's charts and its plan, made on their threads, and a choice that rested.
+            for t in &mut s.tabs {
+                if let Some(p) = t.page_mut() {
+                    for v in p.views_mut() {
+                        redraw |= v.poll_view(now);
+                    }
+                    redraw |= p.viewer.poll();
+                }
+            }
+            redraw |= s.page_tick(now);
             redraw |= s.poll_picture(host, now);
             for m in &mut s.modals {
                 if let Modal::History(h) = m {
@@ -667,6 +680,9 @@ impl AppState {
     }
 
     fn act(&mut self, host: &mut dyn Host, a: Action, now: Instant) {
+        if self.page_refuses(a, now) {
+            return;
+        }
         match a {
             Action::Switcher => self.open_switcher(host, now),
             Action::RunCurrent => self.run(host, false, now),
@@ -700,6 +716,13 @@ impl AppState {
             Action::Find => self.open_find(host),
             Action::RefreshSchema => self.refresh_schema(now),
             Action::Export => self.open_export(host, now),
+            // From the sidebar into a page: its chart first, or its query going back.
+            Action::Focus { back } if self.focus_in_use() == Focus::Sidebar && self.tabs.active().page().is_some() => {
+                if let Some(p) = self.tabs.active_mut().page_mut() {
+                    p.part_focus = if back { crate::store_page::PagePart::Query } else { crate::store_page::PagePart::Chart };
+                }
+                self.set_focus(host, Focus::Editor);
+            }
             Action::Focus { back } => {
                 // From the part that has the keyboard, past results that have nothing to focus.
                 // A sidebar folded away is passed by as well.
@@ -786,5 +809,6 @@ impl AppState {
                 self.link.send(Command::FetchMore { tab: t.id() });
             }
         }
+        self.maintain_pages();
     }
 }

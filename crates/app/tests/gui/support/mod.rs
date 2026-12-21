@@ -414,6 +414,25 @@ impl Rig {
 
     // Input -------------------------------------------------------------------------------------
 
+    /// Steps glide, as they do in the app (`on`), or jump, as the rig starts.
+    pub fn set_glide(&mut self, on: bool) {
+        self.app.set_glide(on);
+    }
+
+    /// Draws the frames of what glides, as the window asks for them, until nothing does; no more
+    /// than three seconds of them on the rig's clock.
+    pub fn glide_out(&mut self) {
+        for _ in 0..180 {
+            if !self.app.animating() {
+                return;
+            }
+            self.pass(Duration::from_millis(16));
+            let now = self.now();
+            self.app.animate(now);
+            self.draw();
+        }
+    }
+
     pub fn draw(&mut self) {
         self.buf.resize((self.w * self.h) as usize, 0);
         let now = self.now();

@@ -9,6 +9,7 @@
 //! a `DECLARE`, with which it would be no plain read and a production connection would ask
 //! before each run. What a server's version does not have is left out of the text.
 
+pub mod page;
 mod read;
 mod status;
 mod texts;

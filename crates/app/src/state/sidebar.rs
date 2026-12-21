@@ -210,10 +210,12 @@ impl AppState {
         }
     }
 
-    /// A statement from the history: into the editor at the caret, or (`new_tab`) into a new
-    /// tab on the connection it ran on. The time range it ran with (Azure Monitor Logs) becomes
+    /// A statement from the history: into the editor at the caret, or (`new_tab`, and always
+    /// from a Query Store page) into a new tab on the connection it ran on. The time range it ran with (Azure Monitor Logs) becomes
     /// that tab's ([`AppState::range_from_history`]).
     pub(super) fn history_chosen(&mut self, host: &mut dyn Host, sql: &str, connection: &str, range: Option<RunRange>, new_tab: bool, now: Instant) {
+        // A Query Store page has no editor that shows: the statement takes a tab of its own.
+        let new_tab = new_tab || self.tabs.active().page().is_some();
         let tab = if new_tab {
             let conn = self.conns.standing_for(connection).unwrap_or_else(|| self.tabs.active().connection().clone());
             let t = self.open_tab(TabKind::User { proposed: false }, conn, super::tabs::Place::Beside);

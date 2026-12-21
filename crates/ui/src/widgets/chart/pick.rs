@@ -6,7 +6,7 @@
 
 use super::axis::{self, grouped};
 use super::layout::Body;
-use super::{Chart, ChartKind, Pt, Stack, XScale};
+use super::{Chart, ChartKind, PointRef, Pt, Stack, XScale};
 
 /// Pixels further off a chart than any chart is wide: a position beyond is drawn here, which
 /// is as far off as it, and its sums stay far from overflowing an `i32`.
@@ -96,6 +96,16 @@ impl Chart {
         self.pointer.hover = p;
         self.pointer.legend_hover = row;
         changed
+    }
+
+    /// The point a press at (x, y), in window pixels, is for, as the caller numbers it: the one
+    /// nearest to it in the plot; none on the legend, the axes and their titles, which have
+    /// presses of their own.
+    pub fn point_at(&self, x: f64, y: f64) -> Option<PointRef> {
+        if self.legend_item_at(x, y).is_some() {
+            return None;
+        }
+        self.point_ref(self.pick(x - self.rect.x as f64, y - self.rect.y as f64)?)
     }
 
     /// The pointer left the chart: its crosshair goes (the keyboard's shows again). Whether it

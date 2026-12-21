@@ -12,7 +12,7 @@ use kvero_core::query::refine::{How, Value, path_text, refine};
 use kvero_core::query_store::Span;
 use kvero_core::upload::Dialect;
 use kvero_core::value::Cell;
-use kvero_engine::{TabId, TxState};
+use kvero_engine::{SessionId, TabId, TxState};
 use kvero_ui::widgets::menu::{Entry, Menu, MenuAction, MenuItem};
 use kvero_ui::widgets::{Host, Input, Reply, Ui};
 use kvero_ui::window::{Key, NamedKey};
@@ -47,6 +47,10 @@ pub(super) enum Scope {
     /// and what the sidebar does to it (a connection or a statement opened in it, an upload into
     /// it).
     Tab(TabId),
+    /// Tab `.0` while it shows and is on its session `.1`: a query of a Query Store page, whose
+    /// number is of the server that session is on. Where the connection's profile goes to
+    /// another server, the tab gets another session, and there the number is another query's.
+    Session(TabId, SessionId),
     /// Result `.1` of tab `.0`, while it is the one that shows there, live or stale: its grid and
     /// its chart. A run's first result takes the place of the one before with no key pressed,
     /// and so does an MCP client's run in an MCP tab.
@@ -233,6 +237,10 @@ pub(super) enum MenuCmd {
     StoreRange(Span),
     /// A starter query from the editor's menu, by its text.
     InsertStarter(&'static str),
+    /// A part of the Query Store's page, as a query in a tab of its own.
+    PageOpenAsQuery(crate::store_page::PartKind),
+    /// The range of the Query Store's page, picked anew.
+    PageRange(Span),
 }
 
 /// The longest a menu item shows of what it writes into the query; more is cut with `…`.
@@ -345,13 +353,14 @@ impl AppState {
         match scope {
             Scope::Window => None,
             Scope::Open(tab) => self.tabs.get(*tab).is_none().then_some("That tab was closed"),
-            Scope::Tab(tab) | Scope::Result(tab, _) | Scope::Tree(tab, _) if *tab != t.id() => match self.tabs.get(*tab) {
+            Scope::Tab(tab) | Scope::Session(tab, _) | Scope::Result(tab, _) | Scope::Tree(tab, _) if *tab != t.id() => match self.tabs.get(*tab) {
                 Some(_) => Some("That tab no longer shows: nothing was done"),
                 None => Some("That tab was closed"),
             },
             Scope::Result(_, key) if t.shown_result_key() != Some(*key) => Some("That result no longer shows: nothing was done"),
             Scope::Tree(_, connection) if *connection != t.connection().id => Some("That connection's schema no longer shows: nothing was done"),
-            Scope::Tab(_) | Scope::Result(..) | Scope::Tree(..) => None,
+            Scope::Session(_, session) if t.session() != *session => Some("The connection changed since the menu opened: nothing was done"),
+            Scope::Tab(_) | Scope::Session(..) | Scope::Result(..) | Scope::Tree(..) => None,
         }
     }
 
@@ -906,6 +915,8 @@ impl AppState {
             MenuCmd::WatchReason => self.show_watch_reason(host),
             MenuCmd::FindInLogs { query, piece, ago } => self.find_in_logs(host, query, piece, ago, now),
             MenuCmd::StoreRange(span) => self.pick_store_range(host, span, now),
+            MenuCmd::PageOpenAsQuery(k) => self.page_open_as_query(host, k, now),
+            MenuCmd::PageRange(span) => self.pick_page_range(span),
             MenuCmd::InsertStarter(text) => self.insert_starter(host, text),
         }
     }

@@ -19,10 +19,11 @@ use kvero_ui::widgets::tree::{Children, Node};
 
 use super::*;
 
-const SHOP: &str = "[[connection]]\nid = \"ms\"\nname = \"Shop\"\nengine = \"mssql\"\nenv = \"prod\"\nhost = \"db\"\ndatabase = \"shop\"\nuser = \"u\"\n";
+pub(super) const SHOP: &str =
+    "[[connection]]\nid = \"ms\"\nname = \"Shop\"\nengine = \"mssql\"\nenv = \"prod\"\nhost = \"db\"\ndatabase = \"shop\"\nuser = \"u\"\n";
 
 /// The store of `database` on a SQL Server 2022, recording for a week, with every right.
-fn recording(database: &str) -> Status {
+pub(super) fn recording(database: &str) -> Status {
     Status {
         database: database.to_string(),
         mode: Mode::Recording,
@@ -37,19 +38,19 @@ fn recording(database: &str) -> Status {
     }
 }
 
-fn rig(connections: &str) -> Option<Rig> {
+pub(super) fn rig(connections: &str) -> Option<Rig> {
     let mut r = Rig::builder().connections(connections).scripted()?;
     r.focus(Focus::Editor);
     Some(r)
 }
 
 /// The request for the state of the store of `database` (`None`: the profile's).
-fn store_of(database: Option<&str>) -> SchemaRequest {
+pub(super) fn store_of(database: Option<&str>) -> SchemaRequest {
     SchemaRequest::QueryStore { database: database.map(str::to_string) }
 }
 
 /// The server says `status` of the store of `database`.
-fn answer(r: &mut Rig, database: Option<&str>, status: Status) {
+pub(super) fn answer(r: &mut Rig, database: Option<&str>, status: Status) {
     assert!(r.schema_requests("ms").contains(&store_of(database)), "asked for: {:?}", r.schema_requests("ms"));
     r.schema_part("ms", store_of(database), SchemaPart::QueryStore(Box::new(status)));
     r.draw();
@@ -61,7 +62,7 @@ fn asked(r: &Rig) -> usize {
 }
 
 /// The node labelled `label` among `nodes` and their loaded children, the `n`th of that name.
-fn find<'a>(nodes: &'a [Node], label: &str, n: &mut usize) -> Option<&'a Node> {
+pub(super) fn find<'a>(nodes: &'a [Node], label: &str, n: &mut usize) -> Option<&'a Node> {
     for node in nodes {
         if node.label == label {
             if *n == 0 {
@@ -78,13 +79,13 @@ fn find<'a>(nodes: &'a [Node], label: &str, n: &mut usize) -> Option<&'a Node> {
     None
 }
 
-fn node(r: &Rig, label: &str) -> u64 {
+pub(super) fn node(r: &Rig, label: &str) -> u64 {
     find(schema(r, "ms").tree.roots(), label, &mut 0).unwrap_or_else(|| panic!("no {label} in {:?}", shown(r, "ms"))).id
 }
 
 /// Opens the tree down to the stores: the server has the databases `shop` (the profile's),
 /// `my ]shop` and `master`, each with a schema.
-fn open_tree(r: &mut Rig) {
+pub(super) fn open_tree(r: &mut Rig) {
     to_tree(r);
     r.key(NamedKey::Enter, NONE);
     let databases = r.schema_requests("ms");
@@ -100,7 +101,7 @@ fn open_tree(r: &mut Rig) {
 }
 
 /// Opens node `id` with the keyboard.
-fn expand(r: &mut Rig, id: u64) {
+pub(super) fn expand(r: &mut Rig, id: u64) {
     to_tree(r);
     r.select_in_tree("ms", id);
     r.key(NamedKey::ArrowRight, NONE);
@@ -130,7 +131,7 @@ fn the_tree_shows_the_store_and_opens_its_queries() {
     let name = database.clone().unwrap_or_else(|| "shop".to_string());
     answer(&mut r, database.as_deref(), recording(&name));
     let lines = store_lines(&r);
-    assert_eq!(&lines[..3], ["Recording, 7 days", "Load over time", "Which queries make the load"], "{lines:?}");
+    assert_eq!(&lines[..3], ["Recording, 7 days", "Open the page", "Load over time"], "{lines:?}");
     assert_eq!(&lines[lines.len() - 2..], ["Who runs what now", "Watch who runs what…"], "{lines:?}");
 
     // The state itself does nothing; a query opens beside the tab that shows, named for what it
@@ -200,7 +201,7 @@ fn a_login_without_the_right_is_told_which() {
     assert!(list.results().all(|(i, _)| i.dim && i.secondary == why(&i.text)));
     // Enter on a greyed one says why, and the list stays.
     r.key(NamedKey::Enter, NONE);
-    assert_eq!(r.notice(), Some("Load over time: needs the right VIEW DATABASE PERFORMANCE STATE"));
+    assert_eq!(r.notice(), Some("Open the page: needs the right VIEW DATABASE PERFORMANCE STATE"));
     r.modal::<StoreList>();
     assert_eq!(r.tabs().len(), 1);
 }
@@ -211,7 +212,7 @@ fn the_key_lists_the_queries_before_the_server_answers() {
     r.chord("Q", M::CONTROL | M::SHIFT);
     assert_eq!(asked(&r), 1);
     let list = &r.modal::<StoreList>().palette;
-    assert_eq!(list.results().count(), 18);
+    assert_eq!(list.results().count(), 19);
     assert!(list.results().all(|(i, _)| !i.dim));
 
     // Found by what it answers, and kept as the state comes: on 2016 without the waits.
@@ -232,11 +233,13 @@ fn the_key_lists_the_queries_before_the_server_answers() {
     assert_eq!(dim.len(), 2, "{dim:?}");
     assert!(dim.iter().all(|(_, why)| why == "needs SQL Server 2017 or later"), "{dim:?}");
 
-    // Esc closes it; the next time nothing is asked again, and Enter runs the first.
+    // Esc closes it; the next time nothing is asked again, and Enter runs the one lit, the
+    // first query after the page.
     r.key(NamedKey::Escape, NONE);
     assert!(r.no_modal());
     r.chord("Q", M::CONTROL | M::SHIFT);
     assert_eq!(asked(&r), 1);
+    r.key(NamedKey::ArrowDown, NONE);
     r.key(NamedKey::Enter, NONE);
     assert!(r.no_modal());
     assert_eq!(r.tab_labels()[1].0, "Load over time");
@@ -267,7 +270,7 @@ fn a_state_that_may_have_changed_is_asked_for_again() {
     assert!(dim(&r) > 10);
     // One question at a time, whatever the user does meanwhile.
     r.key(NamedKey::Enter, NONE);
-    assert_eq!(r.notice(), Some("Load over time: nothing is recorded yet"));
+    assert_eq!(r.notice(), Some("Open the page: nothing is recorded yet"));
     r.key(NamedKey::Escape, NONE);
     r.chord("Q", M::CONTROL | M::SHIFT);
     assert_eq!(asked(&r), 2);
@@ -280,9 +283,10 @@ fn a_state_that_may_have_changed_is_asked_for_again() {
     answer(&mut r, None, recording("shop"));
     assert_eq!(dim(&r), 0);
     let lines = store_lines_of(&r, "Recording, 7 days");
-    assert_eq!(&lines[..2], ["Recording, 7 days", "Load over time"], "{lines:?}");
+    assert_eq!(&lines[..3], ["Recording, 7 days", "Open the page", "Load over time"], "{lines:?}");
     let at = schema(&r, "ms").tree.selected();
     assert_eq!(at, Some(node(&r, "Who runs what now")));
+    r.key(NamedKey::ArrowDown, NONE);
     r.key(NamedKey::Enter, NONE);
     assert_eq!(r.tab_labels()[1].0, "Load over time");
 
@@ -350,6 +354,7 @@ fn the_key_follows_use() {
     r.tab_event(tab, TabEvent::Connected(info));
     r.chord("Q", M::CONTROL | M::SHIFT);
     answer(&mut r, Some("orders"), recording("orders"));
+    r.key(NamedKey::ArrowDown, NONE);
     r.key(NamedKey::Enter, NONE);
     assert!(r.tab().editor().text().contains("[orders].sys.query_store_runtime_stats"));
 }
@@ -398,7 +403,7 @@ fn a_refused_right_is_explained() {
 
 /// A cell of a planted result.
 #[derive(Clone, Copy)]
-enum V {
+pub(super) enum V {
     Int(i64),
     Text(&'static str),
     Yes(bool),
@@ -414,7 +419,13 @@ fn result(r: &mut Rig, columns: &[(&str, ColumnKind)], rows: &[&[V]]) {
     finish(r, &run, columns, rows);
 }
 
-fn finish(r: &mut Rig, run: &Run, columns: &[(&str, ColumnKind)], rows: &[&[V]]) {
+pub(super) fn finish(r: &mut Rig, run: &Run, columns: &[(&str, ColumnKind)], rows: &[&[V]]) {
+    rows_of(r, run, columns, rows);
+    run.done(r);
+}
+
+/// Run `run`'s one result set, `columns` and `rows`, complete; the run goes on.
+pub(super) fn rows_of(r: &mut Rig, run: &Run, columns: &[(&str, ColumnKind)], rows: &[&[V]]) {
     let columns: Vec<Column> = columns.iter().map(|(n, k)| Column::new(*n, "", *k)).collect();
     run.send(r, RunEvent::Columns { set: 0, columns: columns.clone().into() });
     let mut b = ChunkBuilder::new(columns.len());
@@ -433,7 +444,6 @@ fn finish(r: &mut Rig, run: &Run, columns: &[(&str, ColumnKind)], rows: &[&[V]])
         run.send(r, RunEvent::Rows { set: 0, chunk: Arc::new(chunk) });
     }
     run.result(r, 0, ResultState::Complete);
-    run.done(r);
 }
 
 const QUERIES: &[(&str, ColumnKind)] = &[("query_id", ColumnKind::Integer), ("avg_ms", ColumnKind::Decimal), ("query_sql_text", ColumnKind::Text)];
@@ -656,6 +666,7 @@ fn the_range_box_reads_and_changes_the_text() {
     let Some(mut r) = rig(SHOP) else { return };
     r.chord("Q", M::CONTROL | M::SHIFT);
     answer(&mut r, None, recording("shop"));
+    r.key(NamedKey::ArrowDown, NONE);
     r.key(NamedKey::Enter, NONE);
     let tab = r.tab_id();
     let before = r.tab().editor().text();
@@ -737,6 +748,7 @@ fn a_restart_keeps_the_text_and_so_the_range() {
     let Some(mut r) = rig(SHOP) else { return };
     r.chord("Q", M::CONTROL | M::SHIFT);
     answer(&mut r, None, recording("shop"));
+    r.key(NamedKey::ArrowDown, NONE);
     r.key(NamedKey::Enter, NONE);
     let tab = r.tab_id();
     r.start(tab).done(&mut r);
@@ -765,7 +777,7 @@ fn choose(r: &mut Rig, text: &str) {
 }
 
 /// What `f` finds among the commands the app has sent.
-fn sent<T>(r: &Rig, f: impl Fn(&Command) -> Option<T>) -> Vec<T> {
+pub(super) fn sent<T>(r: &Rig, f: impl Fn(&Command) -> Option<T>) -> Vec<T> {
     r.rec.0.lock().unwrap().iter().filter_map(f).collect()
 }
 

@@ -321,3 +321,17 @@ fn inline_legend_does_not_scroll() {
     rig.draw();
     assert_eq!(rig.chart.picture().map(|p| p.2.to_vec()), before);
 }
+
+/// The point at a place is of the column there; the legend and what is outside the plot have
+/// none, wherever the crosshair stands.
+#[test]
+fn the_legend_has_no_point() {
+    let data = ChartData { kind: ChartKind::Column, series: (0..3).map(|k| walk(&format!("s{k}"), 3, 0.0, 1.0, 10.0, k)).collect(), ..ChartData::default() };
+    let Some(rig) = Rig::new(data, 700, 360) else { return };
+    let plot = rig.chart.layout.plot;
+    let (x, y) = ((plot.x + plot.w / 2) as f64, (plot.y + plot.h * 3 / 4) as f64);
+    assert!(rig.chart.point_at(x, y).is_some());
+    let row = rig.chart.legend_row(2).expect("a row");
+    assert_eq!(rig.chart.point_at((row.x + row.w / 2) as f64, (row.y + row.h / 2) as f64), None);
+    assert_eq!(rig.chart.point_at(-5.0, -5.0), None);
+}

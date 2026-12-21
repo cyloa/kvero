@@ -121,6 +121,7 @@ impl AppState {
                     Some(Item::Preset { .. }) => Some("Open and run"),
                     Some(Item::StoreScript { fix, .. }) => Some(fix.label),
                     Some(Item::StoreWatch { .. }) => Some("Watch who runs what…"),
+                    Some(Item::StorePage { .. }) => Some("Open the page"),
                     _ => None,
                 };
                 // A heading (Tables, Views), a note or a line of a Query Store has no name to
@@ -162,11 +163,22 @@ impl AppState {
         }
     }
 
-    /// Enter or a double click on a table or column: its quoted name at the editor's caret.
+    /// Enter or a double click on a table or column: its quoted name at the editor's caret. A
+    /// Query Store page has no editor that shows: the name starts a new tab beside it, on its
+    /// connection.
     pub(super) fn insert_schema_name(&mut self, host: &mut dyn Host, id: u64) {
         let conn = self.tabs.active().connection();
         let here = session_path(self.tabs.active());
         let Some(text) = self.schemas.of(conn).insert_text(id, &here) else { return };
+        if self.tabs.active().page().is_some() {
+            let conn = conn.clone();
+            let t = self.open_tab(crate::tab::TabKind::User { proposed: false }, conn, super::tabs::Place::Beside);
+            t.editor.insert(&text);
+            let tab = t.id();
+            self.show_editor(host, tab);
+            self.touched();
+            return;
+        }
         let t = self.tabs.active_mut();
         t.editor.insert(&text);
         self.touched();

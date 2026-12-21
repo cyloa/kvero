@@ -6,6 +6,7 @@ a query's row to its history and plans, and helps to find the login, program and
 it. It works with SQL Server 2016 and later and with Azure SQL.
 
 - [Opening it](#opening-it)
+- [The page](#the-page)
 - [The ready queries](#the-ready-queries)
 - [The time range](#the-time-range)
 - [From a query's row](#from-a-querys-row)
@@ -24,10 +25,71 @@ recording every run) is written into a tab as a script for you to read and run.
   a query is called or what it answers, and press `Enter`.
 - In the schema tree, **Query Store** stands under each database. Its first line is the state of
   the store, such as "Recording, 30 days".
+- **Open the page**, the first line of the list and the one under the state in the tree, shows the
+  store on [one page](#the-page).
 
 A ready query opens in a tab of its own beside the current one and runs at once, also on a `prod`
 connection, as it only reads. What opens is ordinary SQL: change it, run it again, pin it or export
 it. Every text names its database, so it shows the same database whatever the session is in.
+
+## The page
+
+The page puts the way to a slow query on one screen: when the server was busy, which queries made
+the load, and for the one you choose, its history, plans, waits and who runs it. It opens in a tab
+of its own, "Query Store · shop", one for each database; opening it again shows the one there.
+
+- **The header** has the store's state, the range (the last 4 hours to the last 30 days), the
+  measure (duration, CPU, reads or waits) and, at the right, when the last answer came.
+- **The chart** stacks the measure for the eight queries with the most of it, and all others. Drag
+  along it to pick hours: they are shaded, and the list asks for them alone; ✕ on their chip, or
+  `Esc`, goes back to the whole range. A click on a part of a column chooses that query, and the
+  others fade; a click in the legend only hides or shows a query there. A click on the chart's line
+  folds it, and the line then gives the total.
+- **The list** has the 50 queries with the most of the measure in those hours: its share of all,
+  runs, average, longest, how many plans and timeouts, and the text with its procedure. A click on
+  a column's head sorts by it; a right click has the menu of [a query's row](#from-a-querys-row).
+  The server's own queries, and those that read a Query Store, are not in it: one of them chosen on
+  the chart is "not in the list", and has no text on the page.
+- **The query** has its text (a click shows all of it), **Open its text**, and four tabs: History
+  (the measure per plan over the range, and where a new plan changed it), Plans (each plan, on
+  each replica group where replicas are told apart, the chosen one as its steps, and forcing as a
+  script), Waits (what it waited for in those hours, and what that means; from SQL Server 2017)
+  and Who (who runs it now, the sessions that sent it last, the watch and the catch, each asked
+  only when you press it; an answer wider than the page scrolls sideways, with `Shift` and the
+  wheel too). A plan's steps can be selected with the mouse; `Ctrl+C` copies the
+  selection, or the plan's XML when nothing is selected, and `Ctrl+A` selects all of them.
+
+The page asks the server when it first shows, and then only for what a change needs: another range
+or measure asks for the chart, the list and History; other hours for the list; another query for
+its History and Plans once you stop moving the arrows. Its statements run one at a time on the
+tab's own session. What a part showed stays until its new answer comes, a thin line moving over
+it meanwhile, and a part that fails shows the server's message without touching the others.
+`Ctrl+Enter` asks for everything again, and `Esc` cancels: a part left without an answer says
+so, and one that still shows the answer to an earlier question says that `Ctrl+Enter` asks again.
+Hours picked that have fallen out of the range since are dropped then. Times are in UTC, with the
+day where it is not today. Once the connection's profile changes, the page forgets what it showed
+and asks again; it stays with its database also when the profile names another.
+
+Each part's ⋯ has **Open as query**: its statement, with the hours picked as two times, in a tab
+beside the page, to change, pin or export.
+
+| Key | On the page |
+| --- | --- |
+| `F6` | The chart, the list, the query, then the sidebar |
+| `↑` `↓` | In the list: choose a query; `Enter` goes to it |
+| `Alt+1` … `Alt+4` | History, Plans, Waits, Who |
+| `←` `→` | In Who: scroll an answer wider than the page |
+| `Ctrl+C`, `Ctrl+A` | In Plans: copy the plan's steps selected, or its XML; select all the steps |
+| `Ctrl+Shift+D` | The range |
+| `Esc` | Drop the hours picked, then cancel what runs |
+| `Ctrl+Enter` | Ask again |
+| `Ctrl+Shift+Q` | The ready queries for the page's database |
+
+The session keeps a page with its range, measure, hours, query and tab, but not its numbers: after
+a restart it asks the server when it first shows; `Ctrl+Shift+T` brings back a page closed. A
+table's name from the tree, a statement from the history and a file opened go into a new tab
+beside the page. A page has no duplicate, as there is one for each database. In a window under 900 pixels wide the query goes under the list. The page is not
+offered on MCP tabs, nor where the ready queries cannot run.
 
 ## The ready queries
 

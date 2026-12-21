@@ -22,6 +22,10 @@ const ZOOM_ALPHA: u32 = 34;
 const SLOT_ALPHA: u32 = 14;
 const CROSS_ALPHA: u32 = 120;
 const GUIDE_ALPHA: u32 = 64;
+/// The fill of a range the caller picked, fainter than a drag's band as it stays, and its
+/// edges (of 255).
+const SHADE_ALPHA: u32 = 22;
+const SHADE_EDGE_ALPHA: u32 = 150;
 /// At most this many series in the tooltip, the one in focus among them.
 pub(super) const TIP_ROWS: usize = 10;
 
@@ -92,6 +96,7 @@ pub(super) fn place_tooltip(plot: Rect, bounds: Rect, at: (i32, i32), (w, h): (i
 impl Chart {
     /// What changes from frame to frame, over the picture (see the module).
     pub(super) fn draw_overlay(&self, c: &mut Canvas, ui: &mut Ui) {
+        self.draw_shaded(c, ui);
         if let Gesture::Zoom(d) = self.gesture {
             return self.draw_drag(c, ui, d);
         }
@@ -122,6 +127,33 @@ impl Chart {
             && let Some(m) = self.point_px(p)
         {
             self.draw_tooltip(c, ui, (m.0 + of.0, m.1 + of.1), &heading, &rows);
+        }
+    }
+
+    /// The range the caller picked ([`Chart::set_shaded`]) shaded across the plot in the accent,
+    /// with an edge at either end, as a drag's band is but fainter; clipped to the plot where it
+    /// reaches past what shows.
+    fn draw_shaded(&self, c: &mut Canvas, ui: &mut Ui) {
+        let Some((from, to)) = self.shaded.and_then(|r| self.shaded_span(r)) else { return };
+        let Some(Body::Axes(_)) = self.body() else { return };
+        let (l, o) = (&self.layout, (self.rect.x, self.rect.y));
+        let ax = l.axes();
+        let (a, b) = (whole_px(ax.cat.px(from)), whole_px(ax.cat.px(to)));
+        let (a, b) = (a.min(b), a.max(b).max(a.min(b) + 1));
+        let band = ax.band(l.plot, a, b - a).intersect(&l.plot);
+        if band.is_empty() {
+            return;
+        }
+        let band = Rect::new(band.x + o.0, band.y + o.1, band.w, band.h);
+        c.fill_a(band, ui.theme.accent, SHADE_ALPHA);
+        let one = ui.px(1.0).max(1);
+        let edges = if ax.horizontal {
+            [Rect::new(band.x, band.y, band.w, one), Rect::new(band.x, band.bottom() - one, band.w, one)]
+        } else {
+            [Rect::new(band.x, band.y, one, band.h), Rect::new(band.right() - one, band.y, one, band.h)]
+        };
+        for e in edges {
+            c.fill_a(e, ui.theme.accent, SHADE_EDGE_ALPHA);
         }
     }
 
@@ -438,7 +470,11 @@ impl Chart {
             }
         };
         // One phrase for both ends of a drag: over the plot it zooms, off it it measures only.
-        let what = if d.inside { "let go to zoom" } else { "let go to measure" };
+        let what = match (d.inside, self.picks) {
+            (true, true) => "let go to pick",
+            (true, false) => "let go to zoom",
+            (false, _) => "let go to measure",
+        };
         let mut lines = vec![format!("{} → {} · {span}", self.x_short(x0), self.x_short(x1))];
         let s = self.focus().or_else(|| self.visible_series().next());
         if let Some(s) = s {

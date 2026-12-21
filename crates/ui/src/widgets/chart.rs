@@ -310,6 +310,14 @@ pub struct Chart {
     /// Whether the chart has the keyboard, which the caller sets (true when made): the legend
     /// marks the series in focus in the accent then, in a faint colour otherwise.
     pub focused: bool,
+    /// A drag along x picks its range for the caller ([`ChartAction::Picked`]) and does not
+    /// zoom ([`Chart::set_picks`]).
+    picks: bool,
+    /// The series the caller chose: singled out as the one under the pointer is, while the
+    /// pointer singles out none ([`Chart::set_chosen`]).
+    chosen: Option<usize>,
+    /// A range of x shaded across the plot, as the caller picked it ([`Chart::set_shaded`]).
+    shaded: Option<(f64, f64)>,
 }
 
 impl Default for Chart {
@@ -345,6 +353,9 @@ impl Chart {
             scale: 1.0,
             pointer_at: None,
             focused: true,
+            picks: false,
+            chosen: None,
+            shaded: None,
         }
     }
 
@@ -734,13 +745,75 @@ impl Chart {
         (!self.is_hidden(item)).then_some(item)
     }
 
-    /// The series washed over and drawn again: the one in focus, when it is one of several
-    /// drawn in one plot (a pie pulls its slice out instead).
+    /// The series washed over and drawn again: the one in focus, else the one the caller chose,
+    /// when it is one of several drawn in one plot (a pie pulls its slice out instead).
     pub(super) fn single_out(&self) -> Option<usize> {
         if !self.data.kind.has_axes() || self.panels_on() || matches!(self.gesture, Gesture::Zoom(_)) {
             return None;
         }
-        self.focus().filter(|_| self.visible_series().nth(1).is_some())
+        let chosen = self.chosen.filter(|&s| s < self.data.series.len() && !self.is_hidden(s));
+        self.focus().or(chosen).filter(|_| self.visible_series().nth(1).is_some())
+    }
+
+    /// Whether a drag along x picks its range for the caller ([`ChartAction::Picked`]) in the
+    /// place of zooming into it. Ctrl and the wheel still zoom.
+    pub fn set_picks(&mut self, on: bool) {
+        self.picks = on;
+    }
+
+    /// Singles out series `series` while the pointer singles out none: it keeps its colour and
+    /// the others are washed towards the background, as under the pointer. None: no series. A
+    /// new choice takes the keyboard's crosshair away, which would single out its own series.
+    pub fn set_chosen(&mut self, series: Option<usize>) {
+        if self.chosen != series {
+            self.chosen = series;
+            self.pointer.cursor = None;
+        }
+    }
+
+    /// The series the caller chose ([`Chart::set_chosen`]).
+    pub fn chosen(&self) -> Option<usize> {
+        self.chosen
+    }
+
+    /// Shades the range of x from `from` up to `to` across the plot; on columns, the columns
+    /// whose x is in it. None: nothing.
+    pub fn set_shaded(&mut self, range: Option<(f64, f64)>) {
+        self.shaded = range;
+    }
+
+    /// The range shaded ([`Chart::set_shaded`]).
+    pub fn shaded(&self) -> Option<(f64, f64)> {
+        self.shaded
+    }
+
+    /// The range a drag between `a` and `b` (values along x) picks: on columns, from the first
+    /// column whose middle it covers to where the one after the last would stand; elsewhere
+    /// what it spans. None on columns where it covers no column's middle.
+    pub(super) fn picked_range(&self, a: f64, b: f64) -> Option<(f64, f64)> {
+        let (lo, hi) = (a.min(b), a.max(b));
+        if !self.data.kind.bars() {
+            return Some((lo, hi));
+        }
+        let slots = self.model.slots.as_ref()?;
+        let mut covered = slots.xs.iter().copied().filter(|&x| x >= lo && x <= hi);
+        let first = covered.next()?;
+        let last = covered.next_back().unwrap_or(first);
+        Some((first, last + slots.width))
+    }
+
+    /// The columns whose x is in `range`, as a range of x from the first one's left edge to the
+    /// last one's right edge; on other kinds the range itself. None where no column is in it.
+    pub(super) fn shaded_span(&self, (from, to): (f64, f64)) -> Option<(f64, f64)> {
+        if !self.data.kind.bars() {
+            return Some((from, to));
+        }
+        let slots = self.model.slots.as_ref()?;
+        let mut inside = slots.xs.iter().copied().filter(|&x| x >= from && x < to);
+        let first = inside.next()?;
+        let last = inside.next_back().unwrap_or(first);
+        let half = slots.width / 2.0;
+        Some((first - half, last + half))
     }
 
     /// The crosshair does not stay on what is hidden or set aside.

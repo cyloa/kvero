@@ -46,6 +46,8 @@ impl AppState {
     pub(super) fn focus_in_use(&self) -> Focus {
         let t = self.tabs.active();
         match self.focus {
+            // A page is in the editor's place, and has the keyboard there.
+            Focus::Results | Focus::Viewer | Focus::Find if t.page().is_some() => Focus::Editor,
             Focus::Results | Focus::Viewer if !t.results_focusable() => Focus::Editor,
             // A sidebar folded away has nothing to type into.
             Focus::Sidebar if self.panes.side_folded => Focus::Editor,
@@ -153,8 +155,9 @@ impl AppState {
                     m.set_focused(host, true);
                 }
             }
+            // A page's editor stays without the keyboard, so nothing is typed into it.
             FocusTarget::Editor(tab) => {
-                if let Some(t) = self.tabs.get_mut(tab) {
+                if let Some(t) = self.tabs.get_mut(tab).filter(|t| t.page().is_none()) {
                     t.editor.set_focused(host, true);
                 }
             }

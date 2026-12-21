@@ -36,6 +36,9 @@ enum Staying {
     Mcp,
 }
 
+/// Why a Query Store page is not duplicated.
+const ONE_PAGE: &str = "There is one Query Store page per database";
+
 /// How many tabs a question or the status bar names before it counts the rest.
 const NAMES_LISTED: usize = 4;
 
@@ -74,11 +77,14 @@ impl AppState {
             let it = MenuItem::new(label, hint);
             Entry::Item(if on { it } else { it.disabled() }, cmd)
         };
+        // There is one page per database, which a copy would be a second one of.
+        let duplicate = MenuItem::new("Duplicate", "");
+        let duplicate = if self.tabs[i].page().is_some() { duplicate.disabled().why(ONE_PAGE) } else { duplicate };
         let rewrite = if active { Self::rewrite_item(&self.tabs[i]) } else { None };
         let mut entries: Vec<Entry<MenuCmd>> = rewrite.into_iter().flatten().collect();
         entries.extend([
             item("Rename…", key("F2"), !mcp, MenuCmd::RenameTab(tab)),
-            item("Duplicate", "", true, MenuCmd::DuplicateTab(tab)),
+            Entry::Item(duplicate, MenuCmd::DuplicateTab(tab)),
             item(if pinned { "Unpin tab" } else { "Pin tab" }, "", !mcp, MenuCmd::PinTab(tab, !pinned)),
             item("Change connection…", key("Ctrl+P"), true, MenuCmd::TabConnection(tab)),
             Entry::Separator,
@@ -239,6 +245,9 @@ impl AppState {
     pub(super) fn duplicate_tab(&mut self, host: &mut dyn Host, tab: TabId, now: Instant) {
         let Some(i) = self.tabs.index_of(tab) else { return };
         let src = &self.tabs[i];
+        if src.page().is_some() {
+            return self.note(ONE_PAGE, false, now);
+        }
         let (conn, text, caret) = (src.connection().clone(), src.editor.text(), src.editor.field().cursor());
         let (name, chart, range) = (src.name().map(str::to_string), src.chart(), src.time_range());
         let t = self.open_tab(TabKind::User { proposed: false }, conn, Place::At(i + 1));

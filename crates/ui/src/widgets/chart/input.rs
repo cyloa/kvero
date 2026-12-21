@@ -109,6 +109,12 @@ impl Chart {
                 // Let go off the plot, the drag only measured.
                 if self.over_zoom_area(x, y) {
                     let (lo, hi) = (self.layout.axes().cat.value(d.from), self.layout.axes().cat.value(d.to));
+                    if self.picks {
+                        return match self.picked_range(lo, hi) {
+                            Some((from, to)) => Reply::Action(ChartAction::Picked { from, to }),
+                            None => Reply::Redraw,
+                        };
+                    }
                     self.zoom_to(lo, hi);
                 }
                 Reply::Redraw

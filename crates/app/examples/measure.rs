@@ -70,6 +70,7 @@ fn main() {
                 chart_columns: Default::default(),
                 range: None,
                 pinned: false,
+                page: None,
             })
             .collect();
         let s =

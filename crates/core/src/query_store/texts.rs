@@ -472,3 +472,120 @@ pub(super) const RECORD: &str = "ALTER DATABASE {db} SET QUERY_STORE (OPERATION_
 
 /// Gives a full store more room.
 pub(super) const MORE_ROOM: &str = "ALTER DATABASE {db} SET QUERY_STORE (OPERATION_MODE = READ_WRITE, MAX_STORAGE_SIZE_MB = {mb})";
+
+/// The page's load (PLAN-QUERY-STORE.md section 15): the eight queries with the most of the
+/// measure, column by column, and all others together. `{stats}` is the view the measure is in,
+/// `{column}` the start of a row's column, `{amount}` the measure summed over a column's rows,
+/// `{since}` where the range starts and `{also}` what else the rows must be.
+pub(super) const PAGE_LOAD: &str = r#"WITH s AS (
+    SELECT {column} AS start_time, COALESCE(v.parent_query_id, p.query_id) AS query_id, {amount} AS {y}
+    FROM {db}.sys.{stats} AS rs
+    JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+    JOIN {db}.sys.query_store_plan AS p ON p.plan_id = rs.plan_id
+    LEFT JOIN (SELECT DISTINCT query_variant_query_id, parent_query_id FROM {db}.sys.query_store_query_variant) AS v ON v.query_variant_query_id = p.query_id
+    WHERE i.end_time > {since}{also}
+    GROUP BY {column}, COALESCE(v.parent_query_id, p.query_id)
+), top_queries AS (
+    SELECT TOP (8) query_id FROM s GROUP BY query_id ORDER BY SUM({y}) DESC
+)
+SELECT s.start_time, COALESCE('query ' + CAST(t.query_id AS varchar(20)), 'all others') AS query, SUM(s.{y}) AS {y}
+FROM s LEFT JOIN top_queries AS t ON t.query_id = s.query_id
+GROUP BY s.start_time, t.query_id
+ORDER BY s.start_time, CASE WHEN t.query_id IS NULL THEN 1 ELSE 0 END, t.query_id
+-- render columnchart with (kind=stacked, title="{title}")"#;
+
+/// The page's list: "Slowest queries" for the hours `{when}` says, ordered by the measure, which
+/// comes first after the number (`{first}`). With the waits, which are in a view of their own,
+/// `{waits}` is [`PAGE_LIST_WAITS`] and `{waits join}` joins it.
+pub(super) const PAGE_LIST: &str = r#"WITH s AS (
+    SELECT COALESCE(v.parent_query_id, p.query_id) AS query_id, SUM(rs.count_executions) AS runs, SUM(rs.avg_duration * rs.count_executions) / 1000 AS total_ms,
+           SUM(rs.avg_cpu_time * rs.count_executions) / 1000 AS cpu_ms, SUM(rs.avg_logical_io_reads * rs.count_executions) AS pages,
+           SUM(CASE WHEN rs.replica_group_id > 1 THEN rs.avg_duration * rs.count_executions ELSE 0 END) / 1000 AS secondaries_ms,
+           MAX(rs.max_duration) / 1000.0 AS max_ms, COUNT(DISTINCT p.plan_id) AS plans,
+           SUM(CASE WHEN rs.execution_type = 3 THEN rs.count_executions ELSE 0 END) AS timeouts, MAX(rs.last_execution_time) AS last_run
+    FROM {db}.sys.query_store_runtime_stats AS rs
+    JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+    JOIN {db}.sys.query_store_plan AS p ON p.plan_id = rs.plan_id
+    LEFT JOIN (SELECT DISTINCT query_variant_query_id, parent_query_id FROM {db}.sys.query_store_query_variant) AS v ON v.query_variant_query_id = p.query_id
+    WHERE {when}
+    GROUP BY COALESCE(v.parent_query_id, p.query_id)
+){waits}
+SELECT TOP (50) s.query_id, {first},
+       CAST(s.max_ms AS decimal(18, 1)) AS max_ms, s.plans, s.timeouts, s.last_run,
+       CAST(100 * s.secondaries_ms / NULLIF(s.total_ms, 0) AS decimal(5, 1)) AS percent_on_secondaries,
+       CASE WHEN q.object_id <> 0 THEN COALESCE(OBJECT_SCHEMA_NAME(q.object_id, DB_ID({name})) + '.' + OBJECT_NAME(q.object_id, DB_ID({name})),
+                                                'object ' + CAST(q.object_id AS varchar(20))) END AS module,
+       t.query_sql_text
+FROM s{waits join}
+JOIN {db}.sys.query_store_query AS q ON q.query_id = s.query_id
+JOIN {db}.sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+WHERE q.is_internal_query = 0 AND t.query_sql_text NOT LIKE '%sys.%query[_]store[_]%'
+ORDER BY {order} DESC"#;
+
+/// What each query of the page's list waited for in the same hours, all threads together,
+/// without the threads of a parallel plan waiting for each other. As a float: the view's
+/// milliseconds are whole, and their average per run would be cut to whole ones.
+pub(super) const PAGE_LIST_WAITS: &str = r#", w AS (
+    SELECT COALESCE(v.parent_query_id, p.query_id) AS query_id, CAST(SUM(ws.total_query_wait_time_ms) AS float) AS wait_ms
+    FROM {db}.sys.query_store_wait_stats AS ws
+    JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = ws.runtime_stats_interval_id
+    JOIN {db}.sys.query_store_plan AS p ON p.plan_id = ws.plan_id
+    LEFT JOIN (SELECT DISTINCT query_variant_query_id, parent_query_id FROM {db}.sys.query_store_query_variant) AS v ON v.query_variant_query_id = p.query_id
+    WHERE {when} AND ws.wait_category_desc <> 'Parallelism'
+    GROUP BY COALESCE(v.parent_query_id, p.query_id)
+)"#;
+
+/// The page's history of one query: the measure's average per run over the range, a line per
+/// plan, and per replica group where replicas are told apart.
+pub(super) const PAGE_HISTORY: &str = r#"SELECT i.start_time, 'plan ' + CAST(p.plan_id AS varchar(20))
+       + CASE rs.replica_group_id WHEN 1 THEN '' ELSE ', ' + {replica rs} END
+       AS plan_name, {amount} / SUM(rs.count_executions) AS {y}
+FROM {db}.sys.query_store_runtime_stats AS rs
+JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+JOIN {db}.sys.query_store_plan AS p ON p.plan_id = rs.plan_id
+WHERE i.end_time > {since}
+  AND p.query_id IN (
+      SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
+      SELECT {query})
+GROUP BY i.start_time, p.plan_id
+       , rs.replica_group_id
+ORDER BY i.start_time
+-- render timechart with (title="{title}")"#;
+
+/// The page's history of one query by what it waited for: the waits of its plans interval by
+/// interval, against the runs of the same plan and interval.
+pub(super) const PAGE_HISTORY_WAITS: &str = r#"WITH r AS (
+    SELECT rs.runtime_stats_interval_id, rs.plan_id, SUM(rs.count_executions) AS runs
+    FROM {db}.sys.query_store_runtime_stats AS rs
+    JOIN {db}.sys.query_store_plan AS p ON p.plan_id = rs.plan_id
+    WHERE p.query_id IN (
+          SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
+          SELECT {query})
+    GROUP BY rs.runtime_stats_interval_id, rs.plan_id
+), w AS (
+    SELECT ws.runtime_stats_interval_id, ws.plan_id, CAST(SUM(ws.total_query_wait_time_ms) AS float) AS wait_ms
+    FROM {db}.sys.query_store_wait_stats AS ws
+    WHERE ws.plan_id IN (SELECT plan_id FROM r) AND ws.wait_category_desc <> 'Parallelism'
+    GROUP BY ws.runtime_stats_interval_id, ws.plan_id
+)
+SELECT i.start_time, 'plan ' + CAST(r.plan_id AS varchar(20)) AS plan_name, SUM(COALESCE(w.wait_ms, 0)) / SUM(r.runs) AS avg_wait_ms
+FROM r
+JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = r.runtime_stats_interval_id
+LEFT JOIN w ON w.runtime_stats_interval_id = r.runtime_stats_interval_id AND w.plan_id = r.plan_id
+WHERE i.end_time > {since}
+GROUP BY i.start_time, r.plan_id
+ORDER BY i.start_time
+-- render timechart with (title="Average waiting by plan, all threads together, ms")"#;
+
+/// What one query waited for in the hours `{when}` says, by category, all threads together.
+pub(super) const PAGE_WAITS: &str = r#"SELECT w.wait_category_desc AS wait, CAST(SUM(w.total_query_wait_time_ms) / 1000.0 AS decimal(18, 3)) AS seconds
+FROM {db}.sys.query_store_wait_stats AS w
+JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = w.runtime_stats_interval_id
+JOIN {db}.sys.query_store_plan AS p ON p.plan_id = w.plan_id
+WHERE {when}
+  AND p.query_id IN (
+      SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
+      SELECT {query})
+GROUP BY w.wait_category_desc
+ORDER BY seconds DESC
+-- render barchart with (title="What query {query} waited for, all threads together, seconds")"#;

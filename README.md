@@ -17,8 +17,9 @@ keeps startup time and memory usage low.
   stop at a 256 MB memory limit by default (configurable) and show a notice when capped.
 - **Cross-server joins:** Pin results from different servers into a local scratch SQLite database
   (**Local**) and join them with SQL.
-- **Slow queries:** Ready queries and charts over SQL Server's Query Store, and ways to find the
-  login, program and computer behind a slow query.
+- **Slow queries:** Ready queries and charts over SQL Server's Query Store, a page that goes from
+  the busy hours to a query's plans on one screen, and ways to find the login, program and computer
+  behind a slow query.
 - **MCP server:** AI coding assistants can inspect schemas, validate queries, and propose SQL in a
   tab. Running a query requires your approval, and the client only receives metadata (column names,
   types, row counts, and status), not cell values.

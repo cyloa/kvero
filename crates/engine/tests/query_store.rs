@@ -26,8 +26,9 @@ use common::{Harness, MSSQL_PASSWORD, Outcome, schema};
 use kvero_core::config::{Connection, TlsMode};
 use kvero_core::driver::{DbError, Engine, ErrorCode};
 use kvero_core::query::is_plain_read;
+use kvero_core::query_store::page::{self, Measure, PageAsk, Window};
 use kvero_core::query_store::watch::{Seen, in_total_text, sample_text, texts_table};
-use kvero_core::query_store::{Mode, OneQuery, Preset, Script, Server, Status, explain_refusal, hash_text};
+use kvero_core::query_store::{Mode, OFFERED, OneQuery, Preset, Script, Server, Span, Status, Unit, explain_refusal, hash_text};
 use kvero_core::result::chart::{self, Choice, Render};
 use kvero_core::schema::{SchemaPart, SchemaRequest};
 use kvero_engine::{Command, EngineOptions, Event, JobEnd, LOCAL_CONNECTION_ID, TabId, WatchEnd, WatchEvent, WatchRequest};
@@ -320,6 +321,7 @@ fn the_store_answers(image: &str, major: u32) {
     let plans = r.named("db_viewer@other", &OneQuery::Plans.text("shop", customer, r.server));
     assert_eq!(plans.len(), 2, "{plans:?}");
 
+    the_page_answers(&mut r, &cut, customer, point);
     the_rights_are_told(&mut r);
     who_runs_it(&mut r);
     if r.server.has_variants() {
@@ -327,6 +329,51 @@ fn the_store_answers(image: &str, major: u32) {
     }
     what_was_caught(&mut r, customer);
     the_scripts_do_what_they_say(&mut r, customer, &plans);
+}
+
+/// The page's parts (PLAN-QUERY-STORE.md section 15) for every range and measure the server has,
+/// as who may read the store and nothing else, from another database: its charts draw, its list
+/// is ordered by the measure, and hours picked after the cut and before it ask for what ran then.
+fn the_page_answers(r: &mut Rig, cut: &str, customer: i64, point: i64) {
+    let draws = |r: &mut Rig, text: &str, what: &str| {
+        let mut o = r.ok("db_viewer@other", text);
+        let set = o.sets.last_mut().unwrap();
+        assert!(set.rows() > 0, "{what} has nothing to draw");
+        set.set_render(Render::from_sql(Engine::Mssql, text).map(Arc::new));
+        let chart = chart::build(set, None, Choice::default()).unwrap_or_else(|e| panic!("{what} does not draw: {e}"));
+        assert!(!chart.series.is_empty() && chart.title.is_some(), "{what}");
+    };
+    let server = r.server;
+    for span in OFFERED {
+        for measure in Measure::ALL.into_iter().filter(|m| m.refused(server).is_none()) {
+            let ask = PageAsk { span, measure, window: None };
+            draws(r, &page::load_text("shop", r.server, ask), &format!("load {ask:?}"));
+            draws(r, &page::history_text("shop", customer, r.server, ask), &format!("history {ask:?}"));
+            let list = r.named("db_viewer@other", &page::list_text("shop", r.server, ask));
+            let values: Vec<f64> = list.iter().map(|row| row[measure.list_column()].parse().unwrap()).collect();
+            assert!(!values.is_empty() && values.windows(2).all(|w| w[0] >= w[1]), "list {ask:?}: {values:?}");
+        }
+    }
+    let secs =
+        r.number("sa@master", &format!("SELECT DATEDIFF_BIG(second, CAST('1970-01-01T00:00:00+00:00' AS datetimeoffset), CAST('{cut}' AS datetimeoffset))"));
+    let day = Span { n: 24, unit: Unit::Hour };
+    let picked = |window: Window| PageAsk { span: day, measure: Measure::Duration, window: Some(window) };
+    let texts = |rows: &[HashMap<String, String>]| rows.iter().map(|row| row["query_sql_text"].clone()).collect::<Vec<_>>();
+    let after = r.named("db_viewer@other", &page::list_text("shop", r.server, picked(Window::new(secs, secs + 3600))));
+    let before = r.named("db_viewer@other", &page::list_text("shop", r.server, picked(Window::new(secs - 3600, secs))));
+    let has = |rows: &[HashMap<String, String>], piece: &str| texts(rows).iter().any(|t| t.contains(piece));
+    assert!(has(&after, "really_new") && !has(&after, "same_text"), "{:?}", texts(&after));
+    assert!(has(&before, "same_text") && !has(&before, "really_new"), "{:?}", texts(&before));
+    // The read given up on is marked; its plans are counted.
+    let given_up = after.iter().find(|row| row["query_id"] == point.to_string()).unwrap_or_else(|| panic!("{after:?}"));
+    assert_eq!((given_up["timeouts"].as_str(), given_up["plans"].as_str()), ("1", "1"), "{given_up:?}");
+    // What it waited for, in the hours it waited.
+    if r.server.has_waits() {
+        let waits = r.named("db_viewer@other", &page::waits_text("shop", point, r.server, picked(Window::new(secs, secs + 3600))));
+        assert!(waits.iter().any(|row| row["wait"] == "Lock"), "{waits:?}");
+        assert!(waits.iter().all(|row| page::wait_guide(&row["wait"]).is_some()), "{waits:?}");
+        draws(r, &page::waits_text("shop", point, r.server, picked(Window::new(secs, secs + 3600))), "waits");
+    }
 }
 
 /// What the state says of each login's rights, and the server's refusals in words.
@@ -497,7 +544,7 @@ fn the_scripts_do_what_they_say(r: &mut Rig, query: i64, plans: &[HashMap<String
     let deadline = Instant::now() + Duration::from_secs(90);
     let full = loop {
         let s = r.status("sa@other", Some("shop"));
-        if s.line().starts_with("Full (") {
+        if s.line().starts_with("Not recording: full (") {
             break s;
         }
         assert!(Instant::now() < deadline, "never full: {s:?}");

@@ -74,6 +74,7 @@ impl AppState {
     pub fn animating(&self) -> bool {
         let t = self.tabs.active();
         self.sidebar.animating(self.schemas.tree(t))
+            || t.page().is_some_and(|p| p.busy() || p.animating())
             || t.editor.animating()
             || t.current_result().is_some_and(|r| r.grid.animating())
             || (t.view() == View::Messages && t.messages().animating())
@@ -86,6 +87,9 @@ impl AppState {
         let mut more = self.sidebar.animate(now, tree);
         let t = self.tabs.active_mut();
         more |= t.editor.animate(now);
+        if let Some(p) = t.page_mut() {
+            more |= p.animate(now);
+        }
         if let Some(r) = t.current_result_mut() {
             more |= r.grid.animate(now);
         }
@@ -360,6 +364,10 @@ impl AppState {
     /// What the column under the active tab's strip holds, for the layout.
     fn body(&self) -> layout::Body {
         let t = self.tabs.active();
+        // A page takes the editor's place, and the whole column with it.
+        if t.page().is_some() {
+            return layout::Body { results: false, maximized: false, ..layout::Body::default() };
+        }
         let grid = match t.view() {
             View::Result(i) => t.results().get(i).map(|r| layout::GridPane {
                 viewer: self.viewer_open,
@@ -461,24 +469,30 @@ impl AppState {
             time_range::draw_bar(c, &mut ui, l.range_bar, l.range_box, text, *look);
         }
         let tab = self.tabs.active_mut();
-        tab.editor.draw(c, &mut ui, l.editor);
-        // An empty editor on Azure Monitor Logs lists the starter queries, at the top of its
-        // room, over the keys while they show.
+        let tab_id = tab.id();
+        // The starter queries the last frame drew are gone, also where a page takes the room.
         self.starters.begin();
-        let cols = keymap_columns(&ui, l.editor);
-        let top = l.editor.y + ui.px(if body.results { STARTERS_TOP } else { KEYMAP_TOP });
-        let under = self.starters.draw(c, &mut ui, l.editor, top, cols, &starters);
-        if !body.results {
-            // The keys, in the empty editor until the first keystroke.
-            if tab.editor.field().is_empty() {
-                let title = if starters.is_empty() { format!("Write {language}, then:") } else { format!("Or write {language}, then:") };
-                draw_keymap(c, &mut ui, l.editor, under, &title, store);
-            }
+        if let Some(page) = tab.page_mut() {
+            page.draw(c, &mut ui, l.editor, focus == Focus::Editor, wall, tab_id);
         } else {
-            draw_results(c, &mut ui, &l, focus, now, tab, self.viewer_open.then_some(&mut self.viewer), &controls);
-            if l.chart != l.grid && !l.chart.is_empty() {
-                let both = Rect::new(l.chart.x, l.chart.y, l.chart.w, l.grid.bottom() - l.chart.y);
-                self.panes.chart_split.draw(c, &mut ui, both);
+            tab.editor.draw(c, &mut ui, l.editor);
+            // An empty editor on Azure Monitor Logs lists the starter queries, at the top of its
+            // room, over the keys while they show.
+            let cols = keymap_columns(&ui, l.editor);
+            let top = l.editor.y + ui.px(if body.results { STARTERS_TOP } else { KEYMAP_TOP });
+            let under = self.starters.draw(c, &mut ui, l.editor, top, cols, &starters);
+            if !body.results {
+                // The keys, in the empty editor until the first keystroke.
+                if tab.editor.field().is_empty() {
+                    let title = if starters.is_empty() { format!("Write {language}, then:") } else { format!("Or write {language}, then:") };
+                    draw_keymap(c, &mut ui, l.editor, under, &title, store);
+                }
+            } else {
+                draw_results(c, &mut ui, &l, focus, now, tab, self.viewer_open.then_some(&mut self.viewer), &controls);
+                if l.chart != l.grid && !l.chart.is_empty() {
+                    let both = Rect::new(l.chart.x, l.chart.y, l.chart.w, l.grid.bottom() - l.chart.y);
+                    self.panes.chart_split.draw(c, &mut ui, both);
+                }
             }
         }
         if let Some(f) = &mut self.find {

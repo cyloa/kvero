@@ -45,6 +45,8 @@ pub(super) enum Capture {
     Messages,
     /// Tab `.0`, held in the strip, which may be dragged to another place.
     Tabs(TabId),
+    /// A press on a Query Store's page: hours picked on its chart, a plan's text selected.
+    Page,
 }
 
 /// The part of the window at a point, as the last frame laid it out.
@@ -137,7 +139,11 @@ impl AppState {
         if region == Region::Editor && self.panes.capture.is_none() && self.starters.hit(x, y).is_some() {
             return CursorIcon::Pointer;
         }
-        if matches!(region, Region::Editor | Region::Find(_)) || self.panes.capture == Some(Capture::Editor) {
+        if let Some(p) = t.page() {
+            if region == Region::Editor || self.panes.capture == Some(Capture::Page) {
+                return p.cursor_icon(x, y);
+            }
+        } else if matches!(region, Region::Editor | Region::Find(_)) || self.panes.capture == Some(Capture::Editor) {
             return t.editor.cursor_icon();
         }
         if let Some(r) = t.current_result()
@@ -224,6 +230,10 @@ impl AppState {
                 if !self.panes.side_folded {
                     redraw |= self.sidebar.handle(&mut ui, host, input, self.schemas.pane(self.tabs.active())).redraw();
                 }
+                // A page lights what is under the pointer on it.
+                if self.tabs.active().page().is_some() {
+                    redraw |= self.page_pointer(host, input, now);
+                }
                 // The result body's panes: what lights under the pointer, and where the wheel
                 // goes.
                 redraw |= self.grid_input(host, input, now);
@@ -243,6 +253,7 @@ impl AppState {
                 match region {
                     Region::Tabs if lines => self.strip.handle(&mut ui, host, input).redraw(),
                     Region::Sidebar => self.sidebar.handle(&mut ui, host, input, self.schemas.pane(self.tabs.active())).redraw(),
+                    Region::Editor if t.page().is_some() => self.page_pointer(host, input, now),
                     Region::Find(_) | Region::Editor => t.editor.handle(&mut ui, host, input).redraw(),
                     Region::Viewer => self.viewer_input(host, input, now),
                     Region::Filter { .. } | Region::Messages | Region::Grid => match t.view() {
@@ -364,6 +375,14 @@ impl AppState {
                 }
                 true
             }
+            // A Query Store page in the editor's place takes its presses itself.
+            Region::Editor if self.tabs.active().page().is_some() => {
+                if self.focus != Focus::Editor {
+                    self.set_focus(host, Focus::Editor);
+                }
+                self.page_pointer(host, input, now);
+                true
+            }
             // A line of the empty editor's starter queries puts its query in; a right click
             // opens the editor's menu of them, where the tab offers some, with the caret moved
             // to the place clicked, where the one picked goes in.
@@ -471,6 +490,7 @@ impl AppState {
             Capture::SideSplit | Capture::EditSplit | Capture::ChartSplit => self.panes.drag(cap, &mut ui, host, input),
             Capture::Sidebar => self.sidebar.handle(&mut ui, host, input, self.schemas.pane(self.tabs.active())).redraw(),
             Capture::Editor => self.tabs.active_mut().editor.handle(&mut ui, host, input).redraw(),
+            Capture::Page => self.page_pointer(host, input, now),
             // A selection being dragged in a text pane takes the moves and the release only.
             Capture::Viewer | Capture::Messages if !matches!(input, Input::PointerMove { .. } | Input::Release { .. }) => false,
             Capture::Viewer => self.viewer_input(host, input, now),

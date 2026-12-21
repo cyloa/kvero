@@ -55,6 +55,8 @@ pub(super) enum Ask {
     /// What the watch that runs saw so far, and its end.
     WhoRan,
     StopWatch,
+    /// The store's page (PLAN-QUERY-STORE.md section 15).
+    Page,
 }
 
 /// What its lines and items are called.
@@ -63,6 +65,8 @@ const WATCH_ONE: &str = "Watch who runs it…";
 pub(super) const CATCH: &str = "Catch every run…";
 const FIND_IN_LOGS: &str = "Find it in App Insights…";
 const SHOW_PLAN: &str = "Show this plan";
+/// The line of the tree and of the key's list that opens the store's page.
+pub(super) const OPEN_PAGE: &str = "Open the page";
 /// The column of "Its plans" with the plan's XML.
 const PLAN_COLUMN: &str = "query_plan";
 
@@ -78,6 +82,7 @@ impl Ask {
             Ask::Watch(None) => "Watch who runs what".to_string(),
             Ask::WhoRan => "Who ran it".to_string(),
             Ask::StopWatch => "Stop the watch".to_string(),
+            Ask::Page => OPEN_PAGE.to_string(),
         }
     }
 
@@ -87,7 +92,7 @@ impl Ask {
             Ask::Preset(p) => Some(p.text(database, server)),
             Ask::One(which, query) => Some(which.text(database, query, server)),
             Ask::Write(script) => Some(script.text(database, server)),
-            Ask::Catch(_) | Ask::Watch(_) | Ask::WhoRan | Ask::StopWatch => None,
+            Ask::Catch(_) | Ask::Watch(_) | Ask::WhoRan | Ask::StopWatch | Ask::Page => None,
         }
     }
 
@@ -98,6 +103,8 @@ impl Ask {
             Ask::One(which, _) => status.refuses_one(which),
             Ask::Catch(_) => status.refuses_one(OneQuery::Caught),
             Ask::Watch(query) => status.refuses_watch(query.is_some()),
+            // The page runs where the presets run (section 7).
+            Ask::Page => status.refuses(Preset::Slowest),
             Ask::Write(_) | Ask::WhoRan | Ask::StopWatch => None,
         }
     }
@@ -108,9 +115,9 @@ impl Ask {
 pub(super) struct StoreOf {
     pub(super) connection: String,
     /// The database as the request for its level names it: `None` is the profile's.
-    database: Option<String>,
+    pub(super) database: Option<String>,
     /// Its name, where a tab, the tree or the profile says it.
-    name: Option<String>,
+    pub(super) name: Option<String>,
 }
 
 /// A query of a result's row, and what its row says of it.
@@ -171,6 +178,15 @@ impl StoreList {
     /// runs what.
     fn show(&mut self, status: Option<&Status>) {
         let (mut items, mut lines) = (Vec::new(), Vec::new());
+        // The page first, where the presets run.
+        let refused = status.and_then(|s| Ask::Page.refused(s));
+        let dim = refused.is_some();
+        items.push(PaletteItem {
+            extra: "page load list slowest history plans waits who".to_string(),
+            dim,
+            ..PaletteItem::new(OPEN_PAGE, &refused.unwrap_or_else(|| "page".to_string()))
+        });
+        lines.push(Ask::Page);
         if let Some(fix) = status.and_then(Status::fix) {
             items.push(PaletteItem::new(fix.label, "into a tab"));
             lines.push(Ask::Write(fix.script));
@@ -219,6 +235,9 @@ pub struct LogsList {
 impl AppState {
     /// The store of the database the active tab works in, or why it has none.
     fn store_here(&mut self) -> Result<StoreOf, String> {
+        if let Some(of) = self.page_store() {
+            return Ok(of);
+        }
         let t = self.tabs.active();
         let c = t.connection();
         if t.is_mcp() {
@@ -238,7 +257,7 @@ impl AppState {
     }
 
     /// What is known of the store `of`.
-    fn store_status(&self, of: &StoreOf) -> Option<&Status> {
+    pub(super) fn store_status(&self, of: &StoreOf) -> Option<&Status> {
         match self.schemas.get(&of.connection)?.cache.query_store(&of.database) {
             Lookup::Ready(s) => Some(s),
             _ => None,
@@ -255,7 +274,7 @@ impl AppState {
     /// from the user that could be otherwise by now ([`Status::may_change`]): a store that was
     /// switched on has recorded something since, an administrator has given the right. The user
     /// asked for it, so a schema session that could not connect a moment ago tries again.
-    fn ask_store(&mut self, of: &StoreOf) {
+    pub(super) fn ask_store(&mut self, of: &StoreOf) {
         let Some(c) = self.store_connection(&of.connection) else { return };
         let again = self.store_status(of).is_some_and(Status::may_change);
         let cs = self.schemas.of(&c);
@@ -300,6 +319,7 @@ impl AppState {
             Some(Item::Preset { database, preset }) => (of(database), Ask::Preset(*preset)),
             Some(Item::StoreScript { database, fix }) => (of(database), Ask::Write(fix.script)),
             Some(Item::StoreWatch { database }) => (of(database), Ask::Watch(None)),
+            Some(Item::StorePage { database }) => (of(database), Ask::Page),
             Some(Item::StoreState { .. }) => return true,
             _ => return false,
         };
@@ -322,6 +342,7 @@ impl AppState {
                 };
             }
             Ask::StopWatch => return self.stop_watch(),
+            Ask::Page if self.tabs.active().is_mcp() => return self.note("The page opens from a tab of yours, not from an MCP tab", false, now),
             _ => {}
         }
         if self.store_status(&of).is_none_or(|s| s.may_change() && ask.refused(s).is_some()) {
@@ -342,6 +363,7 @@ impl AppState {
         }
         let (database, server) = (status.database.clone(), status.server);
         match ask {
+            Ask::Page => self.open_store_page(host, of, now),
             Ask::Watch(query) => self.ask_to_watch(host, &of, &database, server, query),
             Ask::Catch(query) => {
                 let job = self.new_id();
@@ -427,6 +449,7 @@ impl AppState {
                 }
             }
         }
+        self.pages_store_answered(connection, request, error.is_some());
         let Some((of, ask)) = self.store.wanted.take_if(|(of, _)| of.is(connection, request)) else { return };
         match error {
             None if self.store_status(&of).is_some() => self.ask_by_state(host, of, ask, now),
@@ -444,18 +467,18 @@ impl AppState {
         }
     }
 
-    /// The query of row `row` (of the result set) of the result the active tab shows, if the
-    /// result is one over a Query Store: its statement names one of the store's views and it has
+    /// The query of row `row` (of the result set) of result `r` of the active tab (the one it
+    /// shows, or on a page its list), if the result is one over a Query Store: its statement names one of the store's views and it has
     /// a `query_id`, as a table of the user's may have one too. `None` where "Show this
     /// operation" is missing as well: on an MCP tab, on a stale result, and on one from where
     /// the profile connected before it changed; and where a statement reads several stores, as
     /// nobody knows whose query a number is.
-    fn store_row(&self, row: u64) -> Option<StoreRow> {
+    fn store_row_of(&self, r: &crate::results::ResultView, row: u64) -> Option<StoreRow> {
         let t = self.tabs.active();
         if t.is_mcp() || t.engine() != Engine::Mssql {
             return None;
         }
-        let r = t.current_result().filter(|r| !r.profile.changed())?;
+        let r = Some(r).filter(|r| !r.profile.changed())?;
         let name = match query_store::reads(&r.sql)? {
             Named::Database(name) => Some(name),
             Named::Session => r.database.clone().or_else(|| t.connection().database.clone()),
@@ -488,11 +511,17 @@ impl AppState {
         })
     }
 
-    /// The grid's menu on a row with a query of a Query Store ([`AppState::store_row`]): what
+    /// The grid's menu on a row with a query of a Query Store ([`AppState::store_row_of`]): what
     /// can be asked about that query. What the login or the server cannot answer is greyed, its
     /// reason in `tips`.
     pub(super) fn store_entries(&self, row: u64, tips: &mut Vec<(String, String)>) -> Vec<Entry<MenuCmd>> {
-        let Some(r) = self.store_row(row) else { return Vec::new() };
+        let Some(r) = self.tabs.active().current_result() else { return Vec::new() };
+        self.store_entries_of(r, row, tips)
+    }
+
+    /// [`AppState::store_entries`] for row `row` of result `r`: on a page, its list's.
+    pub(super) fn store_entries_of(&self, result: &crate::results::ResultView, row: u64, tips: &mut Vec<(String, String)>) -> Vec<Entry<MenuCmd>> {
+        let Some(r) = self.store_row_of(result, row) else { return Vec::new() };
         let status = self.store_status(&r.of);
         let mut entries = vec![Entry::Separator, Entry::Title(format!("Query {}", r.query))];
         let mut add = |label: &str, refused: Option<String>, cmd: MenuCmd| match refused {
@@ -612,7 +641,19 @@ impl AppState {
         self.run(host, true, now);
     }
 
-    fn store_row_is_old(&mut self, now: Instant) -> bool {
+    /// Whether the number asked about is of a server the connection no longer goes to, which the
+    /// status bar says then.
+    pub(super) fn store_row_is_old(&mut self, now: Instant) -> bool {
+        let t = self.tabs.active();
+        // A page forgets its answers with their session. Only while a change of the profile waits
+        // for that session does it show the old server's.
+        if t.page().is_some() {
+            let old = t.pending_profile().is_some();
+            if old {
+                self.note("The connection's profile changed, and this page still shows the server from before: wait until its session has ended", true, now);
+            }
+            return old;
+        }
         let old = self.tabs.active().current_result().is_none_or(|r| r.profile.changed());
         if old {
             self.note("This result came from where the connection's profile connected before it changed: run its query again first", true, now);

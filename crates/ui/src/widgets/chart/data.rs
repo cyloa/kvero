@@ -229,7 +229,7 @@ pub struct PointInfo {
 }
 
 /// What the chart tells its caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ChartAction {
     /// A double click on a point: the caller does what Enter does (selects its row).
     Activate(PointRef),
@@ -245,6 +245,10 @@ pub enum ChartAction {
     /// A press on the legend's figure ("Last ▾") at `at`: the caller shows the figures to
     /// choose from ([`Figure`], [`Chart::set_figure`]).
     FigureMenu { at: (i32, i32) },
+    /// A drag along x let go over the plot of a chart that picks ([`Chart::set_picks`]): the
+    /// range of x it spans, `from` up to `to`. On columns it is the columns the drag covers the
+    /// middle of, from the first one's x to where the one after the last would stand.
+    Picked { from: f64, to: f64 },
 }
 
 /// A point by its place in the chart's sorted series: series, then index.
