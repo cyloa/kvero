@@ -1060,3 +1060,33 @@ fn azure_view_snapshots() {
         azure_long_names(variant, theme, scale);
     }
 }
+
+/// The cell viewer with SQL Server's plans: a seek with a key lookup as its steps, a plan that
+/// ran with a sort that spilled, and the first one's XML after the switch.
+#[test]
+#[ignore = "writes snapshot images to look at; see the file header"]
+fn plan_snapshots() {
+    let quoted = |xml: &str| xml.replace('\'', "''");
+    let sql = format!(
+        "SELECT 1 AS plan_id, '{}' AS query_plan UNION ALL SELECT 2, '{}';",
+        quoted(include_str!("../../../core/src/showplan/fixtures/seek_and_lookup.xml")),
+        quoted(include_str!("../../../core/src/showplan/fixtures/actual_sort_spill.xml")),
+    );
+    for (variant, theme, scale) in variants() {
+        let conns = sqlite_conn("k", "Plans", "k.sqlite", "");
+        let Some(mut r) = Rig::builder().connections(&conns).theme(theme.clone(), scale).start() else { return };
+        sqlite_file(r.dir.path(), "k.sqlite");
+        let s = |r: &mut Rig, name: &str| r.snap(&format!("plan-{name}-{variant}"));
+        r.run_to_end(&sql);
+        r.focus(Focus::Results);
+        r.key(NamedKey::F3, NONE);
+        r.key(NamedKey::ArrowRight, NONE);
+        s(&mut r, "01-steps");
+        r.key(NamedKey::ArrowDown, NONE);
+        s(&mut r, "02-actual");
+        r.key(NamedKey::ArrowUp, NONE);
+        let switch = r.viewer().switch_button();
+        r.click(switch.x + switch.w / 2, switch.y + switch.h / 2, MouseButton::Left);
+        s(&mut r, "03-xml");
+    }
+}

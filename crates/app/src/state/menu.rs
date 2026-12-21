@@ -208,6 +208,8 @@ pub(super) enum MenuCmd {
     AskStore(StoreOf, Ask),
     /// "Catch every run…" for the query a watch looks at, whatever result the tab shows.
     CatchWatched(StoreOf, i64),
+    /// "Show this plan": the plan's XML of result row `row` in the cell viewer.
+    ShowStorePlan(u64),
     /// The recorded text of query `query`, in a tab of its own.
     OpenStoreText {
         of: StoreOf,
@@ -897,6 +899,7 @@ impl AppState {
             MenuCmd::AskStore(of, ask) => self.store_item_chosen(host, of, ask, now),
             MenuCmd::CatchWatched(of, query) => self.ask_of_store(host, of, Ask::Catch(query), now),
             MenuCmd::OpenStoreText { of, query, text } => self.open_recorded_text(host, &of, query, &text, now),
+            MenuCmd::ShowStorePlan(row) => self.show_store_plan(host, row, now),
             MenuCmd::WhoRan(table) => self.open_who_ran(host, &table, now),
             MenuCmd::StopWatch => self.stop_watch(),
             MenuCmd::WatchRead => self.watch_read(),

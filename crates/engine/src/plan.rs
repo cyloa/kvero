@@ -1,8 +1,8 @@
 //! Estimated plans for the client's `explain` (PLAN-MCP section 3), reduced to an allow-list of
 //! fields: node type, relation, index, estimated rows and cost. Everything else a plan holds is
-//! dropped unread: conditions, sort and group keys, output lists, messages ("Impossible WHERE
-//! noticed after reading const tables"), the statement's text and SQL Server's compiled
-//! parameter values. Any of them can carry literals from a view's body.
+//! dropped: conditions, sort and group keys, output lists, messages ("Impossible WHERE noticed
+//! after reading const tables"), the statement's text and SQL Server's compiled parameter
+//! values. Any of them can carry literals from a view's body.
 //!
 //! A node's type is matched against each engine's fixed vocabulary and kept as one of those
 //! words; one the list does not know becomes "other". Relation and index names are names from
@@ -20,6 +20,7 @@
 use kvero_core::assist::shape::PlanStep;
 use kvero_core::driver::{Column, Engine, Flow, Message, RunNote, Sink, Summary};
 use kvero_core::result::Chunk;
+use kvero_core::showplan::Plan;
 use kvero_core::value::Cell;
 use serde_json::Value;
 
@@ -292,124 +293,27 @@ const MSSQL_OPS: &[&str] = &[
     "Stream Aggregate", "Switch", "Table Scan", "Table Spool", "Table-valued function", "Top", "Window Aggregate", "Window Spool",
 ];
 
-/// One XML tag of a showplan: its name, attributes, and whether it closes or is empty.
-struct Tag<'a> {
-    name: &'a str,
-    attrs: Vec<(&'a str, String)>,
-    closing: bool,
-    empty: bool,
-}
-
-/// The tags of an XML text, in order; text between them, comments and declarations skipped.
-fn tags(xml: &str) -> Vec<Tag<'_>> {
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(lt) = rest.find('<') {
-        rest = &rest[lt + 1..];
-        if rest.starts_with("!--") {
-            rest = rest.find("-->").map_or("", |e| &rest[e + 3..]);
-            continue;
-        }
-        if rest.starts_with('?') || rest.starts_with('!') {
-            rest = rest.find('>').map_or("", |e| &rest[e + 1..]);
-            continue;
-        }
-        let closing = rest.starts_with('/');
-        let body_start = usize::from(closing);
-        // The tag ends at the first `>` outside a quoted attribute value.
-        let (mut end, mut quote) = (None, None);
-        for (i, c) in rest.char_indices().skip(body_start) {
-            match (quote, c) {
-                (None, '"' | '\'') => quote = Some(c),
-                (Some(q), c) if c == q => quote = None,
-                (None, '>') => {
-                    end = Some(i);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let Some(end) = end else { break };
-        let body = &rest[body_start..end];
-        rest = &rest[end + 1..];
-        let empty = body.ends_with('/');
-        let body = body.trim_end_matches('/');
-        let name_end = body.find(char::is_whitespace).unwrap_or(body.len());
-        let name = &body[..name_end];
-        let mut attrs = Vec::new();
-        let mut a = &body[name_end..];
-        while let Some(eq) = a.find('=') {
-            let key = a[..eq].trim();
-            let after = a[eq + 1..].trim_start();
-            let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else { break };
-            let Some(close) = after[1..].find(q) else { break };
-            attrs.push((key, unescape(&after[1..1 + close])));
-            a = &after[close + 2..];
-        }
-        out.push(Tag { name, attrs, closing, empty });
-    }
-    out
-}
-
-fn unescape(s: &str) -> String {
-    s.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
-}
-
-fn attr<'t>(t: &'t Tag<'_>, key: &str) -> Option<&'t str> {
-    t.attrs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str())
-}
-
-/// `[name]` as SQL Server writes names in a plan, without the brackets.
-fn unbracket(s: &str) -> String {
-    s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).map_or_else(|| s.to_string(), |s| s.replace("]]", "]"))
-}
-
-/// SQL Server's showplan XML: each `RelOp` is a node, nested as in the plan, and the first
-/// `Object` inside it (before its own child operators) names what it reads.
+/// SQL Server's showplan XML as core reads it ([`Plan::read`]): each step of each statement,
+/// nested as in the plan, with the table and index it reads. The rest core reads (conditions,
+/// keys, parameters' values, the statement's text) stays here.
 fn showplan(xml: &str) -> Vec<PlanStep> {
-    let mut out: Vec<PlanStep> = Vec::new();
-    // Indexes into `out` of the operators open around the current tag.
-    let mut open: Vec<usize> = Vec::new();
-    // Of each open operator, whether a child operator started (its objects are the child's).
-    let mut child_seen: Vec<bool> = Vec::new();
-    for t in tags(xml) {
-        match (t.name, t.closing) {
-            ("RelOp", false) => {
-                if let Some(c) = child_seen.last_mut() {
-                    *c = true;
-                }
-                out.push(PlanStep {
-                    depth: open.len() as u32,
-                    op: word(MSSQL_OPS, attr(&t, "PhysicalOp").unwrap_or("")),
-                    schema: None,
-                    relation: None,
-                    index: None,
-                    rows: attr(&t, "EstimateRows").and_then(|v| v.parse().ok()),
-                    cost: attr(&t, "EstimatedTotalSubtreeCost").and_then(|v| v.parse().ok()),
-                });
-                if !t.empty {
-                    open.push(out.len() - 1);
-                    child_seen.push(false);
-                }
+    let Some(plan) = Plan::read(xml) else { return Vec::new() };
+    plan.statements
+        .iter()
+        .flat_map(|s| &s.steps)
+        .map(|p| {
+            let o = p.object.as_ref();
+            PlanStep {
+                depth: p.depth,
+                op: word(MSSQL_OPS, &p.physical),
+                schema: o.and_then(|o| o.schema.clone()),
+                relation: o.and_then(|o| o.table.clone()),
+                index: o.and_then(|o| o.index.clone()),
+                rows: p.rows,
+                cost: p.subtree_cost,
             }
-            ("RelOp", true) => {
-                open.pop();
-                child_seen.pop();
-            }
-            ("Object", false) => {
-                if let (Some(&i), Some(false)) = (open.last(), child_seen.last()) {
-                    let step = &mut out[i];
-                    if step.relation.is_none() {
-                        step.schema = attr(&t, "Schema").map(unbracket);
-                        step.relation = attr(&t, "Table").map(unbracket);
-                        step.index = attr(&t, "Index").map(unbracket);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    out
+        })
+        .collect()
 }
 
 /// What a line of SQLite's query plan starts with, and the word it is kept as.

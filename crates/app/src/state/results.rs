@@ -407,6 +407,12 @@ impl AppState {
                 self.toggle_viewer(host);
                 return true;
             }
+            // The cell again, as its plan or its XML.
+            Reply::Action(ViewerAction::Switched) => {
+                self.viewer.show(None, None);
+                self.follow_cell();
+                return true;
+            }
             Reply::Action(ViewerAction::Text(a)) => Reply::Action(a),
             r => r.forget(),
         };

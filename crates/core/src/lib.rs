@@ -16,6 +16,7 @@ pub mod query_store;
 pub mod result;
 pub mod schema;
 pub mod secrets;
+pub mod showplan;
 pub mod sql;
 pub mod upload;
 pub mod value;

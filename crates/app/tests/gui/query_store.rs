@@ -11,7 +11,7 @@
 use kvero::sidebar::Row;
 use kvero::state::{LogsList, StoreList};
 use kvero_core::driver::{Column, ColumnKind, DbError, ErrorCode, Stage};
-use kvero_core::query_store::{Mode, OneQuery, QueryHash, Server, Status};
+use kvero_core::query_store::{Mode, OneQuery, QueryHash, Replica, Server, Status};
 use kvero_core::result::ChunkBuilder;
 use kvero_core::schema::{SchemaPart, SchemaRequest};
 use kvero_engine::{LOCAL_CONNECTION_ID, PinInfo, WatchEnd, WatchEvent, WatchRequest, Watched};
@@ -448,7 +448,7 @@ fn grid_menu(r: &mut Rig, row: i32) -> Vec<String> {
 
 /// The menu's items about a query, of those [`grid_menu`] gave.
 fn about_query(labels: &[String]) -> Vec<&str> {
-    const ITEMS: [&str; 11] = [
+    const ITEMS: [&str; 12] = [
         "History of this query",
         "Its plans",
         "Who runs it now",
@@ -458,6 +458,7 @@ fn about_query(labels: &[String]) -> Vec<&str> {
         "What was caught",
         "Find it in App Insights…",
         "Open its text in a tab",
+        "Show this plan",
         "Force this plan…",
         "Stop forcing this plan…",
     ];
@@ -536,6 +537,87 @@ fn a_plan_is_forced_by_a_script() {
     assert!(text.contains("[shop]") && text.contains("sp_query_store_force_plan") && text.contains("42") && text.contains('7'), "{text}");
     assert!(r.sent_runs(r.tab_id()).is_empty());
     assert_eq!(r.notice(), Some("Nothing ran yet: Ctrl+Shift+Enter runs the script"));
+}
+
+/// Where a result tells replicas apart, a row's replica is the one its plan is forced for, and
+/// stopped for: each replica group's forcing is a thing of its own. "Load by replica" is in the
+/// key's list once the database is known to be in an availability group, and not before.
+#[test]
+fn a_plan_is_forced_for_the_replica_of_its_row() {
+    let Some(mut r) = rig(SHOP) else { return };
+    let listed = |r: &Rig| r.modal::<StoreList>().palette.results().any(|(i, _)| i.text == "Load by replica");
+    r.chord("Q", M::CONTROL | M::SHIFT);
+    assert!(!listed(&r));
+    answer(&mut r, None, Status { server: Server { replica: Replica::Primary, ..Server::new(16, 3) }, ..recording("shop") });
+    assert!(listed(&r));
+    r.key(NamedKey::Escape, NONE);
+    r.set_sql("SELECT p.query_id, p.plan_id, 'x' AS replica, p.is_forced_plan AS forced FROM sys.query_store_plan p");
+    let columns = [("query_id", ColumnKind::Integer), ("plan_id", ColumnKind::Integer), ("replica", ColumnKind::Text), ("forced", ColumnKind::Bool)];
+    let rows: [&[V]; 2] = [&[V::Int(42), V::Int(7), V::Text("secondary"), V::Yes(false)], &[V::Int(42), V::Int(7), V::Text("primary"), V::Yes(true)]];
+    result(&mut r, &columns, &rows);
+    grid_menu(&mut r, 0);
+    r.menu_pick("Force this plan…");
+    assert_eq!(r.tab_labels().iter().find(|t| t.0.contains("force")).map(|t| t.0.as_str()), Some("Query 42: force a plan for the secondary"));
+    let text = r.tab().editor().text();
+    assert!(text.ends_with("@query_id = 42, @plan_id = 7, @replica_group_id = 2"), "{text}");
+    r.chord("1", M::CONTROL);
+    grid_menu(&mut r, 1);
+    r.menu_pick("Stop forcing this plan…");
+    let text = r.tab().editor().text();
+    assert!(text.ends_with("sp_query_store_unforce_plan @query_id = 42, @plan_id = 7"), "{text}");
+}
+
+/// The secondary can show a plan before the primary assigns its permanent IDs. Its XML is
+/// readable immediately, but the IDs cannot yet be used in a forcing script.
+#[test]
+fn temporary_ids_cannot_be_used_for_forcing() {
+    let Some(mut r) = rig(SHOP) else { return };
+    r.chord("Q", M::CONTROL | M::SHIFT);
+    answer(&mut r, None, Status { mode: Mode::SecondaryOnly, server: Server { replica: Replica::Secondary, ..Server::new(17, 3) }, ..recording("shop") });
+    r.key(NamedKey::Escape, NONE);
+    r.set_sql("SELECT p.query_id, p.plan_id, p.is_forced_plan AS forced, p.query_plan FROM sys.query_store_plan p");
+    let columns = [("query_id", ColumnKind::Integer), ("plan_id", ColumnKind::Integer), ("forced", ColumnKind::Bool), ("query_plan", ColumnKind::Text)];
+    let xml = include_str!("../../../core/src/showplan/fixtures/seek_and_lookup.xml");
+    let rows: [&[V]; 4] = [
+        &[V::Int(-42), V::Int(7), V::Yes(false), V::Text(xml)],
+        &[V::Int(42), V::Int(-7), V::Yes(false), V::Text(xml)],
+        &[V::Int(42), V::Int(0), V::Yes(true), V::Text(xml)],
+        &[V::Int(42), V::Int(7), V::Yes(false), V::Text(xml)],
+    ];
+    result(&mut r, &columns, &rows);
+    for row in 0..4 {
+        grid_menu(&mut r, row);
+        let label = if row == 2 { "Stop forcing this plan…" } else { "Force this plan…" };
+        let enabled = |label: &str| r.menu_entries().into_iter().find(|i| i.label == label).unwrap().enabled;
+        assert_eq!(enabled(label), row == 3);
+        assert!(enabled("Show this plan"));
+        if row == 0 {
+            let at = r.menu_item_rect(label).unwrap();
+            assert!(r.rest_on(at.x + 20, at.y + at.h / 2).unwrap().contains("positive query and plan IDs"));
+        }
+        r.key(NamedKey::Escape, NONE);
+    }
+}
+
+/// "Its plans" has each plan's XML: "Show this plan" puts the grid's cursor on it and opens the
+/// cell viewer, which shows it as its steps. A row without the XML does not offer it.
+#[test]
+fn a_plan_opens_in_the_cell_viewer() {
+    let Some(mut r) = rig(SHOP) else { return };
+    r.set_sql("SELECT p.query_id, p.plan_id, p.query_plan FROM sys.query_store_plan p");
+    let columns = [("query_id", ColumnKind::Integer), ("plan_id", ColumnKind::Integer), ("query_plan", ColumnKind::Text)];
+    let xml = include_str!("../../../core/src/showplan/fixtures/seek_and_lookup.xml");
+    result(&mut r, &columns, &[&[V::Int(42), V::Int(8), V::Null], &[V::Int(42), V::Int(7), V::Text(xml)]]);
+    assert!(!about_query(&grid_menu(&mut r, 0)).contains(&"Show this plan"));
+    r.key(NamedKey::Escape, NONE);
+    assert!(!r.viewer_open());
+    assert!(about_query(&grid_menu(&mut r, 1)).contains(&"Show this plan"));
+    r.menu_pick("Show this plan");
+    assert!(r.viewer_open());
+    assert_eq!(r.tab().current_result().unwrap().grid.cursor(), kvero_ui::widgets::grid::Cell { row: 1, col: 2 });
+    let s = r.viewer().shown().expect("the plan shows");
+    assert_eq!(s.format(), kvero::viewer::Format::Plan);
+    assert!(s.text.contains("└ Key Lookup  50% · 1 row\n"), "{}", s.text);
 }
 
 /// A `query_id` of the user's own table is no query of the store's, nor one of several stores.

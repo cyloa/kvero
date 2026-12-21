@@ -1,6 +1,7 @@
 //! The cell viewer with values of megabytes: shown whole up to the size `settings.toml` gives,
 //! pretty-printed, a long line cut to that size, and copied as they are. Over a megabyte a value
-//! is made ready on the viewer's thread, and the pane says so meanwhile.
+//! is made ready on the viewer's thread, and the pane says so meanwhile. SQL Server's plan XML
+//! shows as its plan, with a switch to the XML.
 
 use super::*;
 use kvero::viewer::Format;
@@ -86,4 +87,60 @@ fn large_values_are_prepared_off_the_window_thread() {
     assert!(r.viewer().waiting());
     r.viewer_ready();
     assert_eq!(r.viewer().shown().map(|s| (s.format(), s.text.len())), Some((Format::Plain, 2 * 1024 * 1024)));
+}
+
+/// Two plans of SQL Server as a SQLite text, so no server is needed: a seek with a key lookup,
+/// and a scan an index would have spared.
+fn plans_sql() -> String {
+    let quoted = |xml: &str| xml.replace('\'', "''");
+    format!(
+        "SELECT 1 AS plan_id, '{}' AS query_plan UNION ALL SELECT 2, '{}';",
+        quoted(include_str!("../../../core/src/showplan/fixtures/seek_and_lookup.xml")),
+        quoted(include_str!("../../../core/src/showplan/fixtures/missing_index.xml")),
+    )
+}
+
+/// SQL Server's plan XML shows as its plan, a tree of its steps. The pane's switch shows the XML
+/// instead, and so the next plan too, until it is switched back; Ctrl+C copies the XML either
+/// way, as the server sent it.
+#[test]
+fn a_plan_shows_as_its_steps_and_switches_to_its_xml() {
+    let Some(mut r) = rig() else { return };
+    sqlite_file(r.dir.path(), "k.sqlite");
+    r.run_to_end(&plans_sql());
+    r.focus(Focus::Results);
+    r.key(NamedKey::F3, NONE);
+    r.key(NamedKey::ArrowRight, NONE);
+    let s = r.viewer().shown().expect("a cell shows").clone();
+    assert_eq!((s.format(), s.kind, s.switch), (Format::Plan, Some("PLAN"), Some("Show XML")));
+    assert!(s.text.contains("├ Index Seek  50% · 1 row\n│   dbo.orders.ix_customer AS o\n"), "{}", s.text);
+    assert!(s.full.as_deref().is_some_and(|x| x.starts_with("<ShowPlanXML")), "the XML, for Ctrl+C");
+
+    let v = r.layout().viewer;
+    r.click(v.x + 30, v.y + v.h / 2, MouseButton::Left);
+    r.chord("c", M::CONTROL);
+    assert_eq!(r.host.clipboard.as_deref(), s.full.as_deref(), "the XML as sent");
+
+    let switch = r.viewer().switch_button();
+    assert!(switch.w > 0, "the switch is drawn");
+    r.click(switch.x + switch.w / 2, switch.y + switch.h / 2, MouseButton::Left);
+    let s = r.viewer().shown().expect("a cell shows");
+    assert_eq!((s.format(), s.switch), (Format::Xml, Some("Show plan")));
+    assert!(s.text.starts_with("<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\""), "{}", &s.text[..80]);
+
+    // The next plan shows as XML too.
+    r.focus(Focus::Results);
+    r.key(NamedKey::ArrowDown, NONE);
+    assert_eq!(r.viewer().shown().map(|s| s.format()), Some(Format::Xml));
+    let switch = r.viewer().switch_button();
+    r.click(switch.x + switch.w / 2, switch.y + switch.h / 2, MouseButton::Left);
+    let s = r.viewer().shown().expect("a cell shows");
+    assert_eq!(s.format(), Format::Plan);
+    assert!(s.text.contains("⚠ Missing index, would cut the cost by 99.9 %: dbo.orders (amount)\n"), "{}", s.text);
+
+    // A value that is no plan has no switch.
+    r.focus(Focus::Results);
+    r.key(NamedKey::ArrowLeft, NONE);
+    assert_eq!(r.viewer().shown().and_then(|s| s.switch), None);
+    assert_eq!(r.viewer().switch_button().w, 0);
 }

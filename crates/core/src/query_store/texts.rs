@@ -31,11 +31,23 @@ GROUP BY s.start_time, t.query_id
 ORDER BY s.start_time, CASE WHEN t.query_id IS NULL THEN 1 ELSE 0 END, t.query_id
 -- render columnchart with (kind=stacked, title="Query time by query, seconds")"#;
 
+/// The load of each replica group, interval by interval: what the secondaries ran is in the
+/// primary's store too, with a group of its own, and every other preset adds it in.
+pub(super) const LOAD_BY_REPLICA: &str = r#"SELECT i.start_time, {replica rs} AS replica, SUM(rs.avg_duration * rs.count_executions) / 1e6 AS seconds
+FROM {db}.sys.query_store_runtime_stats AS rs
+JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+WHERE i.end_time > DATEADD(hour, -24, SYSDATETIMEOFFSET())
+GROUP BY i.start_time, rs.replica_group_id
+ORDER BY i.start_time, rs.replica_group_id
+-- render columnchart with (kind=stacked, title="Query time by replica, seconds")"#;
+
 /// The queries by the time they took in all; the other three lists of the kind change its order
-/// only ([`super::Preset::SlowestByCpu`] and the two after it).
+/// only ([`super::Preset::SlowestByCpu`] and the two after it). Where replicas are told apart, the
+/// share of each query's time that ran on secondaries.
 pub(super) const SLOWEST: &str = r#"WITH s AS (
     SELECT COALESCE(v.parent_query_id, p.query_id) AS query_id, SUM(rs.count_executions) AS runs, SUM(rs.avg_duration * rs.count_executions) / 1000 AS total_ms,
            SUM(rs.avg_cpu_time * rs.count_executions) / 1000 AS cpu_ms, SUM(rs.avg_logical_io_reads * rs.count_executions) AS pages,
+           SUM(CASE WHEN rs.replica_group_id > 1 THEN rs.avg_duration * rs.count_executions ELSE 0 END) / 1000 AS secondaries_ms,
            MAX(rs.max_duration) / 1000.0 AS max_ms, COUNT(DISTINCT p.plan_id) AS plans, MAX(rs.last_execution_time) AS last_run
     FROM {db}.sys.query_store_runtime_stats AS rs
     JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
@@ -48,6 +60,7 @@ SELECT TOP (50) s.query_id, CAST(s.total_ms AS decimal(18, 1)) AS total_ms,
        CAST(100 * s.total_ms / NULLIF(SUM(s.total_ms) OVER (), 0) AS decimal(5, 1)) AS percent_of_all,
        CAST(s.total_ms / s.runs AS decimal(18, 2)) AS avg_ms, CAST(s.max_ms AS decimal(18, 1)) AS max_ms, s.runs,
        CAST(s.cpu_ms AS decimal(18, 1)) AS cpu_ms, CAST(s.pages AS bigint) AS pages_read, s.plans, s.last_run,
+       CAST(100 * s.secondaries_ms / NULLIF(s.total_ms, 0) AS decimal(5, 1)) AS percent_on_secondaries,
        CASE WHEN q.object_id <> 0 THEN COALESCE(OBJECT_SCHEMA_NAME(q.object_id, DB_ID({name})) + '.' + OBJECT_NAME(q.object_id, DB_ID({name})),
                                                 'object ' + CAST(q.object_id AS varchar(20))) END AS module,
        t.query_sql_text
@@ -206,7 +219,8 @@ JOIN {db}.sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
 WHERE t.query_sql_text NOT LIKE '%sys.%query[_]store[_]%'
 ORDER BY g.texts DESC"#;
 
-/// Plans that are forced, and whether that still works.
+/// Plans that are forced, and whether that still works. A plan forced for the secondaries only
+/// is not `is_forced_plan` (measured); [`FORCED_BY_REPLICA`] has it.
 pub(super) const FORCED: &str = r#"SELECT p.query_id, p.plan_id, p.is_forced_plan AS forced, p.plan_forcing_type_desc AS forced_by, p.force_failure_count AS failures,
        p.last_force_failure_reason_desc AS last_failure, p.last_execution_time AS last_run, t.query_sql_text
 FROM {db}.sys.query_store_plan AS p
@@ -215,6 +229,21 @@ JOIN {db}.sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
 WHERE p.is_forced_plan = 1
 ORDER BY p.force_failure_count DESC"#;
 
+/// Plans that are forced, a row per replica group they are forced for (2022). Forcing from
+/// before the database knew groups has no location: it is the primary's. The failures are
+/// the plan's, as the store counts them.
+pub(super) const FORCED_BY_REPLICA: &str = r#"SELECT p.query_id, p.plan_id, {replica f} AS replica, CAST(1 AS bit) AS forced,
+       COALESCE(f.plan_forcing_type_desc, p.plan_forcing_type_desc) AS forced_by, p.force_failure_count AS failures,
+       p.last_force_failure_reason_desc AS last_failure, p.last_execution_time AS last_run, t.query_sql_text
+FROM {db}.sys.query_store_plan AS p
+JOIN {db}.sys.query_store_query AS q ON q.query_id = p.query_id
+JOIN {db}.sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+CROSS APPLY (SELECT l.replica_group_id, l.plan_forcing_type_desc FROM {db}.sys.query_store_plan_forcing_locations AS l WHERE l.plan_id = p.plan_id
+             UNION ALL
+             SELECT 1, NULL WHERE p.is_forced_plan = 1
+               AND NOT EXISTS (SELECT 1 FROM {db}.sys.query_store_plan_forcing_locations AS o WHERE o.plan_id = p.plan_id AND o.replica_group_id = 1)) AS f
+ORDER BY p.force_failure_count DESC, p.query_id, f.replica_group_id"#;
+
 /// State, size and reach of the store.
 pub(super) const RECORDING: &str = r#"SELECT actual_state_desc AS state, desired_state_desc AS wanted, readonly_reason,
        current_storage_size_mb AS used_mb, max_storage_size_mb AS max_mb, query_capture_mode_desc AS capture,
@@ -222,8 +251,11 @@ pub(super) const RECORDING: &str = r#"SELECT actual_state_desc AS state, desired
        (SELECT MIN(start_time) FROM {db}.sys.query_store_runtime_stats_interval) AS oldest
 FROM {db}.sys.database_query_store_options"#;
 
-/// One query's average duration, a line per plan.
-pub(super) const HISTORY: &str = r#"SELECT i.start_time, 'plan ' + CAST(p.plan_id AS varchar(20)) AS plan_name, SUM(rs.avg_duration * rs.count_executions) / SUM(rs.count_executions) / 1000 AS avg_ms
+/// One query's average duration, a line per plan; where replicas are told apart, per plan and
+/// replica group, as one plan serves them all.
+pub(super) const HISTORY: &str = r#"SELECT i.start_time, 'plan ' + CAST(p.plan_id AS varchar(20))
+       + CASE rs.replica_group_id WHEN 1 THEN '' ELSE ', ' + {replica rs} END
+       AS plan_name, SUM(rs.avg_duration * rs.count_executions) / SUM(rs.count_executions) / 1000 AS avg_ms
 FROM {db}.sys.query_store_runtime_stats AS rs
 JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
 JOIN {db}.sys.query_store_plan AS p ON p.plan_id = rs.plan_id
@@ -232,6 +264,7 @@ WHERE i.end_time > DATEADD(day, -7, SYSDATETIMEOFFSET())
       SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
       SELECT {query})
 GROUP BY i.start_time, p.plan_id
+       , rs.replica_group_id
 ORDER BY i.start_time
 -- render timechart with (title="Average duration by plan, ms")"#;
 
@@ -246,6 +279,22 @@ WHERE p.query_id IN (
       SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
       SELECT {query})
 GROUP BY p.query_id, p.plan_id, p.is_forced_plan, p.is_parallel_plan, p.query_plan
+ORDER BY avg_ms"#;
+
+/// One query's plans, a row per plan and replica group (2022): what each did there, and whether
+/// it is forced there. One plan serves every replica, and forcing is for one group at a time.
+pub(super) const PLANS_BY_REPLICA: &str = r#"SELECT p.query_id, p.plan_id, {replica rs} AS replica, SUM(rs.count_executions) AS runs,
+       CAST(SUM(rs.avg_duration * rs.count_executions) / SUM(rs.count_executions) / 1000 AS decimal(18, 2)) AS avg_ms,
+       CAST(MAX(rs.max_duration) / 1000.0 AS decimal(18, 1)) AS max_ms,
+       CAST(CASE WHEN EXISTS (SELECT 1 FROM {db}.sys.query_store_plan_forcing_locations AS f WHERE f.plan_id = p.plan_id AND f.replica_group_id = rs.replica_group_id)
+                   OR (rs.replica_group_id = 1 AND p.is_forced_plan = 1) THEN 1 ELSE 0 END AS bit) AS forced,
+       p.is_parallel_plan AS parallel, MIN(rs.first_execution_time) AS first_run, MAX(rs.last_execution_time) AS last_run, p.query_plan
+FROM {db}.sys.query_store_plan AS p
+JOIN {db}.sys.query_store_runtime_stats AS rs ON rs.plan_id = p.plan_id
+WHERE p.query_id IN (
+      SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
+      SELECT {query})
+GROUP BY p.query_id, p.plan_id, rs.replica_group_id, p.is_forced_plan, p.is_parallel_plan, p.query_plan
 ORDER BY avg_ms"#;
 
 /// The requests that run, each with its session and its Query Store query. The statement's handle
@@ -299,6 +348,15 @@ pub(super) const STATE: &str = r#"SELECT o.actual_state_desc AS state, o.desired
        COALESCE(HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'),
                 HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')) AS may_see_others
 FROM {db}.sys.database_query_store_options AS o"#;
+
+/// Which replica of an availability group this server is of the database: 0 where it is in none,
+/// 1 the primary, 2 a secondary, which is read only (a database in a group cannot be set read only
+/// on its primary), and nothing where the server does not say. Every login that sees the database
+/// may ask it.
+pub(super) const GROUP: &str = r#"SELECT CASE WHEN d.replica_id IS NULL THEN 0
+            ELSE CASE CONVERT(nvarchar(128), DATABASEPROPERTYEX(d.name, 'Updateability')) WHEN N'READ_WRITE' THEN 1 WHEN N'READ_ONLY' THEN 2 END
+       END AS role
+FROM sys.databases AS d WHERE d.name = {name}"#;
 
 /// How far back the store goes, in hours, and the end of its newest interval (its times are UTC);
 /// refused without the right to read it.
@@ -405,6 +463,9 @@ pub(super) const UNFORCE: &str = "EXEC {db}.sys.sp_query_store_unforce_plan @que
 /// Switches the store on, for a database that has none.
 pub(super) const SWITCH_ON: &str =
     "ALTER DATABASE {db} SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = AUTO, MAX_STORAGE_SIZE_MB = 1000)";
+
+/// Switches the store on for the secondary replicas, run on the primary.
+pub(super) const SWITCH_ON_FOR_SECONDARY: &str = "ALTER DATABASE {db} FOR SECONDARY SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE)";
 
 /// Lets a store that was set to read only record again.
 pub(super) const RECORD: &str = "ALTER DATABASE {db} SET QUERY_STORE (OPERATION_MODE = READ_WRITE)";

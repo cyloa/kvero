@@ -275,7 +275,8 @@ fn the_store_answers(image: &str, major: u32) {
     for p in Preset::ALL {
         let text = p.text("shop", r.server);
         assert!(is_plain_read(Engine::Mssql, &text), "{text}");
-        if p == Preset::WhoNow {
+        // The load by replica is for an availability group, which query_store_replicas.rs has.
+        if p == Preset::WhoNow || (p == Preset::LoadByReplica && !r.server.replicas_apart()) {
             continue;
         }
         // "Lately" starts at the cut, which is a minute ago and not two hours or a day.
@@ -462,13 +463,13 @@ fn what_was_caught(r: &mut Rig, query: i64) {
 fn the_scripts_do_what_they_say(r: &mut Rig, query: i64, plans: &[HashMap<String, String>]) {
     let plan: i64 = plans[0]["plan_id"].parse().unwrap();
     let forced = Preset::Forced.text("shop", r.server);
-    r.ok("sa@other", &Script::Force { query, plan }.text("shop", r.server));
+    r.ok("sa@other", &Script::Force { query, plan, replica: None }.text("shop", r.server));
     let listed = r.named("db_viewer@other", &forced);
     assert_eq!((listed.len(), listed[0]["plan_id"].as_str()), (1, plan.to_string().as_str()));
     // What the row's menu goes by, on a server as old as 2016 too, which does not say by whom.
     let old = r.named("db_viewer@other", &Preset::Forced.text("shop", Server::new(13, 3)));
     assert!(!old[0].contains_key("forced_by") && [&listed[0], &old[0]].iter().all(|p| p["forced"] == "true"), "{old:?}");
-    r.ok("sa@other", &Script::StopForcing { query, plan }.text("shop", r.server));
+    r.ok("sa@other", &Script::StopForcing { query, plan, replica: None }.text("shop", r.server));
     assert!(r.rows("db_viewer@other", &forced).is_empty());
 
     r.ok("sa@master", "ALTER DATABASE shop SET QUERY_STORE = OFF; ALTER DATABASE other SET QUERY_STORE = OFF");

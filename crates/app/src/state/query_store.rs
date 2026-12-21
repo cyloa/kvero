@@ -16,6 +16,7 @@ use kvero_core::schema::{Lookup, SchemaRequest};
 use kvero_core::value::write_plain;
 use kvero_engine::{Command, LOCAL_CONNECTION_ID, TabId};
 use kvero_ui::widgets::Host;
+use kvero_ui::widgets::grid::Cell as GridCell;
 use kvero_ui::widgets::menu::{Entry, MenuItem};
 use kvero_ui::widgets::palette::{Palette, PaletteItem};
 
@@ -61,6 +62,9 @@ const WATCH_ALL: &str = "Watch who runs what…";
 const WATCH_ONE: &str = "Watch who runs it…";
 pub(super) const CATCH: &str = "Catch every run…";
 const FIND_IN_LOGS: &str = "Find it in App Insights…";
+const SHOW_PLAN: &str = "Show this plan";
+/// The column of "Its plans" with the plan's XML.
+const PLAN_COLUMN: &str = "query_plan";
 
 impl Ask {
     /// The name of its tab.
@@ -115,6 +119,11 @@ struct StoreRow {
     query: i64,
     /// The row's plan, and whether it is forced.
     plan: Option<(i64, bool)>,
+    /// The replica group of the row's numbers, where the result tells replicas apart: the
+    /// one a plan is forced for.
+    replica: Option<i64>,
+    /// Whether the row has the plan's XML ("Its plans" has), which the cell viewer shows.
+    has_plan_xml: bool,
     text: Option<String>,
     /// The range of the result's statement, as KQL writes it; a day where it has none.
     ago: String,
@@ -166,7 +175,7 @@ impl StoreList {
             items.push(PaletteItem::new(fix.label, "into a tab"));
             lines.push(Ask::Write(fix.script));
         }
-        for p in Preset::ALL {
+        for p in Preset::ALL.into_iter().filter(|p| p.listed(status)) {
             let refused = status.and_then(|s| s.refuses(p));
             let dim = refused.is_some();
             let detail = refused.unwrap_or_else(|| if p.has_chart() { "chart".to_string() } else { String::new() });
@@ -463,10 +472,14 @@ impl AppState {
         let connection = t.connection().id.clone();
         let database = self.schemas.get(&connection)?.database_key(name.as_deref());
         let forced = cell("forced").is_some_and(|f| f == "true");
+        let has_plan_xml =
+            r.set.columns().iter().position(|c| c.name.eq_ignore_ascii_case(PLAN_COLUMN)).is_some_and(|col| r.set.cell(row, col).is_some_and(|c| !c.is_null()));
         Some(StoreRow {
             of: StoreOf { connection, database, name },
             query,
             plan: cell("plan_id").and_then(|p| p.parse().ok()).map(|p| (p, forced)),
+            replica: cell("replica").as_deref().and_then(query_store::replica_group),
+            has_plan_xml,
             text: cell("query_sql_text"),
             ago: match query_store::range_of(&r.sql) {
                 Some(InText::Last(span)) => span.kql(),
@@ -512,17 +525,36 @@ impl AppState {
         let find = MenuCmd::FindInLogs { query: r.query, piece: piece.flatten().unwrap_or_default(), ago: r.ago.clone() };
         add(FIND_IN_LOGS, why.map(str::to_string), find);
         if let Some(text) = r.text {
-            entries.push(item("Open its text in a tab", "", MenuCmd::OpenStoreText { of: r.of.clone(), query: r.query, text }));
+            add("Open its text in a tab", None, MenuCmd::OpenStoreText { of: r.of.clone(), query: r.query, text });
+        }
+        if r.plan.is_some() && r.has_plan_xml {
+            add(SHOW_PLAN, None, MenuCmd::ShowStorePlan(row));
         }
         if let Some((plan, forced)) = r.plan {
+            let (query, replica) = (r.query, r.replica);
             let (label, script) = if forced {
-                ("Stop forcing this plan…", Script::StopForcing { query: r.query, plan })
+                ("Stop forcing this plan…", Script::StopForcing { query, plan, replica })
             } else {
-                ("Force this plan…", Script::Force { query: r.query, plan })
+                ("Force this plan…", Script::Force { query, plan, replica })
             };
-            entries.push(item(label, "", MenuCmd::AskStore(r.of, Ask::Write(script))));
+            // A secondary can show temporary negative IDs until the primary saves the plan.
+            let why = (query <= 0 || plan <= 0).then(|| "Wait for the primary to assign positive query and plan IDs, then run this query again.".to_string());
+            add(label, why, MenuCmd::AskStore(r.of, Ask::Write(script)));
         }
         entries
+    }
+
+    /// "Show this plan": the grid's cursor on the plan of result row `row`, and the cell viewer
+    /// open on it, which shows it as its steps.
+    pub(super) fn show_store_plan(&mut self, host: &mut dyn Host, row: u64, now: Instant) {
+        let Some(r) = self.tabs.active_mut().current_result_mut() else { return };
+        let Some(col) = r.set.columns().iter().position(|c| c.name.eq_ignore_ascii_case(PLAN_COLUMN)) else { return };
+        let Some(display) = r.display_of(row) else { return };
+        r.grid.select_cell(GridCell { row: display, col }, now);
+        if !self.viewer_open {
+            self.toggle_viewer(host);
+        }
+        self.follow_cell();
     }
 
     /// An item of [`AppState::store_entries`], unless the profile changed where it connects while
