@@ -15,7 +15,12 @@
 //! and Down (the series in focus, which is singled out), Home and End, Alt+Left (zoom out a
 //! step) and Alt+S (the series in focus alone, and all again); the others are left to the
 //! caller (Enter, F3, the filter's typing), which reads [`Chart::selected`] for the point under
-//! the crosshair and [`Chart::cursor_point`] for the one the keys or a click chose.
+//! the crosshair and [`Chart::cursor_point`] for the one the keys or a click chose. A chart that
+//! picks ([`Chart::set_picks`]) takes Space too, which picks the column (or the x) under the
+//! crosshair ([`ChartAction::Picked`]), and Shift with Left and Right, which moves the crosshair
+//! and picks everything from the column the first of them started at to there, again at every
+//! step. Without a crosshair these only put it where a plain arrow does; a plain arrow, Home,
+//! End, a click on the plot and new data end the pick being extended.
 //!
 //! The mouse:
 //!
@@ -24,16 +29,21 @@
 //!   legend's column of figures shows the values at the crosshair while it shows.
 //! - A click on a legend row shows or hides its series; with Alt, or a double click, shows it
 //!   alone; with Ctrl it is [`ChartAction::Filter`]. Ctrl and a click on a bar or a pie's slice
-//!   is a `Filter` too.
+//!   is a `Filter` too. On a chart whose legend chooses ([`Chart::set_chooses`]) a click on a row
+//!   is [`ChartAction::Chosen`] instead, a double click's first one as well, and with Ctrl it
+//!   shows or hides the series.
 //! - A click on the plot puts the keyboard's crosshair where the pointer's is; a double click
 //!   on a point is [`ChartAction::Activate`], on the empty plot it shows the whole range.
 //! - A drag along x over the plot or under it, over the x axis, zooms into the range it spans,
 //!   with a pill naming its bounds, its span and what the series in focus does over it; let go
 //!   off the plot, it only measured. Ctrl and the wheel zoom around the pointer, Shift and the
 //!   wheel (or a touchpad's sideways swipe) pan. While zoomed, a thin overview under the x
-//!   axis shows the range within the whole, and dragging its thumb pans.
+//!   axis shows the range within the whole, and dragging its thumb pans. On a chart that picks
+//!   the drag picks its range ([`ChartAction::Picked`]) and does not zoom.
 //! - A press on an axis title is [`ChartAction::AxisTitle`], on the legend's figure ("Last ▾")
-//!   [`ChartAction::FigureMenu`], and a right click [`ChartAction::Menu`].
+//!   [`ChartAction::FigureMenu`], and a right click [`ChartAction::Menu`]. For a caller without
+//!   those menus and a filter ([`Chart::set_menus`]) the titles and the figure ("Last") are text
+//!   like any other, and Ctrl and a click is a plain click.
 //!
 //! The same moves are methods ([`Chart::step`], [`Chart::step_series`], [`Chart::home`],
 //! [`Chart::end`], [`Chart::hover`], [`Chart::leave`], [`Chart::toggle`], [`Chart::alone`],
@@ -43,6 +53,12 @@
 //! ([`Chart::set_local_time`]), one panel per series ([`Chart::set_panels`]), a reference
 //! line ([`Chart::set_reference`]) and the run before, drawn dashed under this one
 //! ([`Chart::set_previous`]).
+//!
+//! What the caller knows of its data it says as well: that the values are durations
+//! ([`Chart::set_values`]), which series stands for all the others and is grey
+//! ([`Chart::set_neutral`]), and what the user chose on the page around the chart: the series
+//! singled out while the pointer singles out none ([`Chart::set_chosen`]) and the range shaded
+//! ([`Chart::set_shaded`]).
 //!
 //! When there is nothing to chart, [`Chart::set_message`] has it draw a short line in the
 //! middle instead ("no numeric column for y").
@@ -66,6 +82,7 @@ mod pie;
 mod reduce;
 mod svg;
 mod time;
+mod values;
 mod view;
 
 #[cfg(test)]
@@ -74,6 +91,7 @@ mod tests;
 pub use data::{ChartAction, ChartData, ChartKind, Figure, PointInfo, PointRef, Reference, SeriesData, Stacking, XScale};
 use data::{Layer, Pt, Slots, Stack, sort_by_x};
 use time::Zone;
+pub use values::{Values, duration};
 
 use crate::canvas::{Canvas, Rect};
 use crate::theme::Theme;
@@ -199,6 +217,8 @@ struct PointerState {
     /// The legend's first row shown, and fractional pixel remainder from touchpad scrolling.
     legend_scroll: usize,
     legend_wheel_rem: f64,
+    /// The x a pick made with the keys started at, while Shift and the arrows extend it.
+    anchor: Option<f64>,
 }
 
 /// The series and the range shown, as made for the data and the view: the visible data's
@@ -287,9 +307,10 @@ pub struct Chart {
     image: Memo<ImageKey, Vec<u32>>,
     drawn: u64,
     /// The picture with its plot washed towards the background and a series singled out drawn
-    /// over it, for the picture and the series; and the picture washed alone.
-    washed: Memo<(u64, usize), Vec<u32>>,
-    wash_base: Memo<u64, Vec<u32>>,
+    /// over it, for the picture, the series and whether it is the one in focus (a series the
+    /// caller chose washes the others less); and the picture washed alone.
+    washed: Memo<(u64, usize, bool), Vec<u32>>,
+    wash_base: Memo<(u64, bool), Vec<u32>>,
     /// What the picture holds under the legend, row after row, and the legend's scroll it was
     /// drawn at: a scroll puts that back and draws the legend over it, not the whole picture.
     under_legend: Vec<u32>,
@@ -318,6 +339,16 @@ pub struct Chart {
     chosen: Option<usize>,
     /// A range of x shaded across the plot, as the caller picked it ([`Chart::set_shaded`]).
     shaded: Option<(f64, f64)>,
+    /// A click on a legend row chooses its series for the caller and does not hide it
+    /// ([`Chart::set_chooses`]).
+    chooses: bool,
+    /// The caller has menus for the legend's figure and the axes' titles, and a filter
+    /// ([`Chart::set_menus`]).
+    menus: bool,
+    /// The series drawn in grey, not in a colour of its own ([`Chart::set_neutral`]).
+    neutral: Option<usize>,
+    /// What the values measure ([`Chart::set_values`]).
+    values: Values,
 }
 
 impl Default for Chart {
@@ -356,6 +387,10 @@ impl Chart {
             picks: false,
             chosen: None,
             shaded: None,
+            chooses: false,
+            menus: true,
+            neutral: None,
+            values: Values::Number,
         }
     }
 
@@ -756,19 +791,60 @@ impl Chart {
     }
 
     /// Whether a drag along x picks its range for the caller ([`ChartAction::Picked`]) in the
-    /// place of zooming into it. Ctrl and the wheel still zoom.
+    /// place of zooming into it, and whether Space and Shift with Left and Right pick with the
+    /// keys (see the module). Ctrl and the wheel still zoom.
     pub fn set_picks(&mut self, on: bool) {
         self.picks = on;
     }
 
+    /// Whether a click on a legend row chooses its series for the caller
+    /// ([`ChartAction::Chosen`]) in the place of hiding it, which Ctrl and a click does then (off
+    /// when made). The line under the legend's rows says what the clicks do either way.
+    pub fn set_chooses(&mut self, on: bool) {
+        if self.chooses != on {
+            self.chooses = on;
+            self.pointer.legend_click = None;
+            self.view.look += 1;
+        }
+    }
+
+    /// Whether the caller has menus for the legend's figure and the axes' titles, and filters by
+    /// what is pressed with Ctrl (true when made). Without, the figure has no "▾", those places
+    /// are text like any other, and Ctrl and a click is a plain click.
+    pub fn set_menus(&mut self, on: bool) {
+        if self.menus != on {
+            self.menus = on;
+            self.view.look += 1;
+        }
+    }
+
+    /// Draws series `series` in the grey a folded Other has ([`ChartData::other`]), in the place
+    /// of a colour of its own: one that stands for all the others. It is the series at that
+    /// place in whatever data shows, so a caller whose data changes says it again. A pie has
+    /// slices, not series, and leaves it.
+    pub fn set_neutral(&mut self, series: Option<usize>) {
+        if self.neutral != series {
+            self.neutral = series;
+            self.view.look += 1;
+        }
+    }
+
     /// Singles out series `series` while the pointer singles out none: it keeps its colour and
-    /// the others are washed towards the background, as under the pointer. None: no series. A
-    /// new choice takes the keyboard's crosshair away, which would single out its own series.
+    /// the others are washed towards the background, less than under the pointer, as the choice
+    /// stays and the others are still to be read. None: no series. A new choice takes the
+    /// keyboard's crosshair away, which would single out its own series.
     pub fn set_chosen(&mut self, series: Option<usize>) {
         if self.chosen != series {
             self.chosen = series;
-            self.pointer.cursor = None;
+            self.set_cursor(None);
         }
+    }
+
+    /// Puts the keyboard's crosshair on `to`, or takes it away: a pick being extended with the
+    /// keys ends, as it started from where the crosshair was.
+    fn set_cursor(&mut self, to: Option<Pt>) {
+        self.pointer.cursor = to;
+        self.pointer.anchor = None;
     }
 
     /// The series the caller chose ([`Chart::set_chosen`]).
@@ -820,7 +896,10 @@ impl Chart {
     fn forget_gone_points(&mut self) {
         let keep = |p: &Pt| !self.is_hidden(self.item_of(*p)) && self.data.series.get(p.series).and_then(|s| s.ys.get(p.index)).is_some_and(|y| y.is_finite());
         let (cursor, hover) = (self.pointer.cursor.filter(keep), self.pointer.hover.filter(keep));
-        (self.pointer.cursor, self.pointer.hover) = (cursor, hover);
+        if cursor != self.pointer.cursor {
+            self.set_cursor(cursor);
+        }
+        self.pointer.hover = hover;
     }
 
     /// Shows a hidden legend item or hides a shown one: a click on its row.
@@ -885,7 +964,7 @@ impl Chart {
             self.show_panel_of(pt.series);
         }
         changed |= self.pointer.cursor != Some(pt);
-        self.pointer.cursor = Some(pt);
+        self.set_cursor(Some(pt));
         self.pointer.hover = None;
         changed
     }
@@ -900,7 +979,7 @@ impl Chart {
         // A pie's slice is its x (a category): the series is the measure it splits.
         let (series, x) =
             if self.data.kind.has_axes() { (self.item_label(pt.series), self.x_label(s.xs[pt.index])) } else { (s.label.clone(), self.slice_label(item)) };
-        Some(PointInfo { item, series, x, value: axis::grouped(value) })
+        Some(PointInfo { item, series, x, value: self.value_text(value) })
     }
 
     /// Where point `p` (as the caller numbers it) is drawn, in the window's pixels: for tests
@@ -918,9 +997,11 @@ impl Chart {
     /// The colour of legend item `item` (a series, or a pie's slice): the one the data gives it
     /// ([`ChartData::colors`], its place in the whole result), else by its place here, not
     /// among those shown. So a series keeps its colour when others are hidden, and when a
-    /// filter leaves others out. A pie's Other slice is grey.
+    /// filter leaves others out. A pie's Other slice is grey, and so is the series that stands
+    /// for all others ([`Chart::set_neutral`]).
     pub fn item_color(&self, theme: &Theme, item: usize) -> u32 {
-        if !self.data.kind.has_axes() && self.is_other(item as f64) {
+        let grey = if self.data.kind.has_axes() { self.neutral == Some(item) } else { self.is_other(item as f64) };
+        if grey {
             return theme.fg_faint;
         }
         Chart::color(theme, self.data.colors.get(item).copied().unwrap_or(item))

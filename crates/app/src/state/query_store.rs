@@ -15,6 +15,7 @@ use kvero_core::query_store::{self, InText, Named, OFFERED, OneQuery, Preset, Qu
 use kvero_core::schema::{Lookup, SchemaRequest};
 use kvero_core::value::write_plain;
 use kvero_engine::{Command, LOCAL_CONNECTION_ID, TabId};
+use kvero_ui::icons::Icon;
 use kvero_ui::widgets::Host;
 use kvero_ui::widgets::grid::Cell as GridCell;
 use kvero_ui::widgets::menu::{Entry, MenuItem};
@@ -165,59 +166,50 @@ impl StoreList {
     /// The list over `of`, whose state is `status` if it is known, while a watch of `watching`
     /// runs.
     fn new(of: StoreOf, status: Option<&Status>, watching: Option<String>) -> StoreList {
-        let mut palette = Palette::new(Vec::new(), "");
+        let mut palette = Palette::new(Vec::new(), "Find a question: slowest, locks, plans, who…");
         palette.set_footer(&[("Enter", "open and run"), ("Esc", "close")]);
+        palette.set_sentences();
         let mut list = StoreList { palette: Box::new(palette), of, lines: Vec::new(), watching };
         list.show(status);
         list
     }
 
-    /// Shows what `status` says: a query the server cannot run is greyed and says why, and the
-    /// script that would help comes first. While it is not known every query can be chosen. The
+    /// Shows what `status` says: the state of the store over the query, and under it each entry
+    /// with the question it answers, or greyed with why the server cannot run it; the script
+    /// that would help comes first. While the state is not known every query can be chosen. The
     /// watch, which runs whatever tab shows, has its lines at the end beside the question who
     /// runs what.
     fn show(&mut self, status: Option<&Status>) {
-        let (mut items, mut lines) = (Vec::new(), Vec::new());
+        let mut lines: Vec<(PaletteItem, Ask)> = Vec::new();
+        // An entry is found by its name, by what it answers, also while the reason stands in
+        // that place, and by `words` that stand nowhere.
+        let mut add = |ask: Ask, name: &str, answers: &str, words: &str| {
+            let refused = status.and_then(|s| ask.refused(s));
+            let item = PaletteItem {
+                extra: format!("{answers} {words}"),
+                dim: refused.is_some(),
+                mark: matches!(ask, Ask::Preset(p) if p.has_chart() && refused.is_none()).then_some(Icon::ChartColumn),
+                ..PaletteItem::new(name, refused.as_deref().unwrap_or(answers))
+            };
+            lines.push((item, ask));
+        };
         // The page first, where the presets run.
-        let refused = status.and_then(|s| Ask::Page.refused(s));
-        let dim = refused.is_some();
-        items.push(PaletteItem {
-            extra: "page load list slowest history plans waits who".to_string(),
-            dim,
-            ..PaletteItem::new(OPEN_PAGE, &refused.unwrap_or_else(|| "page".to_string()))
-        });
-        lines.push(Ask::Page);
+        add(Ask::Page, OPEN_PAGE, "All of it on one page: load, queries, plans, waits", "list slowest history who");
         if let Some(fix) = status.and_then(Status::fix) {
-            items.push(PaletteItem::new(fix.label, "into a tab"));
-            lines.push(Ask::Write(fix.script));
+            add(Ask::Write(fix.script), fix.label, "Opens in a tab, for you to read and run", "");
         }
         for p in Preset::ALL.into_iter().filter(|p| p.listed(status)) {
-            let refused = status.and_then(|s| s.refuses(p));
-            let dim = refused.is_some();
-            let detail = refused.unwrap_or_else(|| if p.has_chart() { "chart".to_string() } else { String::new() });
-            // Found by what it answers too.
-            items.push(PaletteItem { extra: p.answers().to_string(), dim, ..PaletteItem::new(p.title(), &detail) });
-            lines.push(Ask::Preset(p));
+            add(Ask::Preset(p), p.title(), p.answers(), "");
         }
-        let refused = status.and_then(|s| Ask::Watch(None).refused(s));
-        let dim = refused.is_some();
-        items.push(PaletteItem {
-            extra: "who ran runs it user login slow record over time".to_string(),
-            dim,
-            ..PaletteItem::new(WATCH_ALL, &refused.unwrap_or_else(|| "once a second".to_string()))
-        });
-        lines.push(Ask::Watch(None));
+        add(Ask::Watch(None), WATCH_ALL, "Records logins and queries, once a second", "who ran runs it user login slow record over time");
         if let Some(watching) = &self.watching {
-            let seen = PaletteItem::new("Who ran it", &format!("the watch of {watching} so far"));
-            items.push(PaletteItem { extra: "watch user login seen".to_string(), ..seen });
-            lines.push(Ask::WhoRan);
-            items.push(PaletteItem::new("Stop the watch", watching));
-            lines.push(Ask::StopWatch);
+            add(Ask::WhoRan, "Who ran it", &format!("What the watch of {watching} saw so far"), "watch user login seen");
+            add(Ask::StopWatch, "Stop the watch", &format!("The watch of {watching}: what it saw stays in Local"), "");
         }
         let name = status.map(|s| s.database.as_str()).or(self.of.name.as_deref());
-        let of = name.map(|n| format!(" of {n}")).unwrap_or_default();
-        let state = status.map(|s| format!(" · {}", s.line())).unwrap_or_default();
-        self.palette.set_placeholder(&format!("Query Store{of}{state}"));
+        let title = name.map_or("Query Store".to_string(), |n| format!("Query Store of {n}"));
+        self.palette.set_heading(&title, &status.map(Status::line).unwrap_or_default(), status.is_some_and(Status::warns));
+        let (items, lines) = lines.into_iter().unzip();
         self.palette.set_items(items);
         self.lines = lines;
     }

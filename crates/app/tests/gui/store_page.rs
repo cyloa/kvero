@@ -193,17 +193,23 @@ fn plans(r: &mut Rig) {
 
 /// [`plans`], each with the XML `plan`.
 fn plans_with(r: &mut Rig, plan: &'static str) {
+    plans_where(r, plan, false);
+}
+
+/// As [`plans_with`], plan 9 forced or not.
+fn plans_where(r: &mut Rig, plan: &'static str, forced9: bool) {
     let run = next(r, PartKind::Plans);
     let (_, first7) = hour(48);
     let (_, first9) = hour(4);
     let (_, last) = hour(0);
-    let rows: Vec<[V; 10]> = vec![
+    let rows: Vec<[V; 11]> = vec![
         [
             V::Int(1187),
             V::Int(7),
             V::Int(280),
             V::Text("168.20"),
             V::Text("410.0"),
+            V::Text("171.50"),
             V::Yes(false),
             V::Yes(false),
             V::Text(leak(&first7)),
@@ -216,7 +222,8 @@ fn plans_with(r: &mut Rig, plan: &'static str) {
             V::Int(30),
             V::Text("9930.00"),
             V::Text("30000.0"),
-            V::Yes(false),
+            V::Text("9930.00"),
+            V::Yes(forced9),
             V::Yes(true),
             V::Text(leak(&first9)),
             V::Text(leak(&last)),
@@ -230,6 +237,7 @@ fn plans_with(r: &mut Rig, plan: &'static str) {
         ("runs", ColumnKind::Integer),
         ("avg_ms", ColumnKind::Decimal),
         ("max_ms", ColumnKind::Decimal),
+        ("avg_ever", ColumnKind::Decimal),
         ("forced", ColumnKind::Bool),
         ("parallel", ColumnKind::Bool),
         ("first_run", ColumnKind::TimestampTz),
@@ -245,7 +253,7 @@ fn plans_of_replicas(r: &mut Rig) {
     let run = next(r, PartKind::Plans);
     let (_, first) = hour(48);
     let (_, last) = hour(0);
-    let row = |replica: &'static str, forced: bool| -> [V; 11] {
+    let row = |replica: &'static str, forced: bool| -> [V; 12] {
         [
             V::Int(1187),
             V::Int(7),
@@ -253,6 +261,7 @@ fn plans_of_replicas(r: &mut Rig) {
             V::Int(280),
             V::Text("168.20"),
             V::Text("410.0"),
+            V::Text("171.50"),
             V::Yes(forced),
             V::Yes(false),
             V::Text(leak(&first)),
@@ -269,6 +278,7 @@ fn plans_of_replicas(r: &mut Rig) {
         ("runs", ColumnKind::Integer),
         ("avg_ms", ColumnKind::Decimal),
         ("max_ms", ColumnKind::Decimal),
+        ("avg_ever", ColumnKind::Decimal),
         ("forced", ColumnKind::Bool),
         ("parallel", ColumnKind::Bool),
         ("first_run", ColumnKind::TimestampTz),
@@ -281,8 +291,10 @@ fn plans_of_replicas(r: &mut Rig) {
 /// The waits' answer.
 fn waits(r: &mut Rig) {
     let run = next(r, PartKind::Waits);
-    let rows: &[&[V]] = &[&[V::Text("Lock"), V::Text("812.4")], &[V::Text("Buffer IO"), V::Text("230.0")], &[V::Text("CPU"), V::Text("41.7")]];
-    finish(r, &run, &[("wait", ColumnKind::Text), ("seconds", ColumnKind::Decimal)], rows);
+    let row = |wait: &'static str, seconds: &'static str| [V::Text(wait), V::Text(seconds)];
+    let rows = [row("Parallelism", "2210.0"), row("Lock", "812.4"), row("Buffer IO", "230.0"), row("CPU", "41.7")];
+    let rows: Vec<&[V]> = rows.iter().map(|r| &r[..]).collect();
+    finish(r, &run, &[("wait", ColumnKind::Text), ("seconds", ColumnKind::Decimal)], &rows);
 }
 
 /// Opens the page by the key and answers all it asks first: the load, the list, and the first
@@ -368,7 +380,9 @@ fn it_asks_one_statement_at_a_time_and_a_new_question_replaces_the_old() {
     assert_eq!(r.sent_runs(tab).len(), 4);
     assert!(p.part(PartKind::History).answer.is_some() && p.part(PartKind::Plans).answer.is_some());
     let line = p.plan_change(now_secs());
-    assert!(line.as_ref().is_some_and(|l| l.starts_with("Plan 9 since ") && l.contains("55 times as long as with plan 7")), "{line:?}");
+    let line = line.expect("the plan changed");
+    assert!(line.said.starts_with("Plan 9 since ") && line.said.contains("59 times as long as with plan 7"), "{line:?}");
+    assert!(line.worse);
 
     // Another measure asks the chart, the list and the history again, the chart first; the old
     // answers stay until the new ones come.
@@ -482,20 +496,15 @@ fn hours_picked_on_the_chart_go_to_the_list_and_open_as_a_query() {
     // A click on a column's part chooses its query.
     list(&mut r, &QUERIES);
     let chart = page(&r).layout.chart;
-    let at = |r: &Rig| page(r).part(PartKind::Load).answer.as_ref().and_then(|a| a.view.chart.widget().cursor_point());
-    let mut chosen = None;
     'find: for dx in (chart.w / 3..chart.w * 9 / 10).step_by(7) {
         for dy in (chart.h / 4..chart.h * 9 / 10).step_by(5) {
             r.click(chart.x + dx, chart.y + dy, MouseButton::Left);
-            if let Some(pt) = at(&r)
-                && page(&r).chosen() != Some(1187)
-            {
-                chosen = Some(pt);
+            if page(&r).chosen() != Some(1187) {
                 break 'find;
             }
         }
     }
-    assert!(chosen.is_some(), "no click chose another query");
+    assert!(page(&r).singled().is_some_and(|q| q != 1187), "no click chose another query");
     assert_eq!(page(&r).ask().window, None, "a click picks no hours");
 }
 
@@ -538,8 +547,8 @@ fn arrows_in_the_list_choose_and_ask_once_they_rest() {
     assert_eq!((r.focused(), page(&r).part_focus), (Focus::Editor, PagePart::Chart));
 }
 
-/// A row of the list has the grid's menu over a query's row, after "Open as query"; the page's
-/// answers are never stale, as its session is its own.
+/// A row of the list has the grid's menu over a query's row, then the list as a query; the
+/// page's answers are never stale, as its session is its own.
 #[test]
 fn a_row_s_menu_asks_about_its_query() {
     let Some(mut r) = rig(SHOP) else { return };
@@ -550,7 +559,8 @@ fn a_row_s_menu_asks_about_its_query() {
     r.click(x, y, MouseButton::Right);
     assert_eq!(page(&r).chosen(), Some(42));
     let labels: Vec<String> = r.menu_entries().into_iter().map(|i| i.label).collect();
-    assert_eq!(labels.first().map(String::as_str), Some("Open as query"), "{labels:?}");
+    assert_eq!(labels.first().map(String::as_str), Some("History of this query"), "what is about the row comes first: {labels:?}");
+    assert_eq!(labels.last().map(String::as_str), Some("Open the list as a query"), "{labels:?}");
     for item in ["History of this query", "Its plans", "Who runs it now", "Watch who runs it…", "Open its text in a tab"] {
         assert!(labels.iter().any(|l| l == item), "{item} in {labels:?}");
     }
@@ -571,9 +581,22 @@ fn a_narrow_window_puts_the_query_under_the_list() {
     assert!(l.narrow);
     assert!(l.query.y >= l.list.rect.bottom(), "{:?} {:?}", l.query, l.list.rect);
     let titles: Vec<String> = p.list_rows(true).cols.iter().map(|c| c.title.clone()).collect();
-    assert!(!titles.iter().any(|t| t == "runs" || t == "longest"), "{titles:?}");
+    assert!(l.tight && !titles.iter().any(|t| t == "Runs" || t == "Longest"), "{titles:?}");
     let wide: Vec<String> = p.list_rows(false).cols.iter().map(|c| c.title.clone()).collect();
-    assert!(wide.iter().any(|t| t == "runs") && wide.iter().any(|t| t == "longest"), "{wide:?}");
+    assert!(wide.iter().any(|t| t == "Runs") && wide.iter().any(|t| t == "Longest"), "{wide:?}");
+
+    // With more room all columns are there, and the query is still under the list, whose texts
+    // have the whole width; from 1200 on it is beside it.
+    let Some(mut r) = Rig::builder().connections(SHOP).window(1280, 800).scripted() else { return };
+    r.focus(Focus::Editor);
+    opened(&mut r);
+    let l = &page(&r).layout;
+    assert!(l.narrow && !l.tight && l.query.y >= l.list.rect.bottom());
+    let Some(mut r) = Rig::builder().connections(SHOP).window(1600, 900).scripted() else { return };
+    r.focus(Focus::Editor);
+    opened(&mut r);
+    let l = &page(&r).layout;
+    assert!(!l.narrow && l.query.x >= l.list.rect.right());
 }
 
 #[test]
@@ -799,10 +822,43 @@ fn store_page_snapshots() {
         );
         r.snap(&format!("page-09-failed-{variant}"));
 
-        let Some(mut r) = Rig::builder().connections(SHOP).theme(theme(variant), 1.0).window(860, 760).scripted() else { return };
+        for (name, w, h) in [("narrow", 860, 760), ("wide", 1920, 1080)] {
+            let Some(mut r) = Rig::builder().connections(SHOP).theme(theme(variant), 1.0).window(w, h).scripted() else { return };
+            r.focus(Focus::Editor);
+            opened(&mut r);
+            r.snap(&format!("page-10-{name}-{variant}"));
+            r.chord("2", M::ALT);
+            viewer_ready(&mut r);
+            r.snap(&format!("page-14-{name}-plans-{variant}"));
+            r.chord("3", M::ALT);
+            waits(&mut r);
+            r.snap(&format!("page-15-{name}-waits-{variant}"));
+            r.chord("4", M::ALT);
+            r.snap(&format!("page-16-{name}-who-{variant}"));
+            r.chord("5", M::ALT);
+            r.snap(&format!("page-17-{name}-text-{variant}"));
+            r.chord("s", M::ALT);
+            r.snap(&format!("page-18-{name}-no-sort-{variant}"));
+        }
+
+        // A store that stopped recording, a long list sorted another way, a query singled out,
+        // and a tooltip.
+        let Some(mut r) = Rig::builder().connections(SHOP).theme(theme(variant), 1.0).window(1600, 900).scripted() else { return };
         r.focus(Focus::Editor);
-        opened(&mut r);
-        r.snap(&format!("page-10-narrow-{variant}"));
+        let stopped = kvero_core::query_store::Mode::Stopped(65536);
+        open_by_key(&mut r, Status { mode: stopped, used_mb: 1000, may_see_others: false, ..recording("shop") });
+        load(&mut r);
+        list(&mut r, &fifty());
+        history(&mut r);
+        plans(&mut r);
+        r.snap(&format!("page-19-stopped-{variant}"));
+        r.chord("s", M::ALT);
+        r.menu_pick("Query");
+        r.key(NamedKey::ArrowDown, NONE);
+        r.snap(&format!("page-20-sorted-{variant}"));
+        let at = mid(page(&r).layout.refresh);
+        tip(&mut r, at);
+        r.snap(&format!("page-21-tooltip-{variant}"));
     }
 }
 
@@ -1053,28 +1109,26 @@ fn a_row_s_menu_ends_with_the_server_it_was_opened_on() {
     assert_eq!(r.tabs().len(), 2, "nothing opened: {:?}", r.notice());
 }
 
-/// A press on the legend hides its series and chooses no query, wherever the keyboard's
-/// crosshair stands.
+/// A click on the legend chooses its query, as one on its columns does, and a second one lets the
+/// load be read as a whole again; "all others" is no query.
 #[test]
-fn the_legend_chooses_no_query() {
-    let Some(mut r) = rig(SHOP) else { return };
-    opened(&mut r);
-    r.key(NamedKey::F6, M::SHIFT);
-    assert_eq!(page(&r).part_focus, PagePart::Chart);
-    let widget = |r: &Rig| page(r).part(PartKind::Load).answer.as_ref().unwrap().view.chart.widget().cursor_point();
-    r.key(NamedKey::ArrowRight, NONE);
-    let on = |r: &Rig| widget(r).map(|p| page(r).part(PartKind::Load).answer.as_ref().unwrap().view.chart.widget().data().series[p.series].label.clone());
-    for _ in 0..5 {
-        if on(&r).is_some_and(|l| l.starts_with("query ") && l != "query 1187") {
-            break;
-        }
-        r.key(NamedKey::ArrowDown, NONE);
-    }
-    assert!(on(&r).is_some_and(|l| l.starts_with("query ") && l != "query 1187"), "{:?}", on(&r));
-    let row = page(&r).part(PartKind::Load).answer.as_ref().unwrap().view.chart.widget().legend_row(4).expect("a legend");
-    let (x, y) = mid(row);
-    r.click(x, y, MouseButton::Left);
-    assert_eq!(page(&r).chosen(), Some(1187));
+fn the_legend_chooses_its_query() {
+    let Some(mut r) = page_of(recording("shop"), 1600) else { return };
+    let widget = |r: &Rig| {
+        let w = page(r).part(PartKind::Load).answer.as_ref().unwrap().view.chart.widget();
+        let row = |name: &str| w.data().series.iter().position(|s| s.label == name).and_then(|i| w.legend_row(i)).expect(name);
+        (mid(row("query 42")), mid(row("all others")))
+    };
+    let (q42, others) = widget(&r);
+    assert_eq!(page(&r).singled(), None, "nothing is singled out before a choice");
+    r.click(others.0, others.1, MouseButton::Left);
+    assert_eq!((page(&r).chosen(), page(&r).singled()), (Some(1187), None));
+    r.click(q42.0, q42.1, MouseButton::Left);
+    assert_eq!((page(&r).chosen(), page(&r).singled()), (Some(42), Some(42)));
+    assert_eq!(page(&r).ask().window, None, "it picks no hours");
+    r.pass(Duration::from_secs(2));
+    r.click(q42.0, q42.1, MouseButton::Left);
+    assert_eq!((page(&r).chosen(), page(&r).singled()), (Some(42), None));
 }
 
 /// What is the editor's does nothing on a page from the sidebar either: Ctrl+S would save its
@@ -1157,7 +1211,7 @@ fn who_s_answer_scrolls_sideways() {
     r.chord("4", M::ALT);
     press_who(&mut r, WhoAsk::Now);
     who_now(&mut r);
-    assert_eq!(page(&r).who_rows().cols[1].title, "wait_type");
+    assert_eq!(page(&r).who_rows().cols[1].title, "Waits for");
     let left = |r: &Rig| page(r).who.left;
     let bar = page(&r).layout.who_table.bar.expect("a bar under the columns");
     let row = page(&r).layout.who_table.rows[0].0;
@@ -1204,4 +1258,300 @@ fn a_click_in_the_list_does_not_move_it() {
     r.click(row.x + 20, row.y + 2, MouseButton::Left);
     r.draw();
     assert_eq!((page(&r).chosen(), page(&r).list.scroll), (Some(q), 6));
+}
+
+/// A page of a store in `status`, in a window `w` wide, its first parts answered.
+fn page_of(status: Status, w: u32) -> Option<Rig> {
+    let mut r = Rig::builder().connections(SHOP).window(w, 900).scripted()?;
+    r.focus(Focus::Editor);
+    open_by_key(&mut r, status);
+    load(&mut r);
+    list(&mut r, &QUERIES);
+    history(&mut r);
+    plans(&mut r);
+    Some(r)
+}
+
+/// The labels of the open menu.
+fn labels(r: &Rig) -> Vec<String> {
+    r.menu_entries().into_iter().map(|i| i.label).collect()
+}
+
+/// What the tooltip says after the pointer rested on (`x`, `y`).
+fn tip(r: &mut Rig, (x, y): (i32, i32)) -> Option<String> {
+    r.send(Input::PointerMove { x: x.into(), y: y.into() });
+    r.pass(Duration::from_secs(1));
+    let now = r.now();
+    r.wake(now);
+    r.draw();
+    r.tooltip().map(str::to_string)
+}
+
+/// A store that stopped recording says so over the load, with the script that helps a click
+/// away, and Ctrl+Enter asks for its state again.
+#[test]
+fn a_store_that_stopped_says_so_and_offers_the_script() {
+    let stopped = Status { mode: kvero_core::query_store::Mode::Stopped(65536), used_mb: 1000, ..recording("shop") };
+    let Some(mut r) = page_of(stopped, 1280) else { return };
+    let l = &page(&r).layout;
+    assert!(!l.trouble.is_empty() && !l.fix.is_empty());
+    assert!(l.load_line.y >= l.trouble.bottom(), "the load is under it");
+    let page_tab = r.tab_id();
+    let (x, y) = mid(l.fix);
+    r.click(x, y, MouseButton::Left);
+    assert_ne!(r.tab_id(), page_tab);
+    let text = r.tab().editor().text();
+    assert!(text.contains("MAX_STORAGE_SIZE_MB = 2000"), "{text}");
+    assert!(r.sent_runs(r.tab_id()).is_empty(), "the user runs it");
+    // It has more room now.
+    r.chord("2", M::CONTROL);
+    let asked = |r: &Rig| r.schema_requests("ms").iter().filter(|q| matches!(q, SchemaRequest::QueryStore { .. })).count();
+    let before = asked(&r);
+    let (x, y) = mid(page(&r).layout.refresh);
+    r.click(x, y, MouseButton::Left);
+    assert_eq!(asked(&r), before + 1, "the state is asked for again");
+    assert_eq!(page(&r).running_part(), Some(PartKind::Load), "and the parts, without waiting for it");
+    answer(&mut r, None, recording("shop"));
+    r.draw();
+    assert!(page(&r).trouble().is_none() && page(&r).layout.trouble.is_empty());
+}
+
+/// Hours are picked with the keys too: Space the hour under the crosshair, Shift with the arrows
+/// more of them, asked for once they rest. Esc cancels, then lets them go.
+#[test]
+fn the_keys_pick_hours() {
+    let Some(mut r) = rig(SHOP) else { return };
+    opened(&mut r);
+    let tab = r.tab_id();
+    r.key(NamedKey::F6, M::SHIFT);
+    assert_eq!(page(&r).part_focus, PagePart::Chart);
+    r.key(NamedKey::ArrowRight, NONE);
+    r.key(NamedKey::ArrowRight, NONE);
+    r.key(NamedKey::Space, NONE);
+    let one = page(&r).ask().window.expect("an hour");
+    assert_eq!(one.to - one.from, 3600);
+    let before = r.sent_runs(tab).len();
+    r.key(NamedKey::ArrowRight, M::SHIFT);
+    r.key(NamedKey::ArrowRight, M::SHIFT);
+    let three = page(&r).ask().window.unwrap();
+    assert_eq!((three.from, three.to), (one.from, one.to + 2 * 3600));
+    assert_eq!(r.sent_runs(tab).len(), before, "nothing is asked while they move");
+    r.pass(CHOICE_REST);
+    let now = r.now();
+    r.wake(now);
+    r.draw();
+    assert_eq!(page(&r).running_part(), Some(PartKind::List));
+    assert!(r.sent_runs(tab).last().unwrap().contains("AND i.start_time < CAST('"));
+    let run = r.start(tab);
+    r.key(NamedKey::Escape, NONE);
+    assert_eq!((cancels(&r), page(&r).ask().window), (1, Some(three)), "what runs first");
+    run.cancelled(&mut r, &[]);
+    r.key(NamedKey::Escape, NONE);
+    assert_eq!(page(&r).ask().window, None);
+    // The list still has the whole range's answer: nothing is asked.
+    assert!(!page(&r).busy());
+}
+
+/// The measure, the sort and the menus have keys: Alt+M, Alt+S and Alt+Enter.
+#[test]
+fn menus_open_from_the_keys() {
+    let Some(mut r) = rig(SHOP) else { return };
+    opened(&mut r);
+    r.chord("s", M::ALT);
+    let sorts = labels(&r);
+    assert_eq!(sorts, ["Query", "Total", "Runs", "Average", "Longest", "Plans", "Timeouts", "Text"]);
+    r.menu_pick("Average");
+    assert_eq!(page(&r).list_order(), [77, 1187, 9, 5, 42], "by the average, the largest first");
+    assert!(page(&r).list_title(now_secs()).ends_with("sorted by average"), "{}", page(&r).list_title(now_secs()));
+    r.key(NamedKey::Enter, M::ALT);
+    assert!(labels(&r).iter().any(|l| l == "Its plans"), "{:?}", labels(&r));
+    r.key(NamedKey::Escape, NONE);
+    r.chord("m", M::ALT);
+    assert_eq!(labels(&r), ["Duration", "CPU", "Reads", "Waits"]);
+    r.menu_pick("Reads");
+    assert_eq!(page(&r).ask().measure, Measure::Reads);
+    // On the load and on the query, Alt+Enter is their ⋯.
+    r.key(NamedKey::F6, M::SHIFT);
+    r.key(NamedKey::Enter, M::ALT);
+    assert_eq!(labels(&r), ["Open as query", "Ask again", "Fold the chart"]);
+    r.menu_pick("Fold the chart");
+    assert!(page(&r).folded);
+}
+
+/// The plans go by the arrows, Enter writes the script of the one the link offers, which without
+/// a choice is the faster one, and the line about the change leads there.
+#[test]
+fn the_faster_plan_is_offered_and_the_keys_choose_another() {
+    let Some(mut r) = rig(SHOP) else { return };
+    opened(&mut r);
+    let (x, y) = mid(page(&r).layout.plan_change);
+    r.click(x, y, MouseButton::Left);
+    assert_eq!((page(&r).pane(), page(&r).part_focus), (Pane::Plans, PagePart::Query));
+    r.draw();
+    assert_eq!(page(&r).shown_plan().map(|p| p.0), Some(9), "the steps are of the plan that runs");
+    let page_tab = r.tab_id();
+    r.key(NamedKey::Enter, NONE);
+    assert_ne!(r.tab_id(), page_tab);
+    let text = r.tab().editor().text();
+    assert!(text.contains("@query_id = 1187, @plan_id = 7"), "{text}");
+    r.chord("2", M::CONTROL);
+    r.key(NamedKey::ArrowDown, NONE);
+    r.key(NamedKey::ArrowUp, NONE);
+    assert_eq!(page(&r).shown_plan().map(|p| p.0), Some(9));
+    r.key(NamedKey::Enter, NONE);
+    let text = r.tab().editor().text();
+    assert!(text.contains("@plan_id = 9"), "the one chosen, though it is slower: {text}");
+}
+
+/// The query's whole text is a tab of its own, which a click on its start opens, and copies.
+#[test]
+fn the_whole_text_shows_and_copies() {
+    let Some(mut r) = rig(SHOP) else { return };
+    opened(&mut r);
+    let (x, y) = mid(page(&r).layout.query_text);
+    r.click(x, y, MouseButton::Left);
+    assert_eq!(page(&r).pane(), Pane::Text);
+    r.draw();
+    r.chord("c", M::CONTROL);
+    assert_eq!(r.host.clipboard.as_deref(), Some(QUERIES[0].9));
+    assert_eq!(r.notice(), Some("Copied the query's text"));
+    // Another query's, once it is chosen.
+    r.key(NamedKey::F6, M::SHIFT);
+    r.key(NamedKey::ArrowDown, NONE);
+    r.chord("5", M::ALT);
+    r.draw();
+    r.chord("c", M::CONTROL);
+    assert_eq!(r.host.clipboard.as_deref(), Some(QUERIES[1].9));
+}
+
+/// Who's buttons are pressed with the keys too.
+#[test]
+fn who_s_buttons_take_the_keys() {
+    let Some(mut r) = rig(SHOP) else { return };
+    opened(&mut r);
+    r.chord("4", M::ALT);
+    r.key(NamedKey::ArrowDown, NONE);
+    assert_eq!(page(&r).who_at, WhoAsk::Last);
+    r.key(NamedKey::ArrowUp, NONE);
+    r.key(NamedKey::Enter, NONE);
+    assert_eq!(page(&r).running_part(), Some(PartKind::Who));
+    who_now(&mut r);
+    assert_eq!(page(&r).who_rows().rows.len(), 1);
+}
+
+/// Buttons, heads and texts that are cut have tooltips.
+#[test]
+fn what_a_place_does_or_cuts_is_in_its_tooltip() {
+    let Some(mut r) = rig(SHOP) else { return };
+    open_by_key(&mut r, recording("shop"));
+    load(&mut r);
+    let long = "SELECT o.id, o.total, o.created, o.customer, o.shipped, o.address, o.city, o.country, o.note, o.discount, o.currency FROM dbo.orders AS o WHERE o.customer = @customer AND o.created > @since AND o.total > @least";
+    list(&mut r, &[(1187, "52000.0", "41.2", 310, "167.74", "30000.0", 1, 0, None, long)]);
+    history(&mut r);
+    plans(&mut r);
+    let at = mid(page(&r).layout.refresh);
+    assert!(tip(&mut r, at).is_some_and(|t| t.contains("Ctrl+Enter")));
+    let row = page(&r).layout.list.rows[0].0;
+    assert_eq!(tip(&mut r, (row.right() - 40, row.y + row.h / 2)).as_deref(), Some(long));
+    let average = page(&r).layout.list.heads[3];
+    assert_eq!(tip(&mut r, mid(average)).as_deref(), Some("What one run took of it on average"));
+}
+
+/// A list longer than its room has a bar that drags it.
+#[test]
+fn a_long_list_has_a_bar() {
+    let Some(mut r) = rig(SHOP) else { return };
+    open_by_key(&mut r, recording("shop"));
+    load(&mut r);
+    list(&mut r, &fifty());
+    let bar = page(&r).layout.list.rows_bar.expect("a bar beside the rows");
+    let x = f64::from(bar.track.x + bar.track.w / 2);
+    let y = f64::from(bar.thumb.y + bar.thumb.h / 2);
+    r.send(Input::PointerMove { x, y });
+    r.send(Input::Press { x, y, button: MouseButton::Left, clicks: 1, mods: NONE });
+    r.send(Input::PointerMove { x, y: y + 4000.0 });
+    r.draw();
+    assert_eq!(page(&r).layout.list.rows.last().map(|(_, q)| *q), Some(50), "the last row shows");
+    r.send(Input::Release { x, y: y + 4000.0, button: MouseButton::Left });
+    assert_eq!(page(&r).chosen(), Some(1), "the bar chooses nothing");
+}
+
+/// The history can be zoomed into; Esc shows all of it again before it lets the hours go, and
+/// Alt+Left goes back one step.
+#[test]
+fn a_zoom_goes_before_the_hours() {
+    let Some(mut r) = rig(SHOP) else { return };
+    opened(&mut r);
+    drag(&mut r, 0.4, 0.6);
+    list(&mut r, &QUERIES);
+    let zoom = |r: &mut Rig| {
+        let c = page(r).layout.pane_chart;
+        let y = f64::from(c.y + c.h / 2);
+        let x = |f: f64| f64::from(c.x) + f64::from(c.w) * f;
+        r.send(Input::PointerMove { x: x(0.3), y });
+        r.send(Input::Press { x: x(0.3), y, button: MouseButton::Left, clicks: 1, mods: NONE });
+        r.send(Input::PointerMove { x: x(0.45), y });
+        r.send(Input::PointerMove { x: x(0.6), y });
+        r.send(Input::Release { x: x(0.6), y, button: MouseButton::Left });
+        r.draw();
+    };
+    zoom(&mut r);
+    assert_eq!(page(&r).zoomed(), Some(PartKind::History));
+    r.key(NamedKey::ArrowLeft, M::ALT);
+    assert_eq!(page(&r).zoomed(), None);
+    zoom(&mut r);
+    r.key(NamedKey::Escape, NONE);
+    assert_eq!(page(&r).zoomed(), None);
+    assert!(page(&r).ask().window.is_some());
+    r.key(NamedKey::Escape, NONE);
+    assert_eq!(page(&r).ask().window, None);
+}
+
+/// A menu stays open while an answer comes. Its item writes the script it says, or none.
+#[test]
+fn a_menu_s_force_does_what_it_said() {
+    let Some(mut r) = rig(SHOP) else { return };
+    opened(&mut r);
+    r.chord("2", M::ALT);
+    r.key(NamedKey::Enter, M::CONTROL);
+    load(&mut r);
+    list(&mut r, &QUERIES);
+    history(&mut r);
+    r.key(NamedKey::Enter, M::ALT);
+    assert!(labels(&r).iter().any(|l| l == "Force plan 7…"), "{:?}", labels(&r));
+    // Somebody forced plan 9 since the plans were asked for last.
+    plans_where(&mut r, PLAN, true);
+    let tabs = r.tabs().iter().count();
+    r.menu_pick("Force plan 7…");
+    assert_eq!(r.tabs().iter().count(), tabs, "nothing was written");
+    r.key(NamedKey::Enter, M::ALT);
+    r.menu_pick("Stop forcing plan 9…");
+    assert_eq!(r.tabs().iter().count(), tabs + 1);
+}
+
+/// A load that failed has no chart under its message, and one folded none for the keys: Enter
+/// shows it again.
+#[test]
+fn a_chart_that_does_not_show_takes_nothing() {
+    let Some(mut r) = rig(SHOP) else { return };
+    opened(&mut r);
+    let at = mid(page(&r).layout.chart);
+    r.key(NamedKey::F6, M::SHIFT);
+    let line = page(&r).layout.load_line;
+    r.click(line.x + 40, line.y + line.h / 2, MouseButton::Left);
+    assert!(page(&r).folded);
+    r.key(NamedKey::ArrowRight, NONE);
+    r.key(NamedKey::ArrowRight, M::SHIFT);
+    assert_eq!(page(&r).ask().window, None);
+    r.key(NamedKey::Enter, NONE);
+    assert!(!page(&r).folded);
+    r.key(NamedKey::Enter, M::CONTROL);
+    let run = next(&mut r, PartKind::Load);
+    fail(&mut r, &run, DbError::new(Stage::Query, "Lock request time out period exceeded."));
+    assert!(page(&r).layout.chart.is_empty());
+    let chosen = page(&r).chosen();
+    r.click(at.0, at.1, MouseButton::Left);
+    r.key(NamedKey::Space, NONE);
+    r.key(NamedKey::Enter, NONE);
+    assert_eq!((page(&r).chosen(), page(&r).ask().window), (chosen, None));
 }

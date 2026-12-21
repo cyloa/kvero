@@ -1,7 +1,7 @@
 //! The page of a Query Store (PLAN-QUERY-STORE.md section 15): a tab with no editor, for one
 //! database of one connection, that puts the path to a slow query on one screen. Its load over the
 //! range, stacked by query; the slowest queries in the hours picked on it; and the query chosen
-//! there, with its history, its plans, what it waited for and who runs it. Each part is one of the
+//! there, with its history, its plans, what it waited for, who runs it and its text. Each part is one of the
 //! presets' statements, run on the tab's session one after another ([`StorePage::send_next`]):
 //! a new question for a part drops its statement while it waits and cancels it while it runs, and
 //! what the part showed stays until the answer comes. What the page shows is drawn in `draw`, laid
@@ -10,6 +10,7 @@
 
 mod draw;
 mod layout;
+mod query;
 mod table;
 /// The hours of a pick on the load from `a` to `b` (seconds since 1970, in either order), in a
 /// range `span`: as the chart says them, and at least a column long where it has a `single` one,
@@ -31,9 +32,9 @@ mod tests;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use kvero_core::driver::{Engine, Summary};
+use kvero_core::driver::{Column, Engine, ErrorCode, Summary};
 use kvero_core::query_store::page::{self, Measure, PageAsk, Window};
-use kvero_core::query_store::{OneQuery, Server, Span, Status, Unit};
+use kvero_core::query_store::{Mode, OneQuery, Script, Server, Span, Status, Unit, explain_refusal};
 use kvero_core::result::chart::{Hints, Render, TICKS_PER_SECOND, UNIX_EPOCH_TICKS};
 use kvero_core::result::{ResultSet, ResultState};
 use kvero_core::value::write_plain;
@@ -45,17 +46,22 @@ use crate::results::{ResultKey, ResultOrigin, ResultView};
 use crate::tab::ProfileMark;
 use crate::viewer::CellViewer;
 
-pub use draw::{ms_text, window_label};
-pub(crate) use draw::{who_question, who_refused};
-pub use layout::{PageHit, PageLayout, WhoAsk};
-pub use table::{Rows, TableState, row_h};
+pub use draw::window_label;
+pub use layout::{PageHit, PageLayout, PageTable, WhoAsk};
+pub(crate) use query::{who_question, who_refused};
+pub use table::{Col, Rows, TableState, row_h};
 
 /// How long a choice of query rests before its parts are asked for: arrowing down the list
 /// asks once, at the end.
 pub const CHOICE_REST: Duration = Duration::from_millis(300);
 
-/// Under this many logical pixels of pane the query goes under the list.
-pub const NARROW: f32 = 900.0;
+/// Under this many logical pixels of pane the query goes under the list: beside it, the list's
+/// texts would be too short to tell two queries apart.
+pub const NARROW: f32 = 1200.0;
+
+/// Under this many the list leaves out the runs and the longest run, and the header the store's
+/// state and when the last answer came.
+pub const TIGHT: f32 = 900.0;
 
 /// The store a page is of: a database of a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,10 +101,12 @@ pub enum Pane {
     Plans,
     Waits,
     Who,
+    /// The query's text, all of it, which the lines over the tabs show the start of.
+    Text,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 4] = [Pane::History, Pane::Plans, Pane::Waits, Pane::Who];
+    pub const ALL: [Pane; 5] = [Pane::History, Pane::Plans, Pane::Waits, Pane::Who, Pane::Text];
 
     /// Its name on its tab.
     pub fn label(self) -> &'static str {
@@ -107,6 +115,7 @@ impl Pane {
             Pane::Plans => "Plans",
             Pane::Waits => "Waits",
             Pane::Who => "Who",
+            Pane::Text => "Text",
         }
     }
 
@@ -117,6 +126,7 @@ impl Pane {
             Pane::Plans => "plans",
             Pane::Waits => "waits",
             Pane::Who => "who",
+            Pane::Text => "text",
         }
     }
 
@@ -124,13 +134,14 @@ impl Pane {
         Pane::ALL.into_iter().find(|p| p.key() == s)
     }
 
-    /// The part it shows.
-    fn part(self) -> PartKind {
+    /// The part it shows; none for the text, which came with the list.
+    pub fn part(self) -> Option<PartKind> {
         match self {
-            Pane::History => PartKind::History,
-            Pane::Plans => PartKind::Plans,
-            Pane::Waits => PartKind::Waits,
-            Pane::Who => PartKind::Who,
+            Pane::History => Some(PartKind::History),
+            Pane::Plans => Some(PartKind::Plans),
+            Pane::Waits => Some(PartKind::Waits),
+            Pane::Who => Some(PartKind::Who),
+            Pane::Text => None,
         }
     }
 }
@@ -181,14 +192,72 @@ pub struct Answer {
     pub ask: PageAsk,
     /// Who's question.
     pub who: Option<OneQuery>,
+    /// When it came, seconds since 1970: Who's answers are of that moment.
+    pub at: i64,
 }
 
 /// One part of the page: its last answer, which shows until the next comes, or the server's
-/// message where its statement failed.
+/// message where its statement failed, with what helps where that is known.
 #[derive(Default)]
 pub struct Part {
     pub answer: Option<Answer>,
     pub error: Option<String>,
+    /// What the server's message means and what helps: the right the login lacks, and the
+    /// `GRANT` that gives it.
+    pub help: Option<String>,
+    /// The statement that failed, while `error` says why.
+    failed: Option<String>,
+}
+
+impl Part {
+    /// Its statement `sql` failed with `why`; `help` says what helps.
+    fn fail(&mut self, why: String, help: Option<String>, sql: String) {
+        (self.error, self.help, self.failed) = (Some(why), help, Some(sql));
+    }
+}
+
+/// What a run took on average: in the hours Plans is of, and over all that is kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Averages {
+    hours: Option<f64>,
+    ever: Option<f64>,
+}
+
+/// A plan of the chosen query, as the line that offers to force one compares it.
+#[derive(Clone, Debug, PartialEq)]
+struct PlanRun {
+    plan: i64,
+    /// The query it is a plan of: the chosen one, or a variant of it, which runs for other values
+    /// of a parameter and whose plans serve only itself.
+    query: i64,
+    /// Its row of Plans' answer, and the replica that is about, where they are told apart.
+    row: u64,
+    replica: String,
+    forced: bool,
+    /// What a run took of the measure, and how long where the measure is another.
+    amount: Averages,
+    took: Option<Averages>,
+}
+
+/// What the line over the chosen plan's steps offers: the script that forces a plan, or that
+/// stops forcing it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForceOffer {
+    pub plan: i64,
+    pub row: u64,
+    /// The query it is a plan of, by which the server knows it: the chosen one or a variant.
+    pub query: i64,
+    /// Whose plan it is, where Plans has those of several replicas; empty otherwise.
+    pub replica: String,
+    /// It is forced: the script stops that.
+    pub forced: bool,
+    /// Another plan, and how many times as much a run takes with it as with the one offered.
+    pub against: Option<(i64, f64)>,
+    /// They are compared over all that is kept, as one of them did not run in the hours.
+    pub ever: bool,
+    /// How many times as long a run takes with the one offered as with the other, where the
+    /// measure is not the duration.
+    pub took: Option<f64>,
 }
 
 /// A statement for a part, waiting to be sent or under way.
@@ -220,10 +289,12 @@ struct Running {
 /// What Esc did on a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Escaped {
-    /// The hours picked were dropped: the list asks again.
-    Window,
     /// What waited went, and what ran is to be cancelled.
     Cancelled,
+    /// A chart shows its whole range again.
+    Zoom,
+    /// The hours picked were dropped: the list asks again.
+    Window,
     Nothing,
 }
 
@@ -236,16 +307,17 @@ pub struct StorePage {
     ask: PageAsk,
     /// The query chosen, by its number, which stays chosen across new lists.
     chosen: Option<i64>,
+    /// The load singles the chosen query out, and washes the others: once the user chose one. The
+    /// page's own first choice leaves the load to be read as a whole.
+    singled: bool,
     pane: Pane,
     /// The chart folded to its title line.
     pub folded: bool,
-    /// The query's text shown whole, not in two lines.
-    pub text_open: bool,
     /// Where the left button went down on a query's part of the load chart, and that query: let
     /// go there, it was a click, which chooses it; let go elsewhere, a drag, which picks hours.
     pub load_press: Option<(f64, f64, i64)>,
-    /// The left button went down in the plan's viewer: until it is let go, the pointer selects
-    /// there wherever it is.
+    /// The left button went down in the plan's viewer or the text's: until it is let go, the
+    /// pointer selects there wherever it is.
     pub viewer_drag: bool,
     pub part_focus: PagePart,
     parts: [Part; 6],
@@ -253,6 +325,8 @@ pub struct StorePage {
     running: Option<Running>,
     /// When the choice of query has rested long enough for its parts to be asked for.
     choice_due: Option<Instant>,
+    /// When the hours picked with the keys have rested, and their parts are asked for.
+    hours_due: Option<Instant>,
     /// When the last answer came.
     answered: Option<SystemTime>,
     /// It has not asked since it was opened or restored: it asks when it first shows.
@@ -273,6 +347,16 @@ pub struct StorePage {
     plan: Option<u64>,
     /// The plan chosen as its steps.
     pub viewer: CellViewer,
+    /// The query's text, all of it, and which query's it holds.
+    pub text: CellViewer,
+    text_of: Option<(i64, usize)>,
+    /// How far the waits are scrolled and may be, in pixels, and where their bar's thumb is
+    /// held.
+    pub waits_at: i32,
+    waits_most: i32,
+    pub waits_grab: Option<f64>,
+    /// Who's button that Enter presses.
+    pub who_at: WhoAsk,
     /// Where the last frame drew what.
     pub layout: PageLayout,
     /// The chosen query's text and procedure as the list last had them, for when the hours
@@ -290,9 +374,9 @@ impl StorePage {
             fallback: None,
             ask: PageAsk { span: Span { n: 24, unit: Unit::Hour }, measure: Measure::Duration, window: None },
             chosen: None,
+            singled: false,
             pane: Pane::History,
             folded: false,
-            text_open: false,
             load_press: None,
             viewer_drag: false,
             part_focus: PagePart::List,
@@ -300,6 +384,7 @@ impl StorePage {
             queue: Vec::new(),
             running: None,
             choice_due: None,
+            hours_due: None,
             answered: None,
             unasked: true,
             wants_state: false,
@@ -309,7 +394,13 @@ impl StorePage {
             who: TableState::sideways(),
             who_asked: None,
             plan: None,
-            viewer: CellViewer::new(),
+            viewer: CellViewer::embedded(),
+            text: CellViewer::embedded(),
+            text_of: None,
+            waits_at: 0,
+            waits_most: 0,
+            waits_grab: None,
+            who_at: WhoAsk::Now,
             layout: PageLayout::default(),
             known: None,
         };
@@ -327,6 +418,7 @@ impl StorePage {
         page.ask = ask;
         page.drop_old_hours(now);
         page.chosen = chosen;
+        page.singled = chosen.is_some();
         page.pane = pane;
         page
     }
@@ -411,6 +503,17 @@ impl StorePage {
         self.chosen
     }
 
+    /// The query the load singles out.
+    pub fn singled(&self) -> Option<i64> {
+        self.chosen.filter(|_| self.singled)
+    }
+
+    /// The store's state where the page is to say more of it than a word in its header: it does
+    /// not record, or this login may not read it.
+    pub fn trouble(&self) -> Option<&Status> {
+        self.status.as_ref().filter(|s| !matches!(s.mode, Mode::Recording | Mode::SecondaryOnly) || !s.may_read)
+    }
+
     pub fn pane(&self) -> Pane {
         self.pane
     }
@@ -446,9 +549,17 @@ impl StorePage {
     /// Whether part `k` waits for an answer: a statement for it waits or runs, or a choice of
     /// query has not rested yet.
     pub fn asking(&self, k: PartKind) -> bool {
-        let running = self.running.as_ref().is_some_and(|r| r.job.part == k && !r.superseded);
-        let resting = self.choice_due.is_some() && matches!(k, PartKind::History | PartKind::Plans);
-        running || resting || self.queue.iter().any(|j| j.part == k)
+        let shows = self.pane.part() == Some(k);
+        let of_hours = k == PartKind::List || (shows && matches!(k, PartKind::Plans | PartKind::Waits) && self.chosen.is_some());
+        let of_choice = matches!(k, PartKind::History | PartKind::Plans) || (shows && k == PartKind::Waits);
+        let resting = (self.choice_due.is_some() && of_choice) || (self.hours_due.is_some() && of_hours);
+        resting || self.pending(k).is_some()
+    }
+
+    /// The statement for part `k` that waits or runs, unless its answer is no longer wanted.
+    fn pending(&self, k: PartKind) -> Option<&Job> {
+        let running = self.running.as_ref().filter(|r| !r.superseded).map(|r| &r.job);
+        self.queue.iter().chain(running).find(|j| j.part == k)
     }
 
     /// Whether part `k` has nothing for the chosen query and is not asked for it: Esc dropped
@@ -463,7 +574,7 @@ impl StorePage {
     /// comes; the page's as it is now where there is none, or where that failed.
     pub fn shown_ask(&self, k: PartKind) -> PageAsk {
         match self.part(k) {
-            Part { answer: Some(a), error: None } => a.ask,
+            Part { answer: Some(a), error: None, .. } => a.ask,
             _ => self.ask,
         }
     }
@@ -471,16 +582,31 @@ impl StorePage {
     /// Whether part `k` shows the answer to another question than the page's now, with nothing
     /// under way to replace it: Esc dropped its statement after a change. Ctrl+Enter asks.
     pub fn outdated(&self, k: PartKind) -> bool {
-        let (shown, now) = (self.shown_ask(k), self.ask);
-        let differs = (shown.span, shown.measure) != (now.span, now.measure);
-        // The load and the history are of the whole range, whatever hours are picked.
-        let differs = differs || (k == PartKind::List && shown.window != now.window);
-        differs && !self.unasked && !self.asking(k)
+        !self.same_question(k, self.shown_ask(k)) && !self.unasked && !self.asking(k)
+    }
+
+    /// Whether part `k` would ask the same now as for `shown`.
+    fn same_question(&self, k: PartKind, shown: PageAsk) -> bool {
+        let now = self.ask;
+        match k {
+            // Of the whole range, whatever hours are picked.
+            PartKind::Load | PartKind::History => (shown.span, shown.measure) == (now.span, now.measure),
+            PartKind::List | PartKind::Plans => shown == now,
+            PartKind::Waits => (shown.span, shown.window) == (now.span, now.window),
+            PartKind::Who => true,
+        }
+    }
+
+    /// Whether part `k` shows what it would be asked now, of the chosen query.
+    fn up_to_date(&self, k: PartKind) -> bool {
+        let p = self.part(k);
+        let of_query = !matches!(k, PartKind::Load | PartKind::List);
+        p.error.is_none() && p.answer.as_ref().is_some_and(|a| (!of_query || a.query == self.chosen) && self.same_question(k, a.ask))
     }
 
     /// Whether any part waits for an answer.
     pub fn busy(&self) -> bool {
-        self.running.is_some() || !self.queue.is_empty() || self.choice_due.is_some()
+        self.running.is_some() || !self.queue.is_empty() || self.choice_due.is_some() || self.hours_due.is_some()
     }
 
     /// Since when its statement under way runs.
@@ -532,7 +658,7 @@ impl StorePage {
             self.unasked = true;
             self.wants_state = true;
             for p in &mut self.parts {
-                p.error = None;
+                (p.error, p.help) = (None, None);
             }
             return false;
         }
@@ -542,9 +668,18 @@ impl StorePage {
         dropped
     }
 
+    /// Asks for part `k` alone again, from its menu.
+    pub fn ask_part(&mut self, k: PartKind) {
+        match (k, self.who_asked) {
+            (PartKind::Who, Some(who)) => self.ask_who(who),
+            _ => self.ask_parts(&[k]),
+        }
+    }
+
     /// Asks for everything that shows: the chart, the list, the chosen query's parts, and what
     /// Who was asked last where it shows.
     fn ask_all(&mut self) {
+        self.hours_due = None;
         self.ask_parts(&[PartKind::Load, PartKind::List]);
         if self.chosen.is_none() {
             return;
@@ -580,15 +715,16 @@ impl StorePage {
     }
 
     /// Another measure: as another range.
-    pub fn set_measure(&mut self, m: Measure) {
+    pub fn set_measure(&mut self, m: Measure, now: SystemTime) {
         if m == self.ask.measure || self.server().is_some_and(|s| m.refused(s).is_some()) {
             return;
         }
         self.ask.measure = m;
+        self.drop_old_hours(now);
         self.ask_after_change(true);
     }
 
-    /// Other hours, or none: the list asks, and Waits if it shows.
+    /// Other hours, or none: the list asks, and Plans or Waits if it shows.
     pub fn set_window(&mut self, w: Option<Window>) {
         if w == self.ask.window {
             return;
@@ -599,6 +735,7 @@ impl StorePage {
 
     /// What follows a change of the range or measure (`range`), or of the hours.
     fn ask_after_change(&mut self, range: bool) {
+        self.hours_due = None;
         if self.server().is_none() || self.unasked {
             return;
         }
@@ -607,30 +744,63 @@ impl StorePage {
             if self.chosen.is_some() {
                 self.ask_parts(&[PartKind::History]);
             }
-        } else {
+        } else if self.asking(PartKind::List) || !self.up_to_date(PartKind::List) {
+            // Not where Esc dropped the hours before their answer came: the list is the range's
+            // still.
             self.ask_parts(&[PartKind::List]);
         }
-        if self.chosen.is_some() && self.pane == Pane::Waits {
-            self.ask_parts(&[PartKind::Waits]);
+        self.ask_pane();
+    }
+
+    /// Asks for the tab that shows where it has no answer to the page's question as it is now, and
+    /// none is under way. Where it has, a statement for a question taken back since is not wanted
+    /// any more: its answer would take the place of the right one. The other tabs ask once they
+    /// show, and a choice of query that has not rested asks when it has.
+    fn ask_pane(&mut self) {
+        let k = match self.pane {
+            Pane::Plans => PartKind::Plans,
+            Pane::Waits => PartKind::Waits,
+            _ => return,
+        };
+        if self.chosen.is_none() || self.unasked || self.choice_due.is_some() {
+            return;
+        }
+        if self.pending(k).is_some_and(|j| j.query == self.chosen && self.same_question(k, j.ask)) {
+            return;
+        }
+        if self.up_to_date(k) {
+            self.drop_question(k);
+        } else {
+            self.ask_parts(&[k]);
+        }
+    }
+
+    /// Part `k`'s statement that waits goes, and the one that runs is to be cancelled.
+    fn drop_question(&mut self, k: PartKind) {
+        self.queue.retain(|j| j.part != k);
+        if let Some(r) = self.running.as_mut().filter(|r| r.job.part == k) {
+            r.superseded = true;
         }
     }
 
     /// Query `query` chosen (a click, the list's arrows): its parts are asked for once the
     /// choice has rested for [`CHOICE_REST`]. Who's answer was about the one before.
     pub fn choose(&mut self, query: i64, now: Instant) {
+        self.singled = true;
         if self.chosen == Some(query) {
             return;
         }
         self.chosen = Some(query);
-        self.text_open = false;
         self.plan = None;
+        self.waits_at = 0;
         // The plan shown was the one before's: until its own come there is none to copy.
         self.viewer.show(None, None);
         self.parts[PartKind::Who.i()] = Part::default();
         self.who_asked = None;
         // What its parts could not answer was about the query before.
         for k in [PartKind::History, PartKind::Plans, PartKind::Waits] {
-            self.parts[k.i()].error = None;
+            let p = &mut self.parts[k.i()];
+            (p.error, p.help) = (None, None);
         }
         // What waits for the query before goes: it is not wanted any more.
         self.queue.retain(|j| j.query.is_none());
@@ -642,6 +812,17 @@ impl StorePage {
         self.choice_due = Some(now + CHOICE_REST);
     }
 
+    /// Query `query` clicked on the load, in a column or the legend: chosen, and singled out
+    /// there; the one that is, not any more, so that the load reads as a whole again.
+    pub fn choose_on_load(&mut self, query: i64, now: Instant) {
+        if self.singled() == Some(query) {
+            self.singled = false;
+            return;
+        }
+        self.choose(query, now);
+        self.show_chosen();
+    }
+
     /// The list is to show the chosen query's row with the next frame: a key or the chart chose
     /// it. Not for a click in the list, whose row is there already and is not to move under a
     /// second click.
@@ -649,31 +830,50 @@ impl StorePage {
         self.list_follow = true;
     }
 
-    /// Whether the plan's viewer still glides to where it was scrolled.
+    /// The text pane of the tab that shows: the plan's steps, or the query's text.
+    pub fn shown_viewer(&self) -> Option<&CellViewer> {
+        match self.pane {
+            Pane::Plans => Some(&self.viewer),
+            Pane::Text => Some(&self.text),
+            _ => None,
+        }
+    }
+
+    pub fn shown_viewer_mut(&mut self) -> Option<&mut CellViewer> {
+        match self.pane {
+            Pane::Plans => Some(&mut self.viewer),
+            Pane::Text => Some(&mut self.text),
+            _ => None,
+        }
+    }
+
+    /// Whether the plan or the text still glides to where it was scrolled.
     pub fn animating(&self) -> bool {
-        self.pane == Pane::Plans && self.viewer.animating()
+        self.shown_viewer().is_some_and(CellViewer::animating)
     }
 
     /// Moves what glides on to `now`. Whether it goes on.
     pub fn animate(&mut self, now: Instant) -> bool {
-        self.pane == Pane::Plans && self.viewer.animate(now)
+        self.shown_viewer_mut().is_some_and(|v| v.animate(now))
     }
 
-    /// When a choice of query has rested, for the caller's wake.
+    /// When a choice of query, or of hours with the keys, has rested, for the caller's wake.
     pub fn due(&self) -> Option<Instant> {
-        self.choice_due
+        self.choice_due.into_iter().chain(self.hours_due).min()
     }
 
-    /// The time `now` came: a choice that has rested asks for its parts. Whether it did.
+    /// The time `now` came: a choice that has rested asks for its parts. Whether one did.
     pub fn tick(&mut self, now: Instant) -> bool {
-        match self.choice_due {
-            Some(due) if due <= now => {
-                self.choice_due = None;
-                self.ask_query_parts(false);
-                true
-            }
-            _ => false,
+        let choice = self.choice_due.is_some_and(|due| due <= now);
+        if choice {
+            self.choice_due = None;
+            self.ask_query_parts(false);
         }
+        let hours = self.hours_due.is_some_and(|due| due <= now);
+        if hours {
+            self.ask_after_change(false);
+        }
+        choice || hours
     }
 
     /// The chosen query's History and Plans; Waits where it shows, or `again` where it showed for
@@ -687,23 +887,16 @@ impl StorePage {
         }
     }
 
-    /// Shows tab `pane` of the query: Waits asks the first time it shows for the query and the
-    /// hours, Who asks nothing.
+    /// Shows tab `pane` of the query: Plans and Waits ask where what they have is of other hours
+    /// than those picked now, or Waits has nothing yet; Who asks nothing.
     pub fn show_pane(&mut self, pane: Pane) {
         if self.pane_refused(pane).is_some() {
             return;
         }
         self.pane = pane;
-        if pane != Pane::Waits || self.chosen.is_none() || self.unasked || self.asking(PartKind::Waits) {
-            return;
-        }
-        let current = self
-            .part(PartKind::Waits)
-            .answer
-            .as_ref()
-            .is_some_and(|a| a.query == self.chosen && a.ask.window == self.ask.window && a.ask.span == self.ask.span);
-        if !current {
-            self.ask_parts(&[PartKind::Waits]);
+        // Hours that have not rested yet ask for it when they have.
+        if self.hours_due.is_none() {
+            self.ask_pane();
         }
     }
 
@@ -713,7 +906,8 @@ impl StorePage {
         let sql = who.text(&self.of.name, query, server);
         self.who_asked = Some(who);
         // What the question before could not say is not this one's.
-        self.part_mut(PartKind::Who).error = None;
+        let p = self.part_mut(PartKind::Who);
+        (p.error, p.help) = (None, None);
         self.put(Job { part: PartKind::Who, sql, query: Some(query), ask: self.ask, who: Some(who) });
     }
 
@@ -736,7 +930,7 @@ impl StorePage {
             PartKind::Load => page::load_text(db, server, ask),
             PartKind::List => page::list_text(db, server, ask),
             PartKind::History => page::history_text(db, query?, server, ask),
-            PartKind::Plans => page::plans_text(db, query?, server),
+            PartKind::Plans => page::plans_text(db, query?, server, ask),
             PartKind::Waits if Measure::Waits.refused(server).is_some() => return None,
             PartKind::Waits => page::waits_text(db, query?, server, ask),
             PartKind::Who => return None,
@@ -748,12 +942,7 @@ impl StorePage {
     /// A new question for a part: its statement that waits goes, and the one that runs is to be
     /// cancelled.
     fn put(&mut self, job: Job) {
-        self.queue.retain(|j| j.part != job.part);
-        if let Some(r) = &mut self.running
-            && r.job.part == job.part
-        {
-            r.superseded = true;
-        }
+        self.drop_question(job.part);
         self.queue.push(job);
     }
 
@@ -795,18 +984,44 @@ impl StorePage {
         }
     }
 
-    /// Esc: the hours picked go (and the list asks again); without hours, what waits goes and
-    /// what runs is to be cancelled.
+    /// Esc, one thing at a time: what waits goes and what runs is to be cancelled; then a chart
+    /// zoomed into shows its whole range; then the hours picked go, and the list asks again.
     pub fn escape(&mut self) -> Escaped {
+        if self.busy() {
+            self.cancel_all();
+            return Escaped::Cancelled;
+        }
+        if self.zoomed().is_some_and(|k| self.zoom_reset(k)) {
+            return Escaped::Zoom;
+        }
         if self.ask.window.is_some() {
             self.set_window(None);
             return Escaped::Window;
         }
-        if !self.busy() {
-            return Escaped::Nothing;
+        Escaped::Nothing
+    }
+
+    /// The part whose chart shows and is zoomed into: History's before the load's.
+    pub fn zoomed(&self) -> Option<PartKind> {
+        if self.pane == Pane::History && self.chart_zoomed(PartKind::History) {
+            return Some(PartKind::History);
         }
-        self.cancel_all();
-        Escaped::Cancelled
+        (!self.folded && self.chart_zoomed(PartKind::Load)).then_some(PartKind::Load)
+    }
+
+    /// Whether part `k`'s chart is zoomed into.
+    pub fn chart_zoomed(&self, k: PartKind) -> bool {
+        self.current(k).is_some_and(|a| a.view.chart.widget().zoom().is_some())
+    }
+
+    /// Back to the range part `k`'s chart showed before it was zoomed into last.
+    pub fn zoom_out(&mut self, k: PartKind) -> bool {
+        self.part_mut(k).answer.as_mut().is_some_and(|a| a.view.chart.widget_mut().zoom_out())
+    }
+
+    /// Shows the whole range on part `k`'s chart again. Whether it was zoomed into.
+    pub fn zoom_reset(&mut self, k: PartKind) -> bool {
+        self.part_mut(k).answer.as_mut().is_some_and(|a| a.view.chart.widget_mut().zoom_reset())
     }
 
     /// The tab's session was replaced, as after the connection's profile changed: it may reach
@@ -818,6 +1033,7 @@ impl StorePage {
         self.running = None;
         self.queue.clear();
         self.choice_due = None;
+        self.hours_due = None;
         self.parts = Default::default();
         self.status = None;
         self.fallback = None;
@@ -826,6 +1042,8 @@ impl StorePage {
         self.known = None;
         self.answered = None;
         self.viewer.show(None, None);
+        self.text.show(None, None);
+        self.text_of = None;
         self.unasked = true;
         self.wants_state = false;
     }
@@ -835,6 +1053,7 @@ impl StorePage {
     pub fn cancel_all(&mut self) {
         self.queue.clear();
         self.choice_due = None;
+        self.hours_due = None;
         if let Some(r) = &mut self.running {
             r.superseded = true;
         }
@@ -847,7 +1066,7 @@ impl StorePage {
         use kvero_engine::RunEvent;
         let Some(r) = &mut self.running else { return false };
         match ev {
-            RunEvent::Columns { set: 0, columns } => r.set = Some(ResultSet::new(columns.to_vec())),
+            RunEvent::Columns { set: 0, columns } => r.set = Some(ResultSet::new(named(columns.to_vec(), r.job.part, r.job.ask.measure))),
             RunEvent::Rows { set: 0, chunk } => {
                 if let Some(s) = &mut r.set {
                     s.push_shared(chunk.clone());
@@ -882,7 +1101,7 @@ impl StorePage {
         }
         let Some(r) = self.running.take() else { return false };
         if !r.superseded {
-            self.parts[r.job.part.i()].error = Some(why);
+            self.parts[r.job.part.i()].fail(why, None, r.job.sql);
         }
         true
     }
@@ -900,22 +1119,33 @@ impl StorePage {
             // one after the other: they say the same, and Ctrl+Enter asks again.
             if e.stage.is_connect() {
                 for j in std::mem::take(&mut self.queue) {
-                    self.parts[j.part.i()].error = Some(why.clone());
+                    self.parts[j.part.i()].fail(why.clone(), None, j.sql);
                 }
             }
-            self.parts[job.part.i()].error = Some(why);
+            let azure = self.server().is_some_and(|s| s.azure);
+            let help = match e.code {
+                Some(ErrorCode::Number(n)) => explain_refusal(n, &e.message, azure),
+                _ => None,
+            };
+            self.parts[job.part.i()].fail(why, help, job.sql);
             return;
         }
-        let part = &mut self.parts[job.part.i()];
         if summary.cancelled {
             return;
         }
+        let plan = self.plan.filter(|_| job.part == PartKind::Plans).and_then(|row| self.plan_runs().into_iter().find(|p| p.row == row));
+        let part = &mut self.parts[job.part.i()];
         let mut set = set.unwrap_or_else(|| ResultSet::new(Vec::new()));
         // The part's own line names it: the hint's title would say it twice, and with none
         // the chart makes one up from the columns, so it is empty. "Open as query" keeps it,
-        // in the text.
+        // in the text. The load's line also says what its columns measure, which leaves the
+        // title's room to them.
         if let Some(render) = Hints::new(engine, &job.sql).and_then(|h| h.read(0..job.sql.len())) {
-            set.set_render(Some(Arc::new(Render { title: Some(String::new()), ..render })));
+            let mut render = Render { title: Some(String::new()), ..render };
+            if job.part == PartKind::Load {
+                render.y_title = Some(String::new());
+            }
+            set.set_render(Some(Arc::new(render)));
         }
         let origin = ResultOrigin {
             key: ResultKey { run, set: 0 },
@@ -929,9 +1159,10 @@ impl StorePage {
         };
         let mut view = ResultView::new(set, origin);
         view.sync_chart(TabChart::default(), false);
-        part.error = None;
+        (part.error, part.help) = (None, None);
         let before = part.answer.as_ref().map(|a| (a.ask, a.who));
-        part.answer = Some(Answer { view, query: job.query, ask: job.ask, who: job.who });
+        let at = now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        part.answer = Some(Answer { view, query: job.query, ask: job.ask, who: job.who, at });
         self.answered = Some(now);
         match job.part {
             // The first list chooses its first query, unless one is chosen; the parts of one
@@ -942,7 +1173,11 @@ impl StorePage {
                     self.ask_query_parts(false);
                 }
             }
-            PartKind::Plans => self.plan = None,
+            // The plan chosen stays chosen, in whatever row it is now.
+            PartKind::Plans => {
+                self.plan = plan.and_then(|p| self.plan_runs().into_iter().find(|r| (r.plan, &r.replica) == (p.plan, &p.replica)).map(|r| r.row))
+            }
+            PartKind::Waits => self.waits_at = 0,
             // Another question of Who's has columns of its own.
             PartKind::Who if before.is_some_and(|(_, who)| who != job.who) => self.who = TableState::sideways(),
             _ => {}
@@ -999,7 +1234,33 @@ impl StorePage {
         (0..set.rows()).filter_map(|row| Some((number(set, row, col)? as i64, row))).collect()
     }
 
-    /// The plan Plans shows as its steps, and its row: the row chosen, else the newest.
+    /// The chosen query's plans with what a run takes with each, a row for each replica where
+    /// they are told apart.
+    fn plan_runs(&self) -> Vec<PlanRun> {
+        let Some(a) = self.current(PartKind::Plans) else { return Vec::new() };
+        let set = &a.view.set;
+        let at = |name: &str| column(set, name);
+        let (query, replica) = (at("query_id"), at("replica"));
+        let averages = |hours: Option<usize>, ever: Option<usize>| {
+            let of = |c: Option<usize>, row| c.and_then(|c| number(set, row, c));
+            move |row: u64| Averages { hours: of(hours, row), ever: of(ever, row) }
+        };
+        let amount = averages(at(a.ask.measure.history_column()), at("avg_ever"));
+        let took = averages(at(Measure::Duration.history_column()), at("avg_ms_ever"));
+        let run = |(plan, row): (i64, u64)| PlanRun {
+            plan,
+            query: query.and_then(|c| number(set, row, c)).map(|q| q as i64).or(a.query).unwrap_or_default(),
+            row,
+            replica: replica.map(|c| text(set, row, c)).unwrap_or_default(),
+            forced: self.plan_forced(row),
+            amount: amount(row),
+            took: (a.ask.measure != Measure::Duration).then(|| took(row)),
+        };
+        self.plan_rows().into_iter().map(run).collect()
+    }
+
+    /// The plan Plans shows as its steps, and its row: the row chosen, else the one that ran
+    /// last.
     pub fn shown_plan(&self) -> Option<(i64, u64)> {
         let rows = self.plan_rows();
         if let Some(p) = self.plan
@@ -1018,6 +1279,82 @@ impl StorePage {
         self.plan = Some(row);
     }
 
+    /// The plan `by` rows further down Plans as it shows, chosen. Whether there is another.
+    pub fn step_plan(&mut self, by: isize) -> bool {
+        if self.part(PartKind::Plans).error.is_some() {
+            return false;
+        }
+        let rows = self.plans_table().keys(&self.plans);
+        let at = self.shown_plan().and_then(|(_, row)| rows.iter().position(|&k| k == row as i64));
+        let to = at.map_or(0, |i| i.saturating_add_signed(by)).min(rows.len().saturating_sub(1));
+        match rows.get(to) {
+            Some(&row) if rows.len() > 1 => {
+                self.plan = Some(row as u64);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// What the line over the plan's steps offers. The plan chosen in Plans; where none is, the
+    /// one forced already, or the one with which a run takes the least, where that is clearly
+    /// less than with the one that ran last: after a change to a slower plan, forcing the slower
+    /// one is what nobody is after. One that saves CPU or reads but takes clearly longer is not
+    /// offered. A plan is compared with those of its own replica and of its own query. None while
+    /// Plans says why it failed: the plans it had do not show.
+    pub fn force_offer(&self) -> Option<ForceOffer> {
+        if self.part(PartKind::Plans).error.is_some() {
+            return None;
+        }
+        let (_, shown) = self.shown_plan()?;
+        let runs = self.plan_runs();
+        let last = runs.iter().find(|p| p.row == shown)?;
+        let others = || runs.iter().filter(|p| p.row != last.row && p.replica == last.replica && p.query == last.query);
+        let took = |p: &PlanRun, than: &PlanRun| compared(p.took?, than.took?).map(|(ratio, _)| ratio);
+        let offer = |p: &PlanRun, against: Option<(&PlanRun, f64, bool)>| ForceOffer {
+            plan: p.plan,
+            row: p.row,
+            query: p.query,
+            replica: if runs.iter().any(|q| q.replica != p.replica) { p.replica.clone() } else { String::new() },
+            forced: p.forced,
+            against: against.map(|(other, ratio, _)| (other.plan, ratio)),
+            ever: against.is_some_and(|(_, _, ever)| ever),
+            took: against.and_then(|(other, ..)| took(p, other)),
+        };
+        if last.forced {
+            return Some(offer(last, None));
+        }
+        if self.plan.is_none()
+            && let Some(forced) = others().find(|p| p.forced)
+        {
+            return Some(offer(forced, None));
+        }
+        // The one of `plans` with which a run takes the least against the one shown, and how many
+        // times as much that one takes. What the hours show goes before what all that is recorded
+        // does: a plan from last month says less about now. That decides only where the hours
+        // have none that is clearly better.
+        let best = |plans: &mut dyn Iterator<Item = &'_ PlanRun>| {
+            let ratios = plans.filter_map(|p| compared(last.amount, p.amount).map(|(ratio, ever)| (p.row, ratio, ever)));
+            let rank = |&(_, ratio, ever): &(u64, f64, bool)| (ratio >= CLEARLY, !ever);
+            let (row, ratio, ever) = ratios.max_by(|a, b| rank(a).cmp(&rank(b)).then(a.1.total_cmp(&b.1)))?;
+            Some((runs.iter().find(|p| p.row == row)?, ratio, ever))
+        };
+        if self.plan.is_none() {
+            let longer = |p: &PlanRun| took(p, last).is_some_and(|t| t >= CLEARLY);
+            if let Some((p, ratio, ever)) = best(&mut others().filter(|p| !longer(p))).filter(|b| b.1 >= CLEARLY) {
+                return Some(offer(p, Some((last, ratio, ever))));
+            }
+        }
+        // Against the best of the others, by how much a run takes with that one.
+        Some(offer(last, best(&mut others()).map(|(p, ratio, ever)| (p, 1.0 / ratio, ever))))
+    }
+
+    /// The script that does what `offer` says.
+    pub fn force_script(&self, offer: &ForceOffer) -> Script {
+        let (query, plan, replica) = (offer.query, offer.plan, self.plan_replica(offer.row));
+        if offer.forced { Script::StopForcing { query, plan, replica } } else { Script::Force { query, plan, replica } }
+    }
+
     /// The chart's x of time `secs` (seconds since 1970, UTC) on the load's time axis.
     pub fn x_of(&self, secs: i64) -> Option<f64> {
         let a = self.part(PartKind::Load).answer.as_ref()?;
@@ -1032,6 +1369,17 @@ impl StorePage {
     pub fn pick(&mut self, from: f64, to: f64) {
         let (Some(a), Some(b)) = (self.secs_of(from), self.secs_of(to)) else { return };
         self.set_window(Some(picked(a, b, self.ask.span, self.single_column())));
+    }
+
+    /// [`StorePage::pick`] with the keys, column by column: the hours show at once, and are asked
+    /// for once they have rested for [`CHOICE_REST`].
+    pub fn pick_resting(&mut self, from: f64, to: f64, now: Instant) {
+        let (Some(a), Some(b)) = (self.secs_of(from), self.secs_of(to)) else { return };
+        let window = Some(picked(a, b, self.ask.span, self.single_column()));
+        if window != self.ask.window {
+            self.ask.window = window;
+            self.hours_due = Some(now + CHOICE_REST);
+        }
     }
 
     /// Whether the load has one column only.
@@ -1055,13 +1403,24 @@ impl StorePage {
         self.part(k).answer.as_ref().filter(|a| a.query.is_none() || a.query == self.chosen)
     }
 
-    /// The text of part `k`'s statement, for "Open as query": the one of its answer, else the
-    /// one it would ask now.
+    /// The text of part `k`'s statement, for "Open as query": the one that failed where the part
+    /// says so, the one of its answer, else the one it would ask now.
     pub fn part_text(&self, k: PartKind) -> Option<String> {
+        if let Part { error: Some(_), failed: Some(sql), .. } = self.part(k) {
+            return Some(sql.clone());
+        }
         if let Some(a) = self.current(k) {
             return Some(a.view.sql.clone());
         }
         self.job(k).map(|j| j.sql)
+    }
+
+    /// The query's plans as Plans has them are as many.
+    pub fn plan_count(&self) -> usize {
+        let mut plans: Vec<i64> = self.plan_rows().into_iter().map(|(plan, _)| plan).collect();
+        plans.sort_unstable();
+        plans.dedup();
+        plans.len()
     }
 
     /// The name of the tab "Open as query" opens part `k` in.
@@ -1077,22 +1436,53 @@ impl StorePage {
         }
     }
 
-    /// A click on the head of column `col` of the list as it shows.
-    pub fn sort_list(&mut self, col: usize) {
-        let rows = self.list_rows(self.layout.narrow);
-        self.list.sort_by(&rows, col);
+    /// Table `t` as it shows, and what it keeps between frames.
+    pub fn table(&self, t: PageTable) -> (Rows, &TableState) {
+        match t {
+            PageTable::List => (self.list_rows(self.layout.tight), &self.list),
+            PageTable::Plans => (self.plans_table(), &self.plans),
+            PageTable::Who => (self.who_rows(), &self.who),
+        }
     }
 
-    /// A click on the head of column `col` of Plans.
-    pub fn sort_plans(&mut self, col: usize) {
-        let rows = self.plans_table();
-        self.plans.sort_by(&rows, col);
+    pub fn table_state(&mut self, t: PageTable) -> &mut TableState {
+        match t {
+            PageTable::List => &mut self.list,
+            PageTable::Plans => &mut self.plans,
+            PageTable::Who => &mut self.who,
+        }
     }
 
-    /// A click on the head of column `col` of Who's answer.
-    pub fn sort_who(&mut self, col: usize) {
-        let rows = self.who_rows();
-        self.who.sort_by(&rows, col);
+    /// Where the last frame drew table `t`.
+    pub fn table_hits(&self, t: PageTable) -> &table::TableHits {
+        match t {
+            PageTable::List => &self.layout.list,
+            PageTable::Plans => &self.layout.plans,
+            PageTable::Who => &self.layout.who_table,
+        }
+    }
+
+    /// The table of the part with the keyboard, if it has one that can be sorted.
+    pub fn focused_table(&self) -> Option<PageTable> {
+        let t = match (self.part_focus, self.pane) {
+            (PagePart::List, _) => PageTable::List,
+            (PagePart::Query, Pane::Plans) => PageTable::Plans,
+            (PagePart::Query, Pane::Who) => PageTable::Who,
+            _ => return None,
+        };
+        (!self.table(t).0.rows.is_empty()).then_some(t)
+    }
+
+    /// A click on the head of column `col` of table `t` as it shows.
+    pub fn sort(&mut self, t: PageTable, col: usize) {
+        let rows = self.table(t).0;
+        self.table_state(t).sort_by(&rows, col);
+    }
+
+    /// The waits scrolled by `d` pixels, down where positive. Whether they moved.
+    pub fn scroll_waits(&mut self, d: i32) -> bool {
+        let to = self.waits_at.saturating_add(d).clamp(0, self.waits_most);
+        std::mem::replace(&mut self.waits_at, to) != to
     }
 
     /// Whether a part's answer has work on a thread (a chart being made) that a poll takes in.
@@ -1108,7 +1498,8 @@ impl StorePage {
 
 impl StorePage {
     /// The pointer's shape at (x, y): a hand over what a click does, a chart's over a chart, the
-    /// text cursor over the plan's text, which can be selected, also while a selection is dragged.
+    /// text cursor over the plan's steps and the query's text, which can be selected, also while
+    /// a selection is dragged.
     pub fn cursor_icon(&self, x: f64, y: f64) -> kvero_ui::window::CursorIcon {
         use kvero_ui::window::CursorIcon;
         if self.viewer_drag {
@@ -1116,11 +1507,73 @@ impl StorePage {
         }
         match self.layout.hit(x, y, self.pane) {
             Some(PageHit::Chart(k)) => self.part(k).answer.as_ref().map_or(CursorIcon::Default, |a| a.view.chart.cursor_icon(x, y)),
-            Some(PageHit::Viewer) => CursorIcon::Text,
-            Some(PageHit::List | PageHit::WhoRow | PageHit::WhoBar | PageHit::Chip) | None => CursorIcon::Default,
+            Some(PageHit::Viewer | PageHit::Text) => {
+                let switch = self.shown_viewer().is_some_and(|v| v.switch_button().contains(x, y));
+                if switch { CursorIcon::Pointer } else { CursorIcon::Text }
+            }
+            Some(
+                PageHit::List | PageHit::WhoRow | PageHit::Bar(..) | PageHit::Waits | PageHit::WaitsBar | PageHit::Chip | PageHit::Title | PageHit::Trouble,
+            )
+            | None => CursorIcon::Default,
             Some(_) => CursorIcon::Pointer,
         }
     }
+}
+
+/// From this many times as much on, a run takes clearly more with one plan than with another:
+/// less can be the hours they ran in.
+const CLEARLY: f64 = 1.5;
+
+/// An average of nothing against less than this (milliseconds, or pages) is about the same: the
+/// statement rounds averages, and so little is no reason to force a plan.
+const SLIGHT: f64 = 0.2;
+
+/// How many times as much `a` is as `b`; infinite where `b` is nothing.
+fn times(a: f64, b: f64) -> f64 {
+    if a.min(b) <= 0.0 && (a - b).abs() < SLIGHT {
+        1.0
+    } else if b <= 0.0 {
+        f64::INFINITY
+    } else {
+        a / b
+    }
+}
+
+/// How many times as much a run takes with a plan of `a` as with one of `b`: in the hours Plans is
+/// of where both ran in them, else over all that is kept (then true). `None` where that is not
+/// known, and where all that is kept says one is clearly better but what they take now does not:
+/// the numbers of long ago are not today's.
+fn compared(a: Averages, b: Averages) -> Option<(f64, bool)> {
+    if let (Some(a), Some(b)) = (a.hours, b.hours) {
+        return Some((times(a, b), false));
+    }
+    let ever = times(a.ever?, b.ever?);
+    let now = times(a.hours.or(a.ever)?, b.hours.or(b.ever)?);
+    let way = |ratio: f64| i32::from(ratio >= CLEARLY) - i32::from(ratio * CLEARLY <= 1.0);
+    (way(ever) == 0 || way(ever) == way(now)).then_some((ever, true))
+}
+
+/// The columns of `part`'s answer: those of a chart by what they are called on its axes and its
+/// legend, where the server's names are names in a statement (`avg_cpu_ms`). They keep their
+/// places, by which they are read.
+fn named(mut columns: Vec<Column>, part: PartKind, m: Measure) -> Vec<Column> {
+    let names = match (part, m) {
+        (PartKind::Load, Measure::Duration) => ["Time (UTC)", "Query", "Duration"],
+        (PartKind::Load, Measure::Cpu) => ["Time (UTC)", "Query", "CPU time"],
+        (PartKind::Load, Measure::Reads) => ["Time (UTC)", "Query", "Pages read"],
+        (PartKind::Load, Measure::Waits) => ["Time (UTC)", "Query", "Waited"],
+        (PartKind::History, Measure::Duration) => ["Time (UTC)", "Plan", "Average duration"],
+        (PartKind::History, Measure::Cpu) => ["Time (UTC)", "Plan", "Average CPU time"],
+        (PartKind::History, Measure::Reads) => ["Time (UTC)", "Plan", "Average pages read"],
+        (PartKind::History, Measure::Waits) => ["Time (UTC)", "Plan", "Average wait"],
+        _ => return columns,
+    };
+    if columns.len() == names.len() {
+        for (c, name) in columns.iter_mut().zip(names) {
+            c.name = name.to_string();
+        }
+    }
+    columns
 }
 
 /// How long `span` is, in seconds.

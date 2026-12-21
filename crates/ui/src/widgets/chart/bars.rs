@@ -5,7 +5,7 @@
 use super::layout::NUM_FACE;
 use super::paint::Painter;
 use super::pick::{exactly, whole_px};
-use super::{Chart, ChartKind, Pt, Stack, axis};
+use super::{Chart, ChartKind, Pt, Stack};
 use crate::canvas::{Rect, blend};
 use crate::widgets::Ui;
 
@@ -13,6 +13,19 @@ use crate::widgets::Ui;
 const BAR_RADIUS: f32 = 2.0;
 /// At most this many bars have their values at their ends.
 const BAR_VALUES: usize = 12;
+/// The room a value at a bar's end keeps from the ones beside it and from other bars, logical
+/// pixels.
+const BAR_VALUE_GAP: f32 = 3.0;
+
+/// A value at a bar's end: whose bar and in which slot, the value (a stack's total), where its
+/// text stands and what it says.
+pub(super) struct BarValue {
+    pub series: usize,
+    slot: usize,
+    pub value: f64,
+    pub at: Rect,
+    pub text: String,
+}
 
 impl Chart {
     /// The colour of a bar of series `s` at x: its own, or grey in the Other slot (with
@@ -140,30 +153,46 @@ impl Chart {
     /// The values at the bars' ends: each bar's side by side, a stack's total stacked. With
     /// `only`, side by side only that series' values.
     pub(super) fn paint_bar_values(&self, c: &mut dyn Painter, ui: &mut Ui, only: Option<usize>) {
-        let (l, t) = (&self.layout, ui.theme);
-        let ax = l.axes();
-        let Some(slots) = &self.model.slots else { return };
-        let nh = ui.line_h(NUM_FACE);
-        let gap = ui.px(4.0);
-        let label = |c: &mut dyn Painter, ui: &mut Ui, (c0, c1, v0, v1): (f64, f64, f64, f64), v: f64| {
-            let s = axis::grouped(v);
-            let w = ui.text.measure(&s, NUM_FACE).ceil() as i32;
-            let mid = ((c0 + c1) / 2.0).round() as i32;
-            let end = whole_px(v1);
-            let up = v1 <= v0;
-            let at = if ax.horizontal {
-                (if v1 >= v0 { end + gap } else { end - gap - w }, mid - nh / 2)
-            } else {
-                (mid - w / 2, if up { end - gap - nh } else { end + gap })
-            };
-            c.text(ui.text, at, &s, NUM_FACE, t.fg_muted, w + 1);
-        };
-        let r = self.view_range(&slots.xs);
+        let only = only.filter(|_| !self.stack().on());
+        for v in self.bar_values(ui).iter().filter(|v| only.is_none_or(|o| o == v.series)) {
+            c.text(ui.text, (v.at.x, v.at.y), &v.text, NUM_FACE, ui.theme.fg_muted, v.at.w + 1);
+        }
+    }
+
+    /// The values that stand at the bars' ends, in their order along the axis. Where the bars are
+    /// narrow for them, some are left out: the largest are placed first, and one that would touch
+    /// one placed already, or lie on another slot's bars, is not. So the peaks have theirs, and
+    /// what stands reads; the value axis and the tooltip tell the others.
+    pub(super) fn bar_values(&self, ui: &mut Ui) -> Vec<BarValue> {
+        let (mut all, bars) = self.all_bar_values(ui);
+        all.sort_by(|a, b| b.value.abs().total_cmp(&a.value.abs()));
+        let (gap, across) = (ui.px(BAR_VALUE_GAP), self.layout.axes().horizontal);
+        // A line of text is taller than its digits, which is room enough between two of them.
+        let ink = |r: Rect| r.inset(0, r.h / 10);
+        let mut kept: Vec<BarValue> = Vec::new();
+        for v in all {
+            let room = ink(v.at).inset(-gap, 0);
+            let touches = kept.iter().any(|k| !room.intersect(&ink(k.at)).is_empty());
+            if !touches && !bars.iter().any(|&(slot, bar)| slot != v.slot && !room.intersect(&bar).is_empty()) {
+                kept.push(v);
+            }
+        }
+        kept.sort_by_key(|v| if across { v.at.y } else { v.at.x });
+        kept
+    }
+
+    /// Every value a bar in the range shown would have at its end, and those bars, each with its
+    /// slot: a stack is one bar.
+    fn all_bar_values(&self, ui: &mut Ui) -> (Vec<BarValue>, Vec<(usize, Rect)>) {
+        let (mut values, mut bars) = (Vec::new(), Vec::new());
+        let Some(slots) = &self.model.slots else { return (values, bars) };
+        let ax = self.layout.axes();
+        let shown: Vec<usize> = self.visible_series().collect();
         if self.stack().on() {
-            let shown: Vec<usize> = self.visible_series().collect();
-            for j in r {
+            for j in self.view_range(&slots.xs) {
                 let x = slots.xs[j];
-                let total: f64 = shown.iter().filter_map(|&s| self.stacks[s].as_ref()).map(|st| (st.hi[j] - st.lo[j]).max(0.0)).sum();
+                let layers = || shown.iter().filter_map(|&s| self.stacks[s].as_ref());
+                let total: f64 = layers().map(|st| (st.hi[j] - st.lo[j]).max(0.0)).sum();
                 // The stack's top: its last series' bar there.
                 let Some(top) = shown.iter().rev().find_map(|&s| {
                     let data = &self.data.series[s];
@@ -172,22 +201,43 @@ impl Chart {
                 }) else {
                     continue;
                 };
-                if let (Some(span), Some(st)) = (self.bar_span(top), self.stacks[top.series].as_ref()) {
-                    let (c0, c1, v0, _) = span;
-                    let top_px = ax.val.px(shown.iter().filter_map(|&s| self.stacks[s].as_ref()).map(|st| st.hi[j]).fold(st.hi[j], f64::max));
-                    label(c, ui, (c0, c1, v0, top_px), total);
+                if let (Some((c0, c1, v0, _)), Some(st)) = (self.bar_span(top), self.stacks[top.series].as_ref()) {
+                    let hi = layers().map(|st| st.hi[j]).fold(st.hi[j], f64::max);
+                    let lo = layers().map(|st| st.lo[j]).fold(st.lo[j], f64::min);
+                    bars.push((j, self.bar_rect((c0, c1, ax.val.px(lo), ax.val.px(hi)))));
+                    values.push(self.bar_value(ui, top.series, j, (c0, c1, v0, ax.val.px(hi)), total));
                 }
             }
-            return;
+            return (values, bars);
         }
-        for s in self.visible_series().filter(|&s| only.is_none_or(|o| o == s)) {
+        for s in shown {
             let data = &self.data.series[s];
             for i in self.view_range(&data.xs) {
                 if let (true, Some(span)) = (data.ys[i].is_finite(), self.bar_span(Pt { series: s, index: i })) {
-                    label(c, ui, span, data.ys[i]);
+                    let slot = slots.of[s][i] as usize;
+                    bars.push((slot, self.bar_rect(span)));
+                    values.push(self.bar_value(ui, s, slot, span, data.ys[i]));
                 }
             }
         }
+        (values, bars)
+    }
+
+    /// Value `value` at the end of the bar `span` of series `series` in slot `slot`: over it,
+    /// under one that goes down, or beside one that lies across. Over the first and the last
+    /// column a wide one is moved in, off the value axis' labels and off the legend.
+    fn bar_value(&self, ui: &mut Ui, series: usize, slot: usize, (c0, c1, v0, v1): (f64, f64, f64, f64), value: f64) -> BarValue {
+        let text = self.value_text(value);
+        let (w, h, gap) = (ui.text.measure(&text, NUM_FACE).ceil() as i32, ui.line_h(NUM_FACE), ui.px(4.0));
+        let (mid, end) = (((c0 + c1) / 2.0).round() as i32, whole_px(v1));
+        let at = if self.layout.axes().horizontal {
+            Rect::new(if v1 >= v0 { end + gap } else { end - gap - w }, mid - h / 2, w, h)
+        } else {
+            let l = &self.layout;
+            let (left, right) = (l.plot.x - gap / 2, if l.legend.is_empty() { l.size.0 } else { l.legend.x } - gap);
+            Rect::new((mid - w / 2).min(right - w).max(left), if v1 <= v0 { end - gap - h } else { end + gap }, w, h)
+        };
+        BarValue { series, slot, value, at, text }
     }
 
     /// Whether bars have their values at their ends: up to [`BAR_VALUES`] bars in the range
@@ -206,13 +256,13 @@ impl Chart {
         let mut w = 0f32;
         for s in self.visible_series() {
             for &v in self.data.series[s].ys.iter().take(BAR_VALUES * 4) {
-                w = w.max(ui.text.measure(&axis::grouped(v), NUM_FACE));
+                w = w.max(ui.text.measure(&self.value_text(v), NUM_FACE));
             }
         }
         if self.stack().on() {
             for st in self.stacks.iter().flatten() {
                 for &v in st.hi.iter().take(BAR_VALUES * 4) {
-                    w = w.max(ui.text.measure(&axis::grouped(v), NUM_FACE));
+                    w = w.max(ui.text.measure(&self.value_text(v), NUM_FACE));
                 }
             }
         }

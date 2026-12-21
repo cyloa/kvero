@@ -150,7 +150,7 @@ pub enum LogStep {
 
 /// `10^e`, exact as far as an `f64` holds it: a tenth is `1/10`, not `10^-1` rounded twice.
 /// For subnormal exponents (`e < -308`), `10f64.powi(-e)` overflows, so fall back to `powi(e)`.
-fn pow10(e: i32) -> f64 {
+pub(super) fn pow10(e: i32) -> f64 {
     if e >= 0 {
         10f64.powi(e)
     } else if e >= -308 {
@@ -263,6 +263,22 @@ fn trim_decimals(s: &mut String) {
     }
 }
 
+/// `s` as [`trim_decimals`] leaves it.
+pub(super) fn trimmed(mut s: String) -> String {
+    trim_decimals(&mut s);
+    s
+}
+
+/// The digits after the point that write a multiple of `step` in full; None past twelve.
+pub(super) fn decimals(step: f64) -> Option<usize> {
+    (0..=12)
+        .find(|&d| {
+            let scaled = step * 10f64.powi(d);
+            scaled >= 0.5 && (scaled - scaled.round()).abs() < 1e-6 * scaled.max(1.0)
+        })
+        .map(|d| d as usize)
+}
+
 /// `v` in three significant digits, with an SI suffix past a thousand: `1.23k`, `3.4M`, `999`,
 /// `0.125`. Very small numbers in exponent form (`1.2e-7`). For legend totals and the like.
 pub fn si(v: f64) -> String {
@@ -315,11 +331,7 @@ pub fn tick_label(v: f64, step: f64) -> String {
     }
     let (k, unit) = si_unit(v);
     let rel = step / unit;
-    let decimals = (0..=12).find(|&d| {
-        let scaled = rel * 10f64.powi(d);
-        scaled >= 0.5 && (scaled - scaled.round()).abs() < 1e-6 * scaled.max(1.0)
-    });
-    let d = decimals.map_or_else(|| if rel > 0.0 && rel.is_finite() { (-rel.log10().floor() as i32).clamp(0, 12) as usize } else { 3 }, |d| d as usize);
+    let d = decimals(rel).unwrap_or_else(|| if rel > 0.0 && rel.is_finite() { (-rel.log10().floor() as i32).clamp(0, 12) as usize } else { 3 });
     let mut s = format!("{:.*}", d, v / unit);
     trim_decimals(&mut s);
     s + SI[k]
@@ -348,10 +360,12 @@ pub fn value_label(v: f64) -> String {
 /// by its digits. Exponent forms are left as they are.
 pub fn grouped(v: f64) -> String {
     let s = value_label(v);
-    if s.contains(['e', 'E']) || !v.is_finite() {
-        return s;
-    }
-    let (sign, rest) = s.strip_prefix('-').map_or(("", s.as_str()), |r| ("-", r));
+    if s.contains(['e', 'E']) || !v.is_finite() { s } else { thousands(&s) }
+}
+
+/// A number written in digits (`-12345.6`) with its thousands apart (`-12,345.6`).
+pub(super) fn thousands(s: &str) -> String {
+    let (sign, rest) = s.strip_prefix('-').map_or(("", s), |r| ("-", r));
     let (int, frac) = rest.split_once('.').map_or((rest, None), |(i, f)| (i, Some(f)));
     let mut out = String::with_capacity(s.len() + int.len() / 3);
     out.push_str(sign);

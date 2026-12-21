@@ -1,8 +1,9 @@
 //! The page's tables: the list of queries, the plans of one, and what Who's questions answer.
 //! Each is made from its result as it shows ([`Rows`]), in columns the page chooses, a row a
-//! query or a plan. A click on a column's head sorts by it, as in the grid, a second one the other
-//! way; a click on a row chooses it. A cell can carry a bar for its share and a colour of its own
-//! (a mark that warns), which the grid has no place for.
+//! query or a plan. The head of the column the rows are sorted by has an arrow, the server's own
+//! order too; a click on a head sorts by it, a second one the other way; a click on a row chooses
+//! it. A cell can carry a bar for its share and a colour of its own (a mark that warns), which the
+//! grid has no place for. Rows that do not all fit have a scrollbar at their right.
 
 use kvero_ui::canvas::{Canvas, Rect};
 use kvero_ui::text::Face;
@@ -55,18 +56,20 @@ impl Cell {
 
 /// A column: its head, what a sort by it is kept as (its head unless it says otherwise, so
 /// that the sort stays on the column where a narrow table leaves others out), whether it is right
-/// aligned (numbers), and whether it takes the room the others leave (the text).
+/// aligned (numbers), whether it takes the room the others leave (the text), and what the
+/// tooltip over its head says (empty for none).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Col {
     pub title: String,
     pub key: String,
     pub right: bool,
     pub fill: bool,
+    pub tip: &'static str,
 }
 
 impl Col {
     pub fn left(title: &str) -> Col {
-        Col { title: title.to_string(), key: title.to_string(), right: false, fill: false }
+        Col { title: title.to_string(), key: title.to_string(), right: false, fill: false, tip: "" }
     }
 
     pub fn right(title: &str) -> Col {
@@ -77,9 +80,14 @@ impl Col {
         Col { fill: true, ..Col::left(title) }
     }
 
-    /// The column kept by `key` for its sort: one without a head, or one whose head changes.
+    /// The column kept by `key` for its sort: one whose head changes.
     pub fn key(self, key: &str) -> Col {
         Col { key: key.to_string(), ..self }
+    }
+
+    /// What its head means, for the tooltip over it.
+    pub fn tip(self, tip: &'static str) -> Col {
+        Col { tip, ..self }
     }
 }
 
@@ -95,6 +103,9 @@ pub struct Row {
 pub struct Rows {
     pub cols: Vec<Col>,
     pub rows: Vec<Row>,
+    /// The order the rows come in: the column, by its key, and whether descending. The rows are
+    /// in it until another sort is asked for, and the column's head says so.
+    pub order: Option<(&'static str, bool)>,
 }
 
 /// What a table keeps between frames: the sort asked for, how far it is scrolled, and the row
@@ -102,7 +113,7 @@ pub struct Rows {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TableState {
     /// The column sorted by, by its key ([`Col::key`]), and whether descending; `None` for the
-    /// order the server gave.
+    /// order the rows come in ([`Rows::order`]).
     pub sort: Option<(String, bool)>,
     /// The first row shown.
     pub scroll: usize,
@@ -115,8 +126,10 @@ pub struct TableState {
     pub sideways: bool,
     /// How far it is scrolled sideways, in pixels.
     pub left: i32,
-    /// The bar's thumb is dragged, held this far along it.
+    /// The thumb of the bar under it is dragged, held this far along it.
     pub grab: Option<f64>,
+    /// The thumb of the bar at its right is dragged, held this far along it.
+    pub grab_rows: Option<f64>,
 }
 
 impl TableState {
@@ -148,14 +161,32 @@ impl TableState {
         std::mem::replace(&mut self.left, left) != left
     }
 
-    /// A click on the head of column `col` of `rows`: sorted by it, the larger first; again,
-    /// the other way.
+    /// A press at (x, y) on the bar `bar` at its right, where `fit` rows show: the thumb is held
+    /// until it is let go, and beside it a page that way.
+    pub fn press_rows_bar(&mut self, bar: &Scrollbar, x: f64, y: f64, fit: usize) {
+        if bar.on_thumb(x, y) {
+            self.grab_rows = Some(bar.grab(x, y));
+        } else {
+            let page = fit.saturating_sub(1).max(1) as isize;
+            self.scroll = self.scroll.saturating_add_signed(bar.page_dir(x, y) as isize * page);
+        }
+    }
+
+    /// The pointer at (x, y) while that thumb is held. Whether it scrolled.
+    pub fn drag_rows_bar(&mut self, bar: Option<&Scrollbar>, x: f64, y: f64, row_h: i32) -> bool {
+        let (Some(grab), Some(bar)) = (self.grab_rows, bar) else { return false };
+        let at = (bar.drag_to(x, y, grab) as f64 / f64::from(row_h.max(1))).round() as usize;
+        std::mem::replace(&mut self.scroll, at) != at
+    }
+
+    /// A click on the head of column `col` of `rows`: sorted by it, the larger number first, a
+    /// text from A on; again, the other way.
     pub fn sort_by(&mut self, rows: &Rows, col: usize) {
-        let Some(key) = rows.cols.get(col).map(|c| c.key.clone()) else { return };
-        self.sort = match self.sort.take() {
-            Some((k, desc)) if k == key => Some((k, !desc)),
-            _ => Some((key, true)),
-        };
+        let Some(c) = rows.cols.get(col) else { return };
+        self.sort = Some(match self.sorted(rows) {
+            Some((i, desc)) if i == col => (c.key.clone(), !desc),
+            _ => (c.key.clone(), c.right),
+        });
         self.scroll = 0;
     }
 
@@ -167,10 +198,17 @@ impl TableState {
         self.scroll = (self.scroll as i64 + whole as i64).max(0) as usize;
     }
 
-    /// The column of `rows` it is sorted by, and whether descending.
-    fn sorted(&self, rows: &Rows) -> Option<(usize, bool)> {
-        let (key, desc) = self.sort.as_ref()?;
-        Some((rows.cols.iter().position(|c| c.key == *key)?, *desc))
+    /// The column of `rows` it is sorted by, and whether descending: the one asked for, else the
+    /// one the rows come sorted by.
+    pub fn sorted(&self, rows: &Rows) -> Option<(usize, bool)> {
+        let at = |key: &str| rows.cols.iter().position(|c| c.key == key);
+        let asked = self.sort.as_ref().and_then(|(key, desc)| Some((at(key)?, *desc)));
+        asked.or_else(|| rows.order.and_then(|(key, desc)| Some((at(key)?, desc))))
+    }
+
+    /// Whether another order than the rows' own was asked for.
+    pub fn resorted(&self, rows: &Rows) -> bool {
+        self.sorted(rows).is_some_and(|(i, desc)| rows.order != Some((rows.cols[i].key.as_str(), desc)))
     }
 }
 
@@ -183,8 +221,12 @@ pub struct TableHits {
     pub rect: Rect,
     /// How many rows fit.
     pub fit: usize,
-    /// The bar under a table wider than its room.
+    /// The bar under a table wider than its room, and the one at the right of one with more rows
+    /// than fit.
     pub bar: Option<Scrollbar>,
+    pub rows_bar: Option<Scrollbar>,
+    /// The cells whose text is cut, with all of it: for the tooltip.
+    pub cut: Vec<(Rect, String)>,
 }
 
 impl TableHits {
@@ -195,13 +237,19 @@ impl TableHits {
     pub fn row_at(&self, x: f64, y: f64) -> Option<i64> {
         self.rows.iter().find(|(r, _)| r.contains(x, y)).map(|(_, k)| *k)
     }
+
+    /// The whole text of the cell at (x, y) where the table shows its start only.
+    pub fn cut_at(&self, x: f64, y: f64) -> Option<&str> {
+        self.cut.iter().find(|(r, _)| r.contains(x, y)).map(|(_, s)| s.as_str())
+    }
 }
 
 impl Rows {
     /// The rows' places in the order `state` sorts them by.
     pub fn order(&self, state: &TableState) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.rows.len()).collect();
-        if let Some((col, desc)) = state.sorted(self) {
+        // The rows' own order is kept as it is: the server sorted what the cells round.
+        if let Some((col, desc)) = state.sorted(self).filter(|_| state.resorted(self)) {
             order.sort_by(|&a, &b| {
                 let (x, y) = (&self.rows[a].cells[col].sort, &self.rows[b].cells[col].sort);
                 let o = match (x, y) {
@@ -241,13 +289,19 @@ pub fn draw(c: &mut Canvas, ui: &mut Ui, r: Rect, rows: &Rows, state: &mut Table
     let pad = ui.px(8.0);
     let rh = row_h(ui);
     let head = Rect::new(r.x, r.y, r.w, rh);
+    // The rows' bar takes its room from the columns, so that no number is under it.
+    let under = if state.sideways { ui.px(GUTTER) } else { 0 };
+    let many = rows.rows.len() as i32 > (r.h - rh - under) / rh.max(1);
+    let side = if many { ui.px(GUTTER) } else { 0 };
+    let whole = r;
+    let r = Rect::new(r.x, r.y, r.w - side, r.h);
     let widths = widths(ui, r.w, rows, pad, state.sideways);
     let over = if state.sideways { (widths.iter().sum::<i32>() - r.w).max(0) } else { 0 };
     state.left = state.left.min(over);
     let gutter = if over > 0 { ui.px(GUTTER) } else { 0 };
-    let clip = c.narrow_clip(r);
     c.fill(head, t.chrome);
-    c.fill(Rect::new(r.x, head.bottom() - ui.px(1.0).max(1), r.w, ui.px(1.0).max(1)), t.line);
+    c.fill(Rect::new(head.x, head.bottom() - ui.px(1.0).max(1), head.w, ui.px(1.0).max(1)), t.line);
+    let clip = c.narrow_clip(r);
     let mut x = r.x - state.left;
     let sorted = state.sorted(rows);
     for (i, (col, w)) in rows.cols.iter().zip(&widths).enumerate() {
@@ -280,6 +334,7 @@ pub fn draw(c: &mut Canvas, ui: &mut Ui, r: Rect, rows: &Rows, state: &mut Table
         let row = &rows.rows[i];
         let y = body.y + (n - state.scroll) as i32 * rh;
         let line = Rect::new(r.x, y, r.w, rh);
+        let shown = line.intersect(&body);
         if Some(row.key) == chosen {
             c.fill(line, if focused { t.sel } else { t.sel_blur });
         } else if state.hover == Some(i) {
@@ -298,12 +353,13 @@ pub fn draw(c: &mut Canvas, ui: &mut Ui, r: Rect, rows: &Rows, state: &mut Table
                 Tone::Muted => t.fg_muted,
                 Tone::Warn => t.warn,
             };
-            draw_text(c, ui, at, &cell.text, Face::Grid, color, col.right, pad);
+            if draw_text(c, ui, at, &cell.text, Face::Grid, color, col.right, pad) {
+                hits.cut.push((at.intersect(&shown), cell.text.clone()));
+            }
             x += w;
         }
         // Only what shows of a row cut off at the bottom is the row's: a click under the table
         // is not one on a row out of sight.
-        let shown = line.intersect(&body);
         if !shown.is_empty() {
             hits.rows.push((shown, row.key));
         }
@@ -318,6 +374,15 @@ pub fn draw(c: &mut Canvas, ui: &mut Ui, r: Rect, rows: &Rows, state: &mut Table
         }
     }
     c.set_clip(clip);
+    if many {
+        let track = Rect::new(r.right(), body.y, side, body.h);
+        let (rh, most) = (i64::from(rh), order.len().saturating_sub(fit) as i64);
+        hits.rows_bar = Scrollbar::new(true, track, body.h, order.len() as i64 * rh, state.scroll as i64 * rh, most * rh, ui.scale);
+        if let Some(bar) = &hits.rows_bar {
+            bar.draw(c, t, ui.scale, state.grab_rows.is_some());
+        }
+    }
+    hits.rect = whole;
     hits
 }
 
@@ -344,19 +409,16 @@ fn widths(ui: &mut Ui, w: i32, rows: &Rows, pad: i32, sideways: bool) -> Vec<i32
     widths
 }
 
-/// `s` in cell `r`, cut to fit, at its left or its right.
+/// `s` in cell `r`, cut to fit, at its left or its right. Whether it was cut.
 #[allow(clippy::too_many_arguments)]
-fn draw_text(c: &mut Canvas, ui: &mut Ui, r: Rect, s: &str, face: Face, color: u32, right: bool, pad: i32) {
+fn draw_text(c: &mut Canvas, ui: &mut Ui, r: Rect, s: &str, face: Face, color: u32, right: bool, pad: i32) -> bool {
     let room = r.w - 2 * pad;
-    if room <= 0 {
-        return;
+    if room <= 0 || s.is_empty() {
+        return false;
     }
     let y = ui.text_y(r, face);
-    let x = if right {
-        let w = ui.text.measure(s, face).ceil() as i32;
-        r.x + pad + (room - w).max(0)
-    } else {
-        r.x + pad
-    };
+    let w = ui.text.measure(s, face).ceil() as i32;
+    let x = if right { r.x + pad + (room - w).max(0) } else { r.x + pad };
     ui.text.draw(c, (x, y), s, face, color, room);
+    w > room
 }

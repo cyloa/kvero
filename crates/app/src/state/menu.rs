@@ -237,10 +237,8 @@ pub(super) enum MenuCmd {
     StoreRange(Span),
     /// A starter query from the editor's menu, by its text.
     InsertStarter(&'static str),
-    /// A part of the Query Store's page, as a query in a tab of its own.
-    PageOpenAsQuery(crate::store_page::PartKind),
-    /// The range of the Query Store's page, picked anew.
-    PageRange(Span),
+    /// What the menus of the Query Store's page offer beyond the store's own items.
+    Page(super::store_page::PageCmd),
 }
 
 /// The longest a menu item shows of what it writes into the query; more is cut with `…`.
@@ -915,8 +913,7 @@ impl AppState {
             MenuCmd::WatchReason => self.show_watch_reason(host),
             MenuCmd::FindInLogs { query, piece, ago } => self.find_in_logs(host, query, piece, ago, now),
             MenuCmd::StoreRange(span) => self.pick_store_range(host, span, now),
-            MenuCmd::PageOpenAsQuery(k) => self.page_open_as_query(host, k, now),
-            MenuCmd::PageRange(span) => self.pick_page_range(span),
+            MenuCmd::Page(cmd) => self.page_command(host, cmd, now),
             MenuCmd::InsertStarter(text) => self.insert_starter(host, text),
         }
     }

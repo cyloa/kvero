@@ -218,7 +218,8 @@ impl AppState {
                 // So does the activity bar's button, with its view's name and key.
                 let schema_tip = self.schema_tip(px, py).is_some();
                 redraw |= self.activity.pointer_move(px, py);
-                let bar_tip = self.activity.tip(px, py).is_some() || self.side_tip(px, py).is_some();
+                // And what is on a Query Store's page, and the texts it cuts.
+                let bar_tip = self.activity.tip(px, py).is_some() || self.side_tip(px, py).is_some() || self.page_tip(px, py).is_some();
                 let controls = &mut self.tabs.active_mut().result_tabs_mut().controls;
                 redraw |= controls.pointer_move(px, py);
                 let tip = schema_tip || bar_tip || controls.tip(px, py).is_some() || self.strip.tab_at(px, py).is_some();

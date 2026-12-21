@@ -35,6 +35,7 @@ pub(super) fn recording(database: &str) -> Status {
         may_see_others: true,
         oldest_hours: Some(7 * 24),
         newest: Some("2026-12-18 14:00".to_string()),
+        interval_minutes: Some(60),
     }
 }
 
@@ -244,6 +245,79 @@ fn the_key_lists_the_queries_before_the_server_answers() {
     assert!(r.no_modal());
     assert_eq!(r.tab_labels()[1].0, "Load over time");
     assert_eq!(r.sent_runs(r.tab_id()).len(), 1);
+}
+
+/// The line of the list called `text`: what stands beside it, whether it is greyed, and whether
+/// it is marked as a chart.
+fn entry(r: &Rig, text: &str) -> (String, bool, bool) {
+    let p = &r.modal::<StoreList>().palette;
+    let (i, _) = p.results().find(|(i, _)| i.text == text).unwrap_or_else(|| panic!("no {text:?} in the list"));
+    (i.secondary.clone(), i.dim, i.mark.is_some())
+}
+
+/// Every entry says beside its name what it answers or does, and a chart is marked. Where the
+/// server refuses one the reason takes that place, and what it answers still finds it.
+#[test]
+fn an_entry_says_what_it_answers() {
+    let Some(mut r) = rig(SHOP) else { return };
+    let says = |text: &str| (text.to_string(), false);
+    let of = |r: &Rig, text: &str| {
+        let (beside, dim, mark) = entry(r, text);
+        assert!(!dim, "{text}: {beside}");
+        (beside, mark)
+    };
+    list(&mut r, recording("shop"));
+    let p = &r.modal::<StoreList>().palette;
+    assert!(p.results().all(|(i, _)| !i.secondary.is_empty()), "{:?}", p.results().collect::<Vec<_>>());
+    assert_eq!(of(&r, "Open the page"), says("All of it on one page: load, queries, plans, waits"));
+    assert_eq!(of(&r, "Load over time"), ("When was the server busy?".to_string(), true));
+    assert_eq!(of(&r, "Slowest queries"), says("What takes the most time in total?"));
+    assert_eq!(of(&r, "Watch who runs what…"), says("Records logins and queries, once a second"));
+    let charts: Vec<String> = p.results().filter(|(i, _)| i.mark.is_some()).map(|(i, _)| i.text.clone()).collect();
+    assert_eq!(charts, ["Load over time", "Which queries make the load", "What queries wait for"]);
+    r.key(NamedKey::Escape, NONE);
+
+    // SQL Server 2016 has no waits, and the store is full.
+    r.forget_schemas();
+    list(&mut r, Status { server: Server::new(13, 3), mode: Mode::Stopped(65536), used_mb: 1000, ..recording("shop") });
+    let p = &r.modal::<StoreList>().palette;
+    let first: Vec<&str> = p.results().take(3).map(|(i, _)| i.text.as_str()).collect();
+    assert_eq!(first, ["Open the page", "Write the script for more room", "Load over time"]);
+    assert_eq!(of(&r, "Write the script for more room"), says("Opens in a tab, for you to read and run"));
+    assert_eq!(entry(&r, "What queries wait for"), ("needs SQL Server 2017 or later".to_string(), true, false));
+    r.type_text("log, network");
+    let p = &r.modal::<StoreList>().palette;
+    assert_eq!(p.results().next().map(|(i, _)| i.text.as_str()), Some("What queries wait for"));
+}
+
+/// Over the query the list says whose store it is and what state that is in, which stays while
+/// the user types, and warns where the store stopped recording. Before the server has answered
+/// it names the store alone.
+#[test]
+fn the_list_s_heading_has_the_state() {
+    let Some(mut r) = rig(SHOP) else { return };
+    let heading = |r: &Rig| r.modal::<StoreList>().palette.heading().map(|(of, state, warns)| (of.to_string(), state.to_string(), warns)).unwrap();
+    let says = |state: &str, warns: bool| ("Query Store of shop".to_string(), state.to_string(), warns);
+    r.chord("Q", M::CONTROL | M::SHIFT);
+    assert_eq!(heading(&r), says("", false));
+    answer(&mut r, None, Status { mode: Mode::Stopped(65536), used_mb: 1000, ..recording("shop") });
+    let full = says("Not recording: full (1,000 of 1,000 MB), since 2026-12-18 14:00 UTC", true);
+    assert_eq!(heading(&r), full);
+    r.type_text("slow");
+    assert_eq!(heading(&r), full);
+    r.key(NamedKey::Escape, NONE);
+    let nothing = Status { oldest_hours: None, newest: None, ..recording("shop") };
+    for (status, state) in [
+        (recording("shop"), "Recording, 7 days"),
+        (Status { mode: Mode::Off, ..nothing.clone() }, "Off"),
+        (Status { may_read: false, ..nothing }, "No right to read it"),
+    ] {
+        r.forget_schemas();
+        r.chord("Q", M::CONTROL | M::SHIFT);
+        answer(&mut r, None, status);
+        assert_eq!(heading(&r), says(state, false));
+        r.key(NamedKey::Escape, NONE);
+    }
 }
 
 /// What the server refused or had nothing for a moment ago is asked again as the list opens: a
@@ -922,6 +996,9 @@ fn a_watch_interrupts_nobody_and_there_is_one() {
     let second = watches(&r)[1].0;
     // It has no table yet to show.
     list(&mut r, recording("shop"));
+    let beside = |text: &str| entry(&r, text).0;
+    assert_eq!(beside("Who ran it"), "What the watch of shop saw so far");
+    assert_eq!(beside("Stop the watch"), "The watch of shop: what it saw stays in Local");
     choose(&mut r, "Who ran it");
     assert_eq!(r.notice(), Some("The watch still connects: it saw nothing yet"));
     r.event(Event::Watching { watch: first.0, event: WatchEvent::Ended(WatchEnd::Stopped) });
@@ -1108,10 +1185,11 @@ fn nobody_is_not_said_where_it_is_not_known() {
 }
 
 /// Images of the node, the list, the empty editor, the watch and a row's menu for a person to
-/// look at.
+/// look at, and of the list in every state of the store.
 #[test]
 #[ignore = "writes snapshot images to look at; see the file header"]
 fn query_store_snapshots() {
+    list_snapshots();
     for (variant, theme, scale) in [("dark", Theme::default(), 1.0), ("light", Theme::of(LATTE), 1.0), ("dark-2x", Theme::default(), 2.0)] {
         let Some(mut r) = Rig::builder().connections(SHOP).theme(theme, scale).scripted() else { return };
         r.snap(&format!("qs-01-empty-{variant}"));
@@ -1169,5 +1247,36 @@ fn query_store_snapshots() {
         grid_menu(&mut r, 0);
         r.snap(&format!("qs-09-row-menu-{variant}"));
         r.key(NamedKey::Escape, NONE);
+    }
+}
+
+/// The list over a store that records, one that is full, one that is off and one the login may
+/// not read, also while something is typed: in a wide window, in a narrow one, and in the
+/// smallest there is.
+fn list_snapshots() {
+    let nothing = Status { oldest_hours: None, newest: None, ..recording("shop") };
+    let states = [
+        ("records", recording("shop")),
+        ("full", Status { mode: Mode::Stopped(65536), used_mb: 1000, ..recording("shop") }),
+        ("off", Status { mode: Mode::Off, ..nothing.clone() }),
+        ("no-right", Status { may_read: false, may_see_others: false, ..nothing.clone() }),
+        ("off-no-right", Status { mode: Mode::Off, may_read: false, may_see_others: false, ..nothing }),
+        ("long-name", Status { mode: Mode::Stopped(65536), used_mb: 1000, ..recording(&"a_database_of_a_long_name_".repeat(5)) }),
+    ];
+    for (variant, theme) in [("dark", Theme::default()), ("light", Theme::of(LATTE))] {
+        for (size, window) in [("wide", (1280, 800)), ("narrow", (620, 700)), ("smallest", (480, 300))] {
+            let Some(mut r) = Rig::builder().connections(SHOP).theme(theme.clone(), 1.0).window(window.0, window.1).scripted() else { return };
+            for (name, status) in &states {
+                r.forget_schemas();
+                r.chord("Q", M::CONTROL | M::SHIFT);
+                answer(&mut r, None, status.clone());
+                r.snap(&format!("qs-10-list-{size}-{name}-{variant}"));
+                if *name == "full" {
+                    r.type_text("wait");
+                    r.snap(&format!("qs-11-list-{size}-typed-{variant}"));
+                }
+                r.key(NamedKey::Escape, NONE);
+            }
+        }
     }
 }

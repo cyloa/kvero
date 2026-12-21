@@ -320,6 +320,10 @@ pub struct CellViewer {
     /// The value being made ready on the viewer's thread, and the thread.
     background: Latest<background::Job, Ready>,
     pub focused: bool,
+    /// It is a part of a page, which names what it shows and closes it: it has no header and no
+    /// close button, and `caption` stands at the left of the line with the value's size.
+    embedded: bool,
+    caption: String,
     rect: Rect,
 }
 
@@ -471,8 +475,25 @@ impl CellViewer {
             view,
             background: background::thread(),
             focused: false,
+            embedded: false,
+            caption: String::new(),
             rect: Rect::default(),
         }
+    }
+
+    /// A viewer that is a part of a page: without the header, whose name, row and close button
+    /// are of a cell of a grid.
+    pub fn embedded() -> CellViewer {
+        CellViewer { embedded: true, ..CellViewer::new() }
+    }
+
+    /// What the line with the value's size says at its left, in an embedded viewer.
+    pub fn set_caption(&mut self, caption: impl Into<String>) {
+        self.caption = caption.into();
+    }
+
+    pub fn caption(&self) -> &str {
+        &self.caption
     }
 
     fn lines(&self) -> Lines<'_> {
@@ -637,19 +658,23 @@ impl CellViewer {
         let was = c.narrow_clip(r);
         c.fill(r, t.bg);
         c.fill(Rect::new(r.x, r.y, 1, r.h), t.line_strong);
-        let head_h = HEAD.height(ui);
-        let head = Rect::new(r.x + 1, r.y, r.w - 1, head_h);
-        c.fill(head, t.alt);
-        c.fill(Rect::new(head.x, head.bottom() - 1, head.w, 1), t.line_strong);
-        // The close button at the header's right end.
-        let b = ui.px(SMALL_BUTTON);
-        self.close = Rect::new(head.right() - ui.px(CLOSE_END) - b, head.y + (head.h - b) / 2, b, b);
-        let cb = ui.px(CLOSE_SIZE);
-        icons::draw(c, ui, Icon::Close, Rect::new(self.close.x + (b - cb) / 2, self.close.y + (b - cb) / 2, cb, cb), t.fg_faint);
+        // An embedded one starts with the line of the value's size.
+        let head = Rect::new(r.x + 1, r.y, r.w - 1, if self.embedded { 0 } else { HEAD.height(ui) });
+        self.close = Rect::default();
+        if !self.embedded {
+            c.fill(head, t.alt);
+            c.fill(Rect::new(head.x, head.bottom() - 1, head.w, 1), t.line_strong);
+            // The close button at the header's right end.
+            let b = ui.px(SMALL_BUTTON);
+            self.close = Rect::new(head.right() - ui.px(CLOSE_END) - b, head.y + (head.h - b) / 2, b, b);
+            let cb = ui.px(CLOSE_SIZE);
+            icons::draw(c, ui, Icon::Close, Rect::new(self.close.x + (b - cb) / 2, self.close.y + (b - cb) / 2, cb, cb), t.fg_faint);
+        }
         let right = self.close.x - ui.px(CLOSE_END);
         let mut x = head.x + ui.px(PANE_PAD);
         let mut y = head.bottom();
         match &self.shown {
+            None if self.embedded => {}
             None => {
                 ui.text.draw(c, (x, ui.text_y(head, Face::SmallBold)), "Cell viewer", Face::SmallBold, t.fg_muted, right - x);
                 let hint = Rect::new(r.x + 1, y, r.w - 1, ui.line_h(Face::Small) + ui.px(2.0 * HINT_PAD));
@@ -663,11 +688,13 @@ impl CellViewer {
                 );
             }
             Some(s) => {
-                x += ui.text.draw(c, (x, ui.text_y(head, Face::SmallBold)), &s.name, Face::SmallBold, t.fg, right - x) + ui.px(TYPE_GAP);
-                let row = self.key.map(|k| format!("· row {}", k.row + 1)).unwrap_or_default();
-                let detail = if row.is_empty() { s.ty.clone() } else { format!("{} {row}", s.ty) };
-                if x < right {
-                    ui.text.draw(c, (x, ui.text_y(head, Face::MonoTiny)), &detail, Face::MonoTiny, t.fg_faint, right - x);
+                if !self.embedded {
+                    x += ui.text.draw(c, (x, ui.text_y(head, Face::SmallBold)), &s.name, Face::SmallBold, t.fg, right - x) + ui.px(TYPE_GAP);
+                    let row = self.key.map(|k| format!("· row {}", k.row + 1)).unwrap_or_default();
+                    let detail = if row.is_empty() { s.ty.clone() } else { format!("{} {row}", s.ty) };
+                    if x < right {
+                        ui.text.draw(c, (x, ui.text_y(head, Face::MonoTiny)), &detail, Face::MonoTiny, t.fg_faint, right - x);
+                    }
                 }
                 // The format, the switch between a plan and its XML, and the size.
                 self.switch = Rect::default();
@@ -675,6 +702,9 @@ impl CellViewer {
                     let info = Rect::new(r.x + 1, y, r.w - 1, INFO.height(ui));
                     c.fill(Rect::new(info.x, info.bottom() - 1, info.w, 1), t.line);
                     let mut ix = info.x + ui.px(PANE_PAD);
+                    if !self.caption.is_empty() {
+                        ix += ui.text.draw(c, (ix, ui.text_y(info, Face::SmallBold)), &self.caption, Face::SmallBold, t.fg, info.w / 2) + ui.px(GAP);
+                    }
                     let sw = ui.text.measure(&s.sizes, Face::MonoTiny).ceil() as i32;
                     let mut iright = info.right() - ui.px(PANE_PAD);
                     ui.text.draw(c, (iright - sw, ui.text_y(info, Face::MonoTiny)), &s.sizes, Face::MonoTiny, t.fg_faint, sw + 1);

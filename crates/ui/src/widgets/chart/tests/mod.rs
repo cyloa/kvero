@@ -10,11 +10,14 @@ use crate::widgets::{Input, Reply};
 use crate::window::{ModifiersState, MouseButton, NamedKey};
 use std::time::Instant;
 
+mod choose;
 mod legend;
+mod load;
 mod pick;
 mod picture;
 mod snapshots;
 mod time;
+mod values;
 mod zoom;
 
 /// Numbers that look random and are the same every run.

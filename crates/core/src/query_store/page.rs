@@ -1,13 +1,13 @@
 //! The texts of a store's page (PLAN-QUERY-STORE.md section 15): its load, its list and the
-//! history of one query for the range, the measure and the hours picked on the chart, and what
-//! one query waited for. Each is a preset's statement with these put in, so it reads as one and
-//! opens as one ("Open as query"): its range stands as the presets write it, and the hours picked
-//! stand beside it as two times. The page's other parts are the presets' and the row's own texts
-//! ([`super::OneQuery`]).
+//! history and the plans of one query for the range, the measure and the hours picked on the
+//! chart, and what one query waited for. Each is a preset's statement with these put in, so it
+//! reads as one and opens as one ("Open as query"): its range stands as the presets write it, and
+//! the hours picked stand beside it as two times. The page's other parts are the presets' and the
+//! row's own texts ([`super::OneQuery`]).
 
 use kvero_platform::time::civil_from_days;
 
-use super::{OneQuery, Server, Span, Unit, fill, texts};
+use super::{Server, Span, Unit, fill, texts};
 
 /// What the page's chart stacks, its list is ordered by and its history averages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -45,6 +45,11 @@ impl Measure {
         }
     }
 
+    /// Whether it is counted in milliseconds: all but the pages read.
+    pub fn is_time(self) -> bool {
+        self != Measure::Reads
+    }
+
     /// Why `server` cannot measure it, if it cannot.
     pub fn refused(self, server: Server) -> Option<&'static str> {
         (self == Measure::Waits && !server.has_waits()).then_some("needs SQL Server 2017 or later")
@@ -60,13 +65,24 @@ impl Measure {
         }
     }
 
-    /// The column of the history that holds its average per run.
+    /// The column of the history and the plans that holds its average per run.
     pub fn history_column(self) -> &'static str {
         match self {
             Measure::Duration => "avg_ms",
             Measure::Cpu => "avg_cpu_ms",
             Measure::Reads => "avg_pages",
             Measure::Waits => "avg_wait_ms",
+        }
+    }
+
+    /// The column of the plans that holds the largest single run; none for the waits, as the
+    /// store keeps no total of a run's.
+    pub fn max_column(self) -> Option<&'static str> {
+        match self {
+            Measure::Duration => Some("max_ms"),
+            Measure::Cpu => Some("max_cpu_ms"),
+            Measure::Reads => Some("max_pages"),
+            Measure::Waits => None,
         }
     }
 
@@ -143,7 +159,7 @@ pub struct PageAsk {
     /// How far back the chart goes, and the list where no hours are picked.
     pub span: Span,
     pub measure: Measure,
-    /// The hours picked on the chart, which the list and the waits ask for.
+    /// The hours picked on the chart, which the list, the plans and the waits ask for.
     pub window: Option<Window>,
 }
 
@@ -153,7 +169,8 @@ impl PageAsk {
         self.span.expression()
     }
 
-    /// Which rows the list and the waits ask for: those of the range, and of the hours picked.
+    /// Which rows the list, the plans and the waits ask for: those of the range, and of the hours
+    /// picked.
     fn when(self) -> String {
         let since = format!("i.end_time > {}", self.since());
         match self.window {
@@ -269,9 +286,64 @@ pub fn waits_text(db: &str, query: i64, server: Server, ask: PageAsk) -> String 
     fill(texts::PAGE_WAITS, db, server, &[("when", &when), ("query", &query.to_string())])
 }
 
-/// The plans of query `query`, as the row's menu asks for them.
-pub fn plans_text(db: &str, query: i64, server: Server) -> String {
-    OneQuery::Plans.text(db, query, server)
+/// The plans of query `query`: how often each ran in the hours picked (in the range, where none
+/// are), the measure's average per run and its largest run there, and `avg_ever`, its average over
+/// all that the store keeps. Every plan with runs is in it, as the one to go back to may have run
+/// only before: with 0 `runs`, no average and no largest run where none were in the hours. Those
+/// that ran come first, the lowest average before the others; then the rest by `avg_ever`. By
+/// another measure than duration they also have `avg_ms` and `avg_ms_ever`, how long a run took: a
+/// plan that saves CPU can be the slower one.
+pub fn plans_text(db: &str, query: i64, server: Server, ask: PageAsk) -> String {
+    let (when, number) = (ask.when(), query.to_string());
+    // What a row of the view has of the measure, whose times are microseconds, and its largest run.
+    let (of_row, largest) = match ask.measure {
+        Measure::Duration => ("rs.avg_duration * rs.count_executions / 1000", "rs.max_duration / 1000.0"),
+        Measure::Cpu => ("rs.avg_cpu_time * rs.count_executions / 1000", "rs.max_cpu_time / 1000.0"),
+        Measure::Reads => ("rs.avg_logical_io_reads * rs.count_executions", "rs.max_logical_io_reads"),
+        // They are in a view of their own, which has no total of a single run.
+        Measure::Waits => ("", ""),
+    };
+    let (average, most) = if ask.measure.is_time() { ("decimal(18, 2)", "decimal(18, 1)") } else { ("decimal(18, 1)", "bigint") };
+    let (mut sums, max) = match ask.measure.max_column() {
+        Some(column) => (
+            format!("\n           SUM(h.asked * {of_row}) AS amount, MAX(h.asked * {largest}) AS largest,\n           SUM({of_row}) AS amount_ever,"),
+            format!(" CAST(CASE WHEN r.runs > 0 THEN r.largest END AS {most}) AS {column},"),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let mut took = "";
+    if ask.measure != Measure::Duration {
+        let of_row = "rs.avg_duration * rs.count_executions / 1000";
+        sums.push_str(&format!("\n           SUM(h.asked * {of_row}) AS took, SUM({of_row}) AS took_ever,"));
+        took = "\n       CAST(r.took / NULLIF(r.runs, 0) AS decimal(18, 2)) AS avg_ms, CAST(r.took_ever / r.runs_ever AS decimal(18, 2)) AS avg_ms_ever,";
+    }
+    // What is put into a template stays as it is, so the pieces with a view's name or a line
+    // about replicas are filled first.
+    let (waits, join, amount, ever) = match ask.measure {
+        Measure::Waits => (
+            fill(texts::PAGE_PLANS_WAITS, db, server, &[("query", &number)]),
+            fill(texts::PAGE_PLANS_WAITS_JOIN, db, server, &[]),
+            "COALESCE(w.wait_ms, 0)",
+            "COALESCE(w.wait_ms_ever, 0)",
+        ),
+        _ => (String::new(), String::new(), "r.amount", "r.amount_ever"),
+    };
+    let forced = if server.replicas_apart() { fill(texts::PAGE_PLANS_FORCED_BY_REPLICA, db, server, &[]) } else { "p.is_forced_plan".to_string() };
+    let with = [
+        ("when", when.as_str()),
+        ("query", number.as_str()),
+        ("sums", sums.as_str()),
+        ("waits", waits.as_str()),
+        ("waits join", join.as_str()),
+        ("amount", amount),
+        ("ever", ever),
+        ("average", average),
+        ("y", ask.measure.history_column()),
+        ("max", max.as_str()),
+        ("took", took),
+        ("forced", forced.as_str()),
+    ];
+    fill(texts::PAGE_PLANS, db, server, &with)
 }
 
 /// What a wait category of the store means, and where to look next, in a line.
@@ -287,7 +359,7 @@ pub fn wait_guide(category: &str) -> Option<&'static str> {
         "SQL CLR" => "ran .NET code inside the server",
         "Mirroring" => "waited for database mirroring",
         "Transaction" => "waited on a transaction's own bookkeeping, or on a distributed transaction",
-        "Idle" => "a thread with nothing to do",
+        "Idle" => "a thread had nothing to do",
         "Preemptive" => "called out of the server: the operating system, a linked server, an extended procedure",
         "Service Broker" => "waited for Service Broker",
         "Tran Log IO" => "waited for its changes to be written to the log on disk",
@@ -343,6 +415,7 @@ mod tests {
                         out.push((format!("list {name}"), list_text(db, server, a)));
                         out.push((format!("history {name}"), history_text(db, 42, server, a)));
                         out.push((format!("waits {name}"), waits_text(db, 42, server, a)));
+                        out.push((format!("plans {name}"), plans_text(db, 42, server, a)));
                     }
                 }
             }
@@ -361,7 +434,7 @@ mod tests {
                 assert_eq!(batches(Dialect::Mssql, &sql).len(), 1, "{title}");
                 assert_eq!(reads(&sql), Some(Named::Database(db.to_string())), "{title}: {sql}");
                 assert_eq!(sql.matches('{').count(), sql.matches("{query} Ä").count(), "{title}: {sql}");
-                if !title.starts_with("list") {
+                if !title.starts_with("list") && !title.starts_with("plans") {
                     let render = Render::from_sql(Engine::Mssql, &sql).unwrap_or_else(|| panic!("{title}: no hint in {sql}"));
                     assert!(render.title.is_some(), "{title}");
                 }
@@ -423,6 +496,78 @@ mod tests {
         // An older server has no variants: the waits' own statement loses them too.
         let old = list_text("shop", Server { major: 14, ..OLD }, ask(DAY, Measure::Waits, None));
         assert!(!old.contains("variant"), "{old}");
+    }
+
+    const IN_A_GROUP: Server = Server { major: 16, azure: false, current: false, sees_waiting: true, replica: Replica::Primary };
+
+    /// The names of the columns of a text's result: of the last SELECT that starts a line.
+    fn columns(sql: &str) -> Vec<String> {
+        let at = sql.rfind("\nSELECT ").expect("a SELECT of its own") + "\nSELECT ".len();
+        let list = &sql[at..at + sql[at..].find("\nFROM ").expect("its FROM")];
+        let (mut depth, mut from, mut items) = (0, 0, Vec::new());
+        for (i, c) in list.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    items.push(&list[from..i]);
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+        items.push(&list[from..]);
+        items.iter().map(|item| item.trim().rsplit([' ', '.']).next().unwrap_or_default().to_string()).collect()
+    }
+
+    /// The plans have the measure's columns, a replica's only where replicas are told apart, and
+    /// the XML last; the largest run only where the store has it.
+    #[test]
+    fn the_plans_have_the_measure_s_columns() {
+        for server in [new(), OLD, IN_A_GROUP] {
+            for m in Measure::ALL.into_iter().filter(|m| m.refused(server).is_none()) {
+                let mut want = vec!["query_id", "plan_id"];
+                want.extend(server.replicas_apart().then_some("replica"));
+                want.extend(["runs", m.history_column()]);
+                want.extend(m.max_column());
+                want.push("avg_ever");
+                if m != Measure::Duration {
+                    want.extend(["avg_ms", "avg_ms_ever"]);
+                }
+                want.extend(["forced", "parallel", "first_run", "last_run", "query_plan"]);
+                let sql = plans_text("shop", 7, server, ask(DAY, m, Some(WINDOW)));
+                assert_eq!(columns(&sql), want, "{server:?} {m:?}: {sql}");
+                assert!(sql.ends_with(&format!("\nORDER BY CASE WHEN r.runs > 0 THEN 0 ELSE 1 END, {}, avg_ever, p.plan_id", m.history_column())), "{sql}");
+                assert_eq!(sql.contains("query_store_wait_stats"), m == Measure::Waits, "{m:?}");
+                assert_eq!(sql.matches('(').count(), sql.matches(')').count(), "{sql}");
+                assert_eq!(sql.contains("variant"), server.has_variants(), "{sql}");
+                assert_eq!(sql.contains("replica"), server.replicas_apart(), "{sql}");
+            }
+        }
+        // Each replica's waits are its own.
+        let waits = plans_text("shop", 7, IN_A_GROUP, ask(DAY, Measure::Waits, None));
+        assert!(waits.contains("\n           AND w.replica_group_id = r.replica_group_id\n"), "{waits}");
+        let max: Vec<Option<&str>> = Measure::ALL.iter().map(|m| m.max_column()).collect();
+        assert_eq!(max, [Some("max_ms"), Some("max_cpu_ms"), Some("max_pages"), None]);
+        assert_eq!(Measure::ALL.map(Measure::is_time), [true, true, false, true]);
+    }
+
+    /// The plans count the hours the list and the waits count, and leave none of the query's out:
+    /// the hours stand in no WHERE, only beside each interval. The range can be picked anew.
+    #[test]
+    fn the_plans_ask_for_the_hours_of_the_list() {
+        for m in Measure::ALL {
+            for window in [None, Some(WINDOW)] {
+                let a = ask(DAY, m, window);
+                let (plans, when) = (plans_text("shop", 7, new(), a), a.when());
+                for sql in [list_text("shop", new(), a), waits_text("shop", 7, new(), a)] {
+                    assert!(sql.contains(&format!("WHERE {when}")), "{m:?}: {sql}");
+                }
+                assert!(plans.contains(&format!("CASE WHEN {when} THEN 1 ELSE 0 END AS asked")), "{m:?}: {plans}");
+                assert_eq!(plans.matches(&when).count(), 1, "{m:?}: {plans}");
+                assert_eq!(range_of(&plans), Some(if window.is_some() { InText::Own } else { InText::Last(DAY) }), "{m:?}: {plans}");
+            }
+        }
     }
 
     /// The list says what marks a row: its plans and its timeouts; the replicas' share where they

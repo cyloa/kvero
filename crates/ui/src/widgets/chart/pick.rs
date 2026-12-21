@@ -4,9 +4,10 @@
 //! a bar or a wedge is drawn, which drawing shares. With panels, the pointer picks in the
 //! panel it is over; on a pie, in the ring.
 
-use super::axis::{self, grouped};
+use super::axis;
 use super::layout::Body;
-use super::{Chart, ChartKind, PointRef, Pt, Stack, XScale};
+use super::{Chart, ChartAction, ChartKind, PointRef, Pt, Stack, XScale};
+use crate::widgets::Reply;
 
 /// Pixels further off a chart than any chart is wide: a position beyond is drawn here, which
 /// is as far off as it, and its sums stay far from overflowing an `i32`.
@@ -146,6 +147,7 @@ impl Chart {
     /// Puts the series `d` further down the legend in focus (Up, Down), on its point nearest
     /// the crosshair's x. Whether it moved.
     pub fn step_series(&mut self, d: isize) -> bool {
+        self.pointer.anchor = None;
         // A pie's slices are one series.
         if !self.data.kind.has_axes() || d == 0 {
             return false;
@@ -185,14 +187,33 @@ impl Chart {
     /// Puts the keyboard's crosshair on `to`, the pointer's going until the pointer moves.
     /// Whether that changed what shows.
     fn go(&mut self, to: Option<Pt>) -> bool {
+        self.pointer.anchor = None;
         let Some(to) = to else { return false };
         let changed = self.pointer.cursor != Some(to) || self.pointer.hover.is_some();
-        self.pointer.cursor = Some(to);
+        self.set_cursor(Some(to));
         self.pointer.hover = None;
         if self.panels_on() {
             self.show_panel_of(to.series);
         }
         changed
+    }
+
+    /// Picks with the keys on a chart that picks ([`Chart::set_picks`]): the point under the
+    /// crosshair (`d` 0), or with the crosshair moved `d` points on, everything from where the
+    /// first such move started, its own point with it, to there. The crosshair is the one that
+    /// shows, but the keyboard's while a pick is extended, whatever the pointer has come over
+    /// since. Without one the key only puts it where a plain arrow does.
+    pub(super) fn pick_by_key(&mut self, d: isize) -> Reply<ChartAction> {
+        let anchor = self.pointer.anchor;
+        let from = if anchor.is_some() { self.pointer.cursor } else { self.pointer.hover.or(self.pointer.cursor) };
+        let Some(from) = from else { return Reply::changed(self.step(if d < 0 { -1 } else { 1 })) };
+        let x_of = |chart: &Chart, p: Pt| chart.data.series[p.series].xs[p.index];
+        let anchor = anchor.filter(|_| d != 0).unwrap_or_else(|| x_of(self, from));
+        self.go(Some(from));
+        self.step(d);
+        self.pointer.anchor = (d != 0).then_some(anchor);
+        let to = x_of(self, self.pointer.cursor.unwrap_or(from));
+        self.picked_range(anchor, to).map_or(Reply::Redraw, |(from, to)| Reply::Action(ChartAction::Picked { from, to }))
     }
 
     /// The first (or `last`) point with a value of `series`, or of the first series shown, in
@@ -347,7 +368,7 @@ impl Chart {
         };
         let row = |s: usize, i: usize| {
             let v = self.data.series[s].ys[i];
-            let mut value = grouped(v);
+            let mut value = self.value_text(v);
             // Stacked to 100%, a series' share of its slot is its stack's height.
             if let (Stack::Percent, Some(slots), Some(stack)) = (self.stack(), &self.model.slots, self.stacks.get(s).and_then(Option::as_ref)) {
                 let j = slots.of[s][i] as usize;
@@ -398,8 +419,8 @@ impl Chart {
         let was = prev.ys[i];
         let change = if was != 0.0 && v.is_finite() { format!(" · {}", axis::signed_percent((v - was) / was.abs() * 100.0)) } else { String::new() };
         if self.model.previous.name.is_some() {
-            return Some(format!("{} {}{change}", self.previous_label(&prev.label), grouped(was)));
+            return Some(format!("{} {}{change}", self.previous_label(&prev.label), self.value_text(was)));
         }
-        Some(format!("before {}{change}", grouped(was)))
+        Some(format!("before {}{change}", self.value_text(was)))
     }
 }

@@ -10,18 +10,25 @@
 //! Items with a kind (the switcher's connections) are laid out in columns, each starting at the
 //! same place on every row so the eye runs down them: the dot, the text, the tag, the kind and
 //! the secondary text, which is cut in the middle so both of its ends show. Their widths come
-//! from all the items, so they stay put while the query narrows the list. Other items show
-//! their secondary text at the right.
+//! from all the items, so they stay put while the query narrows the list. A palette whose
+//! secondary texts are sentences (the questions of the Query Store's list) is laid out the same
+//! way without a kind, each sentence cut at its end ([`Palette::set_sentences`]). Other items
+//! show their secondary text at the right.
+//!
+//! A heading can stand over the query and stays while it is typed ([`Palette::set_heading`]):
+//! what the items are about, and what there is to know of it.
 
 use super::list::{ListAction, Look, Rows};
 use super::textfield::{FieldAction, TextField};
 use super::{Host, Input, Marked, Reply, Ui, chip, chip_width, dot, draw_marked, key_footer, marked_width, panel};
 use crate::canvas::{Canvas, Rect};
 use crate::fuzzy::Matcher;
+use crate::icons::{self, Icon};
 use crate::metrics::{
-    DOT_SIZE, FOOTER_HEIGHT, GAP, ITEM_INSET, PALETTE_ROW_HEIGHT, PANEL_RADIUS, POPUP_PAD, QUERY_ROW, ROW_PAD, SWITCHER_TOP, SWITCHER_WIDTH, TEXT_INSET,
+    DOT_SIZE, FOOTER_HEIGHT, GAP, ITEM_INSET, LINE_GAP, PALETTE_ROW_HEIGHT, PANE_PAD, PANEL_RADIUS, POPUP_PAD, QUERY_ROW, ROW_PAD, SWITCHER_TOP,
+    SWITCHER_WIDTH, TEXT_INSET,
 };
-use crate::text::Face;
+use crate::text::{Face, Span, wrap};
 use crate::theme::Swatch;
 use crate::window::{Key, NamedKey};
 
@@ -34,13 +41,16 @@ const MARGIN: f32 = 16.0;
 const QUERY_INSET: f32 = 14.0;
 /// Rows shown at most.
 const MAX_ROWS: usize = 10;
+/// Lines a heading takes at most: the last one is cut.
+const HEADING_LINES: usize = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaletteItem {
     /// What is shown, and matched. A line cut from a longer text can be found by the rest too
     /// ([`Palette::set_found_past`]).
     pub text: String,
-    /// Shown dim at the right (a connection's host and database).
+    /// Shown quieter than the text, at the right or in a column of its own (a connection's host
+    /// and database, the question a ready query answers).
     pub secondary: String,
     pub color: Option<u32>,
     /// Matched too but not shown (a connection's group, host and database), so a query can
@@ -52,6 +62,9 @@ pub struct PaletteItem {
     /// A short word in a column of its own before the secondary text (a connection's engine).
     /// Items that have one are laid out in columns.
     pub kind: String,
+    /// An icon at the row's right end, in a palette laid out in columns (a ready query that
+    /// opens as a chart): it takes room from its own row only.
+    pub mark: Option<Icon>,
     /// It cannot be used now, and its secondary text says why: drawn faint. It can be chosen
     /// all the same, for the caller to say so.
     pub dim: bool,
@@ -59,7 +72,16 @@ pub struct PaletteItem {
 
 impl PaletteItem {
     pub fn new(text: &str, secondary: &str) -> PaletteItem {
-        PaletteItem { text: text.into(), secondary: secondary.into(), color: None, extra: String::new(), tag: None, kind: String::new(), dim: false }
+        PaletteItem {
+            text: text.into(),
+            secondary: secondary.into(),
+            color: None,
+            extra: String::new(),
+            tag: None,
+            kind: String::new(),
+            mark: None,
+            dim: false,
+        }
     }
 }
 
@@ -82,21 +104,25 @@ const TEXT_COLUMN: f32 = 0.4;
 /// The least room the secondary text keeps in columns: below it the kind's column goes first.
 const DETAIL_LEAST: f32 = 120.0;
 
-/// Where the columns of items with a kind start, as offsets from the row's inner left edge,
-/// from the widths of all the items.
+/// Where the columns of a row start, as offsets from the row's inner left edge, from the widths
+/// of all the items. The kind's is -1 where no item has one, or the palette has no room for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Columns {
     text: i32,
     tag: i32,
     kind: i32,
     detail: i32,
+    /// The secondary texts are sentences, read from their start and cut at their end; else both
+    /// ends of one say something, and it is cut in the middle.
+    sentences: bool,
 }
 
 impl Columns {
     /// The columns for `items` in rows `w` wide (inside their padding), or `None` when no item
-    /// has a kind. A dot's place is kept on every row once one has a dot, so the texts line up.
-    fn of(ui: &mut Ui, items: &[PaletteItem], w: i32) -> Option<Columns> {
-        if items.iter().all(|it| it.kind.is_empty()) {
+    /// has a kind and their secondary texts are no `sentences`. A dot's place is kept on every
+    /// row once one has a dot, so the texts line up.
+    fn of(ui: &mut Ui, items: &[PaletteItem], w: i32, sentences: bool) -> Option<Columns> {
+        if !sentences && items.iter().all(|it| it.kind.is_empty()) {
             return None;
         }
         let gap = ui.px(DETAIL_GAP);
@@ -108,17 +134,18 @@ impl Columns {
         let tag = text + text_w + gap;
         let kind = if tag_w > 0 { tag + tag_w + gap } else { tag };
         // A narrow palette gives up the kind's column before the secondary text's room.
-        let detail = if w - (kind + kind_w + gap) >= ui.px(DETAIL_LEAST) { kind + kind_w + gap } else { kind };
-        Some(Columns { text, tag, kind: if detail > kind { kind } else { -1 }, detail })
+        let detail = if kind_w > 0 && w - (kind + kind_w + gap) >= ui.px(DETAIL_LEAST) { kind + kind_w + gap } else { kind };
+        Some(Columns { text, tag, kind: if detail > kind { kind } else { -1 }, detail, sentences })
     }
 }
 
 /// Draws one result in its row `r` in `cols`: the dot, the text with its `marks`, the tag, the
-/// kind and the secondary text, the last two brighter in the cursor's row (`lit`).
+/// kind, the secondary text and the mark, the kind and the mark brighter in the cursor's row
+/// (`lit`).
 fn draw_columns(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &[usize], lit: bool, cols: Columns) {
     let t = ui.theme;
     let pad = ui.px(ITEM_INSET);
-    let (x0, right) = (r.x + pad, r.right() - pad);
+    let (x0, mut right) = (r.x + pad, r.right() - pad);
     if let Some(color) = it.color {
         dot(c, ui, r, x0, DOT_SIZE, color, true);
     }
@@ -134,9 +161,14 @@ fn draw_columns(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &
         let w = cols.detail - cols.kind - ui.px(DETAIL_GAP);
         ui.text.draw(c, (x0 + cols.kind, ui.text_y(r, Face::MonoTiny)), &it.kind, Face::MonoTiny, kind_color, w);
     }
+    if let Some(icon) = it.mark {
+        right -= icons::side(ui);
+        icons::draw_in(c, ui, icon, r, right, kind_color);
+        right -= ui.px(GAP);
+    }
     let room = right - (x0 + cols.detail);
     if room > 0 && !it.secondary.is_empty() {
-        let shown = ui.text.fit_middle(&it.secondary, Face::Small, room).into_owned();
+        let shown = if cols.sentences { it.secondary.as_str().into() } else { ui.text.fit_middle(&it.secondary, Face::Small, room) };
         ui.text.draw(c, (x0 + cols.detail, ui.text_y(r, Face::Small)), &shown, Face::Small, detail_color, room);
     }
 }
@@ -174,7 +206,38 @@ fn draw_item(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &[us
     }
 }
 
+/// The heading over the query ([`Palette::set_heading`]).
+struct Heading {
+    title: String,
+    note: String,
+    warns: bool,
+}
+
+impl Heading {
+    /// The heading as it stands in lines `w` wide, `HEADING_LINES` at most, each with where its
+    /// note starts. The title takes a line at most, cut in the middle, so that a long name
+    /// leaves the note its line; what is too long for the last line is still in it, to be cut as
+    /// it is drawn.
+    fn lines(&self, ui: &mut Ui, w: i32) -> Vec<(String, usize)> {
+        // The dot stays with the title: no line starts with it.
+        let dot = "\u{a0}·";
+        let room = w - ui.text.measure(dot, Face::Small).ceil() as i32;
+        let title = ui.text.fit_middle(&self.title, Face::Small, room).into_owned();
+        let whole = if self.note.is_empty() { title.clone() } else { format!("{title}{dot} {}", self.note) };
+        let mut lines = wrap(ui.text, &whole, Face::Small, w);
+        if lines.len() > HEADING_LINES {
+            lines.truncate(HEADING_LINES);
+            lines[HEADING_LINES - 1].end = whole.len();
+        }
+        lines.into_iter().map(|l| (whole[l.clone()].to_string(), title.len().clamp(l.start, l.end) - l.start)).collect()
+    }
+}
+
 pub struct Palette {
+    /// What stands over the query, if anything.
+    heading: Option<Heading>,
+    /// The secondary texts are sentences in a column of their own.
+    sentences: bool,
     field: TextField,
     items: Vec<PaletteItem>,
     ranked: Vec<(usize, Vec<usize>)>,
@@ -199,6 +262,8 @@ impl Palette {
         field.set_placeholder(placeholder);
         field.set_face(Face::Large);
         let mut p = Palette {
+            heading: None,
+            sentences: false,
             field,
             items,
             ranked: Vec::new(),
@@ -216,6 +281,24 @@ impl Palette {
     /// The keys under the list, each with what it does.
     pub fn set_footer(&mut self, keys: &[(&str, &str)]) {
         self.footer = keys.iter().map(|(k, w)| (k.to_string(), w.to_string())).collect();
+    }
+
+    /// A heading over the query, which stays while it is typed: `title` says what the items are
+    /// about, and `note`, if it is not empty, what there is to know of it, in the theme's
+    /// warning colour if it `warns`. It wraps to a second line, which is cut with an ellipsis.
+    pub fn set_heading(&mut self, title: &str, note: &str, warns: bool) {
+        self.heading = Some(Heading { title: title.into(), note: note.into(), warns });
+    }
+
+    /// The heading's title, its note, and whether that warns.
+    pub fn heading(&self) -> Option<(&str, &str, bool)> {
+        self.heading.as_ref().map(|h| (h.title.as_str(), h.note.as_str(), h.warns))
+    }
+
+    /// The items' secondary texts are sentences: they stand in a column of their own after the
+    /// texts, whether or not an item has a kind, and one that is too long is cut at its end.
+    pub fn set_sentences(&mut self) {
+        self.sentences = true;
     }
 
     /// The items whose whole text, with their extra words, holds the characters of `query` in
@@ -364,25 +447,41 @@ impl Palette {
     }
 
     /// Draws the palette over `window`, 64 from its top: the overlay recipe (raised, a
-    /// `line_strong` border, corners of 8, the shadow), the query as its top row with a rule
-    /// under it, the list inset 4, and the keys at the bottom.
+    /// `line_strong` border, corners of 8, the shadow), the heading if it has one, the query as
+    /// its top row with a rule under it, the list inset 4, and the keys at the bottom.
     pub fn draw(&mut self, c: &mut Canvas, ui: &mut Ui, window: Rect) {
         let t = ui.theme;
         let was = c.narrow_clip(window);
         let w = ui.px(SWITCHER_WIDTH).min(window.w - ui.px(2.0 * MARGIN));
         let field_h = QUERY_ROW.height(ui);
         let (inset, row_h, foot_h) = (ui.px(POPUP_PAD), Palette::row_h(ui), ui.px(FOOTER_HEIGHT));
-        let shown = self.ranked.len().clamp(1, MAX_ROWS) as i32;
-        let h = field_h + 1 + 2 * inset + shown * row_h + foot_h;
+        let mut shown = self.ranked.len().clamp(1, MAX_ROWS) as i32;
+        // The heading, over the text of the query.
+        let head_x = ui.px(QUERY_INSET + TEXT_INSET);
+        let head = self.heading.as_ref().map_or(Vec::new(), |h| h.lines(ui, w - 2 * head_x));
+        let (head_line, head_pad) = (ui.line_h(Face::Small) + ui.px(LINE_GAP), ui.px(PANE_PAD));
+        let head_h = if head.is_empty() { 0 } else { head_pad + head.len() as i32 * head_line };
+        let around = head_h + field_h + 1 + 2 * inset + foot_h;
+        if head_h > 0 {
+            // It takes its room from the rows where the window is short.
+            shown = shown.min((window.h - around) / row_h).max(1);
+        }
+        let h = around + shown * row_h;
         let y = window.y + ui.px(SWITCHER_TOP).min((window.h - h).max(0) / 2);
         let p = Rect::new(window.x + (window.w - w) / 2, y, w, h);
         self.panel = p;
         panel(c, ui, p, PANEL_RADIUS * ui.scale);
-        let query = Rect::new(p.x + ui.px(QUERY_INSET), p.y + 1, p.w - ui.px(2.0 * QUERY_INSET), field_h - 1);
+        let note = if self.heading.as_ref().is_some_and(|h| h.warns) { t.warn } else { t.fg_muted };
+        for (i, (line, at)) in (0..).zip(&head) {
+            let spans = if *at < line.len() { vec![Span::new(*at..line.len(), Face::Small, 1)] } else { Vec::new() };
+            ui.text.draw_spans(c, (p.x + head_x, p.y + head_pad + i * head_line), line, Face::Small, &spans, &[t.fg, note], w - 2 * head_x);
+        }
+        let top = p.y + head_h;
+        let query = Rect::new(p.x + ui.px(QUERY_INSET), top + 1, p.w - ui.px(2.0 * QUERY_INSET), field_h - 1);
         self.field.set_plain(t.raised);
         self.field.draw(c, ui, query);
-        c.fill(Rect::new(p.x + 1, p.y + field_h, p.w - 2, 1), t.line);
-        let list = Rect::new(p.x + inset, p.y + field_h + 1 + inset, p.w - 2 * inset, shown * row_h);
+        c.fill(Rect::new(p.x + 1, top + field_h, p.w - 2, 1), t.line);
+        let list = Rect::new(p.x + inset, top + field_h + 1 + inset, p.w - 2 * inset, shown * row_h);
         self.draw_results(c, ui, list, row_h);
         let foot = Rect::new(p.x + 1, p.bottom() - foot_h, p.w - 2, foot_h - 1);
         let keys: Vec<(&str, &str)> = self.footer.iter().map(|(k, w)| (k.as_str(), w.as_str())).collect();
@@ -414,7 +513,7 @@ impl Palette {
             c.set_clip(was);
         }
         let look = Look { focused: true, inset: 0.0, gap: true, marked: None };
-        let cols = Columns::of(ui, &self.items, r.w - 2 * ui.px(ITEM_INSET));
+        let cols = Columns::of(ui, &self.items, r.w - 2 * ui.px(ITEM_INSET), self.sentences);
         let (items, ranked) = (&self.items, &self.ranked);
         self.rows.draw_with(c, ui, look, |c, ui, i, rr, lit| {
             let (k, marks) = &ranked[i];
@@ -600,22 +699,104 @@ mod tests {
         let item = |name: &str, kind: &str, color: Option<u32>| PaletteItem { kind: kind.into(), color, ..PaletteItem::new(name, "10.0.4.12 · erp") };
         let tag = Some(("staging".to_string(), theme.dev.tinted()));
         let items = vec![item("ERP", "mssql", Some(theme.red)), PaletteItem { tag, ..item("Bookings TEST", "postgres", None) }];
-        let cols = Columns::of(&mut ui, &items, 560).expect("columns");
+        let cols = Columns::of(&mut ui, &items, 560, false).expect("columns");
         let gap = ui.px(DETAIL_GAP);
         assert_eq!(cols.text, ui.px(DOT_SIZE + GAP), "the dot's place, also on the row without one");
         assert_eq!(cols.tag, cols.text + ui.text.measure("Bookings TEST", Face::Sans).ceil() as i32 + gap, "after the widest text");
         assert_eq!(cols.kind, cols.tag + chip_width(&mut ui, "staging", Face::Tiny) + gap);
         assert_eq!(cols.detail, cols.kind + ui.text.measure("postgres", Face::MonoTiny).ceil() as i32 + gap);
         let long = vec![item(&"Monthly reporting warehouse ".repeat(4), "mssql", None)];
-        assert_eq!(Columns::of(&mut ui, &long, 560).unwrap().tag, (560.0 * TEXT_COLUMN) as i32 + gap, "a long text is cut");
-        let narrow = Columns::of(&mut ui, &items, 300).unwrap();
+        assert_eq!(Columns::of(&mut ui, &long, 560, false).unwrap().tag, (560.0 * TEXT_COLUMN) as i32 + gap, "a long text is cut");
+        let narrow = Columns::of(&mut ui, &items, 300, false).unwrap();
         assert_eq!((narrow.kind, narrow.detail), (-1, cols.kind), "no room for the kind's column");
-        assert_eq!(Columns::of(&mut ui, &[PaletteItem::new("shop-pg", "postgres")], 560), None);
+        assert_eq!(Columns::of(&mut ui, &[PaletteItem::new("shop-pg", "postgres")], 560, false), None);
         // Drawn in a window too narrow for the panel's width.
         let mut p = Palette::new(items, "");
         let mut buf = vec![0u32; 320 * 600];
         p.draw(&mut Canvas::new(&mut buf, 320, 600), &mut ui, Rect::new(0, 0, 320, 600));
         assert_eq!(p.results().count(), 2);
+    }
+
+    /// Sentences stand in a column after the widest text though no item has a kind, and a mark
+    /// takes room from its own row only, not from the column.
+    #[test]
+    fn sentences_in_a_column() {
+        let (Some(mut text), theme) = (Text::for_test(14.0), Theme::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let load = PaletteItem { mark: Some(Icon::ChartColumn), ..PaletteItem::new("Load over time", "When was the server busy?") };
+        let items = vec![load, PaletteItem::new("Slowest queries by average", "What takes the longest each time?")];
+        let cols = Columns::of(&mut ui, &items, 560, true).expect("columns");
+        let after = ui.text.measure("Slowest queries by average", Face::Sans).ceil() as i32 + ui.px(DETAIL_GAP);
+        assert_eq!((cols.text, cols.kind, cols.detail), (0, -1, after));
+        assert_eq!(Columns::of(&mut ui, &items, 560, false), None);
+
+        // The marked row is drawn as the same row without its mark, but for its right end.
+        let (w, h) = (560usize, 32usize);
+        let mut draw = |it: &PaletteItem| {
+            let mut buf = vec![0u32; w * h];
+            draw_columns(&mut Canvas::new(&mut buf, w as i32, h as i32), &mut ui, Rect::new(0, 0, w as i32, h as i32), it, &[], false, cols);
+            buf
+        };
+        let (with, without) = (draw(&items[0]), draw(&PaletteItem { mark: None, ..items[0].clone() }));
+        let differ: Vec<usize> = (0..w * h).filter(|&i| with[i] != without[i]).map(|i| i % w).collect();
+        assert!(differ.iter().min().is_some_and(|&x| x >= w - 24), "{:?}", differ.iter().min());
+    }
+
+    /// A heading stands over the query and stays while it is typed, its note in the warning
+    /// colour if it warns. It takes a second line where it needs one, and in a short window its
+    /// room comes from the rows. A palette without one is as it was.
+    #[test]
+    fn a_heading_over_the_query() {
+        let (Some(mut text), theme, mut host) = (Text::for_test(14.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let items: Vec<PaletteItem> = (0..20).map(|i| PaletteItem::new(&format!("question {i}"), "")).collect();
+        let note = "Not recording: full";
+        let palette = |heading: Option<(&str, bool)>| {
+            let mut p = Palette::new(items.clone(), "Find a question…");
+            if let Some((title, warns)) = heading {
+                p.set_heading(title, note, warns);
+            }
+            p
+        };
+        let draw = |ui: &mut Ui, p: &mut Palette, (w, h): (i32, i32)| {
+            let mut buf = vec![0u32; (w * h) as usize];
+            p.draw(&mut Canvas::new(&mut buf, w, h), ui, Rect::new(0, 0, w, h));
+            (buf, p.panel, p.rows.rect())
+        };
+        let (_, plain, list) = draw(&mut ui, &mut palette(None), (800, 600));
+        assert_eq!(palette(None).heading(), None);
+        let mut p = palette(Some(("Query Store of shop", true)));
+        let (warns, one, under) = draw(&mut ui, &mut p, (800, 600));
+        let line = ui.line_h(Face::Small) + ui.px(LINE_GAP);
+        let head = ui.px(PANE_PAD) + line;
+        assert_eq!((one.y, one.h, under.y, under.h), (plain.y, plain.h + head, list.y + head, list.h));
+
+        // Only the heading differs in a note that does not warn.
+        let (calm, ..) = draw(&mut ui, &mut palette(Some(("Query Store of shop", false))), (800, 600));
+        let rows: Vec<i32> = (0..warns.len()).filter(|&i| warns[i] != calm[i]).map(|i| i as i32 / 800).collect();
+        assert!(!rows.is_empty() && rows.iter().all(|y| (one.y..one.y + head).contains(y)), "{rows:?}");
+        for ch in ["1", "9"] {
+            p.handle(&mut ui, &mut host, &Input::typed(ch));
+        }
+        assert_eq!(p.heading(), Some(("Query Store of shop", note, true)));
+        let (_, typed, _) = draw(&mut ui, &mut p, (800, 600));
+        assert_eq!(typed.h, one.h - 9 * Palette::row_h(&ui), "one result, under the heading still");
+
+        let note = "Not recording: full (1,000 of 1,000 MB), since 2026-12-18 14:00 UTC";
+        // A long name takes a line at most and leaves the note its own, whole where it fits.
+        let long = Heading { title: format!("Query Store of {}", "sales_archive_".repeat(9)), note: note.into(), warns: true };
+        let lines = long.lines(&mut ui, 556);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].0.starts_with("Query Store of sales") && lines[0].0.contains('…') && lines[0].0.ends_with('·'), "{lines:?}");
+        assert_eq!(lines[1], (note.to_string(), 0));
+        // One that needs a third line keeps the rest in its second, which is cut as it is drawn.
+        let longer = Heading { note: [note; 3].join("; "), ..long };
+        let lines = longer.lines(&mut ui, 556);
+        assert_eq!((lines.len(), lines[1].0.as_str()), (2, longer.note.as_str()));
+
+        // The smallest window: the footer is still in it, and the rows gave way.
+        let (_, small, few) = draw(&mut ui, &mut palette(Some(("Query Store of shop", true))), (480, 300));
+        assert!(small.y >= 0 && small.bottom() <= 300 && few.h >= 3 * Palette::row_h(&ui), "{small:?} {few:?}");
     }
 
     /// Items the caller found past their line count for the query they were found for: after

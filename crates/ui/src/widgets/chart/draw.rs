@@ -30,10 +30,12 @@ use super::clip::{self, Bounds};
 use super::layout::{Body, END_NAME_INSET, LEGEND_FACE, LEGEND_NUM, Map, NUM_FACE, TICK_FACE, TICK_LEN};
 use super::paint::Painter;
 use super::{Chart, ChartKind, Reduced, Reduction, XScale, reduce};
-use crate::canvas::{Canvas, Rect};
+use crate::canvas::{Canvas, Rect, blend};
 use crate::metrics::{GAP, MARK_GAP};
 use crate::text::Face;
+use crate::theme::{SERIES_CONTRAST, contrast};
 use crate::widgets::Ui;
+use std::collections::HashMap;
 
 /// Logical sizes: a series' line, a point's dot on a line with few points, a scatter chart's
 /// dot (and when there are many), the run before's line.
@@ -58,8 +60,15 @@ const STACK_BASE: u32 = 150;
 pub(super) const SCATTER_ALPHA: u32 = 160;
 /// The run before's line (of 255).
 const PREVIOUS_ALPHA: u32 = 120;
-/// How far the background washes over the plot under a series singled out (of 255).
+/// How far the background washes over the plot under a series in focus (of 255).
 const WASH: u32 = 175;
+/// The contrast with the background that a colour of [`SERIES_CONTRAST`] keeps under a series the
+/// caller chose, and how much more a stronger one keeps per step of its own above that: so the
+/// others stay to be read (2.0 to 2.5 on Mocha and Latte), and none comes near the chosen one's
+/// 3.0 or more. One wash for all would have to choose: enough of it to keep the strongest colours
+/// back takes the weakest down to 1.7, and with those at 2.0 the strongest have 3.4.
+const QUIET: f64 = 2.0;
+const QUIET_MORE: f64 = 0.15;
 /// The overview's line is reduced to this many columns, whatever its width, so a zoom of any
 /// size finds it made.
 const OVERVIEW_COLUMNS: i64 = 1024;
@@ -265,23 +274,28 @@ impl Chart {
     /// The picture washed towards the background over the plot (and the names at the lines'
     /// ends), with series `s` drawn again over it, a little thicker, and its name at its
     /// line's end in bold: made once per picture and series singled out, so a pointer moving
-    /// along a series costs a copy of it.
+    /// along a series costs a copy of it. Under a series the caller chose the wash is lighter
+    /// ([`quieten`]) than under the one in focus.
     pub(super) fn wash(&mut self, ui: &mut Ui, s: usize) {
-        let picture = self.drawn;
-        if self.washed.is_for(&(picture, s)) && self.washed.len() == self.image.len() {
+        let (picture, focus) = (self.drawn, self.focus().is_some());
+        if self.washed.is_for(&(picture, s, focus)) && self.washed.len() == self.image.len() {
             return;
         }
         let (w, h) = self.layout.size;
         // The wash alone, kept per picture: moving to another series copies it.
-        if !self.wash_base.is_for(&picture) || self.wash_base.len() != self.image.len() {
+        if !self.wash_base.is_for(&(picture, focus)) || self.wash_base.len() != self.image.len() {
             let mut r = self.marks_rect(None, ui);
             if self.layout.axes().end_names > 0 {
                 r.w = (self.layout.plot.right() + self.layout.axes().end_names - r.x).max(r.w);
             }
             let mut base = std::mem::take(self.wash_base.value_mut());
             base.clone_from(&self.image);
-            Canvas::new(&mut base, w, h).fill_a(r, ui.theme.bg, WASH);
-            self.wash_base.set(picture, base);
+            if focus {
+                Canvas::new(&mut base, w, h).fill_a(r, ui.theme.bg, WASH);
+            } else {
+                quieten(&mut base, w, r.intersect(&Rect::new(0, 0, w, h)), ui.theme.bg);
+            }
+            self.wash_base.set((picture, focus), base);
         }
         let mut washed = std::mem::take(self.washed.value_mut());
         washed.clone_from(&self.wash_base);
@@ -308,7 +322,7 @@ impl Chart {
             c.fill(Rect::new(l.plot.right() + ui.px(2.0), y - lh / 2, ax.end_names - ui.px(2.0), lh), ui.theme.bg);
             self.paint_end_name(&mut c, ui, s, y, (0, 0), true);
         }
-        self.washed.set((picture, s), washed);
+        self.washed.set((picture, s, focus), washed);
     }
 
     /// The chart's picture, the size of its rect, drawn in the buffer of the one before; what
@@ -718,6 +732,42 @@ pub(super) fn spread(items: &mut [(usize, i32)], gap: i32, top: i32, bottom: i32
             items.iter_mut().for_each(|i| i.1 += under);
         }
     }
+}
+
+/// Takes the pixels of `r`, which lies within the `w` pixels wide `image`, towards the background
+/// `bg`, each colour as far as [`quiet`] says.
+fn quieten(image: &mut [u32], w: i32, r: Rect, bg: u32) {
+    let mut made: HashMap<u32, u32> = HashMap::new();
+    // Most pixels are the colour of the one before.
+    let mut last = (bg, bg);
+    for y in r.y..r.bottom() {
+        for p in &mut image[(y * w + r.x) as usize..][..r.w.max(0) as usize] {
+            if *p != last.0 {
+                last = (*p, *made.entry(*p).or_insert_with(|| quiet(*p, bg)));
+            }
+            *p = last.1;
+        }
+    }
+}
+
+/// `color` taken towards the background `bg` until it has the contrast with it that [`QUIET`]
+/// and [`QUIET_MORE`] leave a series' colour; a fainter one, as the grid's or a mark's edge, half
+/// of what it has above none, which meets a series' where those start.
+pub(super) fn quiet(color: u32, bg: u32) -> u32 {
+    let own = contrast(color, bg);
+    let more = own - SERIES_CONTRAST;
+    let keep = if more > 0.0 { QUIET + more * QUIET_MORE } else { 1.0 + (own - 1.0) * (QUIET - 1.0) / (SERIES_CONTRAST - 1.0) };
+    // The furthest towards the background, in steps of the canvas's blend, that still has it.
+    let (mut near, mut far) = (0, 255);
+    while far - near > 1 {
+        let mid = (near + far) / 2;
+        if contrast(blend(color, bg, mid), bg) >= keep {
+            near = mid;
+        } else {
+            far = mid;
+        }
+    }
+    blend(color, bg, near)
 }
 
 /// The pixels of `r`, which lies within the `w` pixels wide `image`, row after row.

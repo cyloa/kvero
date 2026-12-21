@@ -346,7 +346,8 @@ pub(super) const STATE: &str = r#"SELECT o.actual_state_desc AS state, o.desired
        COALESCE(HAS_PERMS_BY_NAME(QUOTENAME({name}), 'DATABASE', 'VIEW DATABASE PERFORMANCE STATE'),
                 HAS_PERMS_BY_NAME(QUOTENAME({name}), 'DATABASE', 'VIEW DATABASE STATE')) AS may_read,
        COALESCE(HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'),
-                HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')) AS may_see_others
+                HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')) AS may_see_others,
+       o.interval_length_minutes AS interval_minutes
 FROM {db}.sys.database_query_store_options AS o"#;
 
 /// Which replica of an availability group this server is of the database: 0 where it is in none,
@@ -576,6 +577,64 @@ WHERE i.end_time > {since}
 GROUP BY i.start_time, r.plan_id
 ORDER BY i.start_time
 -- render timechart with (title="Average waiting by plan, all threads together, ms")"#;
+
+/// The page's plans of one query: what each did in the hours `{when}` says (`h.asked` is 1 for an
+/// interval in them, else 0) beside what it did ever, and per replica group where replicas are
+/// told apart. The numbers are added up by the plan's number, and its XML joined to the sums, as
+/// grouping by it would compare whole plans. `{sums}` and `{max}` are the measure's own, and
+/// `{took}` how long a run took where the measure is another; with the
+/// waits, which are in a view of their own, `{waits}` is [`PAGE_PLANS_WAITS`] and `{waits join}`
+/// [`PAGE_PLANS_WAITS_JOIN`].
+pub(super) const PAGE_PLANS: &str = r#"WITH h AS (
+    SELECT i.runtime_stats_interval_id, CASE WHEN {when} THEN 1 ELSE 0 END AS asked
+    FROM {db}.sys.query_store_runtime_stats_interval AS i
+), r AS (
+    SELECT rs.plan_id,
+           rs.replica_group_id,
+           SUM(h.asked * rs.count_executions) AS runs, SUM(rs.count_executions) AS runs_ever,{sums}
+           MIN(rs.first_execution_time) AS first_run, MAX(rs.last_execution_time) AS last_run
+    FROM {db}.sys.query_store_runtime_stats AS rs
+    JOIN h ON h.runtime_stats_interval_id = rs.runtime_stats_interval_id
+    JOIN {db}.sys.query_store_plan AS p ON p.plan_id = rs.plan_id
+    WHERE p.query_id IN (
+          SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
+          SELECT {query})
+    GROUP BY rs.plan_id
+             , rs.replica_group_id
+){waits}
+SELECT p.query_id, p.plan_id,
+       {replica r} AS replica,
+       r.runs, CAST({amount} / NULLIF(r.runs, 0) AS {average}) AS {y},{max} CAST({ever} / r.runs_ever AS {average}) AS avg_ever,{took}
+       {forced} AS forced, p.is_parallel_plan AS parallel, r.first_run, r.last_run, p.query_plan
+FROM r
+JOIN {db}.sys.query_store_plan AS p ON p.plan_id = r.plan_id{waits join}
+ORDER BY CASE WHEN r.runs > 0 THEN 0 ELSE 1 END, {y}, avg_ever, p.plan_id"#;
+
+/// What each plan of [`PAGE_PLANS`] waited for in the same hours and ever, all threads together,
+/// reckoned as in [`PAGE_HISTORY_WAITS`].
+pub(super) const PAGE_PLANS_WAITS: &str = r#", w AS (
+    SELECT ws.plan_id,
+           ws.replica_group_id,
+           CAST(SUM(h.asked * ws.total_query_wait_time_ms) AS float) AS wait_ms, CAST(SUM(ws.total_query_wait_time_ms) AS float) AS wait_ms_ever
+    FROM {db}.sys.query_store_wait_stats AS ws
+    JOIN h ON h.runtime_stats_interval_id = ws.runtime_stats_interval_id
+    JOIN {db}.sys.query_store_plan AS p ON p.plan_id = ws.plan_id
+    WHERE ws.wait_category_desc <> 'Parallelism'
+      AND p.query_id IN (
+          SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
+          SELECT {query})
+    GROUP BY ws.plan_id
+             , ws.replica_group_id
+)"#;
+
+/// A plan that waited for nothing has no row in [`PAGE_PLANS_WAITS`].
+pub(super) const PAGE_PLANS_WAITS_JOIN: &str = r#"
+LEFT JOIN w ON w.plan_id = r.plan_id
+           AND w.replica_group_id = r.replica_group_id"#;
+
+/// Whether a row of [`PAGE_PLANS`] is forced for its replica group, as in [`PLANS_BY_REPLICA`].
+pub(super) const PAGE_PLANS_FORCED_BY_REPLICA: &str = r#"CAST(CASE WHEN EXISTS (SELECT 1 FROM {db}.sys.query_store_plan_forcing_locations AS f WHERE f.plan_id = p.plan_id AND f.replica_group_id = r.replica_group_id)
+                   OR (r.replica_group_id = 1 AND p.is_forced_plan = 1) THEN 1 ELSE 0 END AS bit)"#;
 
 /// What one query waited for in the hours `{when}` says, by category, all threads together.
 pub(super) const PAGE_WAITS: &str = r#"SELECT w.wait_category_desc AS wait, CAST(SUM(w.total_query_wait_time_ms) / 1000.0 AS decimal(18, 3)) AS seconds

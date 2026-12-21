@@ -187,8 +187,8 @@ impl Chart {
         let color = self.item_color(t, s);
         let one = ui.px(1.0).max(1);
         let name = match r {
-            Reference::Value(_) => format!("{} · {}", r.label(), axis::grouped(v)),
-            _ => format!("{} {} · {}", r.label(), self.item_label(s), axis::rounded(v)),
+            Reference::Value(_) => format!("{} · {}", r.label(), self.value_text(v)),
+            _ => format!("{} {} · {}", r.label(), self.item_label(s), self.rounded_text(v)),
         };
         if ax.horizontal {
             if at < plot.x || at > plot.right() {
@@ -364,7 +364,7 @@ impl Chart {
         let at_cross = cross.filter(|_| self.data.kind.lines());
         let value_of = |item: usize| -> Option<String> {
             let (_, rows) = at_cross?;
-            Some(rows.iter().find(|r| r.item == item).map_or_else(|| "–".into(), |r| axis::grouped(r.v)))
+            Some(rows.iter().find(|r| r.item == item).map_or_else(|| "–".into(), |r| self.value_text(r.v)))
         };
         if let (Some(_), Some(x)) = (l.heading, at_cross.map(|c| c.0)) {
             let r = l.figure_at;
@@ -484,11 +484,11 @@ impl Chart {
             if let (Some(&first), Some(&last)) = (ys.first(), ys.last()) {
                 let avg = ys.iter().sum::<f64>() / ys.len() as f64;
                 let max = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                lines.push(format!("{}: avg {} · max {}", self.item_label(s), axis::rounded(avg), axis::grouped(max)));
+                lines.push(format!("{}: avg {} · max {}", self.item_label(s), self.rounded_text(avg), self.value_text(max)));
                 let change = if first != 0.0 {
                     format!("Δ {}", axis::signed_percent((last - first) / first.abs() * 100.0))
                 } else {
-                    format!("Δ {}", axis::rounded(last - first).replacen('-', "\u{2212}", 1))
+                    format!("Δ {}", self.change_text(last - first))
                 };
                 lines.push(format!("{change} · {what}"));
                 return lines;
@@ -509,7 +509,7 @@ impl Chart {
         let line_h = ui.line_h(face).max(ui.line_h(num)) + ui.px(SMALL_LINE_GAP);
         let side = ui.px(SWATCH);
         let bounds = self.rect;
-        let total = (self.stack() == Stack::Sum && rows.len() > 1).then(|| axis::grouped(rows.iter().map(|r| r.v).filter(|v| v.is_finite()).sum()));
+        let total = (self.stack() == Stack::Sum && rows.len() > 1).then(|| self.value_text(rows.iter().map(|r| r.v).filter(|v| v.is_finite()).sum()));
         // As many rows as the plot's height holds beside the heading and the total (one of
         // them giving way to "+N more" when not all fit), at most ten.
         let lines = (self.layout.plot.h - 2 * pad + ui.px(SMALL_LINE_GAP)) / line_h

@@ -70,6 +70,8 @@ pub struct Status {
     pub oldest_hours: Option<i64>,
     /// When the newest interval ended, UTC, as `2026-12-18 14:00`.
     pub newest: Option<String>,
+    /// How many minutes an interval is long, over which the store adds up a plan's runs.
+    pub interval_minutes: Option<u32>,
 }
 
 impl Status {
@@ -129,6 +131,7 @@ impl Status {
             may_see_others: false,
             oldest_hours: None,
             newest: None,
+            interval_minutes: None,
         }
     }
 
@@ -167,6 +170,7 @@ impl Status {
             may_see_others: if server.azure { may_read } else { num(10) == 1 },
             oldest_hours: None,
             newest: None,
+            interval_minutes: Some(small(11)).filter(|m| *m > 0),
         }
     }
 

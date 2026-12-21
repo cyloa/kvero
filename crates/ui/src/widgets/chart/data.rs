@@ -247,8 +247,13 @@ pub enum ChartAction {
     FigureMenu { at: (i32, i32) },
     /// A drag along x let go over the plot of a chart that picks ([`Chart::set_picks`]): the
     /// range of x it spans, `from` up to `to`. On columns it is the columns the drag covers the
-    /// middle of, from the first one's x to where the one after the last would stand.
+    /// middle of, from the first one's x to where the one after the last would stand. Picked with
+    /// the keys it is the same, from the point the pick started at to the crosshair's; for one
+    /// point of a line, `from` and `to` are its x.
     Picked { from: f64, to: f64 },
+    /// A click on legend item `item`, shown or hidden, of a chart whose legend chooses
+    /// ([`Chart::set_chooses`]): the caller makes it its choice.
+    Chosen { item: usize },
 }
 
 /// A point by its place in the chart's sorted series: series, then index.

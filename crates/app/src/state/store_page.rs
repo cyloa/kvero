@@ -8,7 +8,8 @@
 
 use std::time::Instant;
 
-use kvero_core::query_store::{OFFERED, Script, Server, Span};
+use kvero_core::query_store::page::Measure;
+use kvero_core::query_store::{OFFERED, Script, Server, Span, Status};
 use kvero_core::schema::SchemaRequest;
 use kvero_engine::{Command, Delivery, Refusal, RunEvent, RunId, Split, TabEvent, TabId};
 use kvero_ui::widgets::chart::ChartAction;
@@ -17,7 +18,7 @@ use kvero_ui::widgets::{Host, Input, KeyInput, Reply, Ui};
 use kvero_ui::window::{Key, MouseButton, NamedKey};
 
 use crate::keymap::{self, Action, Focus};
-use crate::store_page::{Escaped, PageHit, PageOf, PagePart, Pane, PartKind, StorePage, WhoAsk, who_question, who_refused};
+use crate::store_page::{Escaped, PageHit, PageOf, PagePart, PageTable, Pane, PartKind, StorePage, WhoAsk, who_question, who_refused};
 use crate::tab::TabKind;
 use crate::viewer::ViewerAction;
 
@@ -26,8 +27,33 @@ use super::menu::{MenuCmd, Scope, on_tab, scoped};
 use super::query_store::{Ask, StoreOf};
 use super::tabs::Place;
 
-/// What the list's menu and its ⋯ call "Open as query".
+/// What the page's menus offer: what a part's ⋯ has, and the choices the keys reach there.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PageCmd {
+    /// A part as a query in a tab of its own.
+    OpenAsQuery(PartKind),
+    /// One part asks its statement again.
+    AskAgain(PartKind),
+    Range(Span),
+    Measure(Measure),
+    /// A table sorted by the column of this key; by the one it is sorted by, the other way.
+    Sort(PageTable, String),
+    /// The load folded to its line, or shown again.
+    Fold,
+    /// A chart that was zoomed into shows its whole range.
+    WholeChart(PartKind),
+    /// The hours picked let go.
+    AllHours,
+    /// The script the menu offered, which the plans that came since may offer no more.
+    Force(Script),
+    OpenText,
+    CopyText,
+}
+
+/// What a part's ⋯ calls "Open as query", and the menu on a row of the list, which has it for
+/// the list.
 const OPEN_AS_QUERY: &str = "Open as query";
+const OPEN_LIST: &str = "Open the list as a query";
 /// How far Who's answer moves sideways with a line of the wheel and with an arrow key, logical
 /// pixels.
 const SLIDE: f32 = 60.0;
@@ -187,7 +213,7 @@ impl AppState {
             Input::PointerMove { .. } | Input::PointerLeft | Input::Release { .. } => {
                 let mut redraw = false;
                 let released = matches!(input, Input::Release { button: MouseButton::Left, .. });
-                for k in [PartKind::Load, PartKind::History, PartKind::Waits] {
+                for k in [PartKind::Load, PartKind::History] {
                     let reply = match &mut p.part_mut(k).answer {
                         Some(a) => a.view.chart.handle(&mut ui, host, input),
                         None => continue,
@@ -195,6 +221,10 @@ impl AppState {
                     match reply {
                         Reply::Action(ChartAction::Picked { from, to }) if k == PartKind::Load => {
                             p.pick(from, to);
+                            redraw = true;
+                        }
+                        Reply::Action(ChartAction::Chosen { item }) if k == PartKind::Load => {
+                            choose_series(p, item, now);
                             redraw = true;
                         }
                         r => redraw |= r.redraw(),
@@ -205,29 +235,43 @@ impl AppState {
                 if let Some((px, py, q)) = pressed
                     && (px - x).abs().max((py - y).abs()) < f64::from(ui.px(4.0))
                 {
-                    p.choose(q, now);
-                    p.show_chosen();
+                    p.choose_on_load(q, now);
                     redraw = true;
                 }
-                let bar = p.layout.who_table.bar;
-                redraw |= p.who.drag_bar(bar.as_ref(), x, y);
-                if released {
-                    redraw |= p.who.grab.take().is_some();
+                let row_h = crate::store_page::row_h(&ui);
+                for t in [PageTable::List, PageTable::Plans, PageTable::Who] {
+                    let (under, side) = (p.table_hits(t).bar, p.table_hits(t).rows_bar);
+                    let table = p.table_state(t);
+                    redraw |= table.drag_bar(under.as_ref(), x, y);
+                    redraw |= table.drag_rows_bar(side.as_ref(), x, y, row_h);
+                    if released {
+                        redraw |= table.grab.take().is_some() | table.grab_rows.take().is_some();
+                    }
                 }
-                // A selection in the plan's viewer goes on where the pointer leaves it.
-                if p.viewer_drag || (p.pane() == Pane::Plans && p.layout.viewer.contains(x, y)) {
-                    redraw |= p.viewer.handle(&mut ui, host, input).redraw();
+                if let (Some(grab), Some(bar)) = (p.waits_grab, p.layout.waits_bar) {
+                    let to = bar.drag_to(x, y, grab) as i32;
+                    redraw |= std::mem::replace(&mut p.waits_at, to) != to;
+                }
+                if released {
+                    redraw |= p.waits_grab.take().is_some();
+                }
+                // A selection in the plan's steps or the text goes on where the pointer leaves it.
+                if p.viewer_drag || p.layout.viewer.contains(x, y) {
+                    redraw |= p.shown_viewer_mut().is_some_and(|v| v.handle(&mut ui, host, input).redraw());
                 }
                 if released {
                     p.viewer_drag = false;
                 }
-                let hover = match p.layout.hit(x, y, p.pane()) {
-                    Some(PageHit::ListRow(q)) => p.list_rows(p.layout.narrow).rows.iter().position(|r| r.key == q),
-                    _ => None,
-                };
-                if hover != p.list.hover {
-                    p.list.hover = hover;
-                    redraw = true;
+                let hit = p.layout.hit(x, y, p.pane());
+                for t in [PageTable::List, PageTable::Plans] {
+                    let key = match (t, hit) {
+                        (PageTable::List, Some(PageHit::ListRow(q))) => Some(q),
+                        (PageTable::Plans, Some(PageHit::PlanRow(row))) => Some(row),
+                        _ => None,
+                    };
+                    // By its place in the rows as they came, whatever the sort.
+                    let hover = key.and_then(|key| p.table(t).0.rows.iter().position(|r| r.key == key));
+                    redraw |= std::mem::replace(&mut p.table_state(t).hover, hover) != hover;
                 }
                 redraw
             }
@@ -252,17 +296,19 @@ impl AppState {
                     Input::WheelPixels { x, .. } => (rows, -*x),
                     _ => (rows, 0.0),
                 };
-                match p.layout.hit(x, y, p.pane()) {
-                    Some(PageHit::ListRow(_) | PageHit::List | PageHit::ListHead(_)) => p.list.wheel(rows),
-                    Some(PageHit::PlanRow(_) | PageHit::PlansHead(_)) => p.plans.wheel(rows),
-                    Some(PageHit::WhoRow | PageHit::WhoHead(_) | PageHit::WhoBar) => {
-                        p.who.wheel(rows);
-                        p.who.slide(right.round() as i32);
-                    }
-                    Some(PageHit::Viewer) => return p.viewer.handle(&mut ui, host, input).redraw(),
+                let table = match p.layout.hit(x, y, p.pane()) {
+                    Some(PageHit::ListRow(_) | PageHit::List) => PageTable::List,
+                    Some(PageHit::PlanRow(_)) => PageTable::Plans,
+                    Some(PageHit::WhoRow) => PageTable::Who,
+                    Some(PageHit::Head(t, _) | PageHit::Bar(t, _)) => t,
+                    Some(PageHit::Waits | PageHit::WaitsBar) => return p.scroll_waits((rows * f64::from(crate::store_page::row_h(&ui))).round() as i32),
+                    Some(PageHit::Viewer | PageHit::Text) => return p.shown_viewer_mut().is_some_and(|v| v.handle(&mut ui, host, input).redraw()),
                     Some(PageHit::Chart(k)) => return p.part_mut(k).answer.as_mut().is_some_and(|a| a.view.chart.handle(&mut ui, host, input).redraw()),
                     _ => return false,
-                }
+                };
+                let table = p.table_state(table);
+                table.wheel(rows);
+                table.slide(right.round() as i32);
                 true
             }
             _ => false,
@@ -274,6 +320,7 @@ impl AppState {
         let (x, y) = self.panes.pointer;
         let at = (x as i32, y as i32);
         let tab = self.tabs.active().id();
+        let wall = self.wall();
         let mut ui = ui!(self, now);
         let Some(p) = self.tabs.active_mut().page_mut() else { return false };
         let right = button == MouseButton::Right;
@@ -287,6 +334,7 @@ impl AppState {
                 let Some(a) = &mut p.part_mut(k).answer else { return true };
                 match a.view.chart.handle(&mut ui, host, input) {
                     Reply::Action(ChartAction::Menu { .. }) => self.page_part_menu(tab, k, at),
+                    Reply::Action(ChartAction::Chosen { item }) if k == PartKind::Load => choose_series(p, item, now),
                     Reply::Action(ChartAction::Activate(point)) if k == PartKind::Load => {
                         if let Some(q) = load_query(p, point.series) {
                             p.choose(q, now);
@@ -300,18 +348,36 @@ impl AppState {
                 }
             }
             _ if button == MouseButton::Middle => return false,
+            PageHit::Title | PageHit::Trouble => {}
             PageHit::RangeBox => self.page_range_menu(tab, None),
+            PageHit::Refresh => self.page_ask_again(now),
+            PageHit::Fix => self.page_fix(host, now),
             PageHit::Measure(m) => match p.server().and_then(|s| m.refused(s)) {
                 Some(why) => self.note(format!("{}: {why}", m.label()), false, now),
-                None => p.set_measure(m),
+                None => p.set_measure(m, wall),
             },
             PageHit::ChipClose => p.set_window(None),
             PageHit::Chip => {}
             PageHit::Fold => p.folded = !p.folded,
             PageHit::More(k) => self.page_part_menu(tab, k, at),
-            PageHit::ListHead(col) => {
-                p.part_focus = PagePart::List;
-                p.sort_list(col);
+            PageHit::TextMore => self.page_text_menu(tab, at),
+            PageHit::Head(t, col) => {
+                p.part_focus = part_of(t);
+                p.sort(t, col);
+            }
+            PageHit::Bar(t, rows) => {
+                p.part_focus = part_of(t);
+                let hits = p.table_hits(t);
+                let (bar, fit) = (if rows { hits.rows_bar } else { hits.bar }, hits.fit);
+                if let Some(bar) = bar.filter(|_| button == MouseButton::Left) {
+                    let table = p.table_state(t);
+                    if rows {
+                        table.press_rows_bar(&bar, x, y, fit)
+                    } else {
+                        table.press_bar(&bar, x, y)
+                    }
+                    self.panes.capture = Some(super::pointer::Capture::Page);
+                }
             }
             PageHit::ListRow(q) => {
                 p.part_focus = if clicks >= 2 { PagePart::Query } else { PagePart::List };
@@ -323,7 +389,7 @@ impl AppState {
             PageHit::List => p.part_focus = PagePart::List,
             PageHit::QueryText => {
                 p.part_focus = PagePart::Query;
-                p.text_open = !p.text_open;
+                p.show_pane(Pane::Text);
             }
             PageHit::OpenText => self.page_open_text(host, now),
             PageHit::Pane(pane) => {
@@ -334,30 +400,41 @@ impl AppState {
                 }
                 p.show_pane(pane);
             }
-            PageHit::PlansHead(col) => p.sort_plans(col),
+            PageHit::PlanChange => {
+                p.part_focus = PagePart::Query;
+                p.show_pane(Pane::Plans);
+            }
             // A plan's row by its row of the answer: replicas of one plan are rows of their own.
             PageHit::PlanRow(row) => {
                 p.part_focus = PagePart::Query;
                 p.choose_plan(row as u64);
             }
-            PageHit::Viewer => {
+            PageHit::Viewer | PageHit::Text => {
                 p.part_focus = PagePart::Query;
-                if let Reply::Action(ViewerAction::Switched) = p.viewer.handle(&mut ui, host, input) {
-                    p.viewer.show(None, None);
+                let Some(viewer) = p.shown_viewer_mut() else { return true };
+                if let Reply::Action(ViewerAction::Switched) = viewer.handle(&mut ui, host, input) {
+                    viewer.show(None, None);
                 }
                 if button == MouseButton::Left {
                     p.viewer_drag = true;
                     self.panes.capture = Some(super::pointer::Capture::Page);
                 }
             }
-            PageHit::Force => self.page_force(host, now),
-            PageHit::Who(w) => self.page_who(host, w, now),
-            PageHit::WhoHead(col) => p.sort_who(col),
-            PageHit::WhoBar => {
+            PageHit::Force => self.page_force(host, None, now),
+            PageHit::Who(w) => {
                 p.part_focus = PagePart::Query;
-                let bar = p.layout.who_table.bar.filter(|_| button == MouseButton::Left);
-                if let Some(bar) = bar {
-                    p.who.press_bar(&bar, x, y);
+                p.who_at = w;
+                self.page_who(host, w, now);
+            }
+            PageHit::Waits => p.part_focus = PagePart::Query,
+            PageHit::WaitsBar => {
+                p.part_focus = PagePart::Query;
+                if let Some(bar) = p.layout.waits_bar.filter(|_| button == MouseButton::Left) {
+                    if bar.on_thumb(x, y) {
+                        p.waits_grab = Some(bar.grab(x, y));
+                    } else {
+                        p.scroll_waits(bar.page_dir(x, y) as i32 * bar.track.h);
+                    }
                     self.panes.capture = Some(super::pointer::Capture::Page);
                 }
             }
@@ -366,26 +443,123 @@ impl AppState {
         true
     }
 
-    /// The menu of a part (its ⋯, a right click on its chart): "Open as query".
+    /// The menu of a part (its ⋯, a right click on its chart, Alt+Enter): "Open as query", the
+    /// part asked again, what its chart or its plan offers, and what its table can be sorted by.
     fn page_part_menu(&mut self, tab: TabId, k: PartKind, at: (i32, i32)) {
-        let has = self.tabs.active().page().and_then(|p| p.part_text(k)).is_some();
-        let item = MenuItem::new(OPEN_AS_QUERY, "");
-        let entries = vec![Entry::Item(if has { item } else { item.disabled() }, MenuCmd::PageOpenAsQuery(k))];
+        let Some(p) = self.tabs.active().page() else { return };
+        let has = p.part_text(k).is_some();
+        let one = |label: &str, cmd: PageCmd| Entry::Item(MenuItem::new(label, ""), MenuCmd::Page(cmd));
+        let asks = |label: &str, cmd: PageCmd| {
+            let item = MenuItem::new(label, "");
+            Entry::Item(if has { item } else { item.disabled() }, MenuCmd::Page(cmd))
+        };
+        let mut entries = vec![asks(OPEN_AS_QUERY, PageCmd::OpenAsQuery(k)), asks("Ask again", PageCmd::AskAgain(k))];
+        let mut more = Vec::new();
+        if p.chart_zoomed(k) {
+            more.push(one("Show the whole chart", PageCmd::WholeChart(k)));
+        }
+        if k == PartKind::Load {
+            if p.ask().window.is_some() {
+                more.push(one("All of the range again", PageCmd::AllHours));
+            }
+            more.push(one(if p.folded { "Show the chart" } else { "Fold the chart" }, PageCmd::Fold));
+        }
+        if k == PartKind::Plans
+            && let Some(offer) = p.force_offer()
+        {
+            more.push(one(&offer.label(), PageCmd::Force(p.force_script(&offer))));
+        }
+        if !more.is_empty() {
+            entries.push(Entry::Separator);
+            entries.extend(more);
+        }
+        let table = match k {
+            PartKind::List => Some(PageTable::List),
+            PartKind::Plans => Some(PageTable::Plans),
+            PartKind::Who => Some(PageTable::Who),
+            _ => None,
+        };
+        let sorts = table.map(|t| sort_entries(p, t)).unwrap_or_default();
+        if !sorts.is_empty() {
+            entries.push(Entry::Separator);
+            entries.extend(sorts);
+        }
         self.menu = Some(Menu::new(on_tab(tab, entries), at));
     }
 
-    /// The list's menu on the row of query `q`: "Open as query", then what can be asked about
-    /// that query, as the grid's menu on a row of a Query Store's result has it.
+    /// The menu of the query's text: it is opened in a tab, or copied.
+    fn page_text_menu(&mut self, tab: TabId, at: (i32, i32)) {
+        let has = self.tabs.active().page().and_then(StorePage::chosen_text).is_some();
+        let one = |label: &str, cmd: PageCmd| {
+            let item = MenuItem::new(label, "");
+            Entry::Item(if has { item } else { item.disabled() }, MenuCmd::Page(cmd))
+        };
+        let entries = vec![one("Open its text in a tab", PageCmd::OpenText), one("Copy its text", PageCmd::CopyText)];
+        self.menu = Some(Menu::new(on_tab(tab, entries), at));
+    }
+
+    /// Alt+S: what the table of the part with the keyboard can be sorted by.
+    fn page_sort_menu(&mut self, tab: TabId, now: Instant) {
+        let Some(p) = self.tabs.active().page() else { return };
+        let Some(t) = p.focused_table() else {
+            let key = if p.part_focus == PagePart::Chart { "F6" } else { "Shift+F6" };
+            return self.note(format!("Nothing to sort here: {key} goes to the list"), false, now);
+        };
+        let (entries, r) = (sort_entries(p, t), p.table_hits(t).rect);
+        self.menu = Some(Menu::new(on_tab(tab, entries), (r.x, r.y)).highlight_first());
+    }
+
+    /// Alt+M: what the queries are compared by.
+    fn page_measure_menu(&mut self, tab: TabId) {
+        let Some(p) = self.tabs.active().page() else { return };
+        let (at, server) = (p.ask().measure, p.server());
+        let mut tips = Vec::new();
+        let entries = Measure::ALL
+            .into_iter()
+            .map(|m| {
+                let item = MenuItem::new(m.label(), "").checked(m == at);
+                let refused = server.and_then(|s| m.refused(s));
+                tips.extend(refused.map(|why| (m.label().to_string(), why.to_string())));
+                Entry::Item(if refused.is_some() { item.disabled() } else { item }, MenuCmd::Page(PageCmd::Measure(m)))
+            })
+            .collect();
+        let r = p.layout.measures.first().map(|(r, _)| *r).unwrap_or_default();
+        self.menu = Some(Menu::new(on_tab(tab, entries), (r.x, r.bottom())).highlight_first());
+        self.menu_tips = tips;
+    }
+
+    /// Alt+Enter: the menu of what has the keyboard, the chosen query's row in the list, else
+    /// the part's ⋯.
+    fn page_menu_from_keys(&mut self, tab: TabId) {
+        let Some(p) = self.tabs.active().page() else { return };
+        let l = &p.layout;
+        let under = |r: kvero_ui::canvas::Rect| (r.x, r.bottom());
+        let row = p.chosen().and_then(|q| l.list.rows.iter().find(|(_, k)| *k == q).map(|(r, _)| (q, (r.x, r.bottom()))));
+        match (p.part_focus, p.pane().part(), row) {
+            (PagePart::List, _, Some((q, at))) => self.page_row_menu(tab, q, at),
+            (PagePart::List, _, None) => self.page_part_menu(tab, PartKind::List, under(l.list_more)),
+            (PagePart::Chart, ..) => self.page_part_menu(tab, PartKind::Load, under(l.load_more)),
+            (PagePart::Query, Some(k), _) => self.page_part_menu(tab, k, under(l.pane_more)),
+            (PagePart::Query, None, _) => self.page_text_menu(tab, under(l.pane_more)),
+        }
+        self.menu = self.menu.take().map(Menu::highlight_first);
+    }
+
+    /// The list's menu on the row of query `q`: what can be asked about that query, as the
+    /// grid's menu on a row of a Query Store's result has it, then the list as a query.
     fn page_row_menu(&mut self, tab: TabId, q: i64, at: (i32, i32)) {
         let session = self.tabs.active().session();
         let Some(p) = self.tabs.active().page() else { return };
-        let mut entries = vec![Entry::Item(MenuItem::new(OPEN_AS_QUERY, ""), MenuCmd::PageOpenAsQuery(PartKind::List))];
+        let mut entries = Vec::new();
         let mut tips = Vec::new();
         if let Some(a) = &p.part(PartKind::List).answer
             && let Some(row) = p.chosen_row().filter(|_| p.chosen() == Some(q))
         {
-            entries.extend(self.store_entries_of(&a.view, row, &mut tips));
+            // In the grid's menu they come after its own items, from which a line parts them.
+            entries.extend(self.store_entries_of(&a.view, row, &mut tips).into_iter().skip_while(|e| matches!(e, Entry::Separator)));
+            entries.push(Entry::Separator);
         }
+        entries.push(Entry::Item(MenuItem::new(OPEN_LIST, ""), MenuCmd::Page(PageCmd::OpenAsQuery(PartKind::List))));
         self.menu = Some(Menu::new(scoped(entries, |_| Scope::Session(tab, session)), at));
         self.menu_tips = tips;
     }
@@ -396,16 +570,108 @@ impl AppState {
         let span = p.ask().span;
         let r = p.layout.range_box;
         let at = at.unwrap_or((r.x, r.bottom()));
-        let entries = OFFERED.into_iter().map(|s| Entry::Item(MenuItem::new(&s.label(), "").checked(s == span), MenuCmd::PageRange(s))).collect();
+        let entries = OFFERED.into_iter().map(|s| Entry::Item(MenuItem::new(&s.label(), "").checked(s == span), MenuCmd::Page(PageCmd::Range(s)))).collect();
         self.menu = Some(Menu::new(on_tab(tab, entries), at));
     }
 
-    /// A range picked from that list.
-    pub(super) fn pick_page_range(&mut self, span: Span) {
+    /// An item of the page's menus.
+    pub(super) fn page_command(&mut self, host: &mut dyn Host, cmd: PageCmd, now: Instant) {
         let wall = self.wall();
-        if let Some(p) = self.tabs.active_mut().page_mut() {
-            p.set_span(span, wall);
+        let Some(p) = self.tabs.active_mut().page_mut() else { return };
+        match cmd {
+            PageCmd::OpenAsQuery(k) => self.page_open_as_query(host, k, now),
+            PageCmd::AskAgain(k) => p.ask_part(k),
+            PageCmd::Range(span) => p.set_span(span, wall),
+            PageCmd::Measure(m) => p.set_measure(m, wall),
+            PageCmd::Sort(t, key) => {
+                if let Some(col) = p.table(t).0.cols.iter().position(|c| c.key == key) {
+                    p.sort(t, col);
+                }
+            }
+            PageCmd::Fold => p.folded = !p.folded,
+            PageCmd::WholeChart(k) => {
+                p.zoom_reset(k);
+            }
+            PageCmd::AllHours => p.set_window(None),
+            PageCmd::Force(script) => self.page_force(host, Some(script), now),
+            PageCmd::OpenText => self.page_open_text(host, now),
+            PageCmd::CopyText => {
+                if let Some(text) = p.chosen_text() {
+                    self.copy_and_note(host, &text, "Copied the query's text", now);
+                }
+            }
         }
+    }
+
+    /// Ctrl+Enter and the refresh button: everything that shows, again, and the store's state
+    /// where it can be otherwise by now.
+    fn page_ask_again(&mut self, now: Instant) {
+        let wall = self.wall();
+        let Some(p) = self.tabs.active_mut().page_mut() else { return };
+        let dropped = p.ask_again(wall);
+        if p.status().is_some_and(Status::may_change)
+            && let Some(of) = self.page_store()
+        {
+            self.ask_store(&of);
+        }
+        if dropped {
+            self.note("The hours picked are no longer in the range: all of it again", false, now);
+        }
+    }
+
+    /// The link of the band about a store that does not record: the script that helps, written
+    /// into a tab for the user to run.
+    fn page_fix(&mut self, host: &mut dyn Host, now: Instant) {
+        if self.store_row_is_old(now) {
+            return;
+        }
+        let fix = self.tabs.active().page().and_then(|p| p.trouble()?.fix());
+        if let (Some(fix), Some(of)) = (fix, self.page_store()) {
+            self.ask_of_store(host, of, Ask::Write(fix.script), now);
+        }
+    }
+
+    /// What the tooltip at (x, y) says of the page: what a button does, what a column's head
+    /// means, and the text that a cell cuts.
+    pub(super) fn page_tip(&self, x: f64, y: f64) -> Option<String> {
+        const SCRIPT: &str = "Writes the script into a tab: you look at it and run it";
+        let p = self.tabs.active().page()?;
+        let l = &p.layout;
+        let said = match l.hit(x, y, p.pane())? {
+            PageHit::Title => {
+                let lines = [Some(format!("Query Store of {}", p.of().name)), p.state_line(), p.status().and_then(Status::more)];
+                return Some(lines.into_iter().flatten().collect::<Vec<_>>().join("\n"));
+            }
+            PageHit::RangeBox => "How far back the page looks",
+            PageHit::Measure(m) => {
+                if let Some(why) = p.server().and_then(|s| m.refused(s)) {
+                    return Some(format!("{}\n{why}", m.label()));
+                }
+                match m {
+                    Measure::Duration => "Compares the queries by how long they ran (Alt+M)",
+                    Measure::Cpu => "Compares the queries by the CPU time they used (Alt+M)",
+                    Measure::Reads => "Compares the queries by the pages of 8 KB they read, in memory or from disk (Alt+M)",
+                    Measure::Waits => "Compares the queries by how long they waited, all threads together (Alt+M)",
+                }
+            }
+            PageHit::ChipClose => "All of the range again (Esc)",
+            PageHit::Refresh => "Asks for everything again (Ctrl+Enter)",
+            PageHit::Fix | PageHit::Force => SCRIPT,
+            PageHit::More(_) | PageHit::TextMore => "What else there is to do with it (Alt+Enter)",
+            PageHit::QueryText => "Shows all of its text (Alt+5)",
+            PageHit::OpenText => "Opens its text in a tab of its own",
+            PageHit::PlanChange => "Shows its plans (Alt+2)",
+            PageHit::Head(t, col) => p.table(t).0.cols.get(col)?.tip,
+            PageHit::ListRow(_) => return l.list.cut_at(x, y).map(str::to_string),
+            PageHit::PlanRow(_) => return l.plans.cut_at(x, y).map(str::to_string),
+            PageHit::WhoRow => return l.who_table.cut_at(x, y).map(str::to_string),
+            PageHit::Who(w) => {
+                let refused = p.status().and_then(|s| who_refused(s, w));
+                return Some(refused.map_or_else(|| w.does().to_string(), |why| format!("{}\n{why}", w.label().trim_end_matches('…'))));
+            }
+            _ => return None,
+        };
+        (!said.is_empty()).then(|| said.to_string())
     }
 
     /// "Open as query": part `k`'s statement, with the hours picked in it as two times, in a new
@@ -427,18 +693,22 @@ impl AppState {
         self.open_recorded_text(host, &of, q, &text, now);
     }
 
-    /// "Force plan 9…" or "Stop forcing plan 9…": its script, written into a tab for the user to
-    /// run, as from the grid's menu.
-    fn page_force(&mut self, host: &mut dyn Host, now: Instant) {
+    /// "Force plan 7…" or "Stop forcing plan 7…": its script, written into a tab for the user to
+    /// run, as from the grid's menu. `offered` is what a menu said it would be: a menu stays open
+    /// while another answer comes.
+    fn page_force(&mut self, host: &mut dyn Host, offered: Option<Script>, now: Instant) {
         if self.store_row_is_old(now) {
             return;
         }
         let Some(of) = self.page_store() else { return };
         let Some(p) = self.tabs.active().page() else { return };
-        let (Some(query), Some((plan, row))) = (p.chosen(), p.shown_plan()) else { return };
-        let replica = p.plan_replica(row);
-        let script = if p.plan_forced(row) { Script::StopForcing { query, plan, replica } } else { Script::Force { query, plan, replica } };
-        if query <= 0 || plan <= 0 {
+        let offer = p.force_offer();
+        let script = offer.as_ref().map(|o| p.force_script(o));
+        if offered.is_some() && offered != script {
+            return self.note("The plans have changed since the menu opened: nothing was written", false, now);
+        }
+        let (Some(offer), Some(script)) = (offer, script) else { return };
+        if offer.query <= 0 || offer.plan <= 0 {
             return self.note("Wait for the primary to assign positive query and plan IDs, then ask again.", false, now);
         }
         self.ask_of_store(host, of, Ask::Write(script), now);
@@ -474,11 +744,11 @@ impl AppState {
     pub(super) fn page_key(&mut self, host: &mut dyn Host, k: &KeyInput, now: Instant) -> bool {
         let tab = self.tabs.active().id();
         let (ctrl, alt) = (k.mods.control_key(), k.mods.alt_key());
-        // Alt+1 … Alt+4: the query's tabs.
+        // Alt+1 … Alt+5: the query's tabs.
         if alt
             && !ctrl
             && let Key::Character(c) = &k.key
-            && let Some(i) = c.chars().next().and_then(|c| c.to_digit(10)).filter(|d| (1..=4).contains(d))
+            && let Some(i) = c.chars().next().and_then(|c| c.to_digit(10)).filter(|d| (1..=Pane::ALL.len() as u32).contains(d))
         {
             let pane = Pane::ALL[i as usize - 1];
             let Some(p) = self.tabs.active_mut().page_mut() else { return true };
@@ -490,20 +760,32 @@ impl AppState {
             }
             return true;
         }
-        if !alt && self.page_viewer_key(host, k, now) {
+        // Alt+M, Alt+S and Alt+Enter: what else only the pointer reaches. Alt+Left: out of a zoom.
+        if alt && !ctrl && !k.mods.shift_key() {
+            match &k.key {
+                Key::Character(c) if c.eq_ignore_ascii_case("m") => self.page_measure_menu(tab),
+                Key::Character(c) if c.eq_ignore_ascii_case("s") => self.page_sort_menu(tab, now),
+                Key::Named(NamedKey::Enter) => self.page_menu_from_keys(tab),
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(p) = self.tabs.active_mut().page_mut()
+                        && let Some(k) = p.zoomed()
+                    {
+                        p.zoom_out(k);
+                    }
+                }
+                _ => return false,
+            }
             return true;
         }
         if !ctrl && !alt && self.page_part_key(host, k, now) {
             return true;
         }
+        if !alt && self.page_viewer_key(host, k, now) {
+            return true;
+        }
         let Some(action) = keymap::action(k, Focus::Results) else { return false };
         match action {
-            Action::RunCurrent | Action::RunAll => {
-                let wall = self.wall();
-                if self.tabs.active_mut().page_mut().is_some_and(|p| p.ask_again(wall)) {
-                    self.note("The hours picked are no longer in the range: all of it again", false, now);
-                }
-            }
+            Action::RunCurrent | Action::RunAll => self.page_ask_again(now),
             Action::Escape => self.escape(host, now),
             Action::Focus { back } => {
                 let next = self.tabs.active().page().and_then(|p| p.part_focus.next(back));
@@ -538,7 +820,11 @@ impl AppState {
             Action::Completion | Action::CellViewer | Action::Chart | Action::ChartMenu | Action::Find | Action::Upload => {}
             Action::SaveFile { .. } => self.note("A page has no text to save: a part's ⋯ opens it as a query, which can be saved", false, now),
             Action::Export | Action::Pin | Action::Copy { .. } => {
-                self.note("On the page, a part's ⋯ opens it as a query, to export, pin or copy; a plan's steps copy with Ctrl+C", false, now);
+                self.note(
+                    "On the page, a part's ⋯ opens it as a query, to export, pin or copy; a plan's steps and the query's text copy with Ctrl+C",
+                    false,
+                    now,
+                );
             }
             _ => return false,
         }
@@ -546,9 +832,17 @@ impl AppState {
     }
 
     /// The keys of the part with the keyboard: the list's arrows choose, Enter goes to the
-    /// query; the chart's arrows move its crosshair, Enter chooses the query under it.
+    /// query; the chart's arrows move its crosshair, Space picks the hour under it and Shift with
+    /// the arrows more of them, Enter chooses the query under it. In the query's part they are
+    /// the tab's: History's crosshair, a plan and its script, the waits, or Who's buttons.
     fn page_part_key(&mut self, host: &mut dyn Host, k: &KeyInput, now: Instant) -> bool {
-        let Key::Named(named) = k.key else { return false };
+        // Space comes as a name or as the character it types.
+        let named = match &k.key {
+            Key::Named(n) => *n,
+            Key::Character(c) if c.as_str() == " " => NamedKey::Space,
+            _ => return false,
+        };
+        let shift = k.mods.shift_key();
         let mut ui = ui!(self, now);
         let Some(p) = self.tabs.active_mut().page_mut() else { return false };
         match p.part_focus {
@@ -575,28 +869,82 @@ impl AppState {
                 }
                 true
             }
+            // Folded there is no chart to move on: Enter or Space shows it.
+            PagePart::Chart if p.folded => {
+                if !matches!(named, NamedKey::Enter | NamedKey::Space) || shift {
+                    return false;
+                }
+                p.folded = false;
+                true
+            }
             PagePart::Chart => {
+                // A chart whose statement failed since does not show.
+                if p.part(PartKind::Load).error.is_some() {
+                    return false;
+                }
                 let Some(a) = &mut p.part_mut(PartKind::Load).answer else { return false };
                 if named == NamedKey::Enter {
                     let point = a.view.chart.widget().cursor_point();
                     if let Some(q) = point.and_then(|pt| load_query(p, pt.series)) {
-                        p.choose(q, now);
-                        p.show_chosen();
+                        p.choose_on_load(q, now);
                     }
                     return true;
                 }
-                if !matches!(named, NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Home | NamedKey::End) {
+                if !on_chart(named) && named != NamedKey::Space {
                     return false;
                 }
+                if let Reply::Action(ChartAction::Picked { from, to }) = a.view.chart.handle(&mut ui, host, &Input::Key(k.clone())) {
+                    p.pick_resting(from, to, now);
+                }
+                true
+            }
+            PagePart::Query if p.pane() == Pane::History => {
+                if shift || !on_chart(named) {
+                    return false;
+                }
+                let Some(a) = &mut p.part_mut(PartKind::History).answer else { return false };
                 a.view.chart.handle(&mut ui, host, &Input::Key(k.clone()));
                 true
             }
-            // Who's answer is wider than the page: the arrows move it sideways.
-            PagePart::Query if p.pane() == Pane::Who && p.layout.who_table.bar.is_some() => {
-                let step = ui.px(SLIDE);
+            // Through the plans where there are several: with one, the arrows are its steps'.
+            PagePart::Query if p.pane() == Pane::Plans => match named {
+                NamedKey::ArrowDown if !shift => p.step_plan(1),
+                NamedKey::ArrowUp if !shift => p.step_plan(-1),
+                NamedKey::Enter if p.force_offer().is_some() => {
+                    self.page_force(host, None, now);
+                    true
+                }
+                _ => false,
+            },
+            PagePart::Query if p.pane() == Pane::Waits => {
+                let (row, page) = (crate::store_page::row_h(&ui), p.layout.body.h * 3 / 4);
                 match named {
-                    NamedKey::ArrowLeft => p.who.slide(-step),
-                    NamedKey::ArrowRight => p.who.slide(step),
+                    NamedKey::ArrowDown => p.scroll_waits(row),
+                    NamedKey::ArrowUp => p.scroll_waits(-row),
+                    NamedKey::PageDown => p.scroll_waits(page),
+                    NamedKey::PageUp => p.scroll_waits(-page),
+                    NamedKey::Home => p.scroll_waits(i32::MIN),
+                    NamedKey::End => p.scroll_waits(i32::MAX),
+                    _ => return false,
+                };
+                true
+            }
+            // Among its buttons, and Enter presses the one marked. An answer wider than the page
+            // moves sideways.
+            PagePart::Query if p.pane() == Pane::Who => {
+                let (wide, step) = (p.layout.who_table.bar.is_some(), ui.px(SLIDE));
+                let fit = p.layout.who_table.fit.saturating_sub(1).max(1) as f64;
+                match named {
+                    NamedKey::ArrowLeft if wide => p.who.slide(-step),
+                    NamedKey::ArrowRight if wide => p.who.slide(step),
+                    NamedKey::ArrowDown | NamedKey::ArrowRight => p.who_at = p.who_at.next(1),
+                    NamedKey::ArrowUp | NamedKey::ArrowLeft => p.who_at = p.who_at.next(-1),
+                    NamedKey::PageDown => p.who.wheel(fit),
+                    NamedKey::PageUp => p.who.wheel(-fit),
+                    NamedKey::Enter => {
+                        let w = p.who_at;
+                        self.page_who(host, w, now);
+                    }
                     _ => return false,
                 }
                 true
@@ -605,10 +953,10 @@ impl AppState {
         }
     }
 
-    /// A key for the plan's viewer, where Plans shows and the query's part has the keyboard:
-    /// Ctrl+C copies what is selected there, else all of the plan, Ctrl+A selects all of it, and
-    /// the arrows, Page Up and Down, Home and End scroll it. Whether it took the key; the
-    /// others (Tab, F6, Esc, Ctrl+Enter) go on as on the page.
+    /// A key for the plan's steps or the query's text, where they show and the query's part has
+    /// the keyboard: Ctrl+C copies what is selected there, else all of it, Ctrl+A selects all of
+    /// it, and the arrows, Page Up and Down, Home and End scroll it. Whether it took the key;
+    /// the others (Tab, F6, Esc, Ctrl+Enter) go on as on the page.
     fn page_viewer_key(&mut self, host: &mut dyn Host, k: &KeyInput, now: Instant) -> bool {
         // The application's keys go first, as in the cell viewer: the viewer takes Ctrl+Shift+A
         // for Ctrl+A.
@@ -619,25 +967,29 @@ impl AppState {
         let Some(p) = self.tabs.active_mut().page_mut() else { return false };
         // Without a plan on the page (another query's are still asked for) there is nothing to
         // copy.
-        if p.part_focus != PagePart::Query || p.pane() != Pane::Plans || p.viewer.cell_key().is_none() || p.layout.viewer.is_empty() {
+        if p.part_focus != PagePart::Query || p.layout.viewer.is_empty() {
             return false;
         }
-        let selected = p.viewer.selected_text().is_some();
-        let reply = match p.viewer.handle(&mut ui, host, &Input::Key(k.clone())) {
+        let what = if p.pane() == Pane::Text { "Copied the query's text" } else { "Copied the plan" };
+        let Some(viewer) = p.shown_viewer_mut().filter(|v| v.shown().is_some()) else { return false };
+        let selected = viewer.selected_text().is_some();
+        let reply = match viewer.handle(&mut ui, host, &Input::Key(k.clone())) {
             Reply::Action(ViewerAction::Text(a)) => Reply::Action(a),
             Reply::Ignored => return false,
             r => r.forget(),
         };
-        self.text_pane_copied(reply, if selected { "Copied the selected text" } else { "Copied the plan" }, now);
+        self.text_pane_copied(reply, if selected { "Copied the selected text" } else { what }, now);
         true
     }
 
-    /// Esc on the page: the hours picked go, then what runs is cancelled. Whether it did either.
+    /// Esc on the page: what runs is cancelled, then a chart shows its whole range again, then
+    /// the hours picked go. Whether it did any of it.
     pub(super) fn page_escape(&mut self, now: Instant) -> bool {
         let Some(p) = self.tabs.active_mut().page_mut() else { return false };
         match p.escape() {
             Escaped::Window => self.note("All of the range again", false, now),
             Escaped::Cancelled => self.note("Cancelling…", false, now),
+            Escaped::Zoom => {}
             Escaped::Nothing => return false,
         }
         self.maintain_pages();
@@ -649,4 +1001,35 @@ impl AppState {
 fn load_query(p: &StorePage, series: usize) -> Option<i64> {
     let a = p.part(PartKind::Load).answer.as_ref()?;
     a.view.chart.widget().data().series.get(series)?.label.strip_prefix("query ")?.parse().ok()
+}
+
+/// Item `item` of the load's legend clicked: its query, as a click on its columns chooses it.
+fn choose_series(p: &mut StorePage, item: usize, now: Instant) {
+    if let Some(q) = load_query(p, item) {
+        p.choose_on_load(q, now);
+    }
+}
+
+/// Whether a chart moves its crosshair with `key`.
+fn on_chart(key: NamedKey) -> bool {
+    matches!(key, NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Home | NamedKey::End)
+}
+
+/// The part of the page that table `t` is in.
+fn part_of(t: PageTable) -> PagePart {
+    if t == PageTable::List { PagePart::List } else { PagePart::Query }
+}
+
+/// What table `t` can be sorted by, under a title, the column it is sorted by marked. Choosing
+/// that one turns the order around.
+fn sort_entries(p: &StorePage, t: PageTable) -> Vec<Entry<MenuCmd>> {
+    let (rows, state) = p.table(t);
+    if rows.rows.is_empty() {
+        return Vec::new();
+    }
+    let at = state.sorted(&rows).map(|(i, _)| i);
+    let one = |(i, c): (usize, &crate::store_page::Col)| {
+        Entry::Item(MenuItem::new(&c.title, "").checked(at == Some(i)), MenuCmd::Page(PageCmd::Sort(t, c.key.clone())))
+    };
+    std::iter::once(Entry::Title("Sort by".to_string())).chain(rows.cols.iter().enumerate().map(one)).collect()
 }
