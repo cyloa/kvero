@@ -101,8 +101,9 @@ impl AppState {
         }
         let (text, format, seen) = crate::files::read_sql(path).map_err(|e| format!("{}: {e}", crate::files::display(path)))?;
         // Never an MCP tab: it runs the client's requests only, and is not kept in the session.
+        // Nor a Query Store page, whose editor does not show.
         let t = self.tabs.active();
-        let reuse = t.file().is_none() && t.editor.text().trim().is_empty() && t.name().is_none() && !t.busy() && !t.is_mcp();
+        let reuse = t.file().is_none() && t.editor.text().trim().is_empty() && t.name().is_none() && !t.busy() && !t.is_mcp() && t.page().is_none();
         if !reuse {
             self.new_tab(host);
         }

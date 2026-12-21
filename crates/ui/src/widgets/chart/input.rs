@@ -4,7 +4,7 @@
 use super::layout::{self, Body};
 use super::{Chart, ChartAction, Drag, Gesture, Pt, WHEEL_PAN, WHEEL_ZOOM, ZOOM_DRAG};
 use crate::canvas::Rect;
-use crate::widgets::{Host, Input, Reply, Ui};
+use crate::widgets::{Host, Input, KeyInput, Reply, Ui};
 use crate::window::{CursorIcon, Key, MouseButton, NamedKey};
 
 impl Chart {
@@ -31,6 +31,9 @@ impl Chart {
         }
         match *input {
             Input::Key(ref k) => {
+                if let Some(d) = self.picking_key(k) {
+                    return self.pick_by_key(d);
+                }
                 let alt = k.mods.alt_key();
                 let moved = match &k.key {
                     Key::Named(NamedKey::ArrowLeft) if alt => self.zoom_out(),
@@ -69,6 +72,7 @@ impl Chart {
                     return self.press_legend(item, clicks, mods);
                 }
                 self.pointer.legend_click = None;
+                self.pointer.anchor = None;
                 if matches!(self.body(), Some(Body::Axes(_)))
                     && let Some(reply) = self.press_axes(x, y, clicks)
                 {
@@ -77,10 +81,11 @@ impl Chart {
                 self.hover(x, y);
                 let on_point = self.pointer.hover.filter(|&p| self.near_point(p, x, y));
                 if mods.control_key()
+                    && self.menus
                     && let Some(p) = on_point.filter(|_| self.data.kind.bars() || !self.data.kind.has_axes())
                 {
                     self.gesture = Gesture::Idle;
-                    self.pointer.cursor = Some(p);
+                    self.set_cursor(Some(p));
                     return Reply::Action(ChartAction::Filter { item: Some(self.item_of(p)), point: self.point_ref(p) });
                 }
                 if clicks >= 2 {
@@ -91,7 +96,7 @@ impl Chart {
                 }
                 match self.pointer.hover {
                     Some(p) => {
-                        self.pointer.cursor = Some(p);
+                        self.set_cursor(Some(p));
                         Reply::Redraw
                     }
                     None => Reply::Handled,
@@ -109,6 +114,12 @@ impl Chart {
                 // Let go off the plot, the drag only measured.
                 if self.over_zoom_area(x, y) {
                     let (lo, hi) = (self.layout.axes().cat.value(d.from), self.layout.axes().cat.value(d.to));
+                    if self.picks {
+                        return match self.picked_range(lo, hi) {
+                            Some((from, to)) => Reply::Action(ChartAction::Picked { from, to }),
+                            None => Reply::Redraw,
+                        };
+                    }
                     self.zoom_to(lo, hi);
                 }
                 Reply::Redraw
@@ -168,22 +179,45 @@ impl Chart {
         }
     }
 
+    /// Which way a key picks on a chart that picks ([`Chart::set_picks`]): 0 for Space, the
+    /// point under the crosshair, -1 and 1 for Shift with Left and Right. None for the other
+    /// keys, which do what they do on every chart.
+    fn picking_key(&self, k: &KeyInput) -> Option<isize> {
+        if !self.picks || !self.data.kind.has_axes() || k.mods.alt_key() || k.mods.control_key() {
+            return None;
+        }
+        match k.key {
+            Key::Named(NamedKey::Space) => Some(0),
+            Key::Named(NamedKey::ArrowLeft) if k.mods.shift_key() => Some(-1),
+            Key::Named(NamedKey::ArrowRight) if k.mods.shift_key() => Some(1),
+            _ => None,
+        }
+    }
+
+    /// The places whose press the caller has a menu for, in the chart's pixels: the legend's
+    /// figure, x's title and the values' title. Of no size where the caller has none
+    /// ([`Chart::set_menus`]).
+    fn menu_places(&self) -> [Rect; 3] {
+        let ax = self.layout.axes();
+        if self.menus { [self.layout.figure_at, ax.x_title_at, ax.y_title_at] } else { [Rect::default(); 3] }
+    }
+
     /// A press on what only axes have: the legend's figure (its menu offers figures over a range
     /// of x), an axis title, the overview (its thumb pans). Over the plot, or beside it along
     /// x, a zoom's drag starts, and the press goes on to the point under it (None).
     fn press_axes(&mut self, x: f64, y: f64, clicks: u8) -> Option<Reply<ChartAction>> {
         let at = (x as i32, y as i32);
-        let ax = self.layout.axes();
-        if self.over(self.layout.figure_at, x, y) {
+        let [figure, x_title, y_title] = self.menu_places();
+        if self.over(figure, x, y) {
             return Some(Reply::Action(ChartAction::FigureMenu { at }));
         }
-        if self.over(ax.x_title_at, x, y) {
+        if self.over(x_title, x, y) {
             return Some(Reply::Action(ChartAction::AxisTitle { at, x: true }));
         }
-        if self.over(ax.y_title_at, x, y) {
+        if self.over(y_title, x, y) {
             return Some(Reply::Action(ChartAction::AxisTitle { at, x: false }));
         }
-        if self.over(ax.overview, x, y) {
+        if self.over(self.layout.axes().overview, x, y) {
             let grab = self.grab_overview(x);
             self.gesture = Gesture::Pan { grab };
             return Some(Reply::changed(self.pan_overview(x, y, grab)));
@@ -221,7 +255,7 @@ impl Chart {
     }
 
     /// The pointer's shape at (x, y): a hand over what a click acts on (the legend's rows, the
-    /// figure, the axis titles, the overview); while a zoom is dragged, the one that resizes
+    /// figure and the axis titles where the caller has menus for them, the overview); while a zoom is dragged, the one that resizes
     /// along x.
     pub fn cursor_icon(&self, x: f64, y: f64) -> CursorIcon {
         match self.gesture {
@@ -230,13 +264,12 @@ impl Chart {
             Gesture::Pan { .. } => return CursorIcon::Grabbing,
             Gesture::Idle => {}
         }
-        let l = &self.layout;
         match self.body() {
             Some(Body::Axes(ax)) => {
                 if self.over(ax.overview, x, y) {
                     return CursorIcon::Grab;
                 }
-                let clickable = self.legend_item_at(x, y).is_some() || [l.figure_at, ax.x_title_at, ax.y_title_at].iter().any(|&r| self.over(r, x, y));
+                let clickable = self.legend_item_at(x, y).is_some() || self.menu_places().iter().any(|&r| self.over(r, x, y));
                 if clickable { CursorIcon::Pointer } else { CursorIcon::Default }
             }
             Some(Body::Pie(_)) => {

@@ -75,7 +75,7 @@ impl Chart {
         let total = self.slices_total();
         let v = self.data.series[0].ys[index];
         let share = if total > 0.0 { format!(" ({})", axis::percent(v / total)) } else { String::new() };
-        let row = TipRow { item: index, label: String::new(), value: axis::grouped(v) + &share, v, focus: true, at: None, before: None };
+        let row = TipRow { item: index, label: String::new(), value: self.value_text(v) + &share, v, focus: true, at: None, before: None };
         (self.slice_label(index), vec![row])
     }
 
@@ -137,13 +137,13 @@ impl Chart {
                 let h3 = ui.line_h(Face::Tiny);
                 let y = cyi - (h1 + h2 + h3) / 2;
                 line(c, ui, y, &self.slice_label(i), Face::SmallBold, t.fg);
-                line(c, ui, y + h1, &axis::grouped(v), Face::MonoBold, t.fg);
+                line(c, ui, y + h1, &self.value_text(v), Face::MonoBold, t.fg);
                 line(c, ui, y + h1 + h2, &format!("{} of the total", axis::percent(v / total)), Face::Tiny, t.fg_muted);
             }
             None => {
                 let y = cyi - (h1 + h2) / 2;
                 line(c, ui, y, "Total", Face::Small, t.fg_muted);
-                line(c, ui, y + h1, &axis::grouped(total), Face::MonoBold, t.fg);
+                line(c, ui, y + h1, &self.value_text(total), Face::MonoBold, t.fg);
             }
         }
     }

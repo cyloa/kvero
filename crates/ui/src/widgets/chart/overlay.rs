@@ -22,6 +22,10 @@ const ZOOM_ALPHA: u32 = 34;
 const SLOT_ALPHA: u32 = 14;
 const CROSS_ALPHA: u32 = 120;
 const GUIDE_ALPHA: u32 = 64;
+/// The fill of a range the caller picked, fainter than a drag's band as it stays, and its
+/// edges (of 255).
+const SHADE_ALPHA: u32 = 22;
+const SHADE_EDGE_ALPHA: u32 = 150;
 /// At most this many series in the tooltip, the one in focus among them.
 pub(super) const TIP_ROWS: usize = 10;
 
@@ -92,6 +96,7 @@ pub(super) fn place_tooltip(plot: Rect, bounds: Rect, at: (i32, i32), (w, h): (i
 impl Chart {
     /// What changes from frame to frame, over the picture (see the module).
     pub(super) fn draw_overlay(&self, c: &mut Canvas, ui: &mut Ui) {
+        self.draw_shaded(c, ui);
         if let Gesture::Zoom(d) = self.gesture {
             return self.draw_drag(c, ui, d);
         }
@@ -125,6 +130,33 @@ impl Chart {
         }
     }
 
+    /// The range the caller picked ([`Chart::set_shaded`]) shaded across the plot in the accent,
+    /// with an edge at either end, as a drag's band is but fainter; clipped to the plot where it
+    /// reaches past what shows.
+    fn draw_shaded(&self, c: &mut Canvas, ui: &mut Ui) {
+        let Some((from, to)) = self.shaded.and_then(|r| self.shaded_span(r)) else { return };
+        let Some(Body::Axes(_)) = self.body() else { return };
+        let (l, o) = (&self.layout, (self.rect.x, self.rect.y));
+        let ax = l.axes();
+        let (a, b) = (whole_px(ax.cat.px(from)), whole_px(ax.cat.px(to)));
+        let (a, b) = (a.min(b), a.max(b).max(a.min(b) + 1));
+        let band = ax.band(l.plot, a, b - a).intersect(&l.plot);
+        if band.is_empty() {
+            return;
+        }
+        let band = Rect::new(band.x + o.0, band.y + o.1, band.w, band.h);
+        c.fill_a(band, ui.theme.accent, SHADE_ALPHA);
+        let one = ui.px(1.0).max(1);
+        let edges = if ax.horizontal {
+            [Rect::new(band.x, band.y, band.w, one), Rect::new(band.x, band.bottom() - one, band.w, one)]
+        } else {
+            [Rect::new(band.x, band.y, one, band.h), Rect::new(band.right() - one, band.y, one, band.h)]
+        };
+        for e in edges {
+            c.fill_a(e, ui.theme.accent, SHADE_EDGE_ALPHA);
+        }
+    }
+
     /// The slot of the bar under the pointer lit faintly across the plot, the bar a little
     /// brighter.
     fn draw_bar_hover(&self, c: &mut Canvas, ui: &mut Ui, p: Pt) {
@@ -155,8 +187,8 @@ impl Chart {
         let color = self.item_color(t, s);
         let one = ui.px(1.0).max(1);
         let name = match r {
-            Reference::Value(_) => format!("{} · {}", r.label(), axis::grouped(v)),
-            _ => format!("{} {} · {}", r.label(), self.item_label(s), axis::rounded(v)),
+            Reference::Value(_) => format!("{} · {}", r.label(), self.value_text(v)),
+            _ => format!("{} {} · {}", r.label(), self.item_label(s), self.rounded_text(v)),
         };
         if ax.horizontal {
             if at < plot.x || at > plot.right() {
@@ -332,7 +364,7 @@ impl Chart {
         let at_cross = cross.filter(|_| self.data.kind.lines());
         let value_of = |item: usize| -> Option<String> {
             let (_, rows) = at_cross?;
-            Some(rows.iter().find(|r| r.item == item).map_or_else(|| "–".into(), |r| axis::grouped(r.v)))
+            Some(rows.iter().find(|r| r.item == item).map_or_else(|| "–".into(), |r| self.value_text(r.v)))
         };
         if let (Some(_), Some(x)) = (l.heading, at_cross.map(|c| c.0)) {
             let r = l.figure_at;
@@ -438,7 +470,11 @@ impl Chart {
             }
         };
         // One phrase for both ends of a drag: over the plot it zooms, off it it measures only.
-        let what = if d.inside { "let go to zoom" } else { "let go to measure" };
+        let what = match (d.inside, self.picks) {
+            (true, true) => "let go to pick",
+            (true, false) => "let go to zoom",
+            (false, _) => "let go to measure",
+        };
         let mut lines = vec![format!("{} → {} · {span}", self.x_short(x0), self.x_short(x1))];
         let s = self.focus().or_else(|| self.visible_series().next());
         if let Some(s) = s {
@@ -448,11 +484,11 @@ impl Chart {
             if let (Some(&first), Some(&last)) = (ys.first(), ys.last()) {
                 let avg = ys.iter().sum::<f64>() / ys.len() as f64;
                 let max = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                lines.push(format!("{}: avg {} · max {}", self.item_label(s), axis::rounded(avg), axis::grouped(max)));
+                lines.push(format!("{}: avg {} · max {}", self.item_label(s), self.rounded_text(avg), self.value_text(max)));
                 let change = if first != 0.0 {
                     format!("Δ {}", axis::signed_percent((last - first) / first.abs() * 100.0))
                 } else {
-                    format!("Δ {}", axis::rounded(last - first).replacen('-', "\u{2212}", 1))
+                    format!("Δ {}", self.change_text(last - first))
                 };
                 lines.push(format!("{change} · {what}"));
                 return lines;
@@ -473,7 +509,7 @@ impl Chart {
         let line_h = ui.line_h(face).max(ui.line_h(num)) + ui.px(SMALL_LINE_GAP);
         let side = ui.px(SWATCH);
         let bounds = self.rect;
-        let total = (self.stack() == Stack::Sum && rows.len() > 1).then(|| axis::grouped(rows.iter().map(|r| r.v).filter(|v| v.is_finite()).sum()));
+        let total = (self.stack() == Stack::Sum && rows.len() > 1).then(|| self.value_text(rows.iter().map(|r| r.v).filter(|v| v.is_finite()).sum()));
         // As many rows as the plot's height holds beside the heading and the total (one of
         // them giving way to "+N more" when not all fit), at most ten.
         let lines = (self.layout.plot.h - 2 * pad + ui.px(SMALL_LINE_GAP)) / line_h

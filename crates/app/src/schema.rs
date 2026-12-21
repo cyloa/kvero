@@ -116,6 +116,10 @@ pub enum Item {
     StoreWatch {
         database: Option<String>,
     },
+    /// The line that opens the store's page.
+    StorePage {
+        database: Option<String>,
+    },
 }
 
 /// A temporary table of the active tab's session as the tree shows it.
@@ -182,6 +186,7 @@ enum ItemKey {
     StoreScript(Option<String>),
     Preset(Option<String>, Preset),
     StoreWatch(Option<String>),
+    StorePage(Option<String>),
 }
 
 impl ItemKey {
@@ -203,6 +208,7 @@ impl ItemKey {
             Item::StoreScript { database, .. } => ItemKey::StoreScript(database.clone()),
             Item::Preset { database, preset } => ItemKey::Preset(database.clone(), *preset),
             Item::StoreWatch { database } => ItemKey::StoreWatch(database.clone()),
+            Item::StorePage { database } => ItemKey::StorePage(database.clone()),
         }
     }
 }
@@ -617,7 +623,8 @@ impl ConnSchema {
             | Item::StoreState { .. }
             | Item::StoreScript { .. }
             | Item::Preset { .. }
-            | Item::StoreWatch { .. } => return None,
+            | Item::StoreWatch { .. }
+            | Item::StorePage { .. } => return None,
         })
     }
 
@@ -661,7 +668,8 @@ impl ConnSchema {
             Item::StoreState { database: d, .. }
             | Item::StoreScript { database: d, .. }
             | Item::Preset { database: d, .. }
-            | Item::StoreWatch { database: d } => d == database,
+            | Item::StoreWatch { database: d }
+            | Item::StorePage { database: d } => d == database,
             _ => false,
         };
         // Nothing to make again before the node was opened.
@@ -746,6 +754,7 @@ impl ConnSchema {
             Item::StoreState { line, .. } => Node::leaf(id, line, ""),
             Item::StoreScript { fix, .. } => Node::leaf(id, fix.label, ""),
             Item::StoreWatch { .. } => Node::leaf(id, "Watch who runs what…", ""),
+            Item::StorePage { .. } => Node::leaf(id, "Open the page", "page"),
             Item::Preset { preset, .. } => Node::leaf(id, preset.title(), if preset.has_chart() { "chart" } else { "" }),
         };
         self.items.insert(id, item);
@@ -781,7 +790,10 @@ impl ConnSchema {
                 let presets = Preset::ALL.into_iter().filter(|p| status.refuses(*p).is_none());
                 let presets: Vec<Item> = presets.map(|preset| Item::Preset { database: database.clone(), preset }).collect();
                 let watch = status.refuses_watch(false).is_none().then(|| Item::StoreWatch { database: database.clone() });
+                // The page, under the state, where the presets run.
+                let page = status.refuses(Preset::Slowest).is_none().then(|| Item::StorePage { database: database.clone() });
                 std::iter::once(Item::StoreState { database: database.clone(), line, warns: status.warns(), tip })
+                    .chain(page)
                     .chain(fix)
                     .chain(presets)
                     .chain(watch)
@@ -1034,7 +1046,8 @@ impl ConnSchema {
             | Item::StoreState { .. }
             | Item::StoreScript { .. }
             | Item::Preset { .. }
-            | Item::StoreWatch { .. } => None,
+            | Item::StoreWatch { .. }
+            | Item::StorePage { .. } => None,
         }
     }
 

@@ -117,7 +117,14 @@ impl AppState {
         Some(run)
     }
 
+    /// Cancels what the tab that shows runs: on a Query Store page all that it asks, as the
+    /// statements that wait would follow the one under way.
     pub(super) fn cancel(&mut self, now: Instant) {
+        if let Some(p) = self.tabs.active_mut().page_mut().filter(|p| p.busy()) {
+            p.cancel_all();
+            self.maintain_pages();
+            return self.note("Cancelling…", false, now);
+        }
         let t = self.tabs.active();
         if t.busy() || t.activity() == Activity::Connecting {
             let id = t.id();
@@ -167,6 +174,12 @@ impl AppState {
             && t.is_compare(*run)
         {
             return self.compare_event(host, tab, ev, now);
+        }
+        // So is a statement of a Query Store's page: its events go to the page's parts.
+        if let TabEvent::Run { run, .. } = ev
+            && t.is_page_run(*run)
+        {
+            return self.page_event(host, tab, ev, now);
         }
         let changed = t.apply(ev, now);
         let (started, ended) = match ev {
@@ -267,7 +280,7 @@ impl AppState {
     /// sends it again once the tab is free (an MCP run refused as busy), which the user is not
     /// told of ([`AppState::event`] has the hub hear it first). Whether a new frame is wanted.
     pub(super) fn run_refused(&mut self, host: &mut dyn Host, tab: TabId, run: RunId, why: Refusal, retried: bool, now: Instant) -> bool {
-        if self.compare_refused(host, tab, run, &why, now) {
+        if self.compare_refused(host, tab, run, &why, now) || self.page_refused(host, tab, run, &why, now) {
             return true;
         }
         // Its text goes, or the next run's results would carry it. A run sent to a session the
@@ -407,6 +420,12 @@ impl AppState {
                 self.toggle_viewer(host);
                 return true;
             }
+            // The cell again, as its plan or its XML.
+            Reply::Action(ViewerAction::Switched) => {
+                self.viewer.show(None, None);
+                self.follow_cell();
+                return true;
+            }
             Reply::Action(ViewerAction::Text(a)) => Reply::Action(a),
             r => r.forget(),
         };
@@ -415,7 +434,7 @@ impl AppState {
 
     /// What a text pane's reply asks for: a copy says that `what` was copied, or why it could
     /// not be. Whether a new frame is wanted.
-    fn text_pane_copied(&mut self, reply: Reply<TextAction>, what: &str, now: Instant) -> bool {
+    pub(super) fn text_pane_copied(&mut self, reply: Reply<TextAction>, what: &str, now: Instant) -> bool {
         match reply {
             Reply::Action(TextAction::Copied(Ok(()))) => self.note(what, false, now),
             Reply::Action(TextAction::Copied(Err(e))) => self.note(format!("Could not copy: {e}"), true, now),

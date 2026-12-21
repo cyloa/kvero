@@ -45,8 +45,8 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 | `Ctrl+N` / `Ctrl+D` | In connection list: new connection / duplicate selected connection |
 | `Ctrl+Shift+A` | Open the first pending MCP approval card (or click the status bar badge) |
 | `Ctrl+Shift+D` | On Azure Monitor Logs: open time range picker (or click the toolbar/status bar range). On a SQL Server statement over a [Query Store](query-store.md#the-time-range): pick the range that stands in its text |
-| `Ctrl+Shift+Q` | On SQL Server: list the ready queries over the database's [Query Store](query-store.md) (slow queries, load, waits, who runs what) |
-| `Alt+1`..`Alt+7` | In the editor on Azure Monitor Logs: insert a [starter query](#starter-queries) without running it |
+| `Ctrl+Shift+Q` | On SQL Server: list the ready queries over the database's [Query Store](query-store.md) (slow queries, load, waits, who runs what), and its [page](query-store.md#the-page) first |
+| `Alt+1`..`Alt+7` | In the editor on Azure Monitor Logs: insert a [starter query](#starter-queries) without running it. On a [Query Store page](query-store.md#the-page), which has more keys of its own: `Alt+1`..`Alt+5` show a query's tabs |
 | `Enter`, `Ctrl+Enter`, `F2`, `Delete`, Menu key | In connection list: open, open in new tab, edit, delete (with confirmation), context menu. Double-click opens in a new tab, `Ctrl`+double-click in the current tab |
 | `Tab` | In sidebar: switch focus between connection list and schema tree |
 | `Enter` / `→` / `←` | In schema tree: insert table or column name at cursor / expand or collapse node |

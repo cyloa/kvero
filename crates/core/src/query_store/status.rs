@@ -1,7 +1,7 @@
 //! What a server says of a database's Query Store, in words: whether it records, how far back it
 //! goes, what this login may read of it, and what a refusal of the server means.
 
-use super::{OneQuery, Preset, Script, Server, fill, texts};
+use super::{OneQuery, Preset, Replica, Script, Server, fill, fill_as, texts};
 
 /// Whether the store records, and if not, why.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,7 +16,8 @@ pub enum Mode {
     Stopped(i64),
     /// The server found it damaged.
     Error,
-    /// It records the runs of secondary replicas only.
+    /// A secondary replica that records its runs into the primary's store
+    /// (`READ_CAPTURE_SECONDARY`).
     SecondaryOnly,
     /// A state no documentation names.
     Other(String),
@@ -36,6 +37,10 @@ const REASONS: [(i64, &str); 7] = [
 
 /// The bit of `readonly_reason` for a store that is full.
 const FULL: i64 = 0x1_0000;
+
+/// The bit of `readonly_reason` for a secondary replica: there whether it records or not, with
+/// the primary's store on (measured on 2025). Where it is missing, [`Status::group`] still tells.
+const SECONDARY: i64 = 8;
 
 /// The script that helps where the store does not record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +70,8 @@ pub struct Status {
     pub oldest_hours: Option<i64>,
     /// When the newest interval ended, UTC, as `2026-12-18 14:00`.
     pub newest: Option<String>,
+    /// How many minutes an interval is long, over which the store adds up a plan's runs.
+    pub interval_minutes: Option<u32>,
 }
 
 impl Status {
@@ -80,6 +87,37 @@ impl Status {
         fill(texts::REACH, db, Server::unknown(), &[])
     }
 
+    /// Whether which replica this server is is still to be asked with [`Status::group_text`]: a
+    /// primary never says so in its state, and a secondary not always. Azure SQL Database is not
+    /// asked, as nothing has run there yet.
+    pub fn asks_group(&self) -> bool {
+        self.mode != Mode::Absent && self.server.has_replica_groups() && !self.server.azure && self.server.replica == Replica::Alone
+    }
+
+    /// The query that asks which replica of an availability group this server is of `db`
+    /// ([`Status::group`] reads its row); every login that sees the database may ask it.
+    pub fn group_text(db: &str) -> String {
+        fill_as(texts::GROUP, db, Server::unknown(), &[], true)
+    }
+
+    /// Takes in the row of [`Status::group_text`]. What the state said stands; an answer the
+    /// server could not give leaves the database alone.
+    pub fn group(&mut self, row: &[Option<String>]) {
+        if self.server.replica != Replica::Alone {
+            return;
+        }
+        self.server.replica = match row.first().and_then(Option::as_deref) {
+            Some("1") => Replica::Primary,
+            Some("2") => Replica::Secondary,
+            _ => Replica::Alone,
+        };
+    }
+
+    /// Whether this server is a secondary replica of the database.
+    fn on_secondary(&self) -> bool {
+        self.server.replica == Replica::Secondary
+    }
+
     /// A server that has no Query Store, asked about `database`.
     pub fn absent(database: &str) -> Status {
         Status {
@@ -93,6 +131,7 @@ impl Status {
             may_see_others: false,
             oldest_hours: None,
             newest: None,
+            interval_minutes: None,
         }
     }
 
@@ -101,8 +140,13 @@ impl Status {
         let text = |i: usize| row.get(i).and_then(Option::as_deref).unwrap_or_default();
         let num = |i: usize| text(i).parse::<i64>().unwrap_or(0);
         let small = |i: usize| u32::try_from(num(i)).unwrap_or(0);
-        let server = Server::new(small(7), small(8));
+        let mut server = Server::new(small(7), small(8));
         let (state, wanted) = (text(0), text(1));
+        // A secondary that records says so in its state too. Azure SQL Database stays alone, as
+        // the texts for replicas have not run there (PLAN-QUERY-STORE.md section 14).
+        if !server.azure && (num(2) & SECONDARY != 0 || state == "READ_CAPTURE_SECONDARY") {
+            server.replica = Replica::Secondary;
+        }
         let mode = match state {
             "OFF" => Mode::Off,
             "READ_WRITE" => Mode::Recording,
@@ -126,6 +170,7 @@ impl Status {
             may_see_others: if server.azure { may_read } else { num(10) == 1 },
             oldest_hours: None,
             newest: None,
+            interval_minutes: Some(small(11)).filter(|m| *m > 0),
         }
     }
 
@@ -140,6 +185,7 @@ impl Status {
     pub fn line(&self) -> String {
         match &self.mode {
             Mode::Absent => "Needs SQL Server 2016 or later".to_string(),
+            Mode::Off if self.on_secondary() => "Off for secondary replicas".to_string(),
             Mode::Off => "Off".to_string(),
             Mode::Error => "Not recording: damaged".to_string(),
             Mode::ReadOnly => "Set to read only".to_string(),
@@ -160,7 +206,7 @@ impl Status {
             Mode::Recording | Mode::SecondaryOnly if !self.may_read => "No right to read it".to_string(),
             Mode::Recording if self.no_new => format!("Recording no new queries, {}", self.reaches()),
             Mode::Recording => format!("Recording, {}", self.reaches()),
-            Mode::SecondaryOnly => format!("Recording secondary replicas only, {}", self.reaches()),
+            Mode::SecondaryOnly => format!("Recording, a secondary replica, {}", self.reaches()),
         }
     }
 
@@ -182,6 +228,23 @@ impl Status {
     /// What there is to say beyond the line, if anything: what the state means, and what helps.
     pub fn more(&self) -> Option<String> {
         let state = match &self.mode {
+            Mode::Off if self.on_secondary() && !self.server.has_replica_groups() => {
+                Some("This server is a secondary replica of the database. Secondary replicas record nothing before SQL Server 2022.".to_string())
+            }
+            Mode::Off if self.on_secondary() => {
+                Some(format!("This server is a secondary replica. Enable recording for readable secondaries on the primary. {}", self.server.secondary_setup()))
+            }
+            Mode::SecondaryOnly => Some(
+                "This server is a secondary replica: it shows the primary's store, with the numbers of every replica. Its own runs show \
+                 once they have gone to the primary and back, up to two minutes later, and in trials some never came. Every change to \
+                 the store, forcing a plan too, is made on the primary."
+                    .to_string(),
+            ),
+            Mode::Recording if self.server.replicas_apart() => Some(
+                "The database is in an availability group. \"Load by replica\", the slowest queries' percent_on_secondaries, a query's \
+                 history and its plans tell the replicas apart; the other questions add them together."
+                    .to_string(),
+            ),
             Mode::Off if self.oldest_hours.is_some() => Some("Nothing new is recorded. What was recorded before can still be read.".to_string()),
             Mode::Off => Some("The server keeps no record of this database's queries until Query Store is switched on.".to_string()),
             Mode::Stopped(r) if r & 0x4_0000 != 0 && r & FULL == 0 => {
@@ -217,6 +280,8 @@ impl Status {
     /// The script that would make it record, where there is one.
     pub fn fix(&self) -> Option<Fix> {
         match self.mode {
+            Mode::Off if self.on_secondary() && !self.server.has_replica_groups() => None,
+            Mode::Off if self.on_secondary() => Some(Fix { label: "Write the script for the primary", script: Script::SwitchOn }),
             Mode::Off => Some(Fix { label: "Write the script that switches it on", script: Script::SwitchOn }),
             Mode::ReadOnly => Some(Fix { label: "Write the script that lets it record", script: Script::Record }),
             Mode::Stopped(r) if r & FULL != 0 => {
@@ -247,6 +312,8 @@ impl Status {
             Preset::WhoNow => (!self.may_see_others).then(|| format!("needs the right {}", server_right(self.server))),
             Preset::Recording => None,
             Preset::Waits | Preset::WaitLongest if !self.server.has_waits() => Some("needs SQL Server 2017 or later".to_string()),
+            Preset::LoadByReplica if !self.server.has_replica_groups() => Some("needs SQL Server 2022 or later".to_string()),
+            Preset::LoadByReplica if !self.server.replicas_apart() => Some("the database is in no availability group".to_string()),
             _ if self.oldest_hours.is_none() => Some("nothing is recorded yet".to_string()),
             _ => None,
         }
@@ -391,6 +458,78 @@ mod tests {
         {
             s.oldest_hours = hours;
             assert_eq!(s.line(), want);
+        }
+    }
+
+    /// A secondary says so in `readonly_reason`, whether it records or not, and in its state where
+    /// it records; the primary is found by the question of the group, asked only where it can tell
+    /// something.
+    #[test]
+    fn a_replica_of_an_availability_group() {
+        let off = status("OFF", "OFF", 8);
+        assert_eq!(off.server.replica, Replica::Secondary);
+        assert_eq!(off.line(), "Off for secondary replicas");
+        let note = off.more().unwrap();
+        assert!(note.contains("READ_WRITE") && note.contains("trace flag 12606") && note.contains("unsupported in production"), "{note}");
+        let fix = off.fix().unwrap();
+        assert_eq!(fix.label, "Write the script for the primary");
+        assert!(fix.script.text("shop", off.server).contains("FOR SECONDARY SET QUERY_STORE = ON"));
+        let mut older = off.clone();
+        older.server.major = 15;
+        assert_eq!((older.fix(), older.more().unwrap().contains("nothing before SQL Server 2022")), (None, true));
+
+        let recording = status("READ_CAPTURE_SECONDARY", "READ_CAPTURE_SECONDARY", 8);
+        assert_eq!(recording.line(), "Recording, a secondary replica, 30 days");
+        assert!(recording.more().unwrap().contains("shows the primary's store"));
+        assert!(!recording.asks_group());
+        let without_bit = status("READ_CAPTURE_SECONDARY", "READ_CAPTURE_SECONDARY", 0);
+        assert_eq!((without_bit.server.replica, without_bit.asks_group()), (Replica::Secondary, false));
+        // What the state said stands.
+        let mut said = status("OFF", "OFF", 8);
+        said.group(&[Some("1".into())]);
+        assert_eq!(said.server.replica, Replica::Secondary);
+
+        let mut primary = status("READ_WRITE", "READ_WRITE", 0);
+        assert!(primary.asks_group());
+        assert_eq!(primary.refuses(Preset::LoadByReplica).as_deref(), Some("the database is in no availability group"));
+        assert_eq!(primary.more(), None);
+        primary.group(&[Some("0".into())]);
+        assert_eq!(primary.server.replica, Replica::Alone);
+        primary.group(&[Some("1".into())]);
+        assert_eq!(primary.server.replica, Replica::Primary);
+        assert_eq!(primary.refuses(Preset::LoadByReplica), None);
+        assert!(primary.more().unwrap().contains("Load by replica"));
+        assert!(Status::group_text("my ]shop").ends_with("WHERE d.name = N'my ]shop'"), "{}", Status::group_text("my ]shop"));
+        assert!(Status::group_text("shop").contains("AS role"), "every line is kept: {}", Status::group_text("shop"));
+
+        // A secondary whose state does not say so is found by the question too, and its scripts
+        // go to the primary.
+        let mut secondary = status("OFF", "OFF", 0);
+        assert!(secondary.asks_group());
+        secondary.group(&[Some("2".into())]);
+        assert_eq!((secondary.server.replica, secondary.line().as_str()), (Replica::Secondary, "Off for secondary replicas"));
+        assert!(secondary.fix().unwrap().script.text("shop", secondary.server).starts_with("-- Run this on the primary replica"));
+        let force = Script::Force { query: 42, plan: 7, replica: None }.text("shop", secondary.server);
+        assert!(force.starts_with("-- This server is a secondary replica"), "{force}");
+        // An answer the server could not give leaves it alone.
+        let mut unsure = status("READ_WRITE", "READ_WRITE", 0);
+        unsure.group(&[None]);
+        unsure.group(&[]);
+        assert_eq!(unsure.server.replica, Replica::Alone);
+
+        // Before 2022 the store has no groups to ask about, and Azure SQL Database is not asked.
+        let mut old = status("READ_WRITE", "READ_WRITE", 0);
+        old.server.major = 15;
+        assert!(!old.asks_group());
+        assert_eq!(old.refuses(Preset::LoadByReplica).as_deref(), Some("needs SQL Server 2022 or later"));
+        let azure = Status::read("shop", &row("READ_WRITE", "READ_WRITE", 0, 5, [Some(1), Some(1)]));
+        assert!(!azure.asks_group());
+        // Nor is one of its replicas told apart by its state: the texts for replicas have not
+        // run there.
+        for (state, reason) in [("READ_ONLY", 8), ("READ_CAPTURE_SECONDARY", 8), ("READ_CAPTURE_SECONDARY", 0)] {
+            let replica = Status::read("shop", &row(state, "READ_WRITE", reason, 5, [Some(1), Some(1)]));
+            assert_eq!((replica.server.replica, replica.server.replicas_apart(), replica.asks_group()), (Replica::Alone, false, false), "{state} {reason}");
+            assert!(!Preset::Slowest.text("shop", replica.server).contains("secondaries"));
         }
     }
 

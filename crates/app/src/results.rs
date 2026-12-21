@@ -336,6 +336,11 @@ impl ResultView {
         self.view.row_at(display, self.set.rows())
     }
 
+    /// The display row that shows result row `row`; `None` when the filter leaves it out.
+    pub fn display_of(&self, row: u64) -> Option<u64> {
+        self.view.display_of(row)
+    }
+
     /// Whether a sort or a filter is in force.
     pub fn is_viewed(&self) -> bool {
         self.view.order().is_some()

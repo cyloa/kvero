@@ -32,6 +32,7 @@ pub mod session;
 pub mod sidebar;
 pub mod starters;
 pub mod state;
+pub mod store_page;
 pub mod tab;
 pub mod time_range;
 pub mod upload;

@@ -31,11 +31,23 @@ GROUP BY s.start_time, t.query_id
 ORDER BY s.start_time, CASE WHEN t.query_id IS NULL THEN 1 ELSE 0 END, t.query_id
 -- render columnchart with (kind=stacked, title="Query time by query, seconds")"#;
 
+/// The load of each replica group, interval by interval: what the secondaries ran is in the
+/// primary's store too, with a group of its own, and every other preset adds it in.
+pub(super) const LOAD_BY_REPLICA: &str = r#"SELECT i.start_time, {replica rs} AS replica, SUM(rs.avg_duration * rs.count_executions) / 1e6 AS seconds
+FROM {db}.sys.query_store_runtime_stats AS rs
+JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+WHERE i.end_time > DATEADD(hour, -24, SYSDATETIMEOFFSET())
+GROUP BY i.start_time, rs.replica_group_id
+ORDER BY i.start_time, rs.replica_group_id
+-- render columnchart with (kind=stacked, title="Query time by replica, seconds")"#;
+
 /// The queries by the time they took in all; the other three lists of the kind change its order
-/// only ([`super::Preset::SlowestByCpu`] and the two after it).
+/// only ([`super::Preset::SlowestByCpu`] and the two after it). Where replicas are told apart, the
+/// share of each query's time that ran on secondaries.
 pub(super) const SLOWEST: &str = r#"WITH s AS (
     SELECT COALESCE(v.parent_query_id, p.query_id) AS query_id, SUM(rs.count_executions) AS runs, SUM(rs.avg_duration * rs.count_executions) / 1000 AS total_ms,
            SUM(rs.avg_cpu_time * rs.count_executions) / 1000 AS cpu_ms, SUM(rs.avg_logical_io_reads * rs.count_executions) AS pages,
+           SUM(CASE WHEN rs.replica_group_id > 1 THEN rs.avg_duration * rs.count_executions ELSE 0 END) / 1000 AS secondaries_ms,
            MAX(rs.max_duration) / 1000.0 AS max_ms, COUNT(DISTINCT p.plan_id) AS plans, MAX(rs.last_execution_time) AS last_run
     FROM {db}.sys.query_store_runtime_stats AS rs
     JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
@@ -48,6 +60,7 @@ SELECT TOP (50) s.query_id, CAST(s.total_ms AS decimal(18, 1)) AS total_ms,
        CAST(100 * s.total_ms / NULLIF(SUM(s.total_ms) OVER (), 0) AS decimal(5, 1)) AS percent_of_all,
        CAST(s.total_ms / s.runs AS decimal(18, 2)) AS avg_ms, CAST(s.max_ms AS decimal(18, 1)) AS max_ms, s.runs,
        CAST(s.cpu_ms AS decimal(18, 1)) AS cpu_ms, CAST(s.pages AS bigint) AS pages_read, s.plans, s.last_run,
+       CAST(100 * s.secondaries_ms / NULLIF(s.total_ms, 0) AS decimal(5, 1)) AS percent_on_secondaries,
        CASE WHEN q.object_id <> 0 THEN COALESCE(OBJECT_SCHEMA_NAME(q.object_id, DB_ID({name})) + '.' + OBJECT_NAME(q.object_id, DB_ID({name})),
                                                 'object ' + CAST(q.object_id AS varchar(20))) END AS module,
        t.query_sql_text
@@ -206,7 +219,8 @@ JOIN {db}.sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
 WHERE t.query_sql_text NOT LIKE '%sys.%query[_]store[_]%'
 ORDER BY g.texts DESC"#;
 
-/// Plans that are forced, and whether that still works.
+/// Plans that are forced, and whether that still works. A plan forced for the secondaries only
+/// is not `is_forced_plan` (measured); [`FORCED_BY_REPLICA`] has it.
 pub(super) const FORCED: &str = r#"SELECT p.query_id, p.plan_id, p.is_forced_plan AS forced, p.plan_forcing_type_desc AS forced_by, p.force_failure_count AS failures,
        p.last_force_failure_reason_desc AS last_failure, p.last_execution_time AS last_run, t.query_sql_text
 FROM {db}.sys.query_store_plan AS p
@@ -215,6 +229,21 @@ JOIN {db}.sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
 WHERE p.is_forced_plan = 1
 ORDER BY p.force_failure_count DESC"#;
 
+/// Plans that are forced, a row per replica group they are forced for (2022). Forcing from
+/// before the database knew groups has no location: it is the primary's. The failures are
+/// the plan's, as the store counts them.
+pub(super) const FORCED_BY_REPLICA: &str = r#"SELECT p.query_id, p.plan_id, {replica f} AS replica, CAST(1 AS bit) AS forced,
+       COALESCE(f.plan_forcing_type_desc, p.plan_forcing_type_desc) AS forced_by, p.force_failure_count AS failures,
+       p.last_force_failure_reason_desc AS last_failure, p.last_execution_time AS last_run, t.query_sql_text
+FROM {db}.sys.query_store_plan AS p
+JOIN {db}.sys.query_store_query AS q ON q.query_id = p.query_id
+JOIN {db}.sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+CROSS APPLY (SELECT l.replica_group_id, l.plan_forcing_type_desc FROM {db}.sys.query_store_plan_forcing_locations AS l WHERE l.plan_id = p.plan_id
+             UNION ALL
+             SELECT 1, NULL WHERE p.is_forced_plan = 1
+               AND NOT EXISTS (SELECT 1 FROM {db}.sys.query_store_plan_forcing_locations AS o WHERE o.plan_id = p.plan_id AND o.replica_group_id = 1)) AS f
+ORDER BY p.force_failure_count DESC, p.query_id, f.replica_group_id"#;
+
 /// State, size and reach of the store.
 pub(super) const RECORDING: &str = r#"SELECT actual_state_desc AS state, desired_state_desc AS wanted, readonly_reason,
        current_storage_size_mb AS used_mb, max_storage_size_mb AS max_mb, query_capture_mode_desc AS capture,
@@ -222,8 +251,11 @@ pub(super) const RECORDING: &str = r#"SELECT actual_state_desc AS state, desired
        (SELECT MIN(start_time) FROM {db}.sys.query_store_runtime_stats_interval) AS oldest
 FROM {db}.sys.database_query_store_options"#;
 
-/// One query's average duration, a line per plan.
-pub(super) const HISTORY: &str = r#"SELECT i.start_time, 'plan ' + CAST(p.plan_id AS varchar(20)) AS plan_name, SUM(rs.avg_duration * rs.count_executions) / SUM(rs.count_executions) / 1000 AS avg_ms
+/// One query's average duration, a line per plan; where replicas are told apart, per plan and
+/// replica group, as one plan serves them all.
+pub(super) const HISTORY: &str = r#"SELECT i.start_time, 'plan ' + CAST(p.plan_id AS varchar(20))
+       + CASE rs.replica_group_id WHEN 1 THEN '' ELSE ', ' + {replica rs} END
+       AS plan_name, SUM(rs.avg_duration * rs.count_executions) / SUM(rs.count_executions) / 1000 AS avg_ms
 FROM {db}.sys.query_store_runtime_stats AS rs
 JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
 JOIN {db}.sys.query_store_plan AS p ON p.plan_id = rs.plan_id
@@ -232,6 +264,7 @@ WHERE i.end_time > DATEADD(day, -7, SYSDATETIMEOFFSET())
       SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
       SELECT {query})
 GROUP BY i.start_time, p.plan_id
+       , rs.replica_group_id
 ORDER BY i.start_time
 -- render timechart with (title="Average duration by plan, ms")"#;
 
@@ -246,6 +279,22 @@ WHERE p.query_id IN (
       SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
       SELECT {query})
 GROUP BY p.query_id, p.plan_id, p.is_forced_plan, p.is_parallel_plan, p.query_plan
+ORDER BY avg_ms"#;
+
+/// One query's plans, a row per plan and replica group (2022): what each did there, and whether
+/// it is forced there. One plan serves every replica, and forcing is for one group at a time.
+pub(super) const PLANS_BY_REPLICA: &str = r#"SELECT p.query_id, p.plan_id, {replica rs} AS replica, SUM(rs.count_executions) AS runs,
+       CAST(SUM(rs.avg_duration * rs.count_executions) / SUM(rs.count_executions) / 1000 AS decimal(18, 2)) AS avg_ms,
+       CAST(MAX(rs.max_duration) / 1000.0 AS decimal(18, 1)) AS max_ms,
+       CAST(CASE WHEN EXISTS (SELECT 1 FROM {db}.sys.query_store_plan_forcing_locations AS f WHERE f.plan_id = p.plan_id AND f.replica_group_id = rs.replica_group_id)
+                   OR (rs.replica_group_id = 1 AND p.is_forced_plan = 1) THEN 1 ELSE 0 END AS bit) AS forced,
+       p.is_parallel_plan AS parallel, MIN(rs.first_execution_time) AS first_run, MAX(rs.last_execution_time) AS last_run, p.query_plan
+FROM {db}.sys.query_store_plan AS p
+JOIN {db}.sys.query_store_runtime_stats AS rs ON rs.plan_id = p.plan_id
+WHERE p.query_id IN (
+      SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
+      SELECT {query})
+GROUP BY p.query_id, p.plan_id, rs.replica_group_id, p.is_forced_plan, p.is_parallel_plan, p.query_plan
 ORDER BY avg_ms"#;
 
 /// The requests that run, each with its session and its Query Store query. The statement's handle
@@ -297,8 +346,18 @@ pub(super) const STATE: &str = r#"SELECT o.actual_state_desc AS state, o.desired
        COALESCE(HAS_PERMS_BY_NAME(QUOTENAME({name}), 'DATABASE', 'VIEW DATABASE PERFORMANCE STATE'),
                 HAS_PERMS_BY_NAME(QUOTENAME({name}), 'DATABASE', 'VIEW DATABASE STATE')) AS may_read,
        COALESCE(HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'),
-                HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')) AS may_see_others
+                HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')) AS may_see_others,
+       o.interval_length_minutes AS interval_minutes
 FROM {db}.sys.database_query_store_options AS o"#;
+
+/// Which replica of an availability group this server is of the database: 0 where it is in none,
+/// 1 the primary, 2 a secondary, which is read only (a database in a group cannot be set read only
+/// on its primary), and nothing where the server does not say. Every login that sees the database
+/// may ask it.
+pub(super) const GROUP: &str = r#"SELECT CASE WHEN d.replica_id IS NULL THEN 0
+            ELSE CASE CONVERT(nvarchar(128), DATABASEPROPERTYEX(d.name, 'Updateability')) WHEN N'READ_WRITE' THEN 1 WHEN N'READ_ONLY' THEN 2 END
+       END AS role
+FROM sys.databases AS d WHERE d.name = {name}"#;
 
 /// How far back the store goes, in hours, and the end of its newest interval (its times are UTC);
 /// refused without the right to read it.
@@ -406,8 +465,186 @@ pub(super) const UNFORCE: &str = "EXEC {db}.sys.sp_query_store_unforce_plan @que
 pub(super) const SWITCH_ON: &str =
     "ALTER DATABASE {db} SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = AUTO, MAX_STORAGE_SIZE_MB = 1000)";
 
+/// Switches the store on for the secondary replicas, run on the primary.
+pub(super) const SWITCH_ON_FOR_SECONDARY: &str = "ALTER DATABASE {db} FOR SECONDARY SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE)";
+
 /// Lets a store that was set to read only record again.
 pub(super) const RECORD: &str = "ALTER DATABASE {db} SET QUERY_STORE (OPERATION_MODE = READ_WRITE)";
 
 /// Gives a full store more room.
 pub(super) const MORE_ROOM: &str = "ALTER DATABASE {db} SET QUERY_STORE (OPERATION_MODE = READ_WRITE, MAX_STORAGE_SIZE_MB = {mb})";
+
+/// The page's load (PLAN-QUERY-STORE.md section 15): the eight queries with the most of the
+/// measure, column by column, and all others together. `{stats}` is the view the measure is in,
+/// `{column}` the start of a row's column, `{amount}` the measure summed over a column's rows,
+/// `{since}` where the range starts and `{also}` what else the rows must be.
+pub(super) const PAGE_LOAD: &str = r#"WITH s AS (
+    SELECT {column} AS start_time, COALESCE(v.parent_query_id, p.query_id) AS query_id, {amount} AS {y}
+    FROM {db}.sys.{stats} AS rs
+    JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+    JOIN {db}.sys.query_store_plan AS p ON p.plan_id = rs.plan_id
+    LEFT JOIN (SELECT DISTINCT query_variant_query_id, parent_query_id FROM {db}.sys.query_store_query_variant) AS v ON v.query_variant_query_id = p.query_id
+    WHERE i.end_time > {since}{also}
+    GROUP BY {column}, COALESCE(v.parent_query_id, p.query_id)
+), top_queries AS (
+    SELECT TOP (8) query_id FROM s GROUP BY query_id ORDER BY SUM({y}) DESC
+)
+SELECT s.start_time, COALESCE('query ' + CAST(t.query_id AS varchar(20)), 'all others') AS query, SUM(s.{y}) AS {y}
+FROM s LEFT JOIN top_queries AS t ON t.query_id = s.query_id
+GROUP BY s.start_time, t.query_id
+ORDER BY s.start_time, CASE WHEN t.query_id IS NULL THEN 1 ELSE 0 END, t.query_id
+-- render columnchart with (kind=stacked, title="{title}")"#;
+
+/// The page's list: "Slowest queries" for the hours `{when}` says, ordered by the measure, which
+/// comes first after the number (`{first}`). With the waits, which are in a view of their own,
+/// `{waits}` is [`PAGE_LIST_WAITS`] and `{waits join}` joins it.
+pub(super) const PAGE_LIST: &str = r#"WITH s AS (
+    SELECT COALESCE(v.parent_query_id, p.query_id) AS query_id, SUM(rs.count_executions) AS runs, SUM(rs.avg_duration * rs.count_executions) / 1000 AS total_ms,
+           SUM(rs.avg_cpu_time * rs.count_executions) / 1000 AS cpu_ms, SUM(rs.avg_logical_io_reads * rs.count_executions) AS pages,
+           SUM(CASE WHEN rs.replica_group_id > 1 THEN rs.avg_duration * rs.count_executions ELSE 0 END) / 1000 AS secondaries_ms,
+           MAX(rs.max_duration) / 1000.0 AS max_ms, COUNT(DISTINCT p.plan_id) AS plans,
+           SUM(CASE WHEN rs.execution_type = 3 THEN rs.count_executions ELSE 0 END) AS timeouts, MAX(rs.last_execution_time) AS last_run
+    FROM {db}.sys.query_store_runtime_stats AS rs
+    JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+    JOIN {db}.sys.query_store_plan AS p ON p.plan_id = rs.plan_id
+    LEFT JOIN (SELECT DISTINCT query_variant_query_id, parent_query_id FROM {db}.sys.query_store_query_variant) AS v ON v.query_variant_query_id = p.query_id
+    WHERE {when}
+    GROUP BY COALESCE(v.parent_query_id, p.query_id)
+){waits}
+SELECT TOP (50) s.query_id, {first},
+       CAST(s.max_ms AS decimal(18, 1)) AS max_ms, s.plans, s.timeouts, s.last_run,
+       CAST(100 * s.secondaries_ms / NULLIF(s.total_ms, 0) AS decimal(5, 1)) AS percent_on_secondaries,
+       CASE WHEN q.object_id <> 0 THEN COALESCE(OBJECT_SCHEMA_NAME(q.object_id, DB_ID({name})) + '.' + OBJECT_NAME(q.object_id, DB_ID({name})),
+                                                'object ' + CAST(q.object_id AS varchar(20))) END AS module,
+       t.query_sql_text
+FROM s{waits join}
+JOIN {db}.sys.query_store_query AS q ON q.query_id = s.query_id
+JOIN {db}.sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+WHERE q.is_internal_query = 0 AND t.query_sql_text NOT LIKE '%sys.%query[_]store[_]%'
+ORDER BY {order} DESC"#;
+
+/// What each query of the page's list waited for in the same hours, all threads together,
+/// without the threads of a parallel plan waiting for each other. As a float: the view's
+/// milliseconds are whole, and their average per run would be cut to whole ones.
+pub(super) const PAGE_LIST_WAITS: &str = r#", w AS (
+    SELECT COALESCE(v.parent_query_id, p.query_id) AS query_id, CAST(SUM(ws.total_query_wait_time_ms) AS float) AS wait_ms
+    FROM {db}.sys.query_store_wait_stats AS ws
+    JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = ws.runtime_stats_interval_id
+    JOIN {db}.sys.query_store_plan AS p ON p.plan_id = ws.plan_id
+    LEFT JOIN (SELECT DISTINCT query_variant_query_id, parent_query_id FROM {db}.sys.query_store_query_variant) AS v ON v.query_variant_query_id = p.query_id
+    WHERE {when} AND ws.wait_category_desc <> 'Parallelism'
+    GROUP BY COALESCE(v.parent_query_id, p.query_id)
+)"#;
+
+/// The page's history of one query: the measure's average per run over the range, a line per
+/// plan, and per replica group where replicas are told apart.
+pub(super) const PAGE_HISTORY: &str = r#"SELECT i.start_time, 'plan ' + CAST(p.plan_id AS varchar(20))
+       + CASE rs.replica_group_id WHEN 1 THEN '' ELSE ', ' + {replica rs} END
+       AS plan_name, {amount} / SUM(rs.count_executions) AS {y}
+FROM {db}.sys.query_store_runtime_stats AS rs
+JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+JOIN {db}.sys.query_store_plan AS p ON p.plan_id = rs.plan_id
+WHERE i.end_time > {since}
+  AND p.query_id IN (
+      SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
+      SELECT {query})
+GROUP BY i.start_time, p.plan_id
+       , rs.replica_group_id
+ORDER BY i.start_time
+-- render timechart with (title="{title}")"#;
+
+/// The page's history of one query by what it waited for: the waits of its plans interval by
+/// interval, against the runs of the same plan and interval.
+pub(super) const PAGE_HISTORY_WAITS: &str = r#"WITH r AS (
+    SELECT rs.runtime_stats_interval_id, rs.plan_id, SUM(rs.count_executions) AS runs
+    FROM {db}.sys.query_store_runtime_stats AS rs
+    JOIN {db}.sys.query_store_plan AS p ON p.plan_id = rs.plan_id
+    WHERE p.query_id IN (
+          SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
+          SELECT {query})
+    GROUP BY rs.runtime_stats_interval_id, rs.plan_id
+), w AS (
+    SELECT ws.runtime_stats_interval_id, ws.plan_id, CAST(SUM(ws.total_query_wait_time_ms) AS float) AS wait_ms
+    FROM {db}.sys.query_store_wait_stats AS ws
+    WHERE ws.plan_id IN (SELECT plan_id FROM r) AND ws.wait_category_desc <> 'Parallelism'
+    GROUP BY ws.runtime_stats_interval_id, ws.plan_id
+)
+SELECT i.start_time, 'plan ' + CAST(r.plan_id AS varchar(20)) AS plan_name, SUM(COALESCE(w.wait_ms, 0)) / SUM(r.runs) AS avg_wait_ms
+FROM r
+JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = r.runtime_stats_interval_id
+LEFT JOIN w ON w.runtime_stats_interval_id = r.runtime_stats_interval_id AND w.plan_id = r.plan_id
+WHERE i.end_time > {since}
+GROUP BY i.start_time, r.plan_id
+ORDER BY i.start_time
+-- render timechart with (title="Average waiting by plan, all threads together, ms")"#;
+
+/// The page's plans of one query: what each did in the hours `{when}` says (`h.asked` is 1 for an
+/// interval in them, else 0) beside what it did ever, and per replica group where replicas are
+/// told apart. The numbers are added up by the plan's number, and its XML joined to the sums, as
+/// grouping by it would compare whole plans. `{sums}` and `{max}` are the measure's own, and
+/// `{took}` how long a run took where the measure is another; with the
+/// waits, which are in a view of their own, `{waits}` is [`PAGE_PLANS_WAITS`] and `{waits join}`
+/// [`PAGE_PLANS_WAITS_JOIN`].
+pub(super) const PAGE_PLANS: &str = r#"WITH h AS (
+    SELECT i.runtime_stats_interval_id, CASE WHEN {when} THEN 1 ELSE 0 END AS asked
+    FROM {db}.sys.query_store_runtime_stats_interval AS i
+), r AS (
+    SELECT rs.plan_id,
+           rs.replica_group_id,
+           SUM(h.asked * rs.count_executions) AS runs, SUM(rs.count_executions) AS runs_ever,{sums}
+           MIN(rs.first_execution_time) AS first_run, MAX(rs.last_execution_time) AS last_run
+    FROM {db}.sys.query_store_runtime_stats AS rs
+    JOIN h ON h.runtime_stats_interval_id = rs.runtime_stats_interval_id
+    JOIN {db}.sys.query_store_plan AS p ON p.plan_id = rs.plan_id
+    WHERE p.query_id IN (
+          SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
+          SELECT {query})
+    GROUP BY rs.plan_id
+             , rs.replica_group_id
+){waits}
+SELECT p.query_id, p.plan_id,
+       {replica r} AS replica,
+       r.runs, CAST({amount} / NULLIF(r.runs, 0) AS {average}) AS {y},{max} CAST({ever} / r.runs_ever AS {average}) AS avg_ever,{took}
+       {forced} AS forced, p.is_parallel_plan AS parallel, r.first_run, r.last_run, p.query_plan
+FROM r
+JOIN {db}.sys.query_store_plan AS p ON p.plan_id = r.plan_id{waits join}
+ORDER BY CASE WHEN r.runs > 0 THEN 0 ELSE 1 END, {y}, avg_ever, p.plan_id"#;
+
+/// What each plan of [`PAGE_PLANS`] waited for in the same hours and ever, all threads together,
+/// reckoned as in [`PAGE_HISTORY_WAITS`].
+pub(super) const PAGE_PLANS_WAITS: &str = r#", w AS (
+    SELECT ws.plan_id,
+           ws.replica_group_id,
+           CAST(SUM(h.asked * ws.total_query_wait_time_ms) AS float) AS wait_ms, CAST(SUM(ws.total_query_wait_time_ms) AS float) AS wait_ms_ever
+    FROM {db}.sys.query_store_wait_stats AS ws
+    JOIN h ON h.runtime_stats_interval_id = ws.runtime_stats_interval_id
+    JOIN {db}.sys.query_store_plan AS p ON p.plan_id = ws.plan_id
+    WHERE ws.wait_category_desc <> 'Parallelism'
+      AND p.query_id IN (
+          SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
+          SELECT {query})
+    GROUP BY ws.plan_id
+             , ws.replica_group_id
+)"#;
+
+/// A plan that waited for nothing has no row in [`PAGE_PLANS_WAITS`].
+pub(super) const PAGE_PLANS_WAITS_JOIN: &str = r#"
+LEFT JOIN w ON w.plan_id = r.plan_id
+           AND w.replica_group_id = r.replica_group_id"#;
+
+/// Whether a row of [`PAGE_PLANS`] is forced for its replica group, as in [`PLANS_BY_REPLICA`].
+pub(super) const PAGE_PLANS_FORCED_BY_REPLICA: &str = r#"CAST(CASE WHEN EXISTS (SELECT 1 FROM {db}.sys.query_store_plan_forcing_locations AS f WHERE f.plan_id = p.plan_id AND f.replica_group_id = r.replica_group_id)
+                   OR (r.replica_group_id = 1 AND p.is_forced_plan = 1) THEN 1 ELSE 0 END AS bit)"#;
+
+/// What one query waited for in the hours `{when}` says, by category, all threads together.
+pub(super) const PAGE_WAITS: &str = r#"SELECT w.wait_category_desc AS wait, CAST(SUM(w.total_query_wait_time_ms) / 1000.0 AS decimal(18, 3)) AS seconds
+FROM {db}.sys.query_store_wait_stats AS w
+JOIN {db}.sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = w.runtime_stats_interval_id
+JOIN {db}.sys.query_store_plan AS p ON p.plan_id = w.plan_id
+WHERE {when}
+  AND p.query_id IN (
+      SELECT query_variant_query_id FROM {db}.sys.query_store_query_variant WHERE parent_query_id = {query} UNION ALL
+      SELECT {query})
+GROUP BY w.wait_category_desc
+ORDER BY seconds DESC
+-- render barchart with (title="What query {query} waited for, all threads together, seconds")"#;

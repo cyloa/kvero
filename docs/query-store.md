@@ -6,6 +6,7 @@ a query's row to its history and plans, and helps to find the login, program and
 it. It works with SQL Server 2016 and later and with Azure SQL.
 
 - [Opening it](#opening-it)
+- [The page](#the-page)
 - [The ready queries](#the-ready-queries)
 - [The time range](#the-time-range)
 - [From a query's row](#from-a-querys-row)
@@ -20,14 +21,101 @@ recording every run) is written into a tab as a script for you to read and run.
 
 ## Opening it
 
-- `Ctrl+Shift+Q` lists the ready queries for the database the tab works in. Type to filter by what
-  a query is called or what it answers, and press `Enter`.
+- `Ctrl+Shift+Q` lists the ready queries for the database the tab works in, each with the question
+  it answers; the ones that open as a chart have a small chart at the right. Type to filter by what
+  a query is called or what it answers, and press `Enter`. The line over the list has the
+  [state of the store](#state-and-rights), in the warning colour where it stopped recording.
 - In the schema tree, **Query Store** stands under each database. Its first line is the state of
   the store, such as "Recording, 30 days".
+- **Open the page**, the first line of the list and the one under the state in the tree, shows the
+  store on [one page](#the-page).
 
 A ready query opens in a tab of its own beside the current one and runs at once, also on a `prod`
 connection, as it only reads. What opens is ordinary SQL: change it, run it again, pin it or export
 it. Every text names its database, so it shows the same database whatever the session is in.
+
+## The page
+
+The page puts the way to a slow query on one screen: when the server was busy, which queries made
+the load, and for the one you choose, its history, plans, waits and who runs it. It opens in a tab
+of its own, "Query Store · shop", one for each database; opening it again shows the one there.
+
+- **The header** has the store's state, the range (the last 4 hours to the last 30 days), the
+  measure (duration, CPU, reads or waits), when the last answer came, and a button that asks again.
+  A store that stopped recording, or a right your login lacks, has a line of its own under it: what
+  is wrong, since when, and what helps.
+- **The chart** stacks the measure for the eight queries with the most of it, and all others in
+  grey. Drag along it to pick hours: they are shaded, and the list, Plans and Waits are for them
+  alone; ✕ on their chip, or `Esc`, goes back to the whole range. A click on a part of a column, or
+  on a query in the legend, chooses that query, and the others fade; a second click takes the
+  fading back. In the legend `Ctrl`+click hides a query and a double click shows it alone. A click
+  on the chart's line folds it, and the line then gives the total.
+- **The list** has the 50 queries with the most of the measure in those hours: its share of all,
+  runs, average, longest, how many plans and timeouts, and the text with its procedure. A click on
+  a column's head sorts by it, numbers with the largest first; the line over the list then says so,
+  as the 50 stay the ones with the most of the measure. A right click has the menu of
+  [a query's row](#from-a-querys-row). The server's own queries, and those that read a Query Store,
+  are not in it: one of them chosen on the chart is "not in the list", and has no text on the page.
+- **The query** has the start of its text (a click shows all of it), **Open its text**, which writes
+  it into a tab to run, and five tabs:
+
+| Tab | Shows |
+| --- | --- |
+| History | The measure per plan over the range. A line over the chart says since when a new plan runs and how a run compares with the plan before |
+| Plans | Each plan with its runs, average and longest in the hours picked, the one that ran last first; a plan that did not run then has its average over all that is recorded. By CPU, reads or waits, also how long a run took. Under them the chosen plan as its steps |
+| Waits | What the query waited for in those hours, and what that means; from SQL Server 2017. The waiting of a parallel plan's threads for each other is not counted, here as in the list |
+| Who | **Now**: who runs it, and the open sessions that sent it last. **Over time**: the watch, the script that catches every run, and what it caught. Each asks only when you press it |
+| Text | The whole text of the query |
+
+**Force plan 7…** in Plans writes the script for the plan you chose there. Until you choose one it
+offers the plan whose runs take clearly less than those of the plan that ran last, and says by how
+much; for a slower plan it says that too, and for one that saves CPU or reads but takes longer. A
+query with variants (SQL Server 2022 and later) shows which one each plan is of, and compares only
+the plans of the same variant. The steps of a plan and the text can be selected with the
+mouse; `Ctrl+C` copies the selection, or the plan's XML or the whole text when nothing is selected.
+A table wider than the page scrolls sideways, with `Shift` and the wheel too.
+
+The page asks the server when it first shows, and then only for what a change needs: another range
+or measure asks for the chart, the list and History, and other hours for the list, each time with
+Plans or Waits where that tab shows; another query asks for its History and Plans once you stop
+moving the arrows. Its statements run one at a time on the
+tab's own session. What a part showed stays until its new answer comes, a thin line moving over
+it meanwhile. A part that fails shows the server's message without touching the others, and where a
+right is missing, the `GRANT` an administrator can give it with. `Ctrl+Enter` asks for everything
+again, and `Esc` cancels: a part left without an answer says
+so, and one that still shows the answer to an earlier question says that `Ctrl+Enter` asks again.
+Hours picked that have fallen out of the range since are dropped then. Times are in UTC, as the
+page says beside them, with the day where it is not today. Once the connection's profile changes,
+the page forgets what it showed and asks again; it stays with its database also when the profile
+names another.
+
+Each part's ⋯ has **Open as query**: its statement, with the hours picked as two times, in a tab
+beside the page, to change, pin or export. It also asks that part alone again, and has what else
+the part can do.
+
+| Key | On the page |
+| --- | --- |
+| `F6` | The chart, the list, the query, then the sidebar |
+| `↑` `↓` | In the list: choose a query; `Enter` goes to it. In Plans: choose a plan; `Enter` writes the script to force it. In Who: choose a button; `Enter` presses it |
+| `←` `→`, `Enter` | On the chart: move along it, and choose the query there |
+| `Space`, `Shift+←` `Shift+→` | On the chart: pick the hours there, and more of them |
+| `←` `→` | In Who: scroll an answer wider than the page |
+| `Alt+1` … `Alt+5` | History, Plans, Waits, Who, Text |
+| `Alt+M`, `Ctrl+Shift+D` | The measure, the range |
+| `Alt+S` | Sort the list, or the table of the query's tab |
+| `Alt+Enter` | The menu of the part with the keyboard |
+| `Alt+←` | Back out of a chart zoomed into |
+| `Ctrl+C`, `Ctrl+A` | In Plans and Text: copy what is selected, or all of it; select everything |
+| `Esc` | Cancel what runs, then show the whole chart, then drop the hours picked |
+| `Ctrl+Enter` | Ask again |
+| `Ctrl+Shift+Q` | The ready queries for the page's database |
+
+The session keeps a page with its range, measure, hours, query and tab, but not its numbers: after
+a restart it asks the server when it first shows; `Ctrl+Shift+T` brings back a page closed. A
+table's name from the tree, a statement from the history and a file opened go into a new tab
+beside the page. A page has no duplicate, as there is one for each database. Where the page is
+under 1,200 pixels wide the query goes under the list, and under 900 the list leaves out the runs
+and the longest run. The page is not offered on MCP tabs, nor where the ready queries cannot run.
 
 ## The ready queries
 
@@ -49,9 +137,9 @@ it. Every text names its database, so it shows the same database whatever the se
 | Who runs what now | Login, program, computer, query, wait, and who blocks it |
 
 The two about waits need SQL Server 2017 or later. A query this server or your login cannot run is
-greyed in the list, with the reason beside it. Where that can change, because nothing is recorded yet
-or a right is missing, Kvero asks the server again each time you open the list. In the schema tree,
-`F5` asks again.
+greyed in the list, with the reason in place of its question. Where that can change, because
+nothing is recorded yet or a right is missing, Kvero asks the server again each time you open the
+list. In the schema tree, `F5` asks again.
 
 ## The time range
 

@@ -355,7 +355,7 @@ impl AppState {
         if let Some(tip) = self.side_tip(x, y) {
             return Some(tip);
         }
-        self.schema_tip(x, y).or_else(|| self.tabs.active().result_tabs().controls.tip(x, y))
+        self.schema_tip(x, y).or_else(|| self.page_tip(x, y)).or_else(|| self.tabs.active().result_tabs().controls.tip(x, y))
     }
 
     /// The pointer moved while a menu is open: a greyed item says why once it rests there.

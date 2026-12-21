@@ -3,7 +3,7 @@
 //! plot; or for one series its figure in the title line. Its layout, its drawing (a scroll
 //! draws it again alone, over what lay under it), and the presses and the wheel over it.
 
-use super::layout::{FOCUS_ROOM, LEGEND_FACE, LEGEND_FOOT, LEGEND_FOOT_LINES, LEGEND_NUM, Layout, SWATCH, TICK_FACE};
+use super::layout::{CHOOSING_FOOT, CHOOSING_FOOT_LINES, FOCUS_ROOM, LEGEND_FACE, LEGEND_FOOT, LEGEND_FOOT_LINES, LEGEND_NUM, Layout, SWATCH, TICK_FACE};
 use super::paint::Painter;
 use super::{Chart, ChartAction, Figure, Stack, XScale, axis};
 use crate::canvas::{Canvas, Rect};
@@ -38,12 +38,13 @@ impl Chart {
         let left = r.x + ui.px(FOCUS_ROOM);
         let room = r.right() - ui.px(GUTTER) - left;
         let fits = |ui: &mut Ui, s: &str| ui.text.measure(s, TICK_FACE).ceil() as i32 <= room;
+        let (whole, parts) = if self.chooses { (CHOOSING_FOOT, &CHOOSING_FOOT_LINES[..]) } else { (LEGEND_FOOT, &LEGEND_FOOT_LINES[..]) };
         // One line where it fits; else each part on its own line, or its halves on two.
-        let lines: Vec<&'static str> = if fits(ui, LEGEND_FOOT) {
-            vec![LEGEND_FOOT]
+        let lines: Vec<&'static str> = if fits(ui, whole) {
+            vec![whole]
         } else {
             let mut lines = Vec::new();
-            for (part, halves) in LEGEND_FOOT_LINES {
+            for &(part, halves) in parts {
                 if fits(ui, part) {
                     lines.push(part);
                 } else {
@@ -54,7 +55,7 @@ impl Chart {
         };
         let foot_h = lines.len() as i32 * ui.line_h(TICK_FACE);
         let foot_y = rows_top + items as i32 * l.legend_row + ui.px(MARK_GAP);
-        if foot_y + foot_h <= r.bottom() && lines.len() <= 3 && lines.iter().all(|s| fits(ui, s)) {
+        if foot_y + foot_h <= r.bottom() && lines.len() <= parts.len() + 1 && lines.iter().all(|s| fits(ui, s)) {
             l.legend_foot = Rect::new(left, foot_y, room, foot_h);
             l.legend_foot_lines = lines;
         }
@@ -88,7 +89,7 @@ impl Chart {
     /// values at the crosshair fit in its place.
     fn value_width(&self, ui: &mut Ui, item: usize) -> i32 {
         let own = ui.text.measure(&self.legend_value(item), LEGEND_NUM);
-        own.max(ui.text.measure("00,000", LEGEND_NUM)).ceil() as i32
+        own.max(ui.text.measure(self.common_value(), LEGEND_NUM)).ceil() as i32
     }
 
     /// The width the legend in one line takes.
@@ -104,16 +105,21 @@ impl Chart {
         w
     }
 
-    /// The width of the one series' figure in the title line ("Last 1,234").
+    /// The width of the one series' figure in the title line ("Last 1,234"): a duration may be
+    /// much shorter than one at the crosshair, so it takes the room of a common one at least.
     pub(super) fn heading_width(&self, ui: &mut Ui) -> i32 {
         let label = ui.text.measure(self.figure().label(), LEGEND_FACE).ceil() as i32;
-        label + ui.px(MARK_GAP) + ui.text.measure(&self.legend_value(0), LEGEND_NUM).ceil() as i32
+        let mut value = ui.text.measure(&self.legend_value(0), LEGEND_NUM);
+        if self.axis_ms().is_some() {
+            value = value.max(ui.text.measure(self.common_value(), LEGEND_NUM));
+        }
+        label + ui.px(MARK_GAP) + value.ceil() as i32
     }
 
     /// The legend's width: a swatch, the longest name and the widest figure, and its header,
     /// within a third of the chart.
     pub(super) fn legend_width(&self, ui: &mut Ui, w: i32) -> i32 {
-        let (mut names, mut figures) = (0f32, ui.text.measure("00,000", LEGEND_NUM));
+        let (mut names, mut figures) = (0f32, ui.text.measure(self.common_value(), LEGEND_NUM));
         // A long legend is measured by its first rows: enough to size it.
         for item in 0..self.items().min(200) {
             names = names.max(ui.text.measure(&self.item_label(item), LEGEND_FACE));
@@ -125,13 +131,18 @@ impl Chart {
         want.clamp(ui.px(120.0).min(w / 3), (w * 35 / 100).max(1))
     }
 
-    /// What the legend's header says of its figures: "Last ▾", or a pie's "Share".
+    /// What the legend's header says of its figures: "Last ▾" ("Last" where the caller has no
+    /// menu for it), or a pie's "Share".
     pub(super) fn figure_label(&self) -> String {
-        if self.data.kind.has_axes() { format!("{} ▾", self.figure_name(self.figure())) } else { "Share".into() }
+        if !self.data.kind.has_axes() {
+            return "Share".into();
+        }
+        let name = self.figure_name(self.figure());
+        if self.menus { format!("{name} ▾") } else { name.into() }
     }
 
-    /// Legend item `item`'s figure as the legend says it: a number with its thousands apart,
-    /// or a pie slice's share of those shown.
+    /// Legend item `item`'s figure as the legend says it: a value ([`Chart::value_text`]), a
+    /// count of points, or a pie slice's share of those shown.
     pub(super) fn legend_value(&self, item: usize) -> String {
         let v = self.shown.figures.get(item).copied().unwrap_or(f64::NAN);
         if !self.data.kind.has_axes() {
@@ -142,8 +153,13 @@ impl Chart {
             let total: f64 = self.visible_series().filter_map(|s| self.shown.figures.get(s)).filter(|v| v.is_finite() && **v > 0.0).sum();
             return if total > 0.0 && v.is_finite() && v > 0.0 { axis::percent(v / total) } else { "–".into() };
         }
-        // An average is worked out, not a value of the data: to four digits.
-        if self.figure() == Figure::Avg { axis::rounded(v) } else { axis::grouped(v) }
+        match self.figure() {
+            // An average is worked out, not a value of the data.
+            Figure::Avg => self.rounded_text(v),
+            // How many points is a number, whatever the values measure.
+            Figure::Count => axis::grouped(v),
+            _ => self.value_text(v),
+        }
     }
 
     /// The legend drawn again at its scroll, alone: what lay under it put back, and the legend
@@ -294,12 +310,15 @@ impl Chart {
         c.text(ui.text, (fx, ui.text_y(r, LEGEND_NUM)), &figure, LEGEND_NUM, if hidden { t.fg_faint } else { t.fg }, fw + 1);
     }
 
-    /// A press on legend item `item`: with Ctrl the caller's filter; with Alt, or the second
-    /// of a double click, the item alone (what the first click changed undone first); else
-    /// shown or hidden.
+    /// A press on legend item `item`: with Ctrl the caller's filter, or where a plain click
+    /// chooses, shown or hidden; with Alt, or the second of a double click, the item alone (what
+    /// the first click changed undone first); else shown or hidden, or the caller's choice.
     pub(super) fn press_legend(&mut self, item: usize, clicks: u8, mods: crate::window::ModifiersState) -> Reply<ChartAction> {
-        if mods.control_key() {
+        if mods.control_key() && (self.chooses || self.menus) {
             self.pointer.legend_click = None;
+            if self.chooses {
+                return Reply::changed(self.toggle(item));
+            }
             return Reply::Action(ChartAction::Filter { item: Some(item), point: None });
         }
         if mods.alt_key() {
@@ -315,6 +334,11 @@ impl Chart {
                 self.view.generation += 1;
             }
             return Reply::changed(self.alone(item) | true);
+        }
+        if self.chooses {
+            // It hides nothing, so a second click has nothing to undo.
+            self.pointer.legend_click = None;
+            return Reply::Action(ChartAction::Chosen { item });
         }
         self.pointer.legend_click = Some((item, self.view.hidden.clone(), self.view.alone.clone()));
         Reply::changed(self.toggle(item))

@@ -15,28 +15,65 @@
 use std::ops::Range;
 
 use kvero_core::driver::{Column, ColumnKind};
+use kvero_core::showplan::{self, Plan};
+use kvero_ui::theme::Theme;
 use kvero_ui::widgets::editor::Class;
 
 use super::Body;
 use crate::fmt::size;
 
-/// Stretches of a text in a syntax class, by byte, in order; the rest is in the text colour.
-/// The offsets take 32 bits, as the viewer shows less than 4 GB: a value of millions of lines
-/// has as many stretches as bytes of punctuation, numbers and strings.
-pub type Paints = Vec<(Range<u32>, Class)>;
+/// Stretches of a text in a colour of their own, by byte, in order; the rest is in the text
+/// colour. The offsets take 32 bits, as the viewer shows less than 4 GB: a value of millions of
+/// lines has as many stretches as bytes of punctuation, numbers and strings.
+pub type Paints = Vec<(Range<u32>, Paint)>;
+
+/// The colour of a stretch: a syntax class, as code is coloured, or the theme's warning colour
+/// (a plan's warnings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paint {
+    Code(Class),
+    Warning,
+}
+
+impl From<Class> for Paint {
+    fn from(c: Class) -> Paint {
+        Paint::Code(c)
+    }
+}
+
+impl Paint {
+    /// Its colour in `t`; `None` for the text colour.
+    pub fn color(self, t: &Theme) -> Option<u32> {
+        match self {
+            Paint::Code(c) => c.color(t),
+            Paint::Warning => Some(t.warn),
+        }
+    }
+}
 
 /// Levels of nesting pretty-printed at most. Each level indents its lines by two more spaces,
 /// so deeper values would format into text that is mostly blanks, and far longer than the value.
 pub const MAX_DEPTH: usize = 100;
 
 /// JSON or XML pretty-printed when the column or the value looks like it and it parses, cut at
-/// `cap` bytes, with its colours; else the text as it is. The note says when the formatting was
+/// `cap` bytes, with its colours; with `plans`, SQL Server's plan XML as its plan
+/// ([`super::plan`]); else the text as it is. The note says when the formatting was
 /// cut, or why a value that parses is not pretty-printed.
-pub(super) fn text(col: &Column, t: &str, cap: usize) -> (String, Paints, Body, Option<String>) {
+pub(super) fn text(col: &Column, t: &str, cap: usize, plans: bool) -> (String, Paints, Body, Option<String>) {
     let trimmed = t.trim();
     let json_like =
         col.kind == ColumnKind::Json || ((trimmed.starts_with('{') && trimmed.ends_with('}')) || (trimmed.starts_with('[') && trimmed.ends_with(']')));
     let xml_like = col.type_name.to_ascii_lowercase().contains("xml") || (trimmed.starts_with('<') && trimmed.ends_with('>'));
+    // SQL Server's plan as its steps, where it has any.
+    if plans
+        && xml_like
+        && showplan::is_showplan(trimmed)
+        && let Some(p) = Plan::read(trimmed).filter(|p| p.statements.iter().any(|s| !s.steps.is_empty()))
+    {
+        let f = super::plan::plan(&p, cap);
+        let cut = (f.text.len() < f.len).then(|| format!("Showing the first {} of the plan's {}", size(f.text.len()), size(f.len)));
+        return (f.text, f.paints, Body::Plan, cut);
+    }
     let mut done = Err(Unformatted::Invalid);
     if json_like {
         done = pretty_json(trimmed, cap).map(|f| (f, Body::Json));
@@ -75,7 +112,7 @@ pub enum Unformatted {
 /// Where a formatter writes: it keeps the first `cap` bytes and only counts the rest, so a
 /// small value that formats into far more text than the pane shows costs no more than the cap.
 /// The colours it is told are kept for the bytes it keeps.
-struct Capped {
+pub(super) struct Capped {
     text: String,
     cap: usize,
     /// The bytes written so far, kept or not.
@@ -84,13 +121,14 @@ struct Capped {
 }
 
 impl Capped {
-    fn new(cap: usize, hint: usize) -> Capped {
+    pub(super) fn new(cap: usize, hint: usize) -> Capped {
         Capped { text: String::with_capacity(hint.min(cap)), cap, len: 0, paints: Vec::new() }
     }
 
     /// Bytes `r` of what is written are in `class`, as far as they are kept; one stretch with
     /// the one before when they touch and are in the same class.
-    fn paint(&mut self, r: Range<usize>, class: Class) {
+    pub(super) fn paint(&mut self, r: Range<usize>, class: impl Into<Paint>) {
+        let class = class.into();
         let end = r.end.min(self.text.len());
         if r.start >= end {
             return;
@@ -103,7 +141,7 @@ impl Capped {
     }
 
     /// What was written from byte `from` on is in `class`.
-    fn paint_from(&mut self, from: usize, class: Class) {
+    pub(super) fn paint_from(&mut self, from: usize, class: impl Into<Paint>) {
         self.paint(from..self.len, class);
     }
 
@@ -125,7 +163,12 @@ impl Capped {
         }
     }
 
-    fn push_str(&mut self, s: &str) {
+    /// The bytes written so far, kept or not: where the next one goes.
+    pub(super) fn written(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn push_str(&mut self, s: &str) {
         // Once something did not fit, nothing after it is kept either.
         if self.len == self.text.len() {
             let mut fit = s.len().min(self.cap - self.text.len());
@@ -156,7 +199,7 @@ impl Capped {
         self.cap = self.text.len();
     }
 
-    fn done(self) -> Formatted {
+    pub(super) fn done(self) -> Formatted {
         Formatted { text: self.text, len: self.len, paints: self.paints }
     }
 }
@@ -253,7 +296,7 @@ pub fn pretty_json(s: &str, cap: usize) -> Result<Formatted, Unformatted> {
                 }
                 // The string just written is a key, which keeps the text colour.
                 let at = out.len;
-                if out.paints.last().is_some_and(|(r, class)| *class == Class::String && r.end as usize == at) {
+                if out.paints.last().is_some_and(|(r, class)| *class == Paint::Code(Class::String) && r.end as usize == at) {
                     out.paints.pop();
                 }
                 out.push_str(": ");
@@ -350,13 +393,13 @@ pub fn pretty_xml(s: &str, cap: usize) -> Result<Formatted, Unformatted> {
         while i < b.len() && matches!(b[i], b'/' | b'?' | b'!') {
             i += 1;
         }
-        out.push((at..at + i as u32, Class::Punctuation));
+        out.push((at..at + i as u32, Class::Punctuation.into()));
         let name = i;
         while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'>' | b'/') {
             i += 1;
         }
         if i > name {
-            out.push((at + name as u32..at + i as u32, Class::Keyword));
+            out.push((at + name as u32..at + i as u32, Class::Keyword.into()));
         }
         while i < b.len() && b[i] != b'>' {
             if b[i] == b'"' || b[i] == b'\'' {
@@ -366,16 +409,16 @@ pub fn pretty_xml(s: &str, cap: usize) -> Result<Formatted, Unformatted> {
                     i += 1;
                 }
                 i = (i + 1).min(b.len());
-                out.push((at + start as u32..at + i as u32, Class::String));
+                out.push((at + start as u32..at + i as u32, Class::String.into()));
             } else {
                 if matches!(b[i], b'/' | b'?' | b'=') {
-                    out.push((at + i as u32..at + i as u32 + 1, Class::Punctuation));
+                    out.push((at + i as u32..at + i as u32 + 1, Class::Punctuation.into()));
                 }
                 i += 1;
             }
         }
         if i < b.len() {
-            out.push((at + i as u32..at + i as u32 + 1, Class::Punctuation));
+            out.push((at + i as u32..at + i as u32 + 1, Class::Punctuation.into()));
         }
     }
     // The tag's name: what follows `<` or `</` up to space, `/` or `>`.

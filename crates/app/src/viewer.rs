@@ -1,7 +1,8 @@
 //! The cell viewer (F3, PLAN section 5 "Results grid"): a pane beside the results with the whole
 //! value of the cell under the grid's cursor, wrapped to the pane's width, in the editor's
 //! monospace face. JSON and XML are pretty-printed when they parse, binary shows as a hex dump
-//! with offsets, and NULL as such. A line over the value says its column, type and size. The
+//! with offsets, and NULL as such. SQL Server's plan XML shows as its plan, a tree of its steps
+//! ([`plan`]), with a switch to its XML. A line over the value says its column, type and size. The
 //! text can be selected with the mouse (Ctrl+A selects all) and copied with Ctrl+C; without a
 //! selection Ctrl+C copies the exact value. It follows the cursor as it moves.
 //!
@@ -39,9 +40,10 @@ use crate::fmt::{size, thousands};
 use crate::latest::Latest;
 
 mod background;
+mod plan;
 mod pretty;
 
-pub use pretty::{Formatted, MAX_DEPTH, Paints, Unformatted, hex_dump, hex_dump_by, hex_line_chars, pretty_json, pretty_xml};
+pub use pretty::{Formatted, MAX_DEPTH, Paint, Paints, Unformatted, hex_dump, hex_dump_by, hex_line_chars, pretty_json, pretty_xml};
 
 /// Bytes shown at most as a hex dump: 64 KiB (some 4,000 lines).
 pub const SHOW_BINARY: usize = 64 * 1024;
@@ -70,6 +72,7 @@ pub enum Format {
     Plain,
     Json,
     Xml,
+    Plan,
     Hex,
     Null,
     Pending,
@@ -84,6 +87,8 @@ pub enum Body {
     Json,
     /// XML, pretty-printed.
     Xml,
+    /// SQL Server's plan XML as its plan.
+    Plan,
     /// A hex dump of these bytes (the value's first [`SHOW_BINARY`]), laid out again for the
     /// pane's width.
     Hex(Vec<u8>),
@@ -117,6 +122,9 @@ pub struct Shown {
     pub kind: Option<&'static str>,
     pub note: &'static str,
     pub sizes: String,
+    /// A plan's XML can be shown as its plan or as XML: the other way, as the pane's switch
+    /// names it.
+    pub switch: Option<&'static str>,
 }
 
 impl Shown {
@@ -126,6 +134,7 @@ impl Shown {
             Body::Plain => Format::Plain,
             Body::Json => Format::Json,
             Body::Xml => Format::Xml,
+            Body::Plan => Format::Plan,
             Body::Hex(_) => Format::Hex,
             Body::Null => Format::Null,
             Body::Pending => Format::Pending,
@@ -142,8 +151,13 @@ fn type_name(col: &Column) -> String {
 }
 
 /// The cell `cell` of column `col`, ready to show: whole up to `show` bytes, pretty-printed up
-/// to twice that.
+/// to twice that, and a plan's XML as its plan.
 pub fn shown(col: &Column, cell: Cell<'_>, show: usize) -> Shown {
+    shown_as(col, cell, show, true)
+}
+
+/// [`shown`], with a plan's XML as its plan only where `plans` says so, else as XML.
+pub fn shown_as(col: &Column, cell: Cell<'_>, show: usize, plans: bool) -> Shown {
     let ty = type_name(col);
     match cell {
         Cell::Null => Shown {
@@ -157,6 +171,7 @@ pub fn shown(col: &Column, cell: Cell<'_>, show: usize) -> Shown {
             kind: None,
             note: "",
             sizes: String::new(),
+            switch: None,
         },
         Cell::Bytes(b) => {
             let shown_n = b.len().min(SHOW_BINARY);
@@ -177,6 +192,7 @@ pub fn shown(col: &Column, cell: Cell<'_>, show: usize) -> Shown {
                 kind: Some("HEX"),
                 note: "",
                 sizes: size(b.len()),
+                switch: None,
             }
         }
         Cell::Text(t) => {
@@ -187,26 +203,27 @@ pub fn shown(col: &Column, cell: Cell<'_>, show: usize) -> Shown {
             let whole = cut_at == t.len();
             let cut = (!whole).then(|| format!("Showing the first {} of {}", size(cut_at), size(t.len())));
             let (text, paints, body, why) =
-                if whole { pretty::text(col, t, show.saturating_mul(2)) } else { (t[..cut_at].to_string(), Vec::new(), Body::Plain, None) };
+                if whole { pretty::text(col, t, show.saturating_mul(2), plans) } else { (t[..cut_at].to_string(), Vec::new(), Body::Plain, None) };
             let full = (whole && text != t).then(|| t.to_string());
             let kind = match body {
                 Body::Json => Some("JSON"),
                 Body::Xml => Some("XML"),
+                Body::Plan => Some("PLAN"),
                 _ => None,
             };
+            // Shown as XML on purpose, also where it is too deep to pretty-print.
+            let switch = match body {
+                Body::Plan => Some("Show XML"),
+                _ if whole && !plans && kvero_core::showplan::is_showplan(t.trim()) => Some("Show plan"),
+                _ => None,
+            };
+            let note = match body {
+                Body::Plan => "read from its XML",
+                _ if kind.is_some() => "pretty-printed",
+                _ => "",
+            };
             let sizes = if whole { format!("{} chars · {}", thousands(t.chars().count() as u64), size(t.len())) } else { size(t.len()) };
-            Shown {
-                text,
-                paints,
-                body,
-                cut: cut.or(why),
-                full,
-                name: col.name.clone(),
-                ty,
-                kind,
-                note: if kind.is_some() { "pretty-printed" } else { "" },
-                sizes,
-            }
+            Shown { text, paints, body, cut: cut.or(why), full, name: col.name.clone(), ty, kind, note, sizes, switch }
         }
         other => {
             let mut s = String::new();
@@ -222,6 +239,7 @@ pub fn shown(col: &Column, cell: Cell<'_>, show: usize) -> Shown {
                 kind: None,
                 note: "",
                 sizes: String::new(),
+                switch: None,
             }
         }
     }
@@ -241,6 +259,7 @@ pub fn pending(col: &Column, len: usize) -> Shown {
         kind: None,
         note: "",
         sizes: size(len),
+        switch: None,
     }
 }
 
@@ -277,6 +296,8 @@ pub enum ViewerAction {
     Text(TextAction),
     /// The close button: the pane closes, as with F3.
     Close,
+    /// The switch between a plan and its XML: the cell is to be shown again, the other way.
+    Switched,
 }
 
 /// The pane: the cell shown, and a [`TextView`] that shows its text a line of it a block, so
@@ -288,12 +309,21 @@ pub struct CellViewer {
     blocks: Blocks,
     /// The close button, as of the last draw.
     close: Rect,
+    /// The switch between a plan and its XML, as of the last draw; empty where there is none.
+    switch: Rect,
+    /// Whether a plan's XML shows as XML: the switch's state, for every cell until it is
+    /// switched back.
+    plans_as_xml: bool,
     /// The text width and size a hex dump was last laid out for.
     laid_for: Option<(i32, u32)>,
     view: TextView,
     /// The value being made ready on the viewer's thread, and the thread.
     background: Latest<background::Job, Ready>,
     pub focused: bool,
+    /// It is a part of a page, which names what it shows and closes it: it has no header and no
+    /// close button, and `caption` stands at the left of the line with the value's size.
+    embedded: bool,
+    caption: String,
     rect: Rect,
 }
 
@@ -439,12 +469,31 @@ impl CellViewer {
             shown: None,
             blocks: Blocks::default(),
             close: Rect::default(),
+            switch: Rect::default(),
+            plans_as_xml: false,
             laid_for: None,
             view,
             background: background::thread(),
             focused: false,
+            embedded: false,
+            caption: String::new(),
             rect: Rect::default(),
         }
+    }
+
+    /// A viewer that is a part of a page: without the header, whose name, row and close button
+    /// are of a cell of a grid.
+    pub fn embedded() -> CellViewer {
+        CellViewer { embedded: true, ..CellViewer::new() }
+    }
+
+    /// What the line with the value's size says at its left, in an embedded viewer.
+    pub fn set_caption(&mut self, caption: impl Into<String>) {
+        self.caption = caption.into();
+    }
+
+    pub fn caption(&self) -> &str {
+        &self.caption
     }
 
     fn lines(&self) -> Lines<'_> {
@@ -454,6 +503,11 @@ impl CellViewer {
     /// The close button, as of the last draw.
     pub fn close_button(&self) -> Rect {
         self.close
+    }
+
+    /// The switch between a plan and its XML, as of the last draw; empty where there is none.
+    pub fn switch_button(&self) -> Rect {
+        self.switch
     }
 
     /// The cell shown.
@@ -487,9 +541,10 @@ impl CellViewer {
             Cell::Bytes(b) => b.len(),
             _ => 0,
         };
+        let plans = !self.plans_as_xml;
         // Without a thread the value is made ready here, as a small one is.
-        if len <= IN_PLACE || !self.background.ask(background::Job { set: set.clone(), row, col, show }) {
-            return self.show(Some(key), Some(shown(column, cell, show)));
+        if len <= IN_PLACE || !self.background.ask(background::Job { set: set.clone(), row, col, show, plans }) {
+            return self.show(Some(key), Some(shown_as(column, cell, show, plans)));
         }
         self.put(Some(key), Some(Ready::new(pending(column, len))));
     }
@@ -568,12 +623,17 @@ impl CellViewer {
     /// Ctrl+C, which copies and says whether the clipboard took the text: the pane has no notice
     /// of its own, so the caller says so in the status bar), and the pointer and the wheel over
     /// the value. A press in it puts the caret there (Shift extends the selection), and a drag
-    /// selects. A press on the close button closes the pane.
+    /// selects. A press on the close button closes the pane; one on the switch between a plan
+    /// and its XML shows the other, for this cell and the next.
     pub fn handle(&mut self, ui: &mut Ui, host: &mut dyn Host, input: &Input) -> Reply<ViewerAction> {
-        if let Input::Press { x, y, .. } = input
-            && self.close.contains(*x, *y)
-        {
-            return Reply::Action(ViewerAction::Close);
+        if let Input::Press { x, y, .. } = input {
+            if self.close.contains(*x, *y) {
+                return Reply::Action(ViewerAction::Close);
+            }
+            if self.switch.contains(*x, *y) && self.shown.as_ref().is_some_and(|s| s.switch.is_some()) {
+                self.plans_as_xml = !self.plans_as_xml;
+                return Reply::Action(ViewerAction::Switched);
+            }
         }
         let lines = Lines { shown: self.shown.as_ref(), blocks: &self.blocks };
         self.view.handle(ui, host, input, &lines).map(ViewerAction::Text)
@@ -598,19 +658,23 @@ impl CellViewer {
         let was = c.narrow_clip(r);
         c.fill(r, t.bg);
         c.fill(Rect::new(r.x, r.y, 1, r.h), t.line_strong);
-        let head_h = HEAD.height(ui);
-        let head = Rect::new(r.x + 1, r.y, r.w - 1, head_h);
-        c.fill(head, t.alt);
-        c.fill(Rect::new(head.x, head.bottom() - 1, head.w, 1), t.line_strong);
-        // The close button at the header's right end.
-        let b = ui.px(SMALL_BUTTON);
-        self.close = Rect::new(head.right() - ui.px(CLOSE_END) - b, head.y + (head.h - b) / 2, b, b);
-        let cb = ui.px(CLOSE_SIZE);
-        icons::draw(c, ui, Icon::Close, Rect::new(self.close.x + (b - cb) / 2, self.close.y + (b - cb) / 2, cb, cb), t.fg_faint);
+        // An embedded one starts with the line of the value's size.
+        let head = Rect::new(r.x + 1, r.y, r.w - 1, if self.embedded { 0 } else { HEAD.height(ui) });
+        self.close = Rect::default();
+        if !self.embedded {
+            c.fill(head, t.alt);
+            c.fill(Rect::new(head.x, head.bottom() - 1, head.w, 1), t.line_strong);
+            // The close button at the header's right end.
+            let b = ui.px(SMALL_BUTTON);
+            self.close = Rect::new(head.right() - ui.px(CLOSE_END) - b, head.y + (head.h - b) / 2, b, b);
+            let cb = ui.px(CLOSE_SIZE);
+            icons::draw(c, ui, Icon::Close, Rect::new(self.close.x + (b - cb) / 2, self.close.y + (b - cb) / 2, cb, cb), t.fg_faint);
+        }
         let right = self.close.x - ui.px(CLOSE_END);
         let mut x = head.x + ui.px(PANE_PAD);
         let mut y = head.bottom();
         match &self.shown {
+            None if self.embedded => {}
             None => {
                 ui.text.draw(c, (x, ui.text_y(head, Face::SmallBold)), "Cell viewer", Face::SmallBold, t.fg_muted, right - x);
                 let hint = Rect::new(r.x + 1, y, r.w - 1, ui.line_h(Face::Small) + ui.px(2.0 * HINT_PAD));
@@ -624,26 +688,44 @@ impl CellViewer {
                 );
             }
             Some(s) => {
-                x += ui.text.draw(c, (x, ui.text_y(head, Face::SmallBold)), &s.name, Face::SmallBold, t.fg, right - x) + ui.px(TYPE_GAP);
-                let row = self.key.map(|k| format!("· row {}", k.row + 1)).unwrap_or_default();
-                let detail = if row.is_empty() { s.ty.clone() } else { format!("{} {row}", s.ty) };
-                if x < right {
-                    ui.text.draw(c, (x, ui.text_y(head, Face::MonoTiny)), &detail, Face::MonoTiny, t.fg_faint, right - x);
+                if !self.embedded {
+                    x += ui.text.draw(c, (x, ui.text_y(head, Face::SmallBold)), &s.name, Face::SmallBold, t.fg, right - x) + ui.px(TYPE_GAP);
+                    let row = self.key.map(|k| format!("· row {}", k.row + 1)).unwrap_or_default();
+                    let detail = if row.is_empty() { s.ty.clone() } else { format!("{} {row}", s.ty) };
+                    if x < right {
+                        ui.text.draw(c, (x, ui.text_y(head, Face::MonoTiny)), &detail, Face::MonoTiny, t.fg_faint, right - x);
+                    }
                 }
-                // The format and the size.
+                // The format, the switch between a plan and its XML, and the size.
+                self.switch = Rect::default();
                 if s.kind.is_some() || !s.sizes.is_empty() {
                     let info = Rect::new(r.x + 1, y, r.w - 1, INFO.height(ui));
                     c.fill(Rect::new(info.x, info.bottom() - 1, info.w, 1), t.line);
                     let mut ix = info.x + ui.px(PANE_PAD);
+                    if !self.caption.is_empty() {
+                        ix += ui.text.draw(c, (ix, ui.text_y(info, Face::SmallBold)), &self.caption, Face::SmallBold, t.fg, info.w / 2) + ui.px(GAP);
+                    }
                     let sw = ui.text.measure(&s.sizes, Face::MonoTiny).ceil() as i32;
-                    let iright = info.right() - ui.px(PANE_PAD);
+                    let mut iright = info.right() - ui.px(PANE_PAD);
+                    ui.text.draw(c, (iright - sw, ui.text_y(info, Face::MonoTiny)), &s.sizes, Face::MonoTiny, t.fg_faint, sw + 1);
+                    if !s.sizes.is_empty() {
+                        iright -= sw + ui.px(2.0 * GAP);
+                    }
+                    if let Some(label) = s.switch {
+                        let lw = ui.text.measure(label, Face::Tiny).ceil() as i32;
+                        let lx = iright - lw;
+                        if lx > ix {
+                            ui.text.draw(c, (lx, ui.text_y(info, Face::Tiny)), label, Face::Tiny, t.accent, lw + 1);
+                            self.switch = Rect::new(lx - ui.px(GAP), info.y, lw + ui.px(2.0 * GAP), info.h);
+                            iright = lx - ui.px(2.0 * GAP);
+                        }
+                    }
                     if let Some(k) = s.kind {
                         ix = chip(c, ui, info, ix, k, Face::MonoTiny, Swatch { fill: t.sel_blur, fg: t.fg_muted }) + ui.px(GAP);
                     }
                     if !s.note.is_empty() {
-                        ui.text.draw(c, (ix, ui.text_y(info, Face::Tiny)), s.note, Face::Tiny, t.fg_faint, (iright - sw - ui.px(GAP) - ix).max(0));
+                        ui.text.draw(c, (ix, ui.text_y(info, Face::Tiny)), s.note, Face::Tiny, t.fg_faint, (iright - ix).max(0));
                     }
-                    ui.text.draw(c, (iright - sw, ui.text_y(info, Face::MonoTiny)), &s.sizes, Face::MonoTiny, t.fg_faint, sw + 1);
                     y = info.bottom();
                 }
                 if let Some(cut) = &s.cut {

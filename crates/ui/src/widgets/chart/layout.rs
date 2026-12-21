@@ -20,7 +20,7 @@
 //! axis, sharing the zoom and the crosshair.
 
 use super::axis::{self, tick_label, ticks_between, time_label, time_step, time_ticks, widest_time_label};
-use super::{Chart, ChartKind, Stack, XScale};
+use super::{Chart, ChartKind, Stack, XScale, values};
 use crate::canvas::Rect;
 use crate::metrics::{GAP, MARK_GAP, PANE_PAD};
 use crate::text::Face;
@@ -56,12 +56,20 @@ pub(super) const MAX_END_NAMES: usize = 8;
 pub(super) const LEGEND_FOOT: &str = "Click hides · double click shows alone";
 pub(super) const LEGEND_FOOT_LINES: [(&str, [&str; 2]); 2] =
     [("Click hides", ["Click", "hides"]), ("Double click shows alone", ["Double click", "shows alone"])];
+/// The same where a click on a row chooses its series ([`Chart::set_chooses`]).
+pub(super) const CHOOSING_FOOT: &str = "Click chooses · double click shows alone · Ctrl+click hides";
+pub(super) const CHOOSING_FOOT_LINES: [(&str, [&str; 2]); 3] =
+    [("Click chooses", ["Click", "chooses"]), ("Double click shows alone", ["Double click", "shows alone"]), ("Ctrl+click hides", ["Ctrl+click", "hides"])];
 /// Where a name at a line's end starts, past the plot and the short mark before it.
 pub(super) const END_NAME_INSET: f32 = 12.0;
 /// The overview's height under a zoom, and a panel's least height.
 const OVERVIEW_H: f32 = 6.0;
 const PANEL_MIN: f32 = 56.0;
 const PANEL_GAP: f32 = 8.0;
+/// Logical pixels: how long a decade of a log axis is to have a faint line at each of its steps,
+/// and the share of that from which it has a few.
+const MINOR_ROOM: f32 = 120.0;
+const FEW_MINOR: f64 = 0.4;
 
 /// The names of categories' face, and the face of numbers and times along the axes: in a
 /// monospace face, so their digits line up.
@@ -151,7 +159,7 @@ pub(super) struct Layout {
     pub legend_row: i32,
     pub legend_rows: usize,
     /// Under the legend's rows, when all of them fit with room to spare, where [`LEGEND_FOOT`]
-    /// says what a click on a row does: in one line, or a line per part where the legend is
+    /// (or [`CHOOSING_FOOT`]) says what a click on a row does: in one line, or a line per part where the legend is
     /// narrower.
     pub legend_foot: Rect,
     pub legend_foot_lines: Vec<&'static str>,
@@ -412,7 +420,11 @@ impl Chart {
             }
         }
         if self.y_log() && a.panels.is_empty() {
-            a.val_minor = minor_log_lines(&a.val, &a.val_ticks, ui.px(120.0) as f64);
+            let room = ui.px(MINOR_ROOM) as f64;
+            a.val_minor = match self.axis_ms() {
+                Some(ms) => values::minor_log_lines(&a.val, &a.val_ticks, ms, room * FEW_MINOR),
+                None => minor_log_lines(&a.val, &a.val_ticks, room),
+            };
         }
         a.title_under = Rect::new(l.plot.x, a.title_under.y, l.plot.w, a.title_under.h);
         let under_at = text_rect(ui, a.title_under, &under, true);
@@ -460,10 +472,16 @@ impl Chart {
     /// The ends and ticks of a value axis over `(lo, hi)` for at most `max` ticks: steps of 1,
     /// 2 and 5 (on a log axis powers of ten, with 2 and 5 between while they fit), the ends
     /// rounded out to a tick unless the data fixes them (when `fixed` lets it). Stacked to
-    /// 100%, they say so.
+    /// 100%, they say so. An axis of durations steps in round numbers of a unit ([`values`]).
     fn value_ticks_of(&self, (lo, hi): (f64, f64), max: i32, fixed: bool) -> (f64, f64, Vec<(f64, String)>) {
         let percent = if self.stack() == Stack::Percent { "%" } else { "" };
         let (y_min, y_max) = if fixed { (self.data.y_min, self.data.y_max) } else { (None, None) };
+        if let Some(ms) = self.axis_ms() {
+            let most = max.max(2) as usize;
+            let free = |v: Option<f64>| !v.is_some_and(|v| v.is_finite() && (!self.y_log() || v > 0.0));
+            let round = (free(y_min), free(y_max));
+            return if self.y_log() { values::log_ticks(lo, hi, most, ms, round) } else { values::ticks(lo, hi, most, ms, round) };
+        }
         if self.y_log() {
             let step = axis::log_step(lo, hi, max.max(2) as usize);
             let (down, up) = axis::log_round_out(lo, hi, step);
@@ -698,7 +716,7 @@ fn minor_log_lines(m: &Map, ticks: &[(f64, String)], room: f64) -> Vec<f64> {
     let decade = (m.p1 - m.p0).abs() / decades.max(f64::MIN_POSITIVE);
     let steps: &[u32] = if decade >= room {
         &[2, 3, 4, 5, 6, 7, 8, 9]
-    } else if decade >= room * 0.4 {
+    } else if decade >= room * FEW_MINOR {
         &[2, 5]
     } else {
         return Vec::new();

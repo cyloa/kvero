@@ -25,6 +25,14 @@ impl AppState {
             return true;
         }
         let focus = self.focus_in_use();
+        // A Query Store's page takes its own keys first, and leaves the editor's alone.
+        if focus == Focus::Editor && self.tabs.active().page().is_some() {
+            return self.page_key(host, k, now)
+                || keymap::action(k, Focus::Results).is_some_and(|a| {
+                    self.act(host, a, now);
+                    true
+                });
+        }
         // The find bar's own keys come before the application's (Enter steps, not runs).
         if focus == Focus::Find && !k.mods.control_key() && matches!(k.key, Key::Named(NamedKey::Enter | NamedKey::ArrowUp | NamedKey::ArrowDown)) {
             return self.find_input(host, &Input::Key(k.clone()), now);
@@ -48,6 +56,8 @@ impl AppState {
     /// A key or input method event for the widget with the focus.
     pub(super) fn focused_input(&mut self, host: &mut dyn Host, input: &Input, now: Instant) -> bool {
         match self.focus_in_use() {
+            // A page has no editor to type into.
+            Focus::Editor if self.tabs.active().page().is_some() => false,
             Focus::Editor => {
                 // What a key types, to see whether the popup opens by itself.
                 let typed = match input {
@@ -109,6 +119,10 @@ impl AppState {
     /// running query is cancelled, then a running export.
     pub(super) fn escape(&mut self, host: &mut dyn Host, now: Instant) {
         let focus = self.focus_in_use();
+        // On a page: the hours picked go, then what it asks is cancelled.
+        if focus == Focus::Editor && self.page_escape(now) {
+            return;
+        }
         let t = self.tabs.active_mut();
         if focus == Focus::Editor && t.editor.completion_open() {
             t.editor.close_completion();
@@ -136,7 +150,7 @@ impl AppState {
             r.clear_filter();
             return;
         }
-        if t.busy() || t.activity() == Activity::Connecting {
+        if t.busy() || t.activity() == Activity::Connecting || t.page().is_some_and(|p| p.busy()) {
             return self.cancel(now);
         }
         if self.export.is_some() {

@@ -297,6 +297,15 @@ impl Catalog for MssqlSession {
             let rows = self.query_text(&Status::reach_text(&db)).await?;
             status.reach(rows.first().map(Vec::as_slice).unwrap_or_default());
         }
+        // Whether the database is in an availability group, which tells the replicas apart. A
+        // failure leaves it alone, as the store's answer stands without it.
+        if status.asks_group() {
+            match self.query_text(&Status::group_text(&db)).await {
+                Ok(rows) => status.group(rows.first().map(Vec::as_slice).unwrap_or_default()),
+                Err(e) if !self.is_alive() => return Err(e),
+                Err(_) => {}
+            }
+        }
         // Azure SQL Database wants more for these two views than for the requests on its small
         // tiers, and has no function that says so: they are tried.
         if status.server.azure && status.may_see_others {

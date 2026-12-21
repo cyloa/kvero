@@ -33,6 +33,7 @@ use kvero_ui::widgets::editor::Editor;
 use crate::highlight::highlighter;
 use crate::results::chart::Before;
 use crate::results::{Messages, ResultKey, ResultTabs, ResultView, StaleResult, View, stale_note};
+use crate::store_page::StorePage;
 use crate::upload::Temporary;
 
 pub use compare::CompareEnd;
@@ -166,6 +167,10 @@ pub struct QueryTab {
     pinned: bool,
     /// What came in since the tab last showed.
     news: Option<News>,
+    /// The tab is a Query Store's page ([`crate::store_page`]), not an editor: the editor stays
+    /// empty and hidden, and the page's statements run on the tab's session as runs of its own,
+    /// whose events go to the page and not to the tab's results.
+    page: Option<Box<StorePage>>,
 }
 
 /// What a closed tab showed of its runs (results, messages, charts, which of them showed),
@@ -462,7 +467,28 @@ impl QueryTab {
             compare_end: None,
             pinned: false,
             news: None,
+            page: None,
         }
+    }
+
+    /// The tab becomes the page `page`, on the tab's connection.
+    pub fn set_page(&mut self, mut page: StorePage) {
+        page.key_by(self.connection.database.as_deref());
+        self.page = Some(Box::new(page));
+    }
+
+    /// The page the tab is, if it is one.
+    pub fn page(&self) -> Option<&StorePage> {
+        self.page.as_deref()
+    }
+
+    pub fn page_mut(&mut self) -> Option<&mut StorePage> {
+        self.page.as_deref_mut()
+    }
+
+    /// Whether run `run` is one of the page's.
+    pub fn is_page_run(&self, run: RunId) -> bool {
+        self.page.as_ref().is_some_and(|p| p.owns(run))
     }
 
     /// Whether the tab is pinned at the left of the strip.
@@ -788,7 +814,7 @@ impl QueryTab {
         // A chart's comparison runs: its pages are fetched as they come, so it runs until it
         // ends, and Esc cancels it as any run.
         if self.run.since.is_none()
-            && let Some(since) = self.compare_since()
+            && let Some(since) = self.compare_since().or_else(|| self.page.as_ref().and_then(|p| p.running_since()))
         {
             return Activity::Running { since };
         }
@@ -847,7 +873,10 @@ impl QueryTab {
     /// Whether the session may not be given up for another as the profile changes: a run of the
     /// tab's is under way, one was sent and has not started, or a transaction is open.
     pub fn holds_session(&self) -> bool {
-        self.run.since.is_some() || !self.session.sent.is_empty() || self.session.tx != TxState::Idle
+        self.run.since.is_some()
+            || !self.session.sent.is_empty()
+            || self.session.tx != TxState::Idle
+            || self.page.as_ref().is_some_and(|p| p.running_since().is_some())
     }
 
     /// The number of the run that shows, from its start.
@@ -896,6 +925,7 @@ impl QueryTab {
     pub fn title(&self) -> String {
         let name = match (&self.name, self.is_mcp(), self.file().and_then(Path::file_name)) {
             (Some(name), ..) => name.clone(),
+            (None, _, _) if let Some(p) = &self.page => p.title(),
             (None, true, _) => "MCP".to_string(),
             (None, false, Some(file)) => file.to_string_lossy().into_owned(),
             (None, false, None) => return self.connection.name.clone(),
@@ -924,6 +954,9 @@ impl QueryTab {
             self.time_range = profile_range(&c);
         }
         self.connection = c;
+        if let Some(p) = &mut self.page {
+            p.key_by(self.connection.database.as_deref());
+        }
         if relex {
             self.editor.set_highlighter(Some(highlighter(self.engine())));
             self.editor.set_comment_prefix(&comment_prefix(self.engine()));
@@ -946,8 +979,12 @@ impl QueryTab {
     /// that waited for the old one is over: the new one connects as the connection is now.
     pub fn session_replaced(&mut self) {
         self.session = TabSession::new(self.session.number + 1);
-        // A comparison ran on the old one, whose end is not the tab's to hear.
+        // A comparison ran on the old one, whose end is not the tab's to hear; so did a page's
+        // statement, which is asked again on the new one.
         self.compare = None;
+        if let Some(p) = &mut self.page {
+            p.session_replaced();
+        }
     }
 
     /// The number of the tab's engine session: the `Open` that made it carried it, and so do

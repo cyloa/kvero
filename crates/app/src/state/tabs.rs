@@ -296,9 +296,10 @@ impl TabSet {
         let mut labels = Vec::with_capacity(self.tabs.len());
         for i in 0..self.tabs.len() {
             let connection = self.tabs[i].connection().name.clone();
-            let name = match self.tabs[i].name() {
-                Some(name) => name.to_string(),
-                None => self.automatic_name(i),
+            let name = match (self.tabs[i].name(), self.tabs[i].page()) {
+                (Some(name), _) => name.to_string(),
+                (None, Some(page)) => page.title(),
+                (None, None) => self.automatic_name(i),
             };
             labels.push((name, connection));
         }
@@ -396,6 +397,15 @@ fn saved_tab(t: &QueryTab) -> SavedTab {
         chart_columns: t.chart().columns,
         range: t.time_range(),
         pinned: t.pinned(),
+        page: t.page().map(|p| crate::session::SavedPage {
+            name: p.of().name.clone(),
+            database: p.of().database.clone(),
+            span: Some(p.ask().span),
+            measure: Some(p.ask().measure),
+            window: p.ask().window,
+            query: p.chosen(),
+            pane: Some(p.pane()),
+        }),
     }
 }
 
@@ -417,10 +427,11 @@ fn within_budget(sizes: impl IntoIterator<Item = u64>, budget: u64) -> Vec<bool>
         .collect()
 }
 
-/// Whether closed tab `t` is worth reopening: it holds text, a file or a name, or was pinned.
+/// Whether closed tab `t` is worth reopening: it holds text, a file or a name, was pinned, or
+/// is a Query Store page.
 /// An empty tab is not kept, so Ctrl+Shift+T does not bring back the blank ones first.
 pub(super) fn worth_reopening(t: &QueryTab) -> bool {
-    !t.is_mcp() && (!t.editor.text().trim().is_empty() || t.file().is_some() || t.name().is_some() || t.pinned())
+    !t.is_mcp() && (!t.editor.text().trim().is_empty() || t.file().is_some() || t.name().is_some() || t.pinned() || t.page().is_some())
 }
 
 /// Whether tab `t` of the user's holds nothing and did nothing yet: the empty tab the window
@@ -506,7 +517,20 @@ impl AppState {
             found.lost = true;
             kvero_engine::local_connection()
         });
+        let wall = self.wall();
         let t = self.open_tab(TabKind::User { proposed: false }, conn, place);
+        // A page comes back as it was, and asks once it first shows; one whose connection is
+        // gone is a plain tab on Local, which has no Query Store.
+        if let Some(sp) = st.page.as_ref().filter(|_| !found.lost) {
+            let of = crate::store_page::PageOf { connection: st.connection.clone(), database: sp.database.clone(), name: sp.name.clone() };
+            let defaults = crate::store_page::StorePage::new(of.clone(), None).ask();
+            let ask = kvero_core::query_store::page::PageAsk {
+                span: sp.span.unwrap_or(defaults.span),
+                measure: sp.measure.unwrap_or(defaults.measure),
+                window: sp.window,
+            };
+            t.set_page(crate::store_page::StorePage::restored(of, ask, sp.query, sp.pane.unwrap_or_default(), wall));
+        }
         t.editor.set_text(&st.text);
         // The file's byte order mark and line breaks, kept for saving, are as the file has
         // them now (the session does not keep them).
@@ -963,7 +987,8 @@ impl AppState {
     pub(super) fn open_connection(&mut self, host: &mut dyn Host, id: &str, new_tab: bool) {
         let Some(conn) = self.conns.get(id) else { return };
         self.conns.touch(id);
-        if new_tab {
+        // A page stays on its store: the connection opens beside it.
+        if new_tab || self.tabs.active().page().is_some() {
             self.show_new_tab(host, conn);
         } else {
             self.switch_connection(host, self.tabs.active().id(), conn);

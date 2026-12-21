@@ -11,7 +11,7 @@
 use kvero::sidebar::Row;
 use kvero::state::{LogsList, StoreList};
 use kvero_core::driver::{Column, ColumnKind, DbError, ErrorCode, Stage};
-use kvero_core::query_store::{Mode, OneQuery, QueryHash, Server, Status};
+use kvero_core::query_store::{Mode, OneQuery, QueryHash, Replica, Server, Status};
 use kvero_core::result::ChunkBuilder;
 use kvero_core::schema::{SchemaPart, SchemaRequest};
 use kvero_engine::{LOCAL_CONNECTION_ID, PinInfo, WatchEnd, WatchEvent, WatchRequest, Watched};
@@ -19,10 +19,11 @@ use kvero_ui::widgets::tree::{Children, Node};
 
 use super::*;
 
-const SHOP: &str = "[[connection]]\nid = \"ms\"\nname = \"Shop\"\nengine = \"mssql\"\nenv = \"prod\"\nhost = \"db\"\ndatabase = \"shop\"\nuser = \"u\"\n";
+pub(super) const SHOP: &str =
+    "[[connection]]\nid = \"ms\"\nname = \"Shop\"\nengine = \"mssql\"\nenv = \"prod\"\nhost = \"db\"\ndatabase = \"shop\"\nuser = \"u\"\n";
 
 /// The store of `database` on a SQL Server 2022, recording for a week, with every right.
-fn recording(database: &str) -> Status {
+pub(super) fn recording(database: &str) -> Status {
     Status {
         database: database.to_string(),
         mode: Mode::Recording,
@@ -34,22 +35,23 @@ fn recording(database: &str) -> Status {
         may_see_others: true,
         oldest_hours: Some(7 * 24),
         newest: Some("2026-12-18 14:00".to_string()),
+        interval_minutes: Some(60),
     }
 }
 
-fn rig(connections: &str) -> Option<Rig> {
+pub(super) fn rig(connections: &str) -> Option<Rig> {
     let mut r = Rig::builder().connections(connections).scripted()?;
     r.focus(Focus::Editor);
     Some(r)
 }
 
 /// The request for the state of the store of `database` (`None`: the profile's).
-fn store_of(database: Option<&str>) -> SchemaRequest {
+pub(super) fn store_of(database: Option<&str>) -> SchemaRequest {
     SchemaRequest::QueryStore { database: database.map(str::to_string) }
 }
 
 /// The server says `status` of the store of `database`.
-fn answer(r: &mut Rig, database: Option<&str>, status: Status) {
+pub(super) fn answer(r: &mut Rig, database: Option<&str>, status: Status) {
     assert!(r.schema_requests("ms").contains(&store_of(database)), "asked for: {:?}", r.schema_requests("ms"));
     r.schema_part("ms", store_of(database), SchemaPart::QueryStore(Box::new(status)));
     r.draw();
@@ -61,7 +63,7 @@ fn asked(r: &Rig) -> usize {
 }
 
 /// The node labelled `label` among `nodes` and their loaded children, the `n`th of that name.
-fn find<'a>(nodes: &'a [Node], label: &str, n: &mut usize) -> Option<&'a Node> {
+pub(super) fn find<'a>(nodes: &'a [Node], label: &str, n: &mut usize) -> Option<&'a Node> {
     for node in nodes {
         if node.label == label {
             if *n == 0 {
@@ -78,13 +80,13 @@ fn find<'a>(nodes: &'a [Node], label: &str, n: &mut usize) -> Option<&'a Node> {
     None
 }
 
-fn node(r: &Rig, label: &str) -> u64 {
+pub(super) fn node(r: &Rig, label: &str) -> u64 {
     find(schema(r, "ms").tree.roots(), label, &mut 0).unwrap_or_else(|| panic!("no {label} in {:?}", shown(r, "ms"))).id
 }
 
 /// Opens the tree down to the stores: the server has the databases `shop` (the profile's),
 /// `my ]shop` and `master`, each with a schema.
-fn open_tree(r: &mut Rig) {
+pub(super) fn open_tree(r: &mut Rig) {
     to_tree(r);
     r.key(NamedKey::Enter, NONE);
     let databases = r.schema_requests("ms");
@@ -100,7 +102,7 @@ fn open_tree(r: &mut Rig) {
 }
 
 /// Opens node `id` with the keyboard.
-fn expand(r: &mut Rig, id: u64) {
+pub(super) fn expand(r: &mut Rig, id: u64) {
     to_tree(r);
     r.select_in_tree("ms", id);
     r.key(NamedKey::ArrowRight, NONE);
@@ -130,7 +132,7 @@ fn the_tree_shows_the_store_and_opens_its_queries() {
     let name = database.clone().unwrap_or_else(|| "shop".to_string());
     answer(&mut r, database.as_deref(), recording(&name));
     let lines = store_lines(&r);
-    assert_eq!(&lines[..3], ["Recording, 7 days", "Load over time", "Which queries make the load"], "{lines:?}");
+    assert_eq!(&lines[..3], ["Recording, 7 days", "Open the page", "Load over time"], "{lines:?}");
     assert_eq!(&lines[lines.len() - 2..], ["Who runs what now", "Watch who runs what…"], "{lines:?}");
 
     // The state itself does nothing; a query opens beside the tab that shows, named for what it
@@ -200,7 +202,7 @@ fn a_login_without_the_right_is_told_which() {
     assert!(list.results().all(|(i, _)| i.dim && i.secondary == why(&i.text)));
     // Enter on a greyed one says why, and the list stays.
     r.key(NamedKey::Enter, NONE);
-    assert_eq!(r.notice(), Some("Load over time: needs the right VIEW DATABASE PERFORMANCE STATE"));
+    assert_eq!(r.notice(), Some("Open the page: needs the right VIEW DATABASE PERFORMANCE STATE"));
     r.modal::<StoreList>();
     assert_eq!(r.tabs().len(), 1);
 }
@@ -211,7 +213,7 @@ fn the_key_lists_the_queries_before_the_server_answers() {
     r.chord("Q", M::CONTROL | M::SHIFT);
     assert_eq!(asked(&r), 1);
     let list = &r.modal::<StoreList>().palette;
-    assert_eq!(list.results().count(), 18);
+    assert_eq!(list.results().count(), 19);
     assert!(list.results().all(|(i, _)| !i.dim));
 
     // Found by what it answers, and kept as the state comes: on 2016 without the waits.
@@ -232,15 +234,90 @@ fn the_key_lists_the_queries_before_the_server_answers() {
     assert_eq!(dim.len(), 2, "{dim:?}");
     assert!(dim.iter().all(|(_, why)| why == "needs SQL Server 2017 or later"), "{dim:?}");
 
-    // Esc closes it; the next time nothing is asked again, and Enter runs the first.
+    // Esc closes it; the next time nothing is asked again, and Enter runs the one lit, the
+    // first query after the page.
     r.key(NamedKey::Escape, NONE);
     assert!(r.no_modal());
     r.chord("Q", M::CONTROL | M::SHIFT);
     assert_eq!(asked(&r), 1);
+    r.key(NamedKey::ArrowDown, NONE);
     r.key(NamedKey::Enter, NONE);
     assert!(r.no_modal());
     assert_eq!(r.tab_labels()[1].0, "Load over time");
     assert_eq!(r.sent_runs(r.tab_id()).len(), 1);
+}
+
+/// The line of the list called `text`: what stands beside it, whether it is greyed, and whether
+/// it is marked as a chart.
+fn entry(r: &Rig, text: &str) -> (String, bool, bool) {
+    let p = &r.modal::<StoreList>().palette;
+    let (i, _) = p.results().find(|(i, _)| i.text == text).unwrap_or_else(|| panic!("no {text:?} in the list"));
+    (i.secondary.clone(), i.dim, i.mark.is_some())
+}
+
+/// Every entry says beside its name what it answers or does, and a chart is marked. Where the
+/// server refuses one the reason takes that place, and what it answers still finds it.
+#[test]
+fn an_entry_says_what_it_answers() {
+    let Some(mut r) = rig(SHOP) else { return };
+    let says = |text: &str| (text.to_string(), false);
+    let of = |r: &Rig, text: &str| {
+        let (beside, dim, mark) = entry(r, text);
+        assert!(!dim, "{text}: {beside}");
+        (beside, mark)
+    };
+    list(&mut r, recording("shop"));
+    let p = &r.modal::<StoreList>().palette;
+    assert!(p.results().all(|(i, _)| !i.secondary.is_empty()), "{:?}", p.results().collect::<Vec<_>>());
+    assert_eq!(of(&r, "Open the page"), says("All of it on one page: load, queries, plans, waits"));
+    assert_eq!(of(&r, "Load over time"), ("When was the server busy?".to_string(), true));
+    assert_eq!(of(&r, "Slowest queries"), says("What takes the most time in total?"));
+    assert_eq!(of(&r, "Watch who runs what…"), says("Records logins and queries, once a second"));
+    let charts: Vec<String> = p.results().filter(|(i, _)| i.mark.is_some()).map(|(i, _)| i.text.clone()).collect();
+    assert_eq!(charts, ["Load over time", "Which queries make the load", "What queries wait for"]);
+    r.key(NamedKey::Escape, NONE);
+
+    // SQL Server 2016 has no waits, and the store is full.
+    r.forget_schemas();
+    list(&mut r, Status { server: Server::new(13, 3), mode: Mode::Stopped(65536), used_mb: 1000, ..recording("shop") });
+    let p = &r.modal::<StoreList>().palette;
+    let first: Vec<&str> = p.results().take(3).map(|(i, _)| i.text.as_str()).collect();
+    assert_eq!(first, ["Open the page", "Write the script for more room", "Load over time"]);
+    assert_eq!(of(&r, "Write the script for more room"), says("Opens in a tab, for you to read and run"));
+    assert_eq!(entry(&r, "What queries wait for"), ("needs SQL Server 2017 or later".to_string(), true, false));
+    r.type_text("log, network");
+    let p = &r.modal::<StoreList>().palette;
+    assert_eq!(p.results().next().map(|(i, _)| i.text.as_str()), Some("What queries wait for"));
+}
+
+/// Over the query the list says whose store it is and what state that is in, which stays while
+/// the user types, and warns where the store stopped recording. Before the server has answered
+/// it names the store alone.
+#[test]
+fn the_list_s_heading_has_the_state() {
+    let Some(mut r) = rig(SHOP) else { return };
+    let heading = |r: &Rig| r.modal::<StoreList>().palette.heading().map(|(of, state, warns)| (of.to_string(), state.to_string(), warns)).unwrap();
+    let says = |state: &str, warns: bool| ("Query Store of shop".to_string(), state.to_string(), warns);
+    r.chord("Q", M::CONTROL | M::SHIFT);
+    assert_eq!(heading(&r), says("", false));
+    answer(&mut r, None, Status { mode: Mode::Stopped(65536), used_mb: 1000, ..recording("shop") });
+    let full = says("Not recording: full (1,000 of 1,000 MB), since 2026-12-18 14:00 UTC", true);
+    assert_eq!(heading(&r), full);
+    r.type_text("slow");
+    assert_eq!(heading(&r), full);
+    r.key(NamedKey::Escape, NONE);
+    let nothing = Status { oldest_hours: None, newest: None, ..recording("shop") };
+    for (status, state) in [
+        (recording("shop"), "Recording, 7 days"),
+        (Status { mode: Mode::Off, ..nothing.clone() }, "Off"),
+        (Status { may_read: false, ..nothing }, "No right to read it"),
+    ] {
+        r.forget_schemas();
+        r.chord("Q", M::CONTROL | M::SHIFT);
+        answer(&mut r, None, status);
+        assert_eq!(heading(&r), says(state, false));
+        r.key(NamedKey::Escape, NONE);
+    }
 }
 
 /// What the server refused or had nothing for a moment ago is asked again as the list opens: a
@@ -267,7 +344,7 @@ fn a_state_that_may_have_changed_is_asked_for_again() {
     assert!(dim(&r) > 10);
     // One question at a time, whatever the user does meanwhile.
     r.key(NamedKey::Enter, NONE);
-    assert_eq!(r.notice(), Some("Load over time: nothing is recorded yet"));
+    assert_eq!(r.notice(), Some("Open the page: nothing is recorded yet"));
     r.key(NamedKey::Escape, NONE);
     r.chord("Q", M::CONTROL | M::SHIFT);
     assert_eq!(asked(&r), 2);
@@ -280,9 +357,10 @@ fn a_state_that_may_have_changed_is_asked_for_again() {
     answer(&mut r, None, recording("shop"));
     assert_eq!(dim(&r), 0);
     let lines = store_lines_of(&r, "Recording, 7 days");
-    assert_eq!(&lines[..2], ["Recording, 7 days", "Load over time"], "{lines:?}");
+    assert_eq!(&lines[..3], ["Recording, 7 days", "Open the page", "Load over time"], "{lines:?}");
     let at = schema(&r, "ms").tree.selected();
     assert_eq!(at, Some(node(&r, "Who runs what now")));
+    r.key(NamedKey::ArrowDown, NONE);
     r.key(NamedKey::Enter, NONE);
     assert_eq!(r.tab_labels()[1].0, "Load over time");
 
@@ -350,6 +428,7 @@ fn the_key_follows_use() {
     r.tab_event(tab, TabEvent::Connected(info));
     r.chord("Q", M::CONTROL | M::SHIFT);
     answer(&mut r, Some("orders"), recording("orders"));
+    r.key(NamedKey::ArrowDown, NONE);
     r.key(NamedKey::Enter, NONE);
     assert!(r.tab().editor().text().contains("[orders].sys.query_store_runtime_stats"));
 }
@@ -398,7 +477,7 @@ fn a_refused_right_is_explained() {
 
 /// A cell of a planted result.
 #[derive(Clone, Copy)]
-enum V {
+pub(super) enum V {
     Int(i64),
     Text(&'static str),
     Yes(bool),
@@ -414,7 +493,13 @@ fn result(r: &mut Rig, columns: &[(&str, ColumnKind)], rows: &[&[V]]) {
     finish(r, &run, columns, rows);
 }
 
-fn finish(r: &mut Rig, run: &Run, columns: &[(&str, ColumnKind)], rows: &[&[V]]) {
+pub(super) fn finish(r: &mut Rig, run: &Run, columns: &[(&str, ColumnKind)], rows: &[&[V]]) {
+    rows_of(r, run, columns, rows);
+    run.done(r);
+}
+
+/// Run `run`'s one result set, `columns` and `rows`, complete; the run goes on.
+pub(super) fn rows_of(r: &mut Rig, run: &Run, columns: &[(&str, ColumnKind)], rows: &[&[V]]) {
     let columns: Vec<Column> = columns.iter().map(|(n, k)| Column::new(*n, "", *k)).collect();
     run.send(r, RunEvent::Columns { set: 0, columns: columns.clone().into() });
     let mut b = ChunkBuilder::new(columns.len());
@@ -433,7 +518,6 @@ fn finish(r: &mut Rig, run: &Run, columns: &[(&str, ColumnKind)], rows: &[&[V]])
         run.send(r, RunEvent::Rows { set: 0, chunk: Arc::new(chunk) });
     }
     run.result(r, 0, ResultState::Complete);
-    run.done(r);
 }
 
 const QUERIES: &[(&str, ColumnKind)] = &[("query_id", ColumnKind::Integer), ("avg_ms", ColumnKind::Decimal), ("query_sql_text", ColumnKind::Text)];
@@ -448,7 +532,7 @@ fn grid_menu(r: &mut Rig, row: i32) -> Vec<String> {
 
 /// The menu's items about a query, of those [`grid_menu`] gave.
 fn about_query(labels: &[String]) -> Vec<&str> {
-    const ITEMS: [&str; 11] = [
+    const ITEMS: [&str; 12] = [
         "History of this query",
         "Its plans",
         "Who runs it now",
@@ -458,6 +542,7 @@ fn about_query(labels: &[String]) -> Vec<&str> {
         "What was caught",
         "Find it in App Insights…",
         "Open its text in a tab",
+        "Show this plan",
         "Force this plan…",
         "Stop forcing this plan…",
     ];
@@ -538,6 +623,87 @@ fn a_plan_is_forced_by_a_script() {
     assert_eq!(r.notice(), Some("Nothing ran yet: Ctrl+Shift+Enter runs the script"));
 }
 
+/// Where a result tells replicas apart, a row's replica is the one its plan is forced for, and
+/// stopped for: each replica group's forcing is a thing of its own. "Load by replica" is in the
+/// key's list once the database is known to be in an availability group, and not before.
+#[test]
+fn a_plan_is_forced_for_the_replica_of_its_row() {
+    let Some(mut r) = rig(SHOP) else { return };
+    let listed = |r: &Rig| r.modal::<StoreList>().palette.results().any(|(i, _)| i.text == "Load by replica");
+    r.chord("Q", M::CONTROL | M::SHIFT);
+    assert!(!listed(&r));
+    answer(&mut r, None, Status { server: Server { replica: Replica::Primary, ..Server::new(16, 3) }, ..recording("shop") });
+    assert!(listed(&r));
+    r.key(NamedKey::Escape, NONE);
+    r.set_sql("SELECT p.query_id, p.plan_id, 'x' AS replica, p.is_forced_plan AS forced FROM sys.query_store_plan p");
+    let columns = [("query_id", ColumnKind::Integer), ("plan_id", ColumnKind::Integer), ("replica", ColumnKind::Text), ("forced", ColumnKind::Bool)];
+    let rows: [&[V]; 2] = [&[V::Int(42), V::Int(7), V::Text("secondary"), V::Yes(false)], &[V::Int(42), V::Int(7), V::Text("primary"), V::Yes(true)]];
+    result(&mut r, &columns, &rows);
+    grid_menu(&mut r, 0);
+    r.menu_pick("Force this plan…");
+    assert_eq!(r.tab_labels().iter().find(|t| t.0.contains("force")).map(|t| t.0.as_str()), Some("Query 42: force a plan for the secondary"));
+    let text = r.tab().editor().text();
+    assert!(text.ends_with("@query_id = 42, @plan_id = 7, @replica_group_id = 2"), "{text}");
+    r.chord("1", M::CONTROL);
+    grid_menu(&mut r, 1);
+    r.menu_pick("Stop forcing this plan…");
+    let text = r.tab().editor().text();
+    assert!(text.ends_with("sp_query_store_unforce_plan @query_id = 42, @plan_id = 7"), "{text}");
+}
+
+/// The secondary can show a plan before the primary assigns its permanent IDs. Its XML is
+/// readable immediately, but the IDs cannot yet be used in a forcing script.
+#[test]
+fn temporary_ids_cannot_be_used_for_forcing() {
+    let Some(mut r) = rig(SHOP) else { return };
+    r.chord("Q", M::CONTROL | M::SHIFT);
+    answer(&mut r, None, Status { mode: Mode::SecondaryOnly, server: Server { replica: Replica::Secondary, ..Server::new(17, 3) }, ..recording("shop") });
+    r.key(NamedKey::Escape, NONE);
+    r.set_sql("SELECT p.query_id, p.plan_id, p.is_forced_plan AS forced, p.query_plan FROM sys.query_store_plan p");
+    let columns = [("query_id", ColumnKind::Integer), ("plan_id", ColumnKind::Integer), ("forced", ColumnKind::Bool), ("query_plan", ColumnKind::Text)];
+    let xml = include_str!("../../../core/src/showplan/fixtures/seek_and_lookup.xml");
+    let rows: [&[V]; 4] = [
+        &[V::Int(-42), V::Int(7), V::Yes(false), V::Text(xml)],
+        &[V::Int(42), V::Int(-7), V::Yes(false), V::Text(xml)],
+        &[V::Int(42), V::Int(0), V::Yes(true), V::Text(xml)],
+        &[V::Int(42), V::Int(7), V::Yes(false), V::Text(xml)],
+    ];
+    result(&mut r, &columns, &rows);
+    for row in 0..4 {
+        grid_menu(&mut r, row);
+        let label = if row == 2 { "Stop forcing this plan…" } else { "Force this plan…" };
+        let enabled = |label: &str| r.menu_entries().into_iter().find(|i| i.label == label).unwrap().enabled;
+        assert_eq!(enabled(label), row == 3);
+        assert!(enabled("Show this plan"));
+        if row == 0 {
+            let at = r.menu_item_rect(label).unwrap();
+            assert!(r.rest_on(at.x + 20, at.y + at.h / 2).unwrap().contains("positive query and plan IDs"));
+        }
+        r.key(NamedKey::Escape, NONE);
+    }
+}
+
+/// "Its plans" has each plan's XML: "Show this plan" puts the grid's cursor on it and opens the
+/// cell viewer, which shows it as its steps. A row without the XML does not offer it.
+#[test]
+fn a_plan_opens_in_the_cell_viewer() {
+    let Some(mut r) = rig(SHOP) else { return };
+    r.set_sql("SELECT p.query_id, p.plan_id, p.query_plan FROM sys.query_store_plan p");
+    let columns = [("query_id", ColumnKind::Integer), ("plan_id", ColumnKind::Integer), ("query_plan", ColumnKind::Text)];
+    let xml = include_str!("../../../core/src/showplan/fixtures/seek_and_lookup.xml");
+    result(&mut r, &columns, &[&[V::Int(42), V::Int(8), V::Null], &[V::Int(42), V::Int(7), V::Text(xml)]]);
+    assert!(!about_query(&grid_menu(&mut r, 0)).contains(&"Show this plan"));
+    r.key(NamedKey::Escape, NONE);
+    assert!(!r.viewer_open());
+    assert!(about_query(&grid_menu(&mut r, 1)).contains(&"Show this plan"));
+    r.menu_pick("Show this plan");
+    assert!(r.viewer_open());
+    assert_eq!(r.tab().current_result().unwrap().grid.cursor(), kvero_ui::widgets::grid::Cell { row: 1, col: 2 });
+    let s = r.viewer().shown().expect("the plan shows");
+    assert_eq!(s.format(), kvero::viewer::Format::Plan);
+    assert!(s.text.contains("└ Key Lookup  50% · 1 row\n"), "{}", s.text);
+}
+
 /// A `query_id` of the user's own table is no query of the store's, nor one of several stores.
 #[test]
 fn other_results_ask_nothing() {
@@ -574,6 +740,7 @@ fn the_range_box_reads_and_changes_the_text() {
     let Some(mut r) = rig(SHOP) else { return };
     r.chord("Q", M::CONTROL | M::SHIFT);
     answer(&mut r, None, recording("shop"));
+    r.key(NamedKey::ArrowDown, NONE);
     r.key(NamedKey::Enter, NONE);
     let tab = r.tab_id();
     let before = r.tab().editor().text();
@@ -655,6 +822,7 @@ fn a_restart_keeps_the_text_and_so_the_range() {
     let Some(mut r) = rig(SHOP) else { return };
     r.chord("Q", M::CONTROL | M::SHIFT);
     answer(&mut r, None, recording("shop"));
+    r.key(NamedKey::ArrowDown, NONE);
     r.key(NamedKey::Enter, NONE);
     let tab = r.tab_id();
     r.start(tab).done(&mut r);
@@ -683,7 +851,7 @@ fn choose(r: &mut Rig, text: &str) {
 }
 
 /// What `f` finds among the commands the app has sent.
-fn sent<T>(r: &Rig, f: impl Fn(&Command) -> Option<T>) -> Vec<T> {
+pub(super) fn sent<T>(r: &Rig, f: impl Fn(&Command) -> Option<T>) -> Vec<T> {
     r.rec.0.lock().unwrap().iter().filter_map(f).collect()
 }
 
@@ -828,6 +996,9 @@ fn a_watch_interrupts_nobody_and_there_is_one() {
     let second = watches(&r)[1].0;
     // It has no table yet to show.
     list(&mut r, recording("shop"));
+    let beside = |text: &str| entry(&r, text).0;
+    assert_eq!(beside("Who ran it"), "What the watch of shop saw so far");
+    assert_eq!(beside("Stop the watch"), "The watch of shop: what it saw stays in Local");
     choose(&mut r, "Who ran it");
     assert_eq!(r.notice(), Some("The watch still connects: it saw nothing yet"));
     r.event(Event::Watching { watch: first.0, event: WatchEvent::Ended(WatchEnd::Stopped) });
@@ -1014,10 +1185,11 @@ fn nobody_is_not_said_where_it_is_not_known() {
 }
 
 /// Images of the node, the list, the empty editor, the watch and a row's menu for a person to
-/// look at.
+/// look at, and of the list in every state of the store.
 #[test]
 #[ignore = "writes snapshot images to look at; see the file header"]
 fn query_store_snapshots() {
+    list_snapshots();
     for (variant, theme, scale) in [("dark", Theme::default(), 1.0), ("light", Theme::of(LATTE), 1.0), ("dark-2x", Theme::default(), 2.0)] {
         let Some(mut r) = Rig::builder().connections(SHOP).theme(theme, scale).scripted() else { return };
         r.snap(&format!("qs-01-empty-{variant}"));
@@ -1075,5 +1247,36 @@ fn query_store_snapshots() {
         grid_menu(&mut r, 0);
         r.snap(&format!("qs-09-row-menu-{variant}"));
         r.key(NamedKey::Escape, NONE);
+    }
+}
+
+/// The list over a store that records, one that is full, one that is off and one the login may
+/// not read, also while something is typed: in a wide window, in a narrow one, and in the
+/// smallest there is.
+fn list_snapshots() {
+    let nothing = Status { oldest_hours: None, newest: None, ..recording("shop") };
+    let states = [
+        ("records", recording("shop")),
+        ("full", Status { mode: Mode::Stopped(65536), used_mb: 1000, ..recording("shop") }),
+        ("off", Status { mode: Mode::Off, ..nothing.clone() }),
+        ("no-right", Status { may_read: false, may_see_others: false, ..nothing.clone() }),
+        ("off-no-right", Status { mode: Mode::Off, may_read: false, may_see_others: false, ..nothing }),
+        ("long-name", Status { mode: Mode::Stopped(65536), used_mb: 1000, ..recording(&"a_database_of_a_long_name_".repeat(5)) }),
+    ];
+    for (variant, theme) in [("dark", Theme::default()), ("light", Theme::of(LATTE))] {
+        for (size, window) in [("wide", (1280, 800)), ("narrow", (620, 700)), ("smallest", (480, 300))] {
+            let Some(mut r) = Rig::builder().connections(SHOP).theme(theme.clone(), 1.0).window(window.0, window.1).scripted() else { return };
+            for (name, status) in &states {
+                r.forget_schemas();
+                r.chord("Q", M::CONTROL | M::SHIFT);
+                answer(&mut r, None, status.clone());
+                r.snap(&format!("qs-10-list-{size}-{name}-{variant}"));
+                if *name == "full" {
+                    r.type_text("wait");
+                    r.snap(&format!("qs-11-list-{size}-typed-{variant}"));
+                }
+                r.key(NamedKey::Escape, NONE);
+            }
+        }
     }
 }

@@ -763,6 +763,16 @@ impl ChartView {
     /// there is no chart and what leads on; `focused` while the chart has the keyboard, which
     /// the legend marks.
     pub fn draw(&mut self, c: &mut Canvas, ui: &mut Ui, r: Rect, focused: bool) {
+        self.draw_in(c, ui, r, focused, true);
+    }
+
+    /// As [`ChartView::draw`], without the strip under the plot: for a chart that is a part of
+    /// a page, whose own lines say what a click on it does.
+    pub fn draw_bare(&mut self, c: &mut Canvas, ui: &mut Ui, r: Rect, focused: bool) {
+        self.draw_in(c, ui, r, focused, false);
+    }
+
+    fn draw_in(&mut self, c: &mut Canvas, ui: &mut Ui, r: Rect, focused: bool, with_strip: bool) {
         self.widget.focused = focused;
         self.pane.begin(r);
         let logical = |v: i32| (v as f32 / ui.scale.max(0.01)) as i32;
@@ -774,7 +784,7 @@ impl ChartView {
             return self.pane.draw_empty(c, ui, r, empty);
         }
         let drawn = self.widget.message().is_none() && !self.widget.data().series.is_empty();
-        let strip = if drawn { Pane::strip_height(ui, r) } else { 0 };
+        let strip = if drawn && with_strip { Pane::strip_height(ui, r) } else { 0 };
         self.widget.draw(c, ui, Rect::new(r.x, r.y, r.w, r.h - strip));
         if strip > 0 {
             let picked = self.picked(ui.theme);

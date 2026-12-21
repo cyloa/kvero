@@ -56,7 +56,7 @@ impl Chart {
         self.view.generation += 1;
         self.pointer.hover = None;
         if self.pointer.cursor.is_some_and(|p| !self.in_view(self.data.series[p.series].xs[p.index])) {
-            self.pointer.cursor = None;
+            self.set_cursor(None);
         }
     }
 
@@ -443,7 +443,11 @@ impl Chart {
         if let Some(v) = fixed_hi {
             hi = v;
         }
-        if hi <= lo && log {
+        if hi <= lo && !log && self.axis_ms().is_some() && fixed_lo.is_none() && fixed_hi.is_none() {
+            // One duration: room by its size, as a second either side of 2 ms would hide it, and
+            // none below zero, where there is no duration.
+            (lo, hi) = if lo > 0.0 { (lo * 0.9, lo * 1.1) } else { (0.0, 1.0) };
+        } else if hi <= lo && log {
             // One value: in the middle of a decade, unless an end is fixed.
             let half = 10f64.sqrt();
             match (fixed_lo, fixed_hi) {

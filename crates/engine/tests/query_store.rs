@@ -26,8 +26,9 @@ use common::{Harness, MSSQL_PASSWORD, Outcome, schema};
 use kvero_core::config::{Connection, TlsMode};
 use kvero_core::driver::{DbError, Engine, ErrorCode};
 use kvero_core::query::is_plain_read;
+use kvero_core::query_store::page::{self, Measure, PageAsk, Window};
 use kvero_core::query_store::watch::{Seen, in_total_text, sample_text, texts_table};
-use kvero_core::query_store::{Mode, OneQuery, Preset, Script, Server, Status, explain_refusal, hash_text};
+use kvero_core::query_store::{Mode, OFFERED, OneQuery, Preset, Replica, Script, Server, Span, Status, Unit, explain_refusal, hash_text};
 use kvero_core::result::chart::{self, Choice, Render};
 use kvero_core::schema::{SchemaPart, SchemaRequest};
 use kvero_engine::{Command, EngineOptions, Event, JobEnd, LOCAL_CONNECTION_ID, TabId, WatchEnd, WatchEvent, WatchRequest};
@@ -275,7 +276,8 @@ fn the_store_answers(image: &str, major: u32) {
     for p in Preset::ALL {
         let text = p.text("shop", r.server);
         assert!(is_plain_read(Engine::Mssql, &text), "{text}");
-        if p == Preset::WhoNow {
+        // The load by replica is for an availability group, which query_store_replicas.rs has.
+        if p == Preset::WhoNow || (p == Preset::LoadByReplica && !r.server.replicas_apart()) {
             continue;
         }
         // "Lately" starts at the cut, which is a minute ago and not two hours or a day.
@@ -319,6 +321,7 @@ fn the_store_answers(image: &str, major: u32) {
     let plans = r.named("db_viewer@other", &OneQuery::Plans.text("shop", customer, r.server));
     assert_eq!(plans.len(), 2, "{plans:?}");
 
+    the_page_answers(&mut r, &cut, customer, point);
     the_rights_are_told(&mut r);
     who_runs_it(&mut r);
     if r.server.has_variants() {
@@ -326,6 +329,187 @@ fn the_store_answers(image: &str, major: u32) {
     }
     what_was_caught(&mut r, customer);
     the_scripts_do_what_they_say(&mut r, customer, &plans);
+}
+
+/// The page's parts (PLAN-QUERY-STORE.md section 15) for every range and measure the server has,
+/// as who may read the store and nothing else, from another database: its charts draw, its list
+/// is ordered by the measure, hours picked after the cut and before it ask for what ran then, and
+/// a query's plans are counted in the same hours.
+fn the_page_answers(r: &mut Rig, cut: &str, customer: i64, point: i64) {
+    let draws = |r: &mut Rig, text: &str, what: &str| {
+        let mut o = r.ok("db_viewer@other", text);
+        let set = o.sets.last_mut().unwrap();
+        assert!(set.rows() > 0, "{what} has nothing to draw");
+        set.set_render(Render::from_sql(Engine::Mssql, text).map(Arc::new));
+        let chart = chart::build(set, None, Choice::default()).unwrap_or_else(|e| panic!("{what} does not draw: {e}"));
+        assert!(!chart.series.is_empty() && chart.title.is_some(), "{what}");
+    };
+    let server = r.server;
+    for span in OFFERED {
+        for measure in Measure::ALL.into_iter().filter(|m| m.refused(server).is_none()) {
+            let ask = PageAsk { span, measure, window: None };
+            draws(r, &page::load_text("shop", r.server, ask), &format!("load {ask:?}"));
+            draws(r, &page::history_text("shop", customer, r.server, ask), &format!("history {ask:?}"));
+            let list = r.named("db_viewer@other", &page::list_text("shop", r.server, ask));
+            let values: Vec<f64> = list.iter().map(|row| row[measure.list_column()].parse().unwrap()).collect();
+            assert!(!values.is_empty() && values.windows(2).all(|w| w[0] >= w[1]), "list {ask:?}: {values:?}");
+        }
+    }
+    let secs =
+        r.number("sa@master", &format!("SELECT DATEDIFF_BIG(second, CAST('1970-01-01T00:00:00+00:00' AS datetimeoffset), CAST('{cut}' AS datetimeoffset))"));
+    let picked = |window: Window| PageAsk { span: DAY, measure: Measure::Duration, window: Some(window) };
+    let texts = |rows: &[HashMap<String, String>]| rows.iter().map(|row| row["query_sql_text"].clone()).collect::<Vec<_>>();
+    let after = r.named("db_viewer@other", &page::list_text("shop", r.server, picked(Window::new(secs, secs + 3600))));
+    let before = r.named("db_viewer@other", &page::list_text("shop", r.server, picked(Window::new(secs - 3600, secs))));
+    let has = |rows: &[HashMap<String, String>], piece: &str| texts(rows).iter().any(|t| t.contains(piece));
+    assert!(has(&after, "really_new") && !has(&after, "same_text"), "{:?}", texts(&after));
+    assert!(has(&before, "same_text") && !has(&before, "really_new"), "{:?}", texts(&before));
+    // The read given up on is marked; its plans are counted.
+    let given_up = after.iter().find(|row| row["query_id"] == point.to_string()).unwrap_or_else(|| panic!("{after:?}"));
+    assert_eq!((given_up["timeouts"].as_str(), given_up["plans"].as_str()), ("1", "1"), "{given_up:?}");
+    // What it waited for, in the hours it waited.
+    if r.server.has_waits() {
+        let waits = r.named("db_viewer@other", &page::waits_text("shop", point, r.server, picked(Window::new(secs, secs + 3600))));
+        assert!(waits.iter().any(|row| row["wait"] == "Lock"), "{waits:?}");
+        assert!(waits.iter().all(|row| page::wait_guide(&row["wait"]).is_some()), "{waits:?}");
+        draws(r, &page::waits_text("shop", point, r.server, picked(Window::new(secs, secs + 3600))), "waits");
+    }
+    the_plans_answer(r, secs, customer);
+    a_plan_s_hours_are_not_its_past(r, secs, point);
+}
+
+/// The range the plans are asked for with hours picked in it.
+const DAY: Span = Span { n: 24, unit: Unit::Hour };
+
+/// The number in column `column`; `None` where the server says NULL.
+fn num(row: &HashMap<String, String>, column: &str) -> Option<f64> {
+    let cell = row.get(column).unwrap_or_else(|| panic!("no {column} in {row:?}"));
+    (cell != "NULL").then(|| cell.parse().unwrap_or_else(|_| panic!("{column} is no number: {row:?}")))
+}
+
+/// The page's plans of query `query` of `shop`, by the text for `server`.
+fn plans_of(r: &mut Rig, query: i64, server: Server, ask: PageAsk) -> Vec<HashMap<String, String>> {
+    let text = page::plans_text("shop", query, server, ask);
+    assert!(is_plain_read(Engine::Mssql, &text), "{text}");
+    r.named("db_viewer@other", &text)
+}
+
+/// The page's plans of query `query`, one of whose two plans ran five times before the cut
+/// (`secs`) and the other six times after it: whatever the hours, both are there with what the
+/// store keeps of them; the one that did not run in the hours has no numbers of them and comes
+/// last; and together the plans are the query's line in the list for the same hours.
+fn the_plans_answer(r: &mut Rig, secs: i64, query: i64) {
+    let server = r.server;
+    // What the row's menu says of them: all that the store keeps, by duration.
+    let mut ever = r.named("db_viewer@other", &OneQuery::Plans.text("shop", query, server));
+    ever.sort_by_key(|p| p["first_run"].clone());
+    assert_eq!(ever.iter().map(|p| p["runs"].as_str()).collect::<Vec<_>>(), ["5", "6"], "{ever:?}");
+    let picked = [
+        (Some(Window::new(secs, secs + 3600)), [0.0, 6.0]),
+        (Some(Window::new(secs - 3600, secs)), [5.0, 0.0]),
+        // Neither ran then.
+        (Some(Window::new(secs - 7200, secs - 3600)), [0.0, 0.0]),
+    ];
+    let hours: Vec<_> = OFFERED.map(|span| (span, None, [5.0, 6.0])).into_iter().chain(picked.map(|(window, runs)| (DAY, window, runs))).collect();
+    for measure in Measure::ALL.into_iter().filter(|m| m.refused(server).is_none()) {
+        for &(span, window, runs) in &hours {
+            let ask = PageAsk { span, measure, window };
+            let plans = plans_of(r, query, server, ask);
+            assert_eq!(plans.len(), 2, "{ask:?}: {plans:?}");
+            let avg = measure.history_column();
+            for (e, runs) in ever.iter().zip(runs) {
+                let p = plans.iter().find(|p| p["plan_id"] == e["plan_id"]).unwrap_or_else(|| panic!("{ask:?}: {plans:?}"));
+                for column in ["query_id", "forced", "parallel", "first_run", "last_run", "query_plan"] {
+                    assert_eq!(p[column], e[column], "{ask:?}: {column}");
+                }
+                assert!(p["query_plan"].contains("<ShowPlanXML"), "{ask:?}: {p:?}");
+                let of_all = num(p, "avg_ever").unwrap_or_else(|| panic!("{ask:?}: {p:?}"));
+                // How long a run took is there by every measure.
+                let took = if measure == Measure::Duration { "avg_ever" } else { "avg_ms_ever" };
+                assert!((num(p, took).unwrap() - num(e, "avg_ms").unwrap()).abs() < 0.02, "{ask:?}: {p:?}");
+                assert_eq!(num(p, "avg_ms"), (runs > 0.0).then(|| num(p, took).unwrap()), "{ask:?}: {p:?}");
+                // The hours have all of its runs or none.
+                assert_eq!((num(p, "runs"), num(p, avg)), (Some(runs), (runs > 0.0).then_some(of_all)), "{ask:?}: {p:?}");
+                if let Some(max) = measure.max_column() {
+                    let largest = num(p, max);
+                    assert_eq!(largest.is_some(), runs > 0.0, "{ask:?}: {p:?}");
+                    assert!(largest.is_none_or(|l| l + 0.1 >= of_all), "{ask:?}: {p:?}");
+                }
+            }
+
+            // Those that ran come first, each part from its lowest average up.
+            let order: Vec<_> = plans.iter().map(|p| (num(p, "runs") == Some(0.0), num(p, avg), num(p, "avg_ever"))).collect();
+            assert!(order.windows(2).all(|w| w[0] <= w[1]), "{ask:?}: {order:?}");
+
+            // The list's line for these hours: its runs, its measure and its longest run.
+            let line = |r: &mut Rig, measure: Measure| {
+                let list = r.named("db_viewer@other", &page::list_text("shop", server, PageAsk { measure, ..ask }));
+                list.into_iter().find(|row| row["query_id"] == query.to_string())
+            };
+            let ran: f64 = plans.iter().filter_map(|p| num(p, "runs")).sum();
+            let by_time = line(r, Measure::Duration);
+            assert_eq!(by_time.as_ref().and_then(|l| num(l, "runs")), (ran > 0.0).then_some(ran), "{ask:?}");
+            if measure == Measure::Duration {
+                let longest = plans.iter().filter_map(|p| num(p, "max_ms")).reduce(f64::max);
+                assert_eq!(longest, by_time.as_ref().and_then(|l| num(l, "max_ms")), "{ask:?}");
+            }
+            let total: f64 = plans.iter().filter_map(|p| Some(num(p, avg)? * num(p, "runs")?)).sum();
+            // By the waits, the list has no line of a query that waited for nothing.
+            let listed = line(r, measure).and_then(|l| num(&l, measure.list_column())).unwrap_or(0.0);
+            // An average is rounded to half its last digit, and so is the list's sum.
+            let rounded = if measure.is_time() { 0.005 * ran + 0.1 } else { 0.05 * ran + 1.0 };
+            assert!((total - listed).abs() <= rounded, "{ask:?}: {total} against the list's {listed}");
+        }
+
+        // The texts for 2016 and for a server in an availability group give the same here: this
+        // query has no variants, and a server alone is its own primary.
+        let ask = PageAsk { span: DAY, measure, window: Some(Window::new(secs, secs + 3600)) };
+        let own = plans_of(r, query, server, ask);
+        let old = Server::new(13, 3);
+        if measure.refused(old).is_none() {
+            assert_eq!(plans_of(r, query, old, ask), own, "{measure:?}");
+        }
+        if server.has_replica_groups() {
+            let mut apart = plans_of(r, query, Server { replica: Replica::Primary, ..server }, ask);
+            assert!(apart.iter_mut().all(|p| p.remove("replica").as_deref() == Some("primary")), "{measure:?}: {apart:?}");
+            assert_eq!(apart, own, "{measure:?}");
+        }
+    }
+    // By the pages, whose number does not hang on the machine: the plan from before the cut reads
+    // fewer, and stands under the one that ran after it all the same.
+    let ask = PageAsk { span: DAY, measure: Measure::Reads, window: Some(Window::new(secs, secs + 3600)) };
+    let plans = plans_of(r, query, server, ask);
+    assert_eq!(plans.iter().map(|p| p["plan_id"].as_str()).collect::<Vec<_>>(), [&ever[1]["plan_id"], &ever[0]["plan_id"]]);
+    assert!(num(&plans[1], "avg_ever") < num(&plans[0], "avg_pages"), "{plans:?}");
+}
+
+/// One plan on both sides of the cut (`secs`): five quick runs of query `query` before it, and
+/// after it one that waited a second for a lock and was given up. The numbers of the hours are
+/// those of the hours, and `avg_ever` is over all six.
+fn a_plan_s_hours_are_not_its_past(r: &mut Rig, secs: i64, query: i64) {
+    let server = r.server;
+    let only = |r: &mut Rig, measure: Measure, window: Option<Window>| {
+        let mut plans = plans_of(r, query, server, PageAsk { span: DAY, measure, window });
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        plans.remove(0)
+    };
+    let (before, after) = (Some(Window::new(secs - 3600, secs)), Some(Window::new(secs, secs + 3600)));
+    for measure in [Measure::Duration, Measure::Waits].into_iter().filter(|m| m.refused(server).is_none()) {
+        let avg = measure.history_column();
+        let [was, is, both] = [before, after, None].map(|window| only(r, measure, window));
+        assert_eq!([&was, &is, &both].map(|p| num(p, "runs")), [Some(5.0), Some(1.0), Some(6.0)], "{measure:?}");
+        let [of_was, of_is, of_both] = [&was, &is, &both].map(|p| num(p, avg).unwrap_or_else(|| panic!("{measure:?}: {p:?}")));
+        assert!(of_was < 500.0 && of_is > 900.0, "{measure:?}: {of_was} before, {of_is} after");
+        assert!((of_both - (5.0 * of_was + of_is) / 6.0).abs() < 0.02, "{measure:?}: {of_was}, {of_is}, {of_both}");
+        assert!([&was, &is, &both].iter().all(|p| num(p, "avg_ever") == Some(of_both)), "{measure:?}: {was:?} {is:?}");
+        if let Some(max) = measure.max_column() {
+            assert!(num(&was, max) < Some(500.0) && num(&is, max) > Some(900.0) && num(&both, max) == num(&is, max), "{was:?} {is:?}");
+        }
+        // The list's line for the hours of the wait, which was all there is of the query in them.
+        let list = r.named("db_viewer@other", &page::list_text("shop", server, PageAsk { span: DAY, measure, window: after }));
+        let line = list.iter().find(|row| row["query_id"] == query.to_string()).unwrap_or_else(|| panic!("{measure:?}: {list:?}"));
+        assert!(num(line, "runs") == Some(1.0) && (num(line, measure.list_column()).unwrap() - of_is).abs() < 0.1, "{measure:?}: {line:?}, {is:?}");
+    }
 }
 
 /// What the state says of each login's rights, and the server's refusals in words.
@@ -422,6 +606,27 @@ fn a_variant_is_its_query(r: &mut Rig) {
     let tab = r.tab("web_app@shop");
     r.h.send(Command::Cancel { tab });
     r.end("web_app@shop");
+
+    // The page counts the variants' runs for their query: its plans are the variants' plans, and
+    // their runs are those of the query's line in the list.
+    let ask = PageAsk { span: DAY, measure: Measure::Duration, window: None };
+    let runs = |plans: &[HashMap<String, String>]| plans.iter().filter_map(|p| num(p, "runs")).sum::<f64>();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let plans = loop {
+        let plans = plans_of(r, parent, r.server, ask);
+        if runs(&plans) >= 2.0 {
+            break plans;
+        }
+        assert!(Instant::now() < deadline, "the runs never came: {plans:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert!(plans.iter().all(|p| p["query_id"] != parent.to_string()), "{plans:?}");
+    let list = r.named("db_viewer@other", &page::list_text("shop", r.server, ask));
+    let line = list.iter().find(|row| row["query_id"] == parent.to_string()).unwrap_or_else(|| panic!("{list:?}"));
+    assert_eq!((num(line, "runs"), num(line, "plans")), (Some(runs(&plans)), Some(plans.len() as f64)), "{line:?}");
+    // A variant's own number asks for its plans alone.
+    let of_own = plans_of(r, own, r.server, ask);
+    assert!(of_own.iter().all(|p| p["query_id"] == own.to_string()), "{of_own:?}");
 }
 
 /// The event session of "Catch every run…", with the rights it takes and no more: every run over
@@ -462,15 +667,23 @@ fn what_was_caught(r: &mut Rig, query: i64) {
 fn the_scripts_do_what_they_say(r: &mut Rig, query: i64, plans: &[HashMap<String, String>]) {
     let plan: i64 = plans[0]["plan_id"].parse().unwrap();
     let forced = Preset::Forced.text("shop", r.server);
-    r.ok("sa@other", &Script::Force { query, plan }.text("shop", r.server));
+    r.ok("sa@other", &Script::Force { query, plan, replica: None }.text("shop", r.server));
     let listed = r.named("db_viewer@other", &forced);
     assert_eq!((listed.len(), listed[0]["plan_id"].as_str()), (1, plan.to_string().as_str()));
+    // The page's plans say so too, as a server alone does and as one in an availability group.
+    let apart = r.server.has_replica_groups().then_some(Server { replica: Replica::Primary, ..r.server });
+    for server in [r.server].into_iter().chain(apart) {
+        let plans = plans_of(r, query, server, PageAsk { span: DAY, measure: Measure::Duration, window: None });
+        let on: Vec<&str> = plans.iter().filter(|p| p["forced"] == "true").map(|p| p["plan_id"].as_str()).collect();
+        assert!(plans.len() >= 2 && on == [plan.to_string()], "{plans:?}");
+    }
     // What the row's menu goes by, on a server as old as 2016 too, which does not say by whom.
     let old = r.named("db_viewer@other", &Preset::Forced.text("shop", Server::new(13, 3)));
     assert!(!old[0].contains_key("forced_by") && [&listed[0], &old[0]].iter().all(|p| p["forced"] == "true"), "{old:?}");
-    r.ok("sa@other", &Script::StopForcing { query, plan }.text("shop", r.server));
+    r.ok("sa@other", &Script::StopForcing { query, plan, replica: None }.text("shop", r.server));
     assert!(r.rows("db_viewer@other", &forced).is_empty());
 
+    assert_eq!(r.status("sa@other", Some("shop")).interval_minutes, Some(1), "as the rig set it");
     r.ok("sa@master", "ALTER DATABASE shop SET QUERY_STORE = OFF; ALTER DATABASE other SET QUERY_STORE = OFF");
     let off = r.status("db_viewer@other", Some("shop"));
     // What was recorded before stays to be read.
@@ -496,7 +709,7 @@ fn the_scripts_do_what_they_say(r: &mut Rig, query: i64, plans: &[HashMap<String
     let deadline = Instant::now() + Duration::from_secs(90);
     let full = loop {
         let s = r.status("sa@other", Some("shop"));
-        if s.line().starts_with("Full (") {
+        if s.line().starts_with("Not recording: full (") {
             break s;
         }
         assert!(Instant::now() < deadline, "never full: {s:?}");

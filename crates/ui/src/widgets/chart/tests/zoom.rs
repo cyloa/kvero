@@ -361,3 +361,46 @@ fn the_overview_follows_the_series_shown() {
     let (want, drawn) = end(&rig);
     assert!((want - 1.0).abs() < 1e-9 && (drawn - want).abs() < 1e-3, "{drawn} for {want}");
 }
+
+/// A chart that picks reports the range a drag spans and does not zoom into it: on columns, the
+/// columns whose middle the drag covers, up to where the one after the last would stand; a drag
+/// that covers no column's middle picks nothing. The range it is given back is shaded over those
+/// columns, and the series the caller chose stays singled out while the pointer singles out none.
+#[test]
+fn a_chart_that_picks_reports_the_range_and_does_not_zoom() {
+    let column = |label: &str, k: f64| SeriesData { label: label.into(), xs: (0..24).map(|i| f64::from(i) * 10.0).collect(), ys: vec![k; 24] };
+    let data = ChartData {
+        kind: ChartKind::Column,
+        stacking: Stacking::Stacked,
+        series: vec![column("a", 1.0), column("b", 2.0), column("c", 3.0)],
+        ..ChartData::default()
+    };
+    let Some(mut rig) = Rig::new(data, 700, 360) else { return };
+    rig.chart.set_picks(true);
+    let px = |rig: &Rig, x: f64| rig.chart.layout.axes().cat.px(x);
+    // From just before the middle of the column at 50 to just after the one at 80.
+    let (a, b) = (px(&rig, 48.0), px(&rig, 82.0));
+    assert_eq!(drag(&mut rig, a, b), Reply::Action(ChartAction::Picked { from: 50.0, to: 90.0 }));
+    assert_eq!(rig.chart.zoom(), None, "it does not zoom");
+    // Between two middles: no column.
+    let (a, b) = (px(&rig, 52.0), px(&rig, 58.0));
+    assert_eq!(drag(&mut rig, a, b), Reply::Redraw);
+    // Given back, the range is shaded over its columns' whole width.
+    rig.chart.set_shaded(Some((50.0, 90.0)));
+    assert_eq!(rig.chart.shaded_span((50.0, 90.0)), Some((45.0, 85.0)));
+    assert_eq!(rig.chart.shaded_span((51.0, 59.0)), None, "no column in it");
+    let shaded = rig.chart.picture().map(|(_, _, p)| p.to_vec());
+    rig.draw();
+    assert_eq!(rig.chart.picture().map(|(_, _, p)| p.to_vec()), shaded, "the shade is drawn over the picture, not into it");
+    // The chosen series is singled out, the one under the pointer first.
+    rig.chart.set_chosen(Some(1));
+    rig.send(Input::PointerLeft);
+    assert_eq!(rig.chart.single_out(), Some(1));
+    rig.chart.set_chosen(Some(7));
+    assert_eq!(rig.chart.single_out(), None, "a series it does not have");
+    // A chart that does not pick zooms, as before.
+    rig.chart.set_picks(false);
+    let (a, b) = (px(&rig, 48.0), px(&rig, 82.0));
+    assert_eq!(drag(&mut rig, a, b), Reply::Redraw);
+    assert!(rig.chart.zoom().is_some());
+}

@@ -459,3 +459,43 @@ fn svg_waits_for_draw_after_mutation() {
     assert_eq!(rig.chart.svg_size(), None);
     assert_eq!(rig.chart.svg(&mut rig.text, &rig.theme), None);
 }
+
+/// The values over a chart's columns never touch each other, lie on another column's bars or
+/// leave the chart: where the columns are narrow for them the largest have theirs and others are
+/// left out, where there is room every one has.
+#[test]
+fn values_over_narrow_columns_keep_apart() {
+    let mut rng = Rng::new(5);
+    let ys: Vec<f64> = (0..12).map(|_| (rng.next() * 9_000.0 + 1_000.0).round() + 0.5).collect();
+    let half: Vec<f64> = ys.iter().map(|y| y / 2.0).collect();
+    let s = |label: &str| SeriesData { label: label.into(), xs: (0..12).map(f64::from).collect(), ys: half.clone() };
+    let largest = ys.iter().copied().fold(0.0, f64::max);
+    for (kind, stacking) in [(ChartKind::Column, Stacking::Stacked), (ChartKind::Column, Stacking::Unstacked), (ChartKind::Bar, Stacking::Stacked)] {
+        let series = if stacking == Stacking::Stacked { vec![s("a"), s("b")] } else { vec![SeriesData { ys: ys.clone(), ..s("a") }] };
+        let data = ChartData { kind, stacking, x: XScale::Category((0..12).map(|i| format!("c{i}")).collect()), series, ..ChartData::default() };
+        for (w, h) in [(1_400, 420), (620, 420), (420, 420), (300, 420), (620, 130)] {
+            let Some(mut rig) = Rig::new(data.clone(), w, h) else { return };
+            let mut ui = Ui { text: &mut rig.text, theme: &rig.theme, scale: 1.0, now: Instant::now(), glide: false };
+            let kept = rig.chart.bar_values(&mut ui);
+            let what = format!("{kind:?} {stacking:?} {w}x{h}");
+            if (w, h) == (1_400, 420) {
+                assert_eq!(kept.len(), 12, "{what}: room for all");
+            }
+            assert!(kept.iter().any(|v| (v.value - largest).abs() < 1e-6), "{what}: the largest has its own");
+            for (i, a) in kept.iter().enumerate() {
+                assert!(a.at.x >= 0 && a.at.right() <= w, "{what}: {} within the chart", a.text);
+                if kind == ChartKind::Column {
+                    let next = kept[i + 1..].iter().filter(|b| a.at.y < b.at.bottom() - 4 && b.at.y < a.at.bottom() - 4);
+                    next.for_each(|b| assert!(b.at.x > a.at.right(), "{what}: {} and {}", a.text, b.text));
+                    // Along the text's middle, no bar under it but its own column's, which it stands over.
+                    let y = a.at.y + a.at.h / 2;
+                    for p in 0..12 {
+                        let (c0, c1, _, v1) = rig.chart.bar_span(Pt { series: rig.chart.data.series.len() - 1, index: p }).expect("a bar");
+                        let over = f64::from(a.at.x) < c1 && f64::from(a.at.right()) > c0;
+                        assert!(!over || v1 > f64::from(y), "{what}: {} on column {p}", a.text);
+                    }
+                }
+            }
+        }
+    }
+}
