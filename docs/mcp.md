@@ -76,6 +76,11 @@ On `dev` and `staging` connections, the card offers an option to allow read-only
 remainder of the client session or for 15 minutes (rate-limited to 60 runs per minute). On `prod`
 and connections without an environment, every run requires individual approval.
 
+A grant is for the connection as it was when you gave it. It ends, and later runs get a card again,
+when the profile's target, account or an SSH host on the way changes, when its environment is no
+longer `dev` or `staging`, or when its MCP level is no longer `run`. Changing the profile back does
+not restore it.
+
 ## Execution and data isolation
 
 Approved queries run in the connection's dedicated **MCP tab** (which keeps its last 10 results):

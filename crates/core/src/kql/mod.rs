@@ -79,7 +79,7 @@ pub use reach::SAFE_PLUGINS;
 pub use redact::redact;
 pub use refine::append_operator;
 pub use shape::{Catalog, Column, Shape, TableColumns, block_shape};
-pub use telemetry::{Starter, offered_starters, operation_column, operation_query, operation_window, starters, time_column};
+pub use telemetry::{Starter, dependencies_query, offered_starters, operation_column, operation_query, operation_window, starters, time_column};
 pub use time_filter::{InQuery, time_filter, time_filters};
 pub use types::is_column_type;
 pub use words::is_keyword;

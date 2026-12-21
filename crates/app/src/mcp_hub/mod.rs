@@ -19,7 +19,7 @@ use std::time::Instant;
 use kvero_core::assist::check::Purpose;
 use kvero_core::assist::shape::{self, DescribeScope, Described, LoadedTables, SchemaLimit};
 use kvero_core::assist::{KqlNames, Response, SafeError, refusal};
-use kvero_core::config::{Connection, McpAccess};
+use kvero_core::config::{Connection, McpAccess, SshProfile};
 use kvero_core::driver::{Column, DbError, Engine, Language};
 use kvero_core::kql;
 use kvero_engine::{HistorySource, Refusal, RunEvent, RunId, TabId};
@@ -214,13 +214,24 @@ impl Hub {
     }
 
     /// Whether a grant of bridge `bridge` covers a run on `conn` now (and counts it).
-    pub fn covers(&mut self, bridge: BridgeId, conn: &Connection, now: Instant) -> bool {
-        self.bridges.get_mut(&bridge).is_some_and(|b| b.covers(conn, now))
+    pub fn covers(&mut self, bridge: BridgeId, conn: &Connection, ssh: &[SshProfile], now: Instant) -> bool {
+        self.bridges.get_mut(&bridge).is_some_and(|b| b.covers(conn, ssh, now))
+    }
+
+    /// The connections any bridge has a grant on.
+    pub fn granted(&self) -> BTreeSet<String> {
+        self.bridges.values().flat_map(Bridge::granted).map(str::to_string).collect()
+    }
+
+    /// Ends, on every bridge, the grants on connections whose target or login changed since
+    /// ([`Bridge::end_changed`]), and names those connections.
+    pub fn end_changed_grants(&mut self, now: &dyn Fn(&str) -> Option<u64>) -> BTreeSet<String> {
+        self.bridges.values_mut().flat_map(|b| b.end_changed(now)).collect()
     }
 
     /// Gives bridge `bridge` a grant on `conn`, if it is still connected. Whether it was given.
-    pub fn grant(&mut self, bridge: BridgeId, conn: &Connection, how: GrantFor, now: Instant) -> bool {
-        self.bridges.get_mut(&bridge).is_some_and(|b| b.grant(conn, how, now))
+    pub fn grant(&mut self, bridge: BridgeId, conn: &Connection, ssh: &[SshProfile], how: GrantFor, now: Instant) -> bool {
+        self.bridges.get_mut(&bridge).is_some_and(|b| b.grant(conn, ssh, how, now))
     }
 
     /// The requests waiting for the user, the first one first.

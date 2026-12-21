@@ -15,7 +15,10 @@
 //! - `endpoint`: where an HTTPS API is ([`HttpsEndpoint`]), read the same for a profile's
 //!   `endpoint` and the engine's HTTPS client, and the hosts an endpoint may name.
 //! - `settings`: [`Settings`].
+//! - `azure`: the Azure view's `[azure.<cloud>]` tables, the listing of what the Azure CLI is
+//!   signed in to, and the connections built from it.
 
+pub mod azure;
 mod connections;
 mod endpoint;
 mod fields;
@@ -32,7 +35,7 @@ pub use connections::{ConnectionsFile, connect_check};
 pub use endpoint::{Authority, AuthorityError, EndpointError, HttpsEndpoint, azure_monitor_hosts, endpoint_problem, resource_graph_base, valid_endpoint};
 pub use model::{
     AzureTarget, AzureTargetKind, Cloud, ConnField, Connection, DEFAULT_SCRIPT_TIMEOUT, DEFAULT_WAIT, DbAuth, ENTRA_NEEDS_A_NAME, Env, JumpError, Keyword,
-    MAX_SCRIPT_TIMEOUT, MAX_WAIT, McpAccess, Port, Reach, Script, ScriptField, ScriptUse, ScriptWhen, SshAuth, SshField, SshProfile, SshVia, TlsMode,
+    LOCAL_ID, MAX_SCRIPT_TIMEOUT, MAX_WAIT, McpAccess, Port, Reach, Script, ScriptField, ScriptUse, ScriptWhen, SshAuth, SshField, SshProfile, SshVia, TlsMode,
     generate_id, is_ip_address, jump_chain, parse_command_line, scripts_before, valid_guid, valid_tenant,
 };
 pub use settings::Settings;
@@ -75,6 +78,8 @@ pub enum Subject {
     Script(String),
     /// A section of `settings.toml`.
     Settings(String),
+    /// A table of the Azure view's settings, by its path (`azure.global.subscription.…`).
+    Azure(String),
 }
 
 impl fmt::Display for Subject {
@@ -84,7 +89,7 @@ impl fmt::Display for Subject {
             Subject::Ssh(n) => write!(f, "SSH profile \"{n}\""),
             Subject::Connection(n) => write!(f, "connection \"{n}\""),
             Subject::Script(n) => write!(f, "script \"{n}\""),
-            Subject::Settings(s) => write!(f, "[{s}]"),
+            Subject::Settings(s) | Subject::Azure(s) => write!(f, "[{s}]"),
         }
     }
 }
@@ -95,6 +100,7 @@ pub enum Field {
     Connection(ConnField),
     Ssh(SshField),
     Script(ScriptField),
+    Azure(azure::AzField),
     /// A key no typed field stands for, as written: an unknown field, an entry at the top of the
     /// file, or a setting.
     Other(String),
@@ -107,6 +113,7 @@ impl Field {
             Field::Connection(f) => f.key(),
             Field::Ssh(f) => f.key(),
             Field::Script(f) => f.key(),
+            Field::Azure(f) => f.key(),
             Field::Other(k) => k,
         }
     }

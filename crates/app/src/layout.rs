@@ -1,10 +1,12 @@
-//! Where everything sits in the window (PLAN section 5, "Layout"): the sidebar at the left, the
-//! tab strip over the editor, the results under the editor with their own strip of sub-tabs, and
-//! the status bar along the bottom. The two dividers are [`Splitter`]s the user drags; their
-//! positions live in the application state and are only read here.
+//! Where everything sits in the window (PLAN section 5, "Layout"): the activity bar at the far
+//! left (PLAN-AZURE-VIEW section 3), the sidebar beside it, the tab strip over the editor, the
+//! results under the editor with their own strip of sub-tabs, and the status bar along the
+//! bottom. The two dividers are [`Splitter`]s the user drags; their positions live in the
+//! application state and are only read here. A folded sidebar gives the main area its room and
+//! keeps its divider's position for when it comes back.
 
 use kvero_ui::canvas::Rect;
-use kvero_ui::metrics::{BAND, BAR_PAD, CHECKBOX_SIZE, GAP, PANE_PAD, PAUSED_BAND, RESULT_STRIP, SIDEBAR_WIDTH};
+use kvero_ui::metrics::{ACTIVITY_WIDTH, BAND, BAR_PAD, CHECKBOX_SIZE, GAP, PANE_PAD, PAUSED_BAND, RESULT_STRIP, SIDEBAR_WIDTH};
 use kvero_ui::text::Face;
 use kvero_ui::widgets::Ui;
 use kvero_ui::widgets::splitter::{Split, Splitter};
@@ -17,8 +19,13 @@ use crate::results::ResultView;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
     pub window: Rect,
-    /// The sidebar and the divider's area (sidebar plus main, without the status bar).
+    /// The activity bar at the far left, from the top to the status bar; empty when it does not
+    /// show.
+    pub activity: Rect,
+    /// The sidebar and the divider's area (sidebar plus main, right of the activity bar and
+    /// above the status bar).
     pub body: Rect,
+    /// The sidebar; empty (at the body's left, as tall) while it is folded away.
     pub sidebar: Rect,
     /// Everything right of the sidebar.
     pub main: Rect,
@@ -131,18 +138,35 @@ impl Default for Body {
     }
 }
 
+/// The left of the window: whether the activity bar shows and whether the sidebar is folded
+/// away.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Side {
+    pub bar: bool,
+    pub folded: bool,
+}
+
 /// The label of the switch on the MCP strip.
 pub const SEND_BACK: &str = "Send the edited SQL back";
 
-/// Lays the window out, the column under the tabs as `body` says. The splitters learn their
-/// rects here, as they do when drawn; with no results (or maximized results), the editor's
-/// divider has none, and the chart's has one only in the split view.
-pub fn compute(w: i32, h: i32, ui: &mut Ui, side: &mut Splitter, editor: &mut Splitter, chart: &mut Splitter, body: Body) -> Layout {
+/// Lays the window out, its left as `left` says and the column under the tabs as `body` says.
+/// The splitters learn their rects here, as they do when drawn; with the sidebar folded the
+/// sidebar's divider has none, with no results (or maximized results) the editor's has none,
+/// and the chart's has one only in the split view.
+#[allow(clippy::too_many_arguments)]
+pub fn compute(w: i32, h: i32, ui: &mut Ui, left: Side, side: &mut Splitter, editor: &mut Splitter, chart: &mut Splitter, body: Body) -> Layout {
     let window = Rect::new(0, 0, w.max(0), h.max(0));
     let sh = StatusBar::height(ui).min(window.h);
     let status = Rect::new(0, window.h - sh, window.w, sh);
-    let whole = Rect::new(0, 0, window.w, window.h - sh);
-    let (sidebar, main) = side.layout(whole, ui.scale);
+    let bw = if left.bar { ui.px(ACTIVITY_WIDTH).min(window.w) } else { 0 };
+    let activity = if left.bar { Rect::new(0, 0, bw, window.h - sh) } else { Rect::default() };
+    let whole = Rect::new(bw, 0, window.w - bw, window.h - sh);
+    let (sidebar, main) = if left.folded {
+        side.layout(Rect::default(), ui.scale);
+        (Rect::new(whole.x, whole.y, 0, whole.h), whole)
+    } else {
+        side.layout(whole, ui.scale)
+    };
     let th = Tabs::height(ui).min(main.h);
     let tabs = Rect::new(main.x, main.y, main.w, th);
     let content = Rect::new(main.x, main.y + th, main.w, (main.h - th).max(0));
@@ -170,7 +194,21 @@ pub fn compute(w: i32, h: i32, ui: &mut Ui, side: &mut Splitter, editor: &mut Sp
     if !body.results {
         editor.layout(Rect::default(), ui.scale);
         chart.layout(Rect::default(), ui.scale);
-        return Layout { window, body: whole, sidebar, main, tabs, content, editor: editor_r, status, mcp_bar, mcp_switch, range_bar, ..Layout::default() };
+        return Layout {
+            window,
+            activity,
+            body: whole,
+            sidebar,
+            main,
+            tabs,
+            content,
+            editor: editor_r,
+            status,
+            mcp_bar,
+            mcp_switch,
+            range_bar,
+            ..Layout::default()
+        };
     }
     let rth = result_tabs_height(ui).min(results.h);
     let result_tabs = Rect::new(results.x, results.y, results.w, rth);
@@ -212,6 +250,7 @@ pub fn compute(w: i32, h: i32, ui: &mut Ui, side: &mut Splitter, editor: &mut Sp
     }
     Layout {
         window,
+        activity,
         body: whole,
         sidebar,
         main,
@@ -261,6 +300,9 @@ mod tests {
     use kvero_ui::theme::Theme;
     use std::time::Instant;
 
+    /// The left as the app starts: the activity bar, the sidebar beside it.
+    const BAR: Side = Side { bar: true, folded: false };
+
     /// The panes tile the window without gaps or overlap, at scale 1 and 2, and the minimums
     /// hold in a small window.
     #[test]
@@ -271,10 +313,12 @@ mod tests {
             let mut ui = Ui { text: &mut text, theme: &theme, scale, now: Instant::now(), glide: true };
             let (w, h) = ((1280.0 * scale) as i32, (800.0 * scale) as i32);
             let (mut a, mut b, mut c) = (side_splitter(), editor_splitter(), chart_splitter());
-            let l = compute(w, h, &mut ui, &mut a, &mut b, &mut c, Body::default());
+            let l = compute(w, h, &mut ui, BAR, &mut a, &mut b, &mut c, Body::default());
             assert_eq!(l.status.bottom(), h);
             assert_eq!(l.body.bottom(), l.status.y);
-            assert_eq!(l.sidebar.x, 0);
+            assert_eq!((l.activity.x, l.activity.y, l.activity.w), (0, 0, (40.0 * scale) as i32));
+            assert_eq!((l.activity.bottom(), l.activity.right()), (l.status.y, l.sidebar.x));
+            assert_eq!(l.body.x, l.sidebar.x);
             assert_eq!(l.sidebar.right() + 1, l.main.x, "one pixel for the divider");
             assert_eq!(l.main.right(), w);
             assert_eq!(l.tabs.bottom(), l.editor.y);
@@ -283,10 +327,35 @@ mod tests {
             assert_eq!(l.result_tabs.bottom(), l.result_body.y);
             assert_eq!(l.sidebar.w, (256.0 * scale) as i32);
             // Small: the main area keeps its minimum, the sidebar gives way.
-            let l = compute((600.0 * scale) as i32, (400.0 * scale) as i32, &mut ui, &mut a, &mut b, &mut c, Body::default());
+            let l = compute((600.0 * scale) as i32, (400.0 * scale) as i32, &mut ui, BAR, &mut a, &mut b, &mut c, Body::default());
             assert!(l.main.w >= (360.0 * scale) as i32 - 1, "{l:?}");
             assert!(l.results.h >= (90.0 * scale) as i32 - 1, "{l:?}");
         }
+    }
+
+    /// Folded away, the sidebar gives the main area all of its room and its divider has no
+    /// line to grab; its position stays, and unfolded it comes back as wide as it was. Without
+    /// the activity bar the sidebar starts at the window's left.
+    #[test]
+    fn the_sidebar_folds_away_and_comes_back() {
+        let Some(mut text) = Text::for_test(14.0) else { return };
+        let theme = Theme::default();
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let (mut a, mut b, mut c) = (side_splitter(), editor_splitter(), chart_splitter());
+        a.pos = 300.0;
+        let folded = Side { bar: true, folded: true };
+        let l = compute(1280, 800, &mut ui, folded, &mut a, &mut b, &mut c, Body::default());
+        assert_eq!((l.sidebar.w, l.sidebar.x, l.main.x, l.main.right()), (0, 40, 40, 1280));
+        assert_eq!(l.tabs.x, 40);
+        assert_eq!(a.line().h, 0, "no divider to grab");
+        assert_eq!(a.pos, 300.0);
+        let l = compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, Body::default());
+        assert_eq!((l.sidebar.x, l.sidebar.w, l.main.x), (40, 300, 341));
+        let l = compute(1280, 800, &mut ui, Side::default(), &mut a, &mut b, &mut c, Body::default());
+        assert!(l.activity.is_empty());
+        assert_eq!((l.sidebar.x, l.sidebar.w, l.main.x), (0, 300, 301));
+        let l = compute(1280, 800, &mut ui, Side { bar: false, folded: true }, &mut a, &mut b, &mut c, Body::default());
+        assert_eq!((l.main.x, l.main.w), (0, 1280));
     }
 
     /// With a grid, the result body holds the grid, the filter strip over it and the viewer
@@ -297,13 +366,14 @@ mod tests {
         let theme = Theme::default();
         let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
         let (mut a, mut b, mut c) = (side_splitter(), editor_splitter(), chart_splitter());
-        let l = compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, Body::default());
+        let l = compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, Body::default());
         assert_eq!(l.grid, l.result_body);
         assert!(l.filter.is_empty() && l.viewer.is_empty());
         let l = compute(
             1280,
             800,
             &mut ui,
+            BAR,
             &mut a,
             &mut b,
             &mut c,
@@ -313,13 +383,14 @@ mod tests {
         assert_eq!((l.viewer.right(), l.viewer.y, l.viewer.h), (body.right(), body.y, body.h));
         assert_eq!((l.filter.x, l.filter.y, l.filter.right()), (body.x, body.y, l.viewer.x));
         assert_eq!((l.grid.y, l.grid.bottom(), l.grid.right()), (l.filter.bottom(), body.bottom(), l.viewer.x));
-        let l = compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, Body { grid: Some(GridPane::default()), ..Body::default() });
+        let l = compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, Body { grid: Some(GridPane::default()), ..Body::default() });
         assert_eq!(l.grid, l.result_body);
         // A running query's band over the body, a paused result's along the grid's bottom.
         let l = compute(
             1280,
             800,
             &mut ui,
+            BAR,
             &mut a,
             &mut b,
             &mut c,
@@ -328,20 +399,20 @@ mod tests {
         assert_eq!((l.band.y, l.band.bottom()), (l.result_tabs.bottom(), l.result_body.y));
         assert_eq!((l.paused.y, l.paused.bottom()), (l.grid.bottom(), l.result_body.bottom()));
         // Before anything ran the editor has the whole column.
-        let l = compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, Body { results: false, ..Body::default() });
+        let l = compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, Body { results: false, ..Body::default() });
         assert_eq!(l.editor, l.content);
         assert!(l.results.is_empty() && l.result_tabs.is_empty());
         assert_eq!(l.grid, l.result_body);
         // An MCP tab answering a request: its strip over the editor, the switch at its right end.
-        let l = compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, Body { mcp_bar: true, ..Body::default() });
+        let l = compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, Body { mcp_bar: true, ..Body::default() });
         assert_eq!((l.mcp_bar.y, l.mcp_bar.bottom(), l.mcp_bar.x), (l.tabs.bottom(), l.editor.y, l.editor.x));
         assert_eq!((l.mcp_switch.right(), l.mcp_switch.y, l.mcp_switch.h), (l.mcp_bar.right(), l.mcp_bar.y, l.mcp_bar.h));
         // A tab with a time range: its bar over the editor, under the MCP strip when both show.
-        let l = compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, Body { range_bar: true, ..Body::default() });
+        let l = compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, Body { range_bar: true, ..Body::default() });
         assert_eq!((l.range_bar.y, l.range_bar.bottom(), l.range_bar.x, l.range_bar.w), (l.tabs.bottom(), l.editor.y, l.editor.x, l.editor.w));
-        let l = compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, Body { mcp_bar: true, range_bar: true, ..Body::default() });
+        let l = compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, Body { mcp_bar: true, range_bar: true, ..Body::default() });
         assert_eq!((l.mcp_bar.bottom(), l.range_bar.bottom()), (l.range_bar.y, l.editor.y));
-        assert!(compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, Body::default()).range_bar.is_empty());
+        assert!(compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, Body::default()).range_bar.is_empty());
     }
 
     /// A chart alone takes the grid's place; split, it is over the grid with the divider
@@ -354,26 +425,26 @@ mod tests {
         let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
         let (mut a, mut b, mut c) = (side_splitter(), editor_splitter(), chart_splitter());
         let pane = |chart| Body { grid: Some(GridPane { chart, ..GridPane::default() }), ..Body::default() };
-        let l = compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, pane(ChartPane::None));
+        let l = compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, pane(ChartPane::None));
         assert!(l.chart.is_empty());
-        let l = compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, pane(ChartPane::Alone));
+        let l = compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, pane(ChartPane::Alone));
         assert_eq!((l.chart, l.grid), (l.result_body, l.result_body));
         let split = Body { grid: Some(GridPane { chart: ChartPane::Split, filter: true, viewer: true, ..GridPane::default() }), ..Body::default() };
-        let l = compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, split);
+        let l = compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, split);
         assert_eq!((l.chart.y, l.chart.x, l.chart.right()), (l.filter.bottom(), l.result_body.x, l.viewer.x));
         assert_eq!((l.chart.h, l.chart.bottom() + 1), (300, l.grid.y), "the chart's height, then the divider's pixel");
         assert_eq!((l.grid.bottom(), l.grid.right()), (l.result_body.bottom(), l.viewer.x));
         assert_eq!(c.line(), Rect::new(l.chart.x, l.chart.bottom(), l.chart.w, 1));
         // Back to the grid alone: the divider has no rect to be grabbed in.
-        compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, pane(ChartPane::None));
+        compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, pane(ChartPane::None));
         assert_eq!(c.line().w, 0);
 
-        let l = compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, Body { maximized: true, range_bar: true, mcp_bar: true, ..Body::default() });
+        let l = compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, Body { maximized: true, range_bar: true, mcp_bar: true, ..Body::default() });
         assert!(l.editor.is_empty() && l.range_bar.is_empty() && l.mcp_bar.is_empty());
         assert_eq!(l.results, l.content);
         assert_eq!(b.line().w, 0, "no editor divider to grab");
         // Maximized means nothing before anything ran: the editor has the column.
-        let l = compute(1280, 800, &mut ui, &mut a, &mut b, &mut c, Body { maximized: true, results: false, ..Body::default() });
+        let l = compute(1280, 800, &mut ui, BAR, &mut a, &mut b, &mut c, Body { maximized: true, results: false, ..Body::default() });
         assert_eq!(l.editor, l.content);
     }
 }

@@ -92,7 +92,7 @@ impl AppState {
     }
 
     /// The schema tree asked for something.
-    pub(super) fn tree_action(&mut self, host: &mut dyn Host, a: TreeAction) {
+    pub(super) fn tree_action(&mut self, host: &mut dyn Host, a: TreeAction, now: Instant) {
         let conn = self.tabs.active().connection();
         match a {
             TreeAction::Load(id) => {
@@ -102,7 +102,11 @@ impl AppState {
                 self.send_schema(&conn.id, req.into_iter().chain(more));
             }
             TreeAction::Select(_) => {}
-            TreeAction::Activate(id) => self.insert_schema_name(host, id),
+            TreeAction::Activate(id) => {
+                if !self.store_node_chosen(host, id, now) {
+                    self.insert_schema_name(host, id);
+                }
+            }
             TreeAction::Menu(id, at) => {
                 let item = self.schemas.of(conn).item(id).cloned();
                 // A temporary table of the tab's: its own menu.
@@ -112,10 +116,18 @@ impl AppState {
                 }
                 // The first rows (KQL's latest) of what a FROM takes without arguments.
                 let first_rows = self.schemas.of(conn).first_rows(id).map(|(label, _)| label);
-                // A heading (Tables, Views) or a note has no name to insert: only the refresh.
-                let named = !matches!(item, Some(Item::Kind { .. } | Item::Note { .. }));
+                // What Enter does on a line of a database's Query Store.
+                let opens = match &item {
+                    Some(Item::Preset { .. }) => Some("Open and run"),
+                    Some(Item::StoreScript { fix, .. }) => Some(fix.label),
+                    Some(Item::StoreWatch { .. }) => Some("Watch who runs what…"),
+                    _ => None,
+                };
+                // A heading (Tables, Views), a note or a line of a Query Store has no name to
+                // insert: only the refresh.
+                let no_name = matches!(item, Some(Item::Kind { .. } | Item::Note { .. } | Item::QueryStore { .. } | Item::StoreState { .. }));
                 let connection = conn.id.clone();
-                self.schema_menu(&connection, id, first_rows, named, at);
+                self.schema_menu(&connection, id, first_rows, opens, !no_name && opens.is_none(), at);
             }
         }
     }
@@ -131,9 +143,9 @@ impl AppState {
     }
 
     /// What the schema tree says on hover at (x, y): the description of the table or column
-    /// there, where the server gives one.
+    /// there, where the server gives one. Folded away, the tree is not where it was drawn last.
     pub(super) fn schema_tip(&self, x: f64, y: f64) -> Option<String> {
-        if !self.sidebar.over_tree(x, y) {
+        if self.panes.side_folded || !self.sidebar.over_tree(x, y) {
             return None;
         }
         let s = self.schemas.get(&self.tabs.active().connection().id)?;

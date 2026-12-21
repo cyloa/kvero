@@ -9,20 +9,27 @@ use std::time::Instant;
 use kvero_core::config::{McpAccess, scripts_before};
 use kvero_core::export::{CsvOptions, RowFormat};
 use kvero_core::query::refine::{How, Value, path_text, refine};
+use kvero_core::query_store::Span;
 use kvero_core::upload::Dialect;
 use kvero_core::value::Cell;
 use kvero_engine::{TabId, TxState};
 use kvero_ui::widgets::menu::{Entry, Menu, MenuAction, MenuItem};
 use kvero_ui::widgets::{Host, Input, Reply, Ui};
+use kvero_ui::window::{Key, NamedKey};
 
 use crate::results::details::{self, At};
 use crate::results::{Messages, ResultKey, stale_note};
-use crate::sidebar::{Group, Row};
+use kvero_core::config::azure::{AzField, AzScope, AzValue, is_built};
+
+use super::azure::server_entry;
+use super::azure_menu::AzChoice;
+use crate::sidebar::{AzNode, Group, Row, Section};
 use crate::tab::{News, NoResult, QueryTab};
 
 use super::AppState;
 use super::chart::ChartCmd;
 use super::operation::operation_query;
+use super::query_store::{Ask, StoreOf};
 use super::tab_menu::Closing;
 
 /// What a menu item's command acts on, which still has to show when the item is chosen. A menu
@@ -76,6 +83,35 @@ pub(super) enum MenuCmd {
     LocalTab,
     /// Refreshes these pins; all of them when none is named.
     RefreshPins(Vec<String>),
+    /// Refresh on a row of the Azure view: its part, or everything for none.
+    RefreshAzure(Option<AzNode>),
+    /// A setting of the Azure view with choices, on a row (the view's own for none): the
+    /// second menu, at the same place.
+    AzureChoose {
+        node: Option<AzNode>,
+        choice: AzChoice,
+        at: (i32, i32),
+    },
+    /// Back from that second menu to the one it was chosen in, at the same place.
+    AzureBack {
+        node: Option<AzNode>,
+        choice: AzChoice,
+        at: (i32, i32),
+    },
+    /// Gives up the listing that runs.
+    StopAzure,
+    /// Writes a setting of the Azure view; `what` is the note that says it was done.
+    AzureSet {
+        scope: AzScope,
+        field: AzField,
+        value: Option<AzValue>,
+        what: String,
+    },
+    AzureSignIn,
+    /// How the Azure view groups and which kinds it shows.
+    AzureShow(crate::azure_tree::AzShow),
+    /// The connection form, filled from a listed resource or database, for a profile of its own.
+    AzureSaveAs(String),
     QueryPin(String),
     /// Asks before dropping.
     DropPin(String),
@@ -96,6 +132,9 @@ pub(super) enum MenuCmd {
     /// Node `.0` of the schema tree: its name into the editor, or onto the clipboard.
     InsertName(u64),
     CopyName(u64),
+    /// Node `.0` of the schema tree, a line of a Query Store: its query opened and run, or its
+    /// script written into a tab.
+    OpenStoreNode(u64),
     RefreshSchema,
     CopyCells(RowFormat),
     CopyColumnName,
@@ -165,6 +204,31 @@ pub(super) enum MenuCmd {
     /// "Show this operation" on a row of a result on Azure Monitor Logs: the query that lists
     /// the items of the row's operation, made when the menu opened.
     ShowOperation(String),
+    /// What is asked about the query of a row of a result over a Query Store.
+    AskStore(StoreOf, Ask),
+    /// "Catch every run…" for the query a watch looks at, whatever result the tab shows.
+    CatchWatched(StoreOf, i64),
+    /// The recorded text of query `query`, in a tab of its own.
+    OpenStoreText {
+        of: StoreOf,
+        query: i64,
+        text: String,
+    },
+    /// Who ran it, from the watch in this table of Local.
+    WhoRan(String),
+    StopWatch,
+    /// Clears the message that a watch ended.
+    WatchRead,
+    /// Shows that message whole.
+    WatchReason,
+    /// Searches for `piece` of a statement in the telemetry of a connection still to be chosen.
+    FindInLogs {
+        query: i64,
+        piece: String,
+        ago: String,
+    },
+    /// The range over a Query Store that stands in the statement under the caret, picked anew.
+    StoreRange(Span),
     /// A starter query from the editor's menu, by its text.
     InsertStarter(&'static str),
 }
@@ -196,7 +260,7 @@ fn written_label(written: &str, how: How) -> (String, Option<String>) {
 }
 
 /// An item labelled `label`, with the key that does the same, doing `cmd`.
-fn item(label: &str, hint: &str, cmd: MenuCmd) -> Entry<MenuCmd> {
+pub(super) fn item(label: &str, hint: &str, cmd: MenuCmd) -> Entry<MenuCmd> {
     Entry::Item(MenuItem::new(label, hint), cmd)
 }
 
@@ -206,6 +270,7 @@ pub(super) fn scoped(entries: Vec<Entry<MenuCmd>>, scope: impl Fn(&MenuCmd) -> S
         Entry::Item(it, cmd) => Entry::Item(it, (scope(&cmd), cmd)),
         Entry::Separator => Entry::Separator,
         Entry::Title(t) => Entry::Title(t),
+        Entry::About(t) => Entry::About(t),
     };
     entries.into_iter().map(scoped).collect()
 }
@@ -220,17 +285,44 @@ pub(super) fn on_result(tab: TabId, key: ResultKey, entries: Vec<Entry<MenuCmd>>
     scoped(entries, |_| Scope::Result(tab, key))
 }
 
+/// What a key does between a menu and the second one a choice of it opens: Right opens the one
+/// the highlighted item stands for, and Esc and Left go back from it.
+fn between_menus(menu: &Menu<Scoped>, input: &Input) -> Option<Scoped> {
+    let Input::Key(k) = input else { return None };
+    let mut items = menu.entries().iter().enumerate().filter_map(|(i, e)| match e {
+        Entry::Item(_, chosen) => Some((i, chosen)),
+        _ => None,
+    });
+    let found = match &k.key {
+        Key::Named(NamedKey::Escape | NamedKey::ArrowLeft) => items.find(|(_, (_, cmd))| matches!(cmd, MenuCmd::AzureBack { .. })),
+        Key::Named(NamedKey::ArrowRight) => items.find(|(i, (_, cmd))| menu.hovered() == Some(*i) && matches!(cmd, MenuCmd::AzureChoose { .. })),
+        _ => None,
+    };
+    found.map(|(_, chosen)| chosen.clone())
+}
+
 impl AppState {
     pub(super) fn menu_input(&mut self, host: &mut dyn Host, input: &Input, now: Instant) -> bool {
         let mut ui = ui!(self, now);
         let Some(menu) = &mut self.menu else { return false };
-        match menu.handle(&mut ui, host, input) {
+        let reply = match between_menus(menu, input) {
+            Some(chosen) => Reply::Action(MenuAction::Chosen(chosen)),
+            None => menu.handle(&mut ui, host, input),
+        };
+        match reply {
             Reply::Action(MenuAction::Chosen((scope, cmd))) => {
                 self.menu = None;
                 self.menu_tips.clear();
                 match self.scope_gone(&scope) {
                     Some(why) => self.note(why, false, now),
                     None => self.menu_chosen(host, cmd, now),
+                }
+                // A menu a key opened out of this one goes on by key: from what is set.
+                if matches!(input, Input::Key(_))
+                    && let Some(menu) = &mut self.menu
+                    && menu.hovered().is_none()
+                {
+                    menu.set_hovered(menu.entries().iter().position(|e| matches!(e, Entry::Item(it, _) if it.checked == Some(true))));
                 }
                 true
             }
@@ -303,6 +395,13 @@ impl AppState {
                 Entry::Separator,
                 item("Search the history…", "Ctrl+R", MenuCmd::SearchHistory),
             ],
+            Row::Section(Section::Azure) if self.conns.azure(kvero_core::config::Cloud::Global).is_some() => self.azure_header_menu(at),
+            Row::Az(r) => self.azure_menu(&r.node, at),
+            Row::Pin(name) if self.pins.get(&name).is_some_and(|p| p.watch.is_some()) => {
+                let label = if takes_upload { "Upload into this tab…" } else { "Upload to…" };
+                let upload = item(label, "", MenuCmd::UploadPin { name: name.clone(), here: takes_upload });
+                self.watch_pin_menu(&name, upload)
+            }
             Row::Pin(name) => vec![
                 item("Query in a Local tab", "Enter", MenuCmd::QueryPin(name.clone())),
                 item("Refresh", "", MenuCmd::RefreshPins(vec![name.clone()])),
@@ -319,6 +418,95 @@ impl AppState {
             _ => Scope::Window,
         };
         self.menu = Some(Menu::new(scoped(entries, scope), at));
+    }
+
+    /// The menu of a row of the Azure view: a resource opens as a connection; every row but a
+    /// kind's heading has the settings of its level; a tenant, a subscription and a server
+    /// refresh their part; each copies what names it in Azure.
+    fn azure_menu(&self, node: &AzNode, at: (i32, i32)) -> Vec<Entry<MenuCmd>> {
+        let mut v = self.azure_row_menu(node);
+        let settings = self.azure_settings_entries(node, at);
+        if !settings.is_empty() {
+            // After the opening items, before Refresh.
+            let at_refresh = v.iter().position(|e| matches!(e, Entry::Item(_, MenuCmd::RefreshAzure(_)))).unwrap_or(v.len());
+            let mut block = settings;
+            block.push(Entry::Separator);
+            v.splice(at_refresh..at_refresh, block);
+        }
+        v
+    }
+
+    /// [`AppState::azure_menu`] without the settings. A resource saved as a profile has the
+    /// profile's form in their place.
+    fn azure_row_menu(&self, node: &AzNode) -> Vec<Entry<MenuCmd>> {
+        let copy = |label: &str, text: String, what: &str| item(label, "", MenuCmd::CopyText { text, what: format!("Copied {what}") });
+        // Where the listing failed as the Azure CLI has to sign in again.
+        let sign_in = || {
+            let command = self.sidebar.azure_look(node).and_then(|l| l.sign_in.clone());
+            command.map(|c| item("Copy sign-in command", "", MenuCmd::CopyText { what: format!("Copied `{c}`: run it in a terminal, then Refresh"), text: c }))
+        };
+        // The profile's form for a resource one names, else a profile made of the listed one.
+        let save = |id: &str| match is_built(id) {
+            true => item("Save as connection…", "", MenuCmd::AzureSaveAs(id.to_string())),
+            false => item("Edit the connection…", "", MenuCmd::EditConnection(id.to_string())),
+        };
+        let refresh = item("Refresh", "", MenuCmd::RefreshAzure(Some(node.clone())));
+        match node {
+            AzNode::Resource(id) => {
+                let mut v = vec![
+                    item("Open", "Enter", MenuCmd::OpenConnection { id: id.clone(), new_tab: false }),
+                    item("Open in a new tab", "Ctrl+Enter", MenuCmd::OpenConnection { id: id.clone(), new_tab: true }),
+                    Entry::Separator,
+                    refresh,
+                ];
+                if let Some(b) = self.conns.listed(id)
+                    && let Some(listed) = self.conns.azure(kvero_core::config::Cloud::Global).and_then(|a| a.listing.entries.get(b.entry)).map(|e| &e.item)
+                {
+                    v.push(Entry::Separator);
+                    match (&listed.target, &listed.host) {
+                        (Some(t), _) => v.push(copy("Copy ID", t.clone(), "the ID")),
+                        (None, Some(h)) => v.push(copy("Copy server address", h.clone(), "the server's address")),
+                        (None, None) => {}
+                    }
+                    v.push(copy("Copy resource ID", listed.arm_id.clone(), "the resource ID"));
+                    // A workspace-based App Insights resource's Log Analytics workspace, when the
+                    // listing has it.
+                    if let Some(ws) = self.azure_workspace_of(id) {
+                        v.insert(2, item("Open its workspace", "", MenuCmd::OpenConnection { id: ws, new_tab: true }));
+                    }
+                    v.push(Entry::Separator);
+                    v.push(save(id));
+                }
+                v
+            }
+            AzNode::Tenant(t) => {
+                [Some(refresh), sign_in(), Some(Entry::Separator), Some(copy("Copy ID", t.clone(), "the tenant ID"))].into_iter().flatten().collect()
+            }
+            AzNode::Subscription(s) => {
+                [Some(refresh), sign_in(), Some(Entry::Separator), Some(copy("Copy ID", s.clone(), "the subscription ID"))].into_iter().flatten().collect()
+            }
+            AzNode::Server(sub, host) => {
+                let mut v = Vec::new();
+                // A managed instance's row opens the whole instance.
+                let opens = self.sidebar.azure_look(node).and_then(|l| l.conn.as_ref()).map(|c| c.id.clone());
+                if let Some(id) = opens.clone() {
+                    v.push(item("Open", "Enter", MenuCmd::OpenConnection { id: id.clone(), new_tab: false }));
+                    v.push(item("Open in a new tab", "Ctrl+Enter", MenuCmd::OpenConnection { id, new_tab: true }));
+                    v.push(Entry::Separator);
+                }
+                v.extend([refresh, Entry::Separator, copy("Copy server address", host.clone(), "the server's address")]);
+                let listed = self.conns.azure(kvero_core::config::Cloud::Global).and_then(|a| server_entry(&a.listing, sub, host));
+                if let Some(e) = listed {
+                    v.push(copy("Copy resource ID", e.item.arm_id.clone(), "the resource ID"));
+                }
+                if let Some(id) = opens {
+                    v.push(Entry::Separator);
+                    v.push(save(&id));
+                }
+                v
+            }
+            AzNode::Kind(..) | AzNode::Group(..) => vec![refresh],
+        }
     }
 
     /// The menu of the tabs the strip has no room for, at `at`: each by its name and
@@ -346,12 +534,17 @@ impl AppState {
     }
 
     /// The menu of node `node` of the schema tree of `connection` at `at`; a table's starts
-    /// with its first rows (`first_rows`, what that entry is called), which it highlights.
-    pub(super) fn schema_menu(&mut self, connection: &str, node: u64, first_rows: Option<&str>, named: bool, at: (i32, i32)) {
+    /// with its first rows (`first_rows`, what that entry is called), which it highlights, and
+    /// that of a line of a Query Store with what Enter does there (`opens`).
+    pub(super) fn schema_menu(&mut self, connection: &str, node: u64, first_rows: Option<&str>, opens: Option<&str>, named: bool, at: (i32, i32)) {
         let mut entries = Vec::new();
         let is_table = first_rows.is_some();
         if let Some(label) = first_rows {
             entries.push(item(label, "", MenuCmd::SelectFirstRows(node)));
+        }
+        if let Some(label) = opens {
+            entries.push(item(label, "Enter", MenuCmd::OpenStoreNode(node)));
+            entries.push(Entry::Separator);
         }
         if named {
             entries.push(item("Insert the name", "Enter", MenuCmd::InsertName(node)));
@@ -439,6 +632,10 @@ impl AppState {
             if let Some((_, query)) = r.row_at(r.grid.cursor().row).and_then(|row| operation_query(self.tabs.active(), row, self.wall())) {
                 entries.push(item("Show this operation", "", MenuCmd::ShowOperation(query)));
             }
+            // SQL Server's Query Store: the questions about the cursor's row's query.
+            if let Some(row) = r.row_at(r.grid.cursor().row) {
+                entries.extend(self.store_entries(row, &mut tips));
+            }
             entries.push(Entry::Separator);
         }
         // A Local result goes to a server's temporary table (PLAN-UPLOAD).
@@ -482,6 +679,10 @@ impl AppState {
                 // On the line of the operation's id (Azure Monitor Logs): its items, in a new tab.
                 if let Some((_, query)) = operation_query(t, result_row, self.wall()).filter(|(id_col, _)| *id_col == col) {
                     entries.push(item("Show this operation", "", MenuCmd::ShowOperation(query)));
+                }
+                // On the line of a query's number: what can be asked about it.
+                if r.set.columns()[col].name.eq_ignore_ascii_case("query_id") {
+                    entries.extend(self.store_entries(result_row, &mut tips));
                 }
             }
             At::Inner(path) => {
@@ -619,6 +820,19 @@ impl AppState {
                 self.local_tab(host);
             }
             MenuCmd::RefreshPins(names) => self.refresh_pins(host, names, now),
+            MenuCmd::RefreshAzure(node) => self.refresh_azure(node.as_ref()),
+            MenuCmd::AzureChoose { node, choice, at } => self.azure_choices(node, choice, at),
+            MenuCmd::AzureBack { node, choice, at } => self.azure_back(node, choice, at),
+            MenuCmd::StopAzure => self.stop_azure(host, now),
+            MenuCmd::AzureSet { scope, field, value, what } => self.set_azure_setting(host, scope, field, value, &what, now),
+            MenuCmd::AzureSignIn => self.azure_sign_in(host, now),
+            MenuCmd::AzureShow(show) => {
+                self.azure.show = show;
+                self.rebuild_sidebar();
+                // The session keeps it.
+                self.touched();
+            }
+            MenuCmd::AzureSaveAs(id) => self.save_azure_as(host, &id, now),
             MenuCmd::QueryPin(name) => self.query_pin(host, &name),
             MenuCmd::DropPin(name) => self.confirm_drop(host, &name),
             MenuCmd::CancelPin(name) => self.cancel_pin(&name),
@@ -628,6 +842,9 @@ impl AppState {
             MenuCmd::SelectFirstRows(node) => self.select_first_rows(host, node, now),
             MenuCmd::InsertName(node) => self.insert_schema_name(host, node),
             MenuCmd::CopyName(node) => self.copy_schema_name(host, node, now),
+            MenuCmd::OpenStoreNode(node) => {
+                self.store_node_chosen(host, node, now);
+            }
             MenuCmd::RefreshSchema => self.refresh_schema(now),
             MenuCmd::CopyCells(format) => self.copy_cells(host, format, now),
             MenuCmd::CopyColumnName => self.copy_column_name(host, now),
@@ -677,6 +894,15 @@ impl AppState {
             MenuCmd::CopyText { text, what } => self.copy_and_note(host, &text, &what, now),
             MenuCmd::Refine { from, to, written } => self.refine_query(host, &from, &to, &written, now),
             MenuCmd::ShowOperation(query) => self.show_operation(host, &query, now),
+            MenuCmd::AskStore(of, ask) => self.store_item_chosen(host, of, ask, now),
+            MenuCmd::CatchWatched(of, query) => self.ask_of_store(host, of, Ask::Catch(query), now),
+            MenuCmd::OpenStoreText { of, query, text } => self.open_recorded_text(host, &of, query, &text, now),
+            MenuCmd::WhoRan(table) => self.open_who_ran(host, &table, now),
+            MenuCmd::StopWatch => self.stop_watch(),
+            MenuCmd::WatchRead => self.watch_read(),
+            MenuCmd::WatchReason => self.show_watch_reason(host),
+            MenuCmd::FindInLogs { query, piece, ago } => self.find_in_logs(host, query, piece, ago, now),
+            MenuCmd::StoreRange(span) => self.pick_store_range(host, span, now),
             MenuCmd::InsertStarter(text) => self.insert_starter(host, text),
         }
     }

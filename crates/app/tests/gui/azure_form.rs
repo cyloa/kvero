@@ -227,7 +227,7 @@ fn a_new_profile_is_saved_with_the_files_comments_kept() {
 
     let text = on_disk(&r);
     assert!(text.starts_with(before.trim_end()), "what was there stays as it was, comments and all:\n{text}");
-    let id = r.conns().list().last().unwrap().id.clone();
+    let id = r.conns().profiles().last().unwrap().id.clone();
     let table = format!(
         "[[connection]]\nid = \"{id}\"\nname = \"Shop logs\"\nengine = \"azure-logs\"\ntenant = \"contoso.onmicrosoft.com\"\nworkspace = \"{WORKSPACE}\"\ntimespan = \"PT12H\"\nwait = 300\n"
     );
@@ -282,7 +282,7 @@ fn a_profile_in_azure_in_china() {
     r.key(NamedKey::ArrowRight, NONE);
     save(&mut r);
     assert!(r.no_modal(), "{:?}", r.notice());
-    let id = r.conns().list().last().unwrap().id.clone();
+    let id = r.conns().profiles().last().unwrap().id.clone();
     assert!(on_disk(&r).ends_with(&format!("workspace = \"{WORKSPACE}\"\ncloud = \"china\"\n")), "{}", on_disk(&r));
     assert_eq!(r.conns().get(&id).unwrap().cloud, Cloud::China);
     edit(&mut r, &id);
@@ -433,7 +433,7 @@ fn the_time_range_and_the_timeout() {
     assert!(r.no_modal(), "{:?}", r.notice());
     let text = on_disk(&r);
     assert!(text.ends_with(&format!("name = \"Shop logs\"\nengine = \"azure-logs\"\napp_id = \"{APP_ID}\"\n")), "{text}");
-    let c = r.conns().list().last().unwrap().clone();
+    let c = r.conns().profiles().last().unwrap().clone();
     assert_eq!((c.timespan(), c.wait()), (TimeRange::default(), 180));
 }
 
@@ -590,7 +590,7 @@ fn find_fills_in_the_target_chosen() {
     assert_eq!(shown(&r, "Workspace ID"), (WORKSPACE.to_string(), None), "no hint: the ID is there");
     assert_eq!(shown(&r, "Name").0, "shop-logs", "the form had no name");
     assert_eq!(r.modal::<ConnForm>().focused_field(), Some("Workspace ID"));
-    assert!(r.conns().list().iter().all(|c| c.engine != Engine::AzureLogs), "nothing saved yet");
+    assert!(r.conns().profiles().iter().all(|c| c.engine != Engine::AzureLogs), "nothing saved yet");
 
     // Another pick: an App Insights resource by its resource group; the name typed stays.
     press_find(&mut r);
@@ -603,7 +603,7 @@ fn find_fills_in_the_target_chosen() {
     assert_eq!(shown(&r, "Name").0, "shop-logs", "a name the form has is kept");
     save(&mut r);
     assert!(r.no_modal(), "{:?}", r.notice());
-    let c = r.conns().list().last().unwrap().clone();
+    let c = r.conns().profiles().last().unwrap().clone();
     assert_eq!((c.name.as_str(), c.azure_target()), ("shop-logs", Some(AzureTarget::App("cccccccc-3333-4333-8333-cccccccccccc".into()))));
     assert!(commands(&rec, "CancelFindAzureTargets").is_empty(), "both lists were answered");
 }

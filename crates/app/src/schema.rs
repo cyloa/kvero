@@ -17,11 +17,15 @@
 //! active tab's session (PLAN-UPLOAD section 2), with their columns: no level of the schema
 //! session lists them, as they are the tab's own, so the app hands them in
 //! ([`ConnSchema::set_temporary`]) as the active tab changes.
+//!
+//! After the schemas of a SQL Server database comes its Query Store (PLAN-QUERY-STORE.md section
+//! 3): whether it records, a script where one would help, and the ready queries over it.
 
 use std::collections::HashMap;
 
 use kvero_core::config::Connection;
 use kvero_core::driver::{DbError, Engine, Language};
+use kvero_core::query_store::{self, Fix, Preset};
 use kvero_core::schema::{
     Arrival, ColumnInfo, IndexInfo, IndexPart, KeyKind, Lookup, Recent, RoutineInfo, RoutineKind, SchemaCache, SchemaPart, SchemaPath, SchemaRequest,
     TableInfo, TableKind, TriggerInfo,
@@ -86,6 +90,32 @@ pub enum Item {
         table: String,
         gone: bool,
     },
+    /// The Query Store of a SQL Server database, by the database as a path has it.
+    QueryStore {
+        database: Option<String>,
+    },
+    /// Its state, one line, marked with a warning when it `warns`; `tip` is the line whole and
+    /// what there is to say beyond it.
+    StoreState {
+        database: Option<String>,
+        line: String,
+        warns: bool,
+        tip: String,
+    },
+    /// The line that writes the script which would help.
+    StoreScript {
+        database: Option<String>,
+        fix: Fix,
+    },
+    /// A ready query over it.
+    Preset {
+        database: Option<String>,
+        preset: Preset,
+    },
+    /// The line that starts a watch of who runs what in the database.
+    StoreWatch {
+        database: Option<String>,
+    },
 }
 
 /// A temporary table of the active tab's session as the tree shows it.
@@ -147,6 +177,11 @@ enum ItemKey {
     },
     TemporaryHeading,
     Temporary(String),
+    QueryStore(Option<String>),
+    StoreState(Option<String>),
+    StoreScript(Option<String>),
+    Preset(Option<String>, Preset),
+    StoreWatch(Option<String>),
 }
 
 impl ItemKey {
@@ -163,6 +198,11 @@ impl ItemKey {
             Item::Note { path, text } => ItemKey::Note { schema: path.schema.clone(), text },
             Item::TemporaryHeading => ItemKey::TemporaryHeading,
             Item::Temporary { table, .. } => ItemKey::Temporary(table.clone()),
+            Item::QueryStore { database } => ItemKey::QueryStore(database.clone()),
+            Item::StoreState { database, .. } => ItemKey::StoreState(database.clone()),
+            Item::StoreScript { database, .. } => ItemKey::StoreScript(database.clone()),
+            Item::Preset { database, preset } => ItemKey::Preset(database.clone(), *preset),
+            Item::StoreWatch { database } => ItemKey::StoreWatch(database.clone()),
         }
     }
 }
@@ -533,6 +573,19 @@ impl ConnSchema {
         if self.database.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(db)) { None } else { Some(db.to_string()) }
     }
 
+    /// `db` as a request for its level names it, for a database of the tree or of a tab's
+    /// session.
+    pub fn database_key(&self, db: Option<&str>) -> Option<String> {
+        db.and_then(|db| self.db_key(db))
+    }
+
+    /// Whether `database`, as a path has it, has a Query Store to show: one of a SQL Server's
+    /// but the two the server keeps none for.
+    fn has_query_store(&self, database: &Option<String>) -> bool {
+        let name = database.as_deref().or(self.database.as_deref());
+        self.cache.engine() == Engine::Mssql && !name.is_some_and(query_store::keeps_none)
+    }
+
     /// The levels below `node` (`None`: the top); none for a node that has nothing below it.
     fn levels(&self, node: Option<u64>) -> Option<Levels> {
         let item = match node {
@@ -552,6 +605,7 @@ impl ConnSchema {
                 children: SchemaRequest::Columns { path: path.clone(), table: info.name.clone() },
                 beside: vec![SchemaRequest::TableObjects { path: path.clone(), table: info.name.clone() }],
             },
+            Item::QueryStore { database } => Levels { children: SchemaRequest::QueryStore { database: database.clone() }, beside: Vec::new() },
             Item::Kind { .. }
             | Item::Routine { .. }
             | Item::Column { .. }
@@ -559,7 +613,11 @@ impl ConnSchema {
             | Item::Trigger { .. }
             | Item::Note { .. }
             | Item::TemporaryHeading
-            | Item::Temporary { .. } => return None,
+            | Item::Temporary { .. }
+            | Item::StoreState { .. }
+            | Item::StoreScript { .. }
+            | Item::Preset { .. }
+            | Item::StoreWatch { .. } => return None,
         })
     }
 
@@ -586,6 +644,37 @@ impl ConnSchema {
     /// Requests for completion: marks what is missing as loading and returns what to send.
     pub fn want_for_completion(&mut self, missing: Vec<SchemaRequest>) -> Vec<SchemaRequest> {
         missing.into_iter().filter(|r| self.cache.mark_loading(r)).collect()
+    }
+
+    /// Asks again for the state of `database`'s Query Store, which changes on the server by itself:
+    /// the request to send, unless one is on its way. What is known of it stays until the answer.
+    pub fn ask_store_again(&mut self, database: &Option<String>) -> Option<SchemaRequest> {
+        let req = SchemaRequest::QueryStore { database: database.clone() };
+        self.cache.ask_again(&req).then_some(req)
+    }
+
+    /// The state of `database`'s Query Store came anew: the lines under its node, where they show,
+    /// are made again, and the cursor stays on its line.
+    fn store_changed(&mut self, database: &Option<String>) {
+        let nodes: Vec<u64> = self.items.iter().filter(|(_, it)| matches!(it, Item::QueryStore { database: d } if d == database)).map(|(id, _)| *id).collect();
+        let of_it = |it: &Item| match it {
+            Item::StoreState { database: d, .. }
+            | Item::StoreScript { database: d, .. }
+            | Item::Preset { database: d, .. }
+            | Item::StoreWatch { database: d } => d == database,
+            _ => false,
+        };
+        // Nothing to make again before the node was opened.
+        if !self.items.values().any(of_it) {
+            return;
+        }
+        let at = self.tree.selected().and_then(|id| self.items.get(&id)).filter(|it| of_it(it)).map(ItemKey::of);
+        self.items.retain(|_, it| !of_it(it));
+        let before = std::mem::replace(&mut self.reselect, at);
+        for id in nodes {
+            self.fill(Some(id));
+        }
+        self.reselect = before;
     }
 
     /// Starts loading the top level unless it is loaded or on its way.
@@ -652,6 +741,12 @@ impl ConnSchema {
             Item::Note { text, .. } => Node::leaf(id, text, ""),
             Item::TemporaryHeading => Node::heading(id, "Temporary", Icon::Table, Vec::new()),
             Item::Temporary { table, .. } => Node::branch(id, table, Vec::new()).with_icon(Icon::Table),
+            Item::QueryStore { .. } => Node::lazy(id, "Query Store", "").with_icon(Icon::Telemetry),
+            Item::StoreState { line, warns: true, .. } => Node::leaf(id, line, "").warning(),
+            Item::StoreState { line, .. } => Node::leaf(id, line, ""),
+            Item::StoreScript { fix, .. } => Node::leaf(id, fix.label, ""),
+            Item::StoreWatch { .. } => Node::leaf(id, "Watch who runs what…", ""),
+            Item::Preset { preset, .. } => Node::leaf(id, preset.title(), if preset.has_chart() { "chart" } else { "" }),
         };
         self.items.insert(id, item);
         node
@@ -667,9 +762,31 @@ impl ConnSchema {
                 _ => return None,
             },
             SchemaRequest::Schemas { database } => match self.cache.schemas(database) {
-                Lookup::Ready(v) => v.iter().map(|s| Item::Schema { database: database.clone(), name: s.clone() }).collect(),
+                Lookup::Ready(v) => {
+                    let schemas = v.iter().map(|s| Item::Schema { database: database.clone(), name: s.clone() });
+                    schemas.chain(self.has_query_store(database).then(|| Item::QueryStore { database: database.clone() })).collect()
+                }
                 _ => return None,
             },
+            // The state, the script that would help, and the ready queries this server can run
+            // for this login: the key's list says of the others why not.
+            SchemaRequest::QueryStore { database } => {
+                let Lookup::Ready(status) = self.cache.query_store(database) else { return None };
+                let line = status.line();
+                let more = status.more();
+                let again = status.may_change().then_some("F5 asks the server again.");
+                let tip = std::iter::once(line.as_str()).chain(more.iter().flat_map(|m| m.lines())).chain(again).flat_map(|l| fold(l, TIP_WIDTH));
+                let tip = tip.collect::<Vec<_>>().join("\n");
+                let fix = status.fix().map(|fix| Item::StoreScript { database: database.clone(), fix });
+                let presets = Preset::ALL.into_iter().filter(|p| status.refuses(*p).is_none());
+                let presets: Vec<Item> = presets.map(|preset| Item::Preset { database: database.clone(), preset }).collect();
+                let watch = status.refuses_watch(false).is_none().then(|| Item::StoreWatch { database: database.clone() });
+                std::iter::once(Item::StoreState { database: database.clone(), line, warns: status.warns(), tip })
+                    .chain(fix)
+                    .chain(presets)
+                    .chain(watch)
+                    .collect()
+            }
             // A schema's objects come under a heading per kind, each heading holding its own.
             SchemaRequest::Tables { path } => {
                 let path = path.clone();
@@ -829,6 +946,13 @@ impl ConnSchema {
     /// before F5 or a change of the profile's target is from before, and changes nothing.
     /// Returns whether it was taken (not from before).
     pub fn apply(&mut self, req: &SchemaRequest, result: &Result<SchemaPart, DbError>) -> bool {
+        let known = match req {
+            SchemaRequest::QueryStore { database } => match self.cache.query_store(database) {
+                Lookup::Ready(s) => Some((database, s.clone())),
+                _ => None,
+            },
+            _ => None,
+        };
         let arrival = match result {
             Ok(part) => self.cache.apply(req, part.clone()),
             Err(_) => self.cache.failed(req),
@@ -871,6 +995,12 @@ impl ConnSchema {
         if result.is_ok() && *req == self.root_request() && self.untouched() {
             self.fill(None);
         }
+        // A store's state that was asked for again.
+        if let Some((database, before)) = known
+            && self.cache.query_store(database) != Lookup::Ready(&before)
+        {
+            self.store_changed(database);
+        }
         true
     }
 
@@ -897,7 +1027,14 @@ impl ConnSchema {
             Item::Database(name) | Item::Schema { name, .. } => quoted(name),
             // As statements write it: SQL Server's `#fixes` takes no brackets.
             Item::Temporary { table, .. } => Some(table.clone()),
-            Item::Kind { .. } | Item::Note { .. } | Item::TemporaryHeading => None,
+            Item::Kind { .. }
+            | Item::Note { .. }
+            | Item::TemporaryHeading
+            | Item::QueryStore { .. }
+            | Item::StoreState { .. }
+            | Item::StoreScript { .. }
+            | Item::Preset { .. }
+            | Item::StoreWatch { .. } => None,
         }
     }
 
@@ -924,11 +1061,14 @@ impl ConnSchema {
 
     /// What the tree says on hover over node `id`: a table's or column's description, where the
     /// server gives one (Azure Monitor Logs' metadata), under its name, the lines folded to
-    /// [`TIP_WIDTH`] characters.
+    /// [`TIP_WIDTH`] characters; a Query Store's state whole, and what a ready query answers.
     pub fn tip(&self, id: u64) -> Option<String> {
         let (head, about) = match self.items.get(&id)? {
             Item::Table { info, .. } => (info.name.clone(), info.description.as_deref()?),
             Item::Column { info, .. } => (format!("{} · {}", info.name, info.type_name), info.description.as_deref()?),
+            Item::StoreState { tip, .. } => return Some(tip.clone()),
+            Item::Preset { preset, .. } => (preset.title().to_string(), preset.answers()),
+            Item::StoreWatch { .. } => ("Watch who runs what".to_string(), "Looks once a second who runs which query, and keeps it in Local until you stop it"),
             _ => return None,
         };
         Some(std::iter::once(head).chain(fold(about, TIP_WIDTH)).collect::<Vec<_>>().join("\n"))
@@ -938,7 +1078,7 @@ impl ConnSchema {
 /// How many rows the first entry of a table's menu shows.
 const FIRST_ROWS: usize = 100;
 
-/// The characters a line of a description's tooltip holds at most: a tooltip does not wrap.
+/// The characters a line of a description's tooltip holds at most.
 const TIP_WIDTH: usize = 64;
 
 /// `text` in lines of at most `width` characters, broken between words; a word longer than a

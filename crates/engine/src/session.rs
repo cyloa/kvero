@@ -118,6 +118,12 @@ pub(crate) struct ConnectCtx {
     pub scripts: Vec<config::Script>,
     /// Their runs, shared by every connect of the engine.
     pub script_runs: Arc<crate::script::ScriptRuns>,
+    /// Where the Azure view set a built connection's script, by connection id: it is let run
+    /// there once for every database under it.
+    pub script_scopes: Arc<std::collections::HashMap<String, kvero_core::config::azure::ScriptScope>>,
+    /// What keeps the engine's requests to Azure Resource Graph within the account's quota,
+    /// shared by "Find…" and the Azure view.
+    pub graph: Arc<crate::azure_logs::graph::Limiter>,
 }
 
 impl ConnectCtx {
@@ -240,6 +246,15 @@ impl DriverSession {
     /// error (see [`driver::quiet`]).
     pub async fn quiet(&mut self, sql: &str) -> Result<(), DbError> {
         dispatch!(self, s => driver::quiet(s, sql).await)
+    }
+
+    /// The rows of a query of the engine's own, as text, where the session is SQL Server's: what
+    /// a watch asks (`runtime/query_watch.rs`).
+    pub async fn texts(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>, DbError> {
+        match self {
+            DriverSession::Mssql(s) => s.query_text(sql).await,
+            _ => Err(DbError::new(Stage::Driver, "only SQL Server has a Query Store")),
+        }
     }
 
     pub fn cancel_handle(&self) -> CancelHandle {

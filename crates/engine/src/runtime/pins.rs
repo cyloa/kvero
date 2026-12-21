@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::time::SystemTime;
 
 use kvero_core::driver::{DbError, RunRange, SchemaSource, Stage};
+use kvero_core::query_store::watch::texts_table;
 
 use super::core::Core;
 use super::job::{Halt, Throttle, Ticket, end};
@@ -92,6 +93,7 @@ mod registry {
     use std::rc::Rc;
 
     use kvero_core::driver::{DbError, Stage};
+    use kvero_core::query_store::watch::texts_table;
 
     use super::{PinJob, PinName};
     use crate::local::PinInfo;
@@ -113,15 +115,27 @@ mod registry {
             self.pins.borrow().clone()
         }
 
-        /// The pinned tables `names` stand for; all of them when it is empty.
+        /// The pinned tables `names` stand for; all of them when it is empty. A watch's are left
+        /// out: there is no query to run again.
         pub(in crate::runtime) fn matching(&self, names: &[String]) -> Vec<PinInfo> {
             let names: Vec<PinName> = names.iter().map(|n| PinName::new(n)).collect();
-            self.pins.borrow().iter().filter(|p| names.is_empty() || names.iter().any(|n| n.is(&p.name))).cloned().collect()
+            self.pins.borrow().iter().filter(|p| p.watch.is_none() && (names.is_empty() || names.iter().any(|n| n.is(&p.name)))).cloned().collect()
         }
 
         /// Whether the table is pinned and not being dropped.
         pub(in crate::runtime) fn is_pinned(&self, name: &PinName) -> bool {
             !self.dropping.borrow().contains(&name.key()) && self.pins.borrow().iter().any(|p| name.is(&p.name))
+        }
+
+        /// Whether `name` is one of a watch's two tables.
+        pub(in crate::runtime) fn is_watch(&self, name: &PinName) -> bool {
+            self.pins.borrow().iter().any(|p| p.watch.is_some() && (name.is(&p.name) || name.is(&texts_table(&p.name))))
+        }
+
+        /// The names a watch's tables may not take: those of the pins there are, which the tables
+        /// in Local say as well, and of the pins that have no table yet.
+        pub(in crate::runtime) fn under_way(&self) -> Vec<String> {
+            self.pinning.borrow().keys().cloned().collect()
         }
 
         /// The pin of the table under way.
@@ -134,6 +148,9 @@ mod registry {
             let key = job.pin.name.key();
             if self.pinning.borrow().contains_key(&key) {
                 return Err(DbError::new(Stage::Query, format!("\"{}\" is being pinned already", job.pin.name)));
+            }
+            if self.is_watch(&job.pin.name) {
+                return Err(DbError::new(Stage::Query, format!("\"{}\" holds what a watch saw: give the pin another name", job.pin.name)));
             }
             let job = Rc::new(job);
             self.pinning.borrow_mut().insert(key, job.clone());
@@ -210,6 +227,10 @@ impl Core {
     /// [`Command::DropPin`]: drops the table, and the pin with it.
     pub(super) fn drop_pin(self: &Rc<Self>, name: &str) {
         let name = PinName::new(name);
+        // The watch that still writes into it ends first, and drops it then.
+        if self.drop_watched(name.as_str()) {
+            return;
+        }
         match self.pins.job(&name) {
             // A pin or refresh of the table under way would put it back after the drop: it is
             // stopped, and the table dropped once it ended (see `pin_finished`).
@@ -230,12 +251,16 @@ impl Core {
     }
 
     /// Drops a pinned table, and the pin with it. A refresh asked for meanwhile leaves it out.
-    fn drop_table(self: &Rc<Self>, name: PinName) {
+    pub(super) fn drop_table(self: &Rc<Self>, name: PinName) {
         self.pins.drop_begins(&name);
+        let mut tables = vec![name.to_string()];
+        if self.pins.is_watch(&name) {
+            tables.push(texts_table(name.as_str()));
+        }
         let core = self.clone();
         tokio::task::spawn_local(async move {
             let r = match core.local() {
-                Ok(l) => l.drop_table(name.as_str()).await,
+                Ok(l) => l.drop_tables(tables).await,
                 Err(e) => Err(e),
             };
             core.pins.drop_ends(&name, r.is_ok());
@@ -335,6 +360,7 @@ impl Core {
                     exact_columns: pinned.exact_columns,
                     range: pin.range,
                     columns: pinned.columns,
+                    watch: None,
                 });
                 self.ev.send(Event::Pins(self.pins.list()));
                 JobEnd::Done(pinned.rows)

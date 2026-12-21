@@ -47,6 +47,14 @@ pub struct MenuLine {
     pub lit: bool,
 }
 impl AppState {
+    /// The listed App Insights resources and workspaces reach a test's fake server at `url`,
+    /// whose certificate the CA in `ca` signed; the engine is told at once.
+    pub fn reach_azure_at(&mut self, url: String, ca: String) {
+        self.conns.reach_azure_at(url, ca);
+        self.rebuild_azure();
+        self.send_config();
+    }
+
     /// The tabs, in the strip's order.
     pub fn tabs(&self) -> &TabSet {
         &self.tabs
@@ -99,7 +107,7 @@ impl AppState {
         let m = self.menu.as_ref()?;
         let lines = m.entries().iter().enumerate().filter_map(|(i, e)| match e {
             Entry::Item(it, _) => Some(MenuLine { label: it.label.clone(), ticked: it.checked == Some(true), lit: m.hovered() == Some(i) }),
-            Entry::Separator | Entry::Title(_) => None,
+            Entry::Separator | Entry::Title(_) | Entry::About(_) => None,
         });
         Some(lines.collect())
     }
@@ -236,7 +244,7 @@ impl AppState {
     /// Gives bridge `bridge` a grant on `conn`, as the card does when its grant is ticked; also
     /// where the card would offer none. Whether it was given.
     pub fn grant(&mut self, bridge: BridgeId, conn: &Connection, how: GrantFor, now: Instant) -> bool {
-        self.mcp.grant(bridge, conn, how, now)
+        self.mcp.grant(bridge, conn, self.conns.file.ssh_profiles(), how, now)
     }
 
     pub fn conns(&self) -> &Connections {

@@ -145,6 +145,10 @@ pub const TAB_MIN_WIDTH: f32 = 120.0;
 pub const TAB_MAX_WIDTH: f32 = 260.0;
 /// The sidebar's width to start with.
 pub const SIDEBAR_WIDTH: f32 = 256.0;
+/// The activity bar left of the sidebar (its views): as wide as one of its buttons, each a
+/// square this wide, with its icon this large.
+pub const ACTIVITY_WIDTH: f32 = 40.0;
+pub const ACTIVITY_ICON: f32 = 18.0;
 /// A sidebar section's header, with a one-pixel rule on top (but the first).
 pub const SECTION: Bar = Bar { least: 28.0, face: Face::Caps, pad: 12.0 };
 /// A sidebar row and a schema tree's.

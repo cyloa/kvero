@@ -46,6 +46,8 @@ user = "report"
                                 # until expiry, never written to disk)
 # tenant = "contoso.onmicrosoft.com"  # entra-cli: target tenant (defaults to az's current tenant)
 # account = "ann@contoso.com"   # entra-cli: reject tokens belonging to any other account
+# subscription = "2222..."      # entra-cli: ask az by this subscription's ID, so by the account and
+                                # tenant az keeps for it ("Save as connection…" writes it)
 # tls = "prefer"                # off | prefer | require | verify (default: verify, or prefer behind SSH;
                                 # always verify for Entra ID logins)
 # tls_ca = "~/certs/acme-ca.pem"
@@ -117,6 +119,7 @@ app_id = "6d1c..."              # Application Insights Application ID (classic t
 auth = "entra-cli"              # only supported option, and the default
 # tenant = "contoso.onmicrosoft.com"  # passed to az via --tenant
 # account = "someone@contoso.com"     # reject tokens for any other account
+# subscription = "2222..."            # ask az by this subscription's ID (see the Azure view)
 timespan = "P1D"                # default time range for new tabs, or "query" for "Set in query"
 wait = 180                      # server-side timeout in seconds (max 600)
 env = "prod"
@@ -233,6 +236,75 @@ $env:AZURE_CONFIG_DIR = "$env:LOCALAPPDATA\kvero\state\azure-cli\AzureChinaCloud
 Your own `az` commands for global Azure are unaffected. The state folder is among the folders
 `kvero mcp --print-config` hides from an MCP client's sandbox, so these sign-ins are hidden too.
 
+## The Azure view (`[azure]`)
+
+The [Azure view](azure.md) keeps its settings in `connections.toml`, next to the profiles, in
+`[azure.global]` and the tables under it. The view shows global Azure only; a resource in another
+cloud can still be a profile (`cloud`). **Use the Azure CLI** writes the table, and the view's
+menus write the rest; you can also edit them by hand. Without the table, Kvero does not run `az`
+for the view.
+
+```toml
+[azure.global]
+# refresh_after = 60            # minutes until a shown view lists again (default 60; 0 = by hand only)
+# env = "dev"                   # for everything listed, unless set further down
+# mcp = "schema"                # off (default) | schema | run, for everything listed
+# mcp_tenants = ["1111…"]       # the tenants `mcp` here holds for (the menu writes it)
+# timespan = "P1D"              # App Insights and workspaces: as on an azure-logs profile
+# wait = 180
+# ssh = "contoso-jump"          # SQL only: through this SSH profile
+# before = "contoso-firewall"   # SQL only: run this pre-connect script first
+
+[azure.global.tenant.11111111-1111-4111-8111-111111111111]
+env = "dev"
+
+[azure.global.subscription.22222222-2222-4222-8222-222222222222]
+env = "prod"
+mcp = "off"
+# hide = true                   # leave it out of the tree, the switcher and MCP
+
+# An App Insights resource by its Application ID, or a workspace by its Workspace ID.
+[azure.global.resource.6d1c0000-0000-4000-8000-000000000000]
+name = "shop-ai"                # the name it was listed with, for you to read
+mcp = "run"
+mcp_counts = false
+
+# A SQL server or managed instance by its host, and one database after a `/`.
+[azure.global.resource."shop-sql.database.windows.net"]
+tenant = "33333333-3333-4333-8333-333333333333"
+ssh = "contoso-jump"
+
+[azure.global.resource."shop-sql.database.windows.net/orders"]
+tenant = "33333333-3333-4333-8333-333333333333"
+mcp = "schema"
+mcp_schemas = ["sales"]
+```
+
+- What is listed takes the closest setting: its own table, its server's, its subscription's,
+  its tenant's, then the view's.
+- A table keyed by a host must name its `tenant`, and applies only to a server listed in that
+  tenant: a deleted server's name can be taken by someone else, and its settings must not
+  follow the name. A host table without `tenant` is reported as a problem and applies to
+  nothing, and the menus do not write into it until you add the tenant. In a table they make,
+  the menus write the tenant for you.
+- `mcp_schemas` is not inherited. It counts in the table of an App Insights resource, a
+  workspace, a database or a managed instance. A SQL server's databases do not take it from the
+  server's table, which is warned about.
+- `mcp` on the view holds for the tenants in `mcp_tenants`; a tenant listed later starts with
+  MCP off. A hand-written `mcp` without `mcp_tenants` holds for every tenant.
+- A value that cannot be read is reported at its field, and what is listed under that table is
+  closed to MCP, so a typo never inherits a more open level from above. The table's other values
+  still hold. A key that a table cannot take (such as `timespan` on a server, or `ssh` on an App
+  Insights resource) is warned about.
+- `hide = true` holds for everything under the table: `hide = false` further down does not show a
+  row again.
+- Two tables whose keys differ only in case are one thing's. The second is reported and ignored,
+  and what is listed under them is closed to MCP until you remove one.
+- `ssh` and `before` name an SSH profile and a script of this file, as on a profile. Renaming
+  either in Kvero renames it here too.
+- The view's look (which view is up, the grouping, the kinds shown, the rows opened) is kept in
+  the session, not here.
+
 ## `settings.toml`
 
 Every option has a default; the file can be omitted. Out-of-range or invalid values fall back to
@@ -259,8 +331,13 @@ keepalive_seconds = 30          # keepalive interval in seconds (0 to 3,600; 0 d
 crash_dumps = false             # set true to allow core dumps (note: memory holds rows and passwords)
 
 [azure]
-cli = "~/.local/bin/az"         # path to Azure CLI for entra-cli logins (defaults to `az` on PATH)
+cli = "~/.local/bin/az"         # path to Azure CLI for entra-cli logins and the Azure view (defaults to `az` on PATH)
+view = true                     # the Azure view in the activity bar; false hides it
 ```
+
+`[azure]` here and the `[azure.<cloud>]` tables of `connections.toml` are not the same: this one
+holds how Kvero runs on this machine, those hold the Azure view's settings, which a synced
+`connections.toml` takes along.
 
 ## Colors (`colors.toml`)
 
@@ -304,4 +381,6 @@ State files:
   (if missing or corrupted, only the dates are lost)
 - `trusted-scripts`: approved pre-connect scripts per connection or SSH profile (see
   [`scripts.md`](scripts.md))
+- `azure/global.json`: the Azure view's last listing, so its rows and connections are there at the
+  next start (see [`azure.md`](azure.md))
 - Runtime files (including the **Local** scratch database) are removed on exit.

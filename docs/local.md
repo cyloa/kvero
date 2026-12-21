@@ -25,6 +25,9 @@ query). If a refresh fails, is canceled, or hits a server truncation cap (such a
 result limit), the existing table is left intact. A Local tab's schema pane lists pinned tables and
 updates automatically as they are added or removed.
 
+A [watch of who runs a SQL Server database's queries](query-store.md#the-watch) also keeps its rows
+here and stands among the pins. It has no **Refresh**, as it saw what ran then.
+
 ### Type mapping and comparisons
 
 Source types map to SQLite storage classes as follows:

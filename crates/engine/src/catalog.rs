@@ -7,7 +7,8 @@
 //! nothing else (B30), and a table's details for `describe` are its foreign keys and indexes,
 //! with the code around it only when asked for.
 
-use kvero_core::driver::DbError;
+use kvero_core::driver::{DbError, Stage};
+use kvero_core::query_store;
 use kvero_core::schema::{
     ColumnInfo, ForeignKey, IndexInfo, RoutineInfo, SchemaPart, SchemaPath, SchemaRequest, TableDetails, TableExtra, TableInfo, TableObjects, TriggerInfo,
 };
@@ -50,6 +51,11 @@ pub(crate) trait Catalog {
     async fn triggers(&mut self, at: &Self::Place, table: &str) -> Result<Vec<TriggerInfo>, DbError>;
     /// The code around a table: comments, checks, defaults, a view's body.
     async fn extra(&mut self, at: &Self::Place, table: &str) -> Result<TableExtra, DbError>;
+    /// What the server says of `database`'s Query Store (`None`: the session's database). SQL
+    /// Server alone has one, and only its tree asks.
+    async fn query_store(&mut self, _database: Option<&str>) -> Result<query_store::Status, DbError> {
+        Err(DbError::new(Stage::Schema, "this server has no Query Store"))
+    }
 }
 
 /// The level `req` asks for, read through `c`.
@@ -65,6 +71,7 @@ pub(crate) async fn answer<C: Catalog>(c: &mut C, req: &SchemaRequest) -> Result
             let indexes = c.indexes(&at, table, false).await?;
             SchemaPart::TableObjects(TableObjects { indexes, triggers: c.triggers(&at, table).await? })
         }
+        SchemaRequest::QueryStore { database } => SchemaPart::QueryStore(Box::new(c.query_store(database.as_deref()).await?)),
     })
 }
 

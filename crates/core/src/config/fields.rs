@@ -282,6 +282,15 @@ impl Put for u16 {
     }
 }
 
+impl Put for u32 {
+    fn value(&self) -> Value {
+        Value::from(i64::from(*self))
+    }
+    fn written_as(&self, old: &Value) -> bool {
+        old.as_integer() == Some(i64::from(*self))
+    }
+}
+
 /// A time range as its key (`P1D`), which keeps the user's spelling (`p1d`, `PT24H`) while it
 /// means the same.
 impl Put for TimeRange {

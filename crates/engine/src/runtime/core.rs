@@ -1,15 +1,17 @@
 //! The engine's state on the core thread and the dispatch of the application's commands: each
 //! goes to the tab, the schema session or the pin it is for, or starts a task of its own.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use kvero_core::assist::refusal;
-use kvero_core::config::{self, Connection, Settings};
+use kvero_core::config::azure::ScriptScope;
+use kvero_core::config::{self, Cloud, Connection, Settings};
 use kvero_core::driver::{DbError, Stage};
+use kvero_core::query_store::hash_text;
 use kvero_core::secrets::{Secret, Secrets};
 use kvero_ssh::{SshManager, SshOptions};
 use tokio::sync::mpsc;
@@ -17,7 +19,8 @@ use tokio::sync::mpsc;
 use super::export::ExportJob;
 use super::job::{Registry, Ticket};
 use super::pins::PinRegistry;
-use super::protocol::{Command, Event};
+use super::protocol::{Command, Event, WatchEnd};
+use super::query_watch::WatchJob;
 use super::run::{McpRun, UserRun};
 use super::schema::SchemaJob;
 use super::tab::{Tab, TabCmd, TabKind};
@@ -33,6 +36,21 @@ use crate::session::{self, ConnectCtx, ConnectFor, DriverSession};
 /// How long the engine waits at its end for the secrets' changes still to be made.
 const SECRET_WRITES_AT_EXIT: Duration = Duration::from_secs(5);
 
+/// A find or a listing under way. Let go of (cancelled, over, or another one asked under its
+/// number), its task ends and tells nothing more.
+struct Asked {
+    task: tokio::task::AbortHandle,
+    /// Set when it is let go of, for what its task started and the abort reaches a moment later.
+    ended: Rc<Cell<bool>>,
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.ended.set(true);
+        self.task.abort();
+    }
+}
+
 pub(super) struct Core {
     pub(super) ev: EventTx,
     prompts: Arc<PromptHub>,
@@ -46,8 +64,12 @@ pub(super) struct Core {
     connections: RefCell<Vec<Connection>>,
     ssh_profiles: RefCell<Vec<config::SshProfile>>,
     scripts: RefCell<Vec<config::Script>>,
+    /// Where the Azure view set its connections' scripts, by connection id.
+    script_scopes: RefCell<Arc<HashMap<String, ScriptScope>>>,
     /// The runs of the scripts before connecting, shared by every connect.
     script_runs: Arc<crate::script::ScriptRuns>,
+    /// Keeps the requests to Azure Resource Graph within the account's quota.
+    graph: Arc<crate::azure_logs::graph::Limiter>,
     pub(super) settings: RefCell<Settings>,
     /// Where the Azure CLI keeps its sign-ins to clouds other than global Azure
     /// ([`EngineOptions::azure_cli_dir`]).
@@ -56,13 +78,23 @@ pub(super) struct Core {
     pub(super) paused_timeout: Option<Duration>,
     /// The finds of the connection form under way ([`Command::FindAzureTargets`]), by the
     /// application's number: a cancel drops the task.
-    finds: RefCell<HashMap<u64, tokio::task::AbortHandle>>,
+    finds: RefCell<HashMap<u64, Asked>>,
+    /// The Azure view's listings under way ([`Command::ListAzure`]), by the application's
+    /// number: a cancel drops the task, and `az` and the requests with it.
+    lists: RefCell<HashMap<u64, Asked>>,
+    /// A test's Resource Manager ([`EngineOptions::azure_base`]).
+    #[cfg(feature = "testing")]
+    azure_base: Option<(String, Option<String>)>,
     pub(super) tabs: RefCell<HashMap<super::TabId, Rc<Tab>>>,
     /// The schema session's task of each connection that has one, by the connection's id.
     pub(super) schema: RefCell<HashMap<String, mpsc::UnboundedSender<SchemaJob>>>,
     local: Result<Local, DbError>,
     pub(super) history: RefCell<Recorder>,
     pub(super) pins: PinRegistry,
+    /// The watch that runs, if one does ([`Command::Watch`]).
+    pub(super) watch: RefCell<Option<Rc<WatchJob>>>,
+    /// How long one runs at most ([`EngineOptions::watch_for`]).
+    pub(super) watch_for: Duration,
     /// The exports under way, by the application's number.
     pub(super) exports: Registry<ExportJob>,
     /// The uploads from their preparing to their end, by the application's number.
@@ -103,16 +135,23 @@ impl Core {
             connections: RefCell::new(opts.connections),
             ssh_profiles: RefCell::new(opts.ssh),
             scripts: RefCell::new(opts.scripts),
+            script_scopes: RefCell::default(),
             script_runs,
+            graph: Arc::default(),
             settings: RefCell::new(opts.settings),
             azure_cli_dir: opts.azure_cli_dir,
             paused_timeout: opts.paused_timeout,
             finds: RefCell::default(),
+            lists: RefCell::default(),
+            #[cfg(feature = "testing")]
+            azure_base: opts.azure_base,
             tabs: RefCell::new(HashMap::new()),
             schema: RefCell::new(HashMap::new()),
             local,
             history: RefCell::new(history),
             pins: PinRegistry::default(),
+            watch: RefCell::default(),
+            watch_for: opts.watch_for.unwrap_or(super::query_watch::AT_MOST),
             exports: Registry::default(),
             uploads: Registry::default(),
             kept,
@@ -136,6 +175,8 @@ impl Core {
             proxy: self.proxy.clone(),
             scripts: self.scripts.borrow().clone(),
             script_runs: self.script_runs.clone(),
+            script_scopes: self.script_scopes.borrow().clone(),
+            graph: self.graph.clone(),
         }
     }
 
@@ -191,7 +232,11 @@ impl Core {
         for job in self.exports.all() {
             job.stop();
         }
+        self.stop_watch(None, WatchEnd::Stopped);
         self.schema.borrow_mut().clear();
+        // `az` and the requests of a listing or a find end now, not after the waits below.
+        self.lists.borrow_mut().clear();
+        self.finds.borrow_mut().clear();
         self.prompts.cancel_all();
         // The secrets' changes asked before the window closed are made, unless the keyring
         // keeps waiting for the desktop.
@@ -207,7 +252,10 @@ impl Core {
     pub(super) fn handle(self: &Rc<Self>, cmd: Command) {
         match cmd {
             Command::Shutdown => {}
-            Command::SetConfig { connections, ssh, scripts, settings } => self.set_config(connections, ssh, scripts, settings),
+            Command::SetConfig { connections, ssh, scripts, settings, script_scopes } => {
+                *self.script_scopes.borrow_mut() = Arc::new(script_scopes.into_iter().collect());
+                self.set_config(connections, ssh, scripts, settings)
+            }
             Command::Test { test, connection, ssh, scripts, password } => {
                 let core = self.clone();
                 tokio::task::spawn_local(async move { core.test(test, *connection, ssh, scripts, password).await });
@@ -218,9 +266,11 @@ impl Core {
             }
             Command::FindAzureTargets { find, connection, ssh, scripts } => self.find_targets(find, *connection, ssh, scripts),
             Command::CancelFindAzureTargets { find } => {
-                if let Some(task) = self.finds.borrow_mut().remove(&find) {
-                    task.abort();
-                }
+                self.finds.borrow_mut().remove(&find);
+            }
+            Command::ListAzure { list, cloud, scope } => self.list_azure(list, cloud, scope),
+            Command::CancelListAzure { list } => {
+                self.lists.borrow_mut().remove(&list);
             }
             Command::Open { tab, session, connection, connect } => {
                 if let Some(t) = self.open_tab(tab, session, &connection, TabKind::User)
@@ -278,6 +328,11 @@ impl Core {
                 tokio::task::spawn_local(async move { core.refresh(refresh, names).await });
             }
             Command::DropPin { name } => self.drop_pin(&name),
+            Command::Watch { watch, what } => self.start_watch(watch, what),
+            Command::StopWatch { watch } => self.stop_watch(Some(watch), WatchEnd::Stopped),
+            Command::HashQuery { job, connection, database, query, server } => {
+                self.schema_job(connection, SchemaJob::HashQuery { job, sql: hash_text(&database, query, server) })
+            }
             Command::Export { export, source, format, file } => self.export(export, source, format, file),
             Command::CancelExport { export } => self.cancel_export(export),
             Command::PrepareUpload { upload, source, target } => self.prepare_upload(upload, source, target),
@@ -305,12 +360,19 @@ impl Core {
     /// again before the old one answered it from the old target. A connection that went ends
     /// its task once its queue is done.
     ///
+    /// A watch on a profile that changed ends: it never connects again, and what it looks at is no
+    /// longer where the connection goes.
+    ///
     /// A script whose `run` changed counts as one that never ran; a run going on finishes, and
     /// the next connect reads the new list.
+    ///
+    /// The lists are compared by a map of ids: the Azure view sends thousands of connections, and
+    /// a search of the list for each would cost the square of them on this one thread.
     fn set_config(&self, connections: Vec<Connection>, ssh: Vec<config::SshProfile>, scripts: Vec<config::Script>, settings: Settings) {
-        let changed: Vec<String> = {
+        let by_id: HashMap<&str, &Connection> = connections.iter().map(|c| (c.id.as_str(), c)).collect();
+        let changed: std::collections::HashSet<String> = {
             let old = self.connections.borrow();
-            old.iter().filter(|o| !connections.contains(o)).map(|o| o.id.clone()).collect()
+            old.iter().filter(|o| by_id.get(o.id.as_str()) != Some(o)).map(|o| o.id.clone()).collect()
         };
         {
             let all = *self.ssh_profiles.borrow() != ssh;
@@ -318,15 +380,20 @@ impl Core {
                 if !all && !changed.contains(id) {
                     return true;
                 }
-                connections.iter().any(|c| c.id == *id) && tx.send(SchemaJob::Reset).is_ok()
+                by_id.contains_key(id.as_str()) && tx.send(SchemaJob::Reset).is_ok()
             });
+        }
+        let moved = self.watch.borrow().as_ref().is_some_and(|w| changed.contains(w.connection()) || *self.ssh_profiles.borrow() != ssh);
+        if moved {
+            self.stop_watch(None, WatchEnd::ProfileChanged);
         }
         for t in self.tabs.borrow().values() {
             let id = t.connection.borrow().id.clone();
-            if let Some(c) = connections.iter().find(|c| c.id == id) {
-                *t.connection.borrow_mut() = c.clone();
+            if let Some(c) = by_id.get(id.as_str()) {
+                *t.connection.borrow_mut() = (*c).clone();
             }
         }
+        drop(by_id);
         *self.connections.borrow_mut() = connections;
         *self.ssh_profiles.borrow_mut() = ssh;
         *self.scripts.borrow_mut() = scripts;
@@ -359,7 +426,39 @@ impl Core {
             core.finds.borrow_mut().remove(&find);
             core.ev.send(Event::AzureTargets { find, result });
         });
-        self.finds.borrow_mut().insert(find, task.abort_handle());
+        self.finds.borrow_mut().insert(find, Asked { task: task.abort_handle(), ended: Rc::default() });
+    }
+
+    /// Lists `scope` of `cloud` for the Azure view ([`Command::ListAzure`]), on a task of its own
+    /// that a cancel drops: `az`'s runs and the requests end with it.
+    fn list_azure(self: &Rc<Self>, list: u64, cloud: Cloud, scope: crate::azure_view::ListScope) {
+        let core = self.clone();
+        let base = crate::azure_view::Base { url: cloud.resource_manager().trim_end_matches('/').to_string(), tls_ca: None };
+        #[cfg(feature = "testing")]
+        let base = match &self.azure_base {
+            Some((url, ca)) => crate::azure_view::Base { url: url.clone(), tls_ca: ca.clone() },
+            None => base,
+        };
+        let ended = Rc::new(Cell::new(false));
+        let over = ended.clone();
+        let task = tokio::task::spawn_local(async move {
+            let ctx = core.ctx();
+            let ev = core.ev.clone();
+            // The groups of a listing run on tasks of their own, which end with this one's: one
+            // of them can still be polled between the cancel and that.
+            let told = over.clone();
+            let tell: Rc<dyn Fn(crate::azure_view::Listed)> = Rc::new(move |l| match l {
+                _ if told.get() => {}
+                crate::azure_view::Listed::Accounts(result) => ev.send(Event::AzureListed { list, result }),
+                crate::azure_view::Listed::Part(part) => ev.send(Event::AzurePartListed { list, part: Box::new(part) }),
+            });
+            crate::azure_view::list(&ctx, cloud, scope, base, tell).await;
+            if !over.get() {
+                core.lists.borrow_mut().remove(&list);
+                core.ev.send(Event::AzureListDone { list });
+            }
+        });
+        self.lists.borrow_mut().insert(list, Asked { task: task.abort_handle(), ended });
     }
 
     /// The staged connection test of the connection form ([`Command::Test`]).

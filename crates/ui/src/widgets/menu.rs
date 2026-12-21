@@ -1,7 +1,7 @@
 //! A popup menu: items with an optional shortcut hint
 //! at the right, check marks for choices, greyed-out items the pointer and keys skip (with a
 //! dim line under one saying why, where the caller gives it), separators, and titles over
-//! groups of items. It opens at a point and flips left or up to stay inside the area it is drawn in.
+//! groups of items, and a line saying what the menu is about. It opens at a point and flips left or up to stay inside the area it is drawn in.
 //!
 //! Each item stands for a value of the menu's `T`, which choosing it hands back
 //! ([`MenuAction::Chosen`]): a caller never counts its way to an item, so adding a separator or
@@ -21,15 +21,18 @@ use crate::metrics::{CHECKBOX_SIZE, ITEM_INSET, MENU_MIN_WIDTH, MENU_RADIUS, MEN
 use crate::text::{Face, wrap};
 use crate::window::{Key, MouseButton, NamedKey};
 
-/// A line of a menu: an item and what it stands for, a separator between groups of items, or
-/// a group's title. A separator and a title have none of an item's parts and can never be
-/// chosen.
+/// A line of a menu: an item and what it stands for, a separator between groups of items, a
+/// group's title, or what the menu is about. All but an item have none of its parts and can
+/// never be chosen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry<T> {
     Item(MenuItem, T),
     Separator,
     /// A small dim heading over the items after it ("Fit this result").
     Title(String),
+    /// What the title over it is about, a name mostly: dim, in its own letters (a title's are
+    /// capitals), and wrapped, so that a long name does not make the menu wide.
+    About(String),
 }
 
 impl<T> Entry<T> {
@@ -100,6 +103,8 @@ const SIDES: f32 = 24.0;
 /// makes the menu before it wraps.
 const TITLE_PAD_TOP: f32 = 6.0;
 const TITLE_PAD_BOTTOM: f32 = 2.0;
+/// The room under what a menu is about, before its items.
+const ABOUT_PAD_BOTTOM: f32 = 4.0;
 const WHY_MAX_W: f32 = 320.0;
 
 #[derive(Clone, Debug)]
@@ -114,7 +119,8 @@ pub struct Menu<T> {
     min_w: i32,
     rect: Rect,
     rects: Vec<Rect>,
-    /// Per line as last laid out, the byte ranges of its `why`'s wrapped lines.
+    /// Per line as last laid out, the byte ranges of its `why`'s wrapped lines, or of what the
+    /// menu is about.
     whys: Vec<Vec<std::ops::Range<usize>>>,
     /// The lines' view within the panel, for a menu taller than its area. It jumps, as a menu
     /// is drawn by whoever opened it, which runs no glide for it.
@@ -185,7 +191,7 @@ impl<T: Clone> Menu<T> {
     fn items(&self) -> impl Iterator<Item = &MenuItem> {
         self.entries.iter().filter_map(|e| match e {
             Entry::Item(it, _) => Some(it),
-            Entry::Separator | Entry::Title(_) => None,
+            Entry::Separator | Entry::Title(_) | Entry::About(_) => None,
         })
     }
 
@@ -238,6 +244,7 @@ impl<T: Clone> Menu<T> {
             .iter()
             .filter_map(|e| match e {
                 Entry::Title(s) => Some(ui.text.measure(s, Face::Caps).ceil() as i32),
+                Entry::About(s) => Some((ui.text.measure(s, Face::Small).ceil() as i32).min(why_max)),
                 _ => None,
             })
             .max()
@@ -245,13 +252,15 @@ impl<T: Clone> Menu<T> {
         let content = content.max(titles);
         let w = (content + 2 * pad + ui.px(SIDES)).max(ui.px(MENU_MIN_WIDTH)).max(self.min_w).min(area.w - 2 * margin);
         // A why wraps within the label's room.
-        let why_w = (w - 2 * pad - 2 * ui.px(ITEM_INSET) - check).max(1);
+        let about_w = (w - 2 * pad - 2 * ui.px(ITEM_INSET)).max(1);
+        let why_w = (about_w - check).max(1);
         let why_line = ui.line_h(Face::Small);
         self.whys = self
             .entries
             .iter()
             .map(|e| match e {
                 Entry::Item(it, _) if !it.why.is_empty() => wrap(ui.text, &it.why, Face::Small, why_w),
+                Entry::About(s) => wrap(ui.text, s, Face::Small, about_w),
                 _ => Vec::new(),
             })
             .collect();
@@ -266,6 +275,7 @@ impl<T: Clone> Menu<T> {
                 Entry::Item(..) => item_h,
                 Entry::Separator => sep_h,
                 Entry::Title(_) => title_h,
+                Entry::About(_) => whys.len() as i32 * why_line + ui.px(ABOUT_PAD_BOTTOM),
             })
             .collect();
         let content_h: i32 = heights.iter().sum();
@@ -321,6 +331,13 @@ impl<T: Clone> Menu<T> {
                 Entry::Title(s) => {
                     let line = Rect::new(r.x, r.y + ui.px(TITLE_PAD_TOP), r.w, ui.line_h(Face::Caps));
                     ui.text.draw(c, (r.x + pad, ui.text_y(line, Face::Caps)), s, Face::Caps, t.fg_faint, r.w - 2 * pad);
+                    continue;
+                }
+                Entry::About(s) => {
+                    for (k, l) in self.whys.get(i).into_iter().flatten().enumerate() {
+                        let y = r.y + k as i32 * ui.line_h(Face::Small);
+                        ui.text.draw(c, (r.x + pad, y), &s[l.clone()], Face::Small, t.fg_muted, r.w - 2 * pad);
+                    }
                     continue;
                 }
             };
@@ -588,5 +605,22 @@ mod tests {
         let r = m.rects[0];
         let press = Input::Press { x: (r.x + 5) as f64, y: (r.y + 3) as f64, button: MouseButton::Left, clicks: 1, mods: ModifiersState::empty() };
         assert_eq!(m.handle(&mut ui, &mut host, &press), Reply::Handled, "a title");
+    }
+
+    /// What a menu is about wraps: a long name makes it taller, not as wide as the name, and the
+    /// keys skip it.
+    #[test]
+    fn what_a_menu_is_about_wraps() {
+        let (Some(mut text), theme, mut host) = (Text::for_test(14.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let name = "sql-contoso-retail-production-westeurope-01/sqldb-contoso-retail-billing-production-westeurope";
+        let entries = vec![Entry::Title("MCP".into()), Entry::About(name.into()), Entry::Item(MenuItem::new("off", ""), 0)];
+        let mut m = Menu::new(entries, (10, 10));
+        let mut buf = vec![0u32; 1200 * 400];
+        m.draw(&mut Canvas::new(&mut buf, 1200, 400), &mut ui, Rect::new(0, 0, 1200, 400));
+        assert!(m.rect().w <= ui.px(WHY_MAX_W) + 2 * ui.px(POPUP_PAD) + ui.px(SIDES) + 2, "{:?}", m.rect());
+        assert!(m.rects[1].h >= 2 * ui.line_h(Face::Small), "{:?}", m.rects[1]);
+        m.handle(&mut ui, &mut host, &Input::named(NamedKey::ArrowDown, ModifiersState::empty()));
+        assert_eq!(m.hovered(), Some(2));
     }
 }

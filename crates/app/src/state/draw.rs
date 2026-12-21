@@ -105,14 +105,14 @@ impl AppState {
     /// The status bar's segments, left to right: where the tab works and how, then what it
     /// shows and what was said.
     fn status_segments(&self, now: Instant) -> Vec<Segment<StatusCmd>> {
-        let mut segs = self.status_left();
+        let mut segs = self.status_left(now);
         segs.extend(self.status_right(now));
         segs
     }
 
     /// The left of the status bar: the connection, where it is and how the session gets there,
-    /// the transaction, the result's state, and the export under way.
-    fn status_left(&self) -> Vec<Segment<StatusCmd>> {
+    /// the transaction, the result's state, the watch, and the export under way.
+    fn status_left(&self, now: Instant) -> Vec<Segment<StatusCmd>> {
         let t = &self.theme;
         let tab = self.tabs.active();
         let c = tab.connection();
@@ -177,6 +177,11 @@ impl AppState {
         // A chart's comparison with the day or the week before, while it runs.
         if let Some((_, shift)) = tab.comparing() {
             segs.push(Segment::left(&format!("comparing with {}… · Esc cancels", shift.what())).dot(t.accent));
+        }
+        // The watch runs whatever tab shows, and says why it ended until that is read.
+        if let Some((line, bad)) = self.watch.line(now) {
+            let s = Segment::left(&line).acts(StatusCmd::Watch);
+            segs.push(if bad { s.dot(t.warn) } else { s.dot(t.accent) });
         }
         if let Some(job) = &self.export {
             let name = job.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -374,7 +379,7 @@ impl AppState {
             running: t.activity().running(),
             grid,
             mcp_bar: self.mcp_bar().is_some(),
-            range_bar: t.time_range().is_some(),
+            range_bar: t.time_range().is_some() || t.store_range_here().is_some(),
             maximized: self.panes.maximized,
         }
     }
@@ -398,6 +403,8 @@ impl AppState {
             kvero_core::driver::Language::Sql => "SQL",
             kvero_core::driver::Language::Kql => "KQL",
         };
+        // A server's tab of the user's says which key asks its Query Store.
+        let store = self.tabs.active().engine() == kvero_core::driver::Engine::Mssql && !self.tabs.active().is_mcp();
         let mut ui = ui!(self, now);
         let mut l = self.panes.lay_out(&mut ui, body);
         if let Some((text, _)) = &range {
@@ -416,7 +423,7 @@ impl AppState {
         let elsewhere: Vec<&str> = self.tabs.iter().enumerate().filter(|(i, _)| *i != active_index).map(|(_, t)| t.connection().id.as_str()).collect();
         let tab_name = strip_tabs.get(active_index).map(|t| t.title.clone()).unwrap_or_default();
         let content = SideContent {
-            conns: self.conns.file.connections(),
+            conns: self.conns.profiles(),
             pins: self.pins.list(),
             pinning: self.pins.under_way(),
             active: Some(self.tabs.active().connection()),
@@ -425,9 +432,13 @@ impl AppState {
             live: &live,
             history: self.side_history.lines(),
         };
+        let views = crate::activity::ActivityBar::views(self.settings.azure_view);
+        self.activity.draw(c, &mut ui, l.activity, &views, self.sidebar.view(), self.panes.side_folded);
         let pane = self.schemas.pane(self.tabs.active());
-        self.sidebar.draw(c, &mut ui, l.sidebar, content, pane, wall);
-        self.panes.side_split.draw(c, &mut ui, l.body);
+        if !self.panes.side_folded {
+            self.sidebar.draw(c, &mut ui, l.sidebar, content, pane, wall);
+            self.panes.side_split.draw(c, &mut ui, l.body);
+        }
         self.strip.set_tabs(strip_tabs);
         // Tabs opened before the one that shows without showing (reopened at their places)
         // move it along: the strip follows, here, so no way of opening a tab can miss it. Only
@@ -461,7 +472,7 @@ impl AppState {
             // The keys, in the empty editor until the first keystroke.
             if tab.editor.field().is_empty() {
                 let title = if starters.is_empty() { format!("Write {language}, then:") } else { format!("Or write {language}, then:") };
-                draw_keymap(c, &mut ui, l.editor, under, &title);
+                draw_keymap(c, &mut ui, l.editor, under, &title, store);
             }
         } else {
             draw_results(c, &mut ui, &l, focus, now, tab, self.viewer_open.then_some(&mut self.viewer), &controls);
@@ -616,8 +627,9 @@ fn keymap_columns(ui: &Ui, editor: Rect) -> crate::starters::Columns {
 }
 
 /// The keys, in the empty editor before anything ran, from `top` under `title`: each as
-/// keycaps, right-aligned in a column, and what it does after it.
-fn draw_keymap(c: &mut Canvas, ui: &mut Ui, editor: Rect, top: i32, title: &str) {
+/// keycaps, right-aligned in a column, and what it does after it. `store`: the tab is on a SQL
+/// Server, whose Query Store has a key.
+fn draw_keymap(c: &mut Canvas, ui: &mut Ui, editor: Rect, top: i32, title: &str, store: bool) {
     let t = ui.theme;
     let was = c.narrow_clip(editor);
     let lines: [(&[&str], &str); 7] = [
@@ -629,6 +641,7 @@ fn draw_keymap(c: &mut Canvas, ui: &mut Ui, editor: Rect, top: i32, title: &str)
         (&["Ctrl+R"], "searches the history; Ctrl+Shift+R of every connection"),
         (&["Ctrl+O", "Ctrl+S"], "open and save .sql files"),
     ];
+    let of_server: &[(&[&str], &str)] = if store { &[(&["Ctrl+Shift+Q"], "asks the Query Store: the load, slow queries, who runs them")] } else { &[] };
     let key_col = ui.px(KEYMAP_KEYS_W);
     let x0 = editor.x + ui.px(KEYMAP_LEFT);
     let row_h = (ui.line_h(Face::MonoTiny) + ui.px(KEYMAP_KEY_PAD)).max(ui.line_h(Face::Small)) + ui.px(KEYMAP_ROW_PAD);
@@ -636,11 +649,11 @@ fn draw_keymap(c: &mut Canvas, ui: &mut Ui, editor: Rect, top: i32, title: &str)
     let text_x = x0 + key_col + ui.px(KEYMAP_GAP);
     ui.text.draw(c, (text_x, y), title, Face::Bold, t.fg, editor.right() - text_x);
     y += ui.line_h(Face::Bold) + ui.px(KEYMAP_TITLE_GAP);
-    for (keys, what) in lines {
+    for (keys, what) in lines.iter().chain(of_server) {
         let r = Rect::new(x0, y, key_col, row_h - ui.px(KEYMAP_ROW_PAD));
         let w: i32 = keys.iter().map(|k| keycap_width(ui, k)).sum::<i32>() + ui.px(KEYMAP_KEY_GAP) * (keys.len() as i32 - 1);
         let mut kx = x0 + key_col - w;
-        for k in keys {
+        for k in *keys {
             kx = keycap(c, ui, r, kx, k) + ui.px(KEYMAP_KEY_GAP);
         }
         ui.text.draw(

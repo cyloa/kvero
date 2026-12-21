@@ -18,9 +18,12 @@ fn ui_for<'a>(text: &'a mut Text, theme: &'a Theme) -> Ui<'a> {
 }
 
 /// The rows laid out in `r` as a draw lays them out.
-fn lay_out(s: &mut Sidebar, ui: &Ui, r: Rect) {
-    let heights = s.heights(ui);
-    s.list.layout_sized(ui, r, wheel_line(ui), heights);
+fn lay_out(s: &mut Sidebar, ui: &mut Ui, r: Rect) {
+    s.width = r.w;
+    let (heights, parts) = (s.heights(ui), s.parts());
+    s.list.set_rows(wheel_line(ui), &heights, &parts);
+    let rects = s.part_rects(ui, r, &parts, &heights);
+    s.list.layout(ui, wheel_line(ui), &heights, &rects);
 }
 
 fn group(g: &str) -> Row {
@@ -51,7 +54,7 @@ fn rows_by_group() {
     let (Some(mut text), theme) = (Text::for_test(13.0), Theme::default()) else { return };
     let mut ui = ui_for(&mut text, &theme);
     let mut host = MemoryHost::default();
-    lay_out(&mut s, &ui, Rect::new(0, 0, 256, 600));
+    lay_out(&mut s, &mut ui, Rect::new(0, 0, 256, 600));
     // The design's heights: the first header as tall as the tab bar, a row 24, at a sans face
     // whose line is the design's 15 pixels or less (Liberation Sans). A face with a taller
     // line grows both by what it needs more (DejaVu Sans, 16: 32 and 25; Segoe UI, 18).
@@ -73,7 +76,7 @@ fn rows_by_group() {
     let pin = pin_info("orders");
     s.rebuild(&[], std::slice::from_ref(&pin), &[], None);
     let at = s.rows.iter().position(|r| *r == Row::Pin("orders".into())).unwrap();
-    lay_out(&mut s, &ui_for(&mut Text::new(13.0).unwrap(), &theme), Rect::new(0, 0, 256, 600));
+    lay_out(&mut s, &mut ui_for(&mut Text::new(13.0).unwrap(), &theme), Rect::new(0, 0, 256, 600));
     assert_eq!(s.list.row_rect(at).h, 38.max(line + 22));
     // A pin under way has its row before it is a table; the refresh of one adds none.
     let job = |name: &str| Pinning { name: name.into(), connection_name: "shop".into(), stage: kvero_engine::PinStage::Connecting, cancelling: false };
@@ -96,6 +99,7 @@ fn pin_info(name: &str) -> PinInfo {
         exact_columns: Vec::new(),
         range: None,
         columns: Vec::new(),
+        watch: None,
     }
 }
 
@@ -122,7 +126,7 @@ fn a_pin_is_one_row_of_two_lines() {
     let (Some(mut text), theme) = (Text::for_test(13.0), Theme::default()) else { return };
     let mut ui = ui_for(&mut text, &theme);
     let mut host = MemoryHost::default();
-    lay_out(&mut s, &ui, Rect::new(0, 0, 256, 600));
+    lay_out(&mut s, &mut ui, Rect::new(0, 0, 256, 600));
     let rect = |s: &Sidebar, row: Row| s.row_rect(&row).unwrap();
     let (orders, customers, note) = (rect(&s, Row::Pin("orders".into())), rect(&s, Row::Pin("customers".into())), rect(&s, Row::Note(Note::NoHistory)));
     let mut input = |s: &mut Sidebar, i: Input| s.handle(&mut ui, &mut host, &i, None);
@@ -159,7 +163,7 @@ fn a_double_click_opens_a_connection_in_a_new_tab() {
     let (Some(mut text), theme) = (Text::for_test(13.0), Theme::default()) else { return };
     let mut ui = ui_for(&mut text, &theme);
     let mut host = MemoryHost::default();
-    lay_out(&mut s, &ui, Rect::new(0, 0, 256, 600));
+    lay_out(&mut s, &mut ui, Rect::new(0, 0, 256, 600));
     let a = Row::Conn { id: "a".into(), grouped: false };
     let r = s.row_rect(&a).unwrap();
     let press = |clicks, mods| Input::Press { x: 60.0, y: f64::from(r.y + 4), button: MouseButton::Left, clicks, mods };
@@ -308,6 +312,108 @@ fn the_wheel_scrolls_a_row_a_line_at_any_font() {
         assert_eq!(row, Tree::row_height(&ui), "a connection's row is a tree's at {px} px");
         s.handle(&mut ui, &mut host, &Input::PointerMove { x: 60.0, y: 100.0 }, None);
         s.handle(&mut ui, &mut host, &Input::WheelLines { x: 0.0, y: -1.0, mods: ModifiersState::empty() }, None);
-        assert_eq!(s.list.offset(), 3 * row as i64, "a notch at {px} px");
+        assert_eq!(s.list.offset_of(0), 3 * row as i64, "a notch at {px} px");
     }
+}
+
+/// The Azure view shows its own rows in the upper zone, the tab's zone under them as in the
+/// Connections view; going back to Connections finds the cursor where it was there.
+#[test]
+fn a_view_shows_its_rows_and_keeps_its_cursor() {
+    let mut s = Sidebar::new();
+    let conns = [conn("a", None), conn("b", None)];
+    s.rebuild(&conns, &[], &[], None);
+    s.select(&Row::Conn { id: "b".into(), grouped: false });
+    s.set_view(View::Azure);
+    s.rebuild(&conns, &[], &[], None);
+    assert_eq!(s.rows, [Row::Section(Section::Azure), Row::Message(Message::AzureNotSetUp), Row::Button(Button::UseAzureCli), Row::ThisTab]);
+    assert_eq!(s.selected(), Some(&Row::Button(Button::UseAzureCli)), "Enter presses what the view is for");
+    // Set up, the opt-in goes.
+    s.set_azure_set_up(true);
+    s.rebuild(&conns, &[], &[], None);
+    assert_eq!(s.rows, [Row::Section(Section::Azure), Row::ThisTab]);
+    s.set_view(View::Connections);
+    s.rebuild(&conns, &[], &[], None);
+    assert_eq!(s.selected(), Some(&Row::Conn { id: "b".into(), grouped: false }));
+}
+
+/// The opt-in is pressed on its button: a click beside it, in its row, only puts the cursor
+/// there.
+#[test]
+fn a_button_row_is_pressed_on_its_button() {
+    let (Some(mut text), theme) = (Text::for_test(13.0), Theme::default()) else { return };
+    let mut ui = ui_for(&mut text, &theme);
+    let mut s = Sidebar::new();
+    s.set_view(View::Azure);
+    s.rebuild(&[], &[], &[], None);
+    frame(&mut s, &mut ui, &[], 600);
+    let rr = s.row_rect(&Row::Button(Button::UseAzureCli)).unwrap();
+    let b = s.button;
+    assert!(b.w > 0 && b.right() + 20 < rr.right(), "{b:?} in {rr:?}");
+    let mut host = MemoryHost::default();
+    let mut click = |s: &mut Sidebar, x: i32| {
+        let press = Input::Press { x: f64::from(x), y: f64::from(b.y + b.h / 2), button: MouseButton::Left, clicks: 1, mods: ModifiersState::empty() };
+        s.handle(&mut ui, &mut host, &press, None)
+    };
+    assert_eq!(click(&mut s, b.right() + 10), Reply::Redraw);
+    assert_eq!(click(&mut s, b.x + 10), Reply::Action(SideAction::Activate(Row::Button(Button::UseAzureCli), false)));
+}
+
+/// While the filter holds the Azure view's headers open, a click and the arrows leave what is
+/// open without it as it was; a filter of spaces alone filters nothing, so they fold.
+#[test]
+fn the_filter_leaves_what_is_open_as_it_was() {
+    let sub = AzRow { node: AzNode::Subscription("s".into()), depth: 1 };
+    let app = AzRow { node: AzNode::Resource("az:a".into()), depth: 2 };
+    let mut s = Sidebar::new();
+    s.set_view(View::Azure);
+    s.set_azure_set_up(true);
+    s.set_azure(vec![(sub.clone(), AzLook::default()), (app.clone(), AzLook::default())], Vec::new(), false, None);
+    s.set_opened(&[sub.node.open_key().unwrap()]);
+    let at = |s: &Sidebar| s.rows.iter().position(|r| *r == Row::Az(sub.clone())).unwrap();
+    let shown = |s: &Sidebar| s.rows.contains(&Row::Az(app.clone()));
+    s.filter = "a".into();
+    s.rebuild(&[], &[], &[], None);
+    assert!(shown(&s) && s.turn(at(&s), None) == Reply::Redraw);
+    assert!(shown(&s) && s.is_open(&sub.node), "kept open for when the filter goes");
+    s.filter = "  ".into();
+    s.rebuild(&[], &[], &[], None);
+    assert_eq!(s.turn(at(&s), None), Reply::Action(SideAction::Folded));
+    assert!(!shown(&s) && !s.is_open(&sub.node));
+}
+
+/// A paragraph's lines fit its height with a scrollbar beside the rows as without one: both
+/// are worked out from one width, in whose padding the bar fits.
+#[test]
+fn a_paragraph_keeps_its_lines_beside_a_scrollbar() {
+    let (Some(mut text), theme) = (Text::for_test(13.0), Theme::default()) else { return };
+    let mut ui = ui_for(&mut text, &theme);
+    let words = Message::Failed("the Azure CLI could not be run ".repeat(12));
+    for width in 180..320 {
+        let h = paint::message_height(&mut ui, &words, width);
+        let line = ui.line_h(Face::Small) + ui.px(kvero_ui::metrics::LINE_GAP);
+        let lines = kvero_ui::text::wrap(ui.text, words.text(), Face::Small, width - ui.px(2.0 * kvero_ui::metrics::PANE_PAD)).len() as i32;
+        assert!(h >= lines * line, "{lines} lines in {h} at {width}");
+    }
+    const { assert!(kvero_ui::widgets::scrollbar::GUTTER <= kvero_ui::metrics::PANE_PAD) };
+}
+
+/// A name that does not fit leaves out the parts it starts with like the row beside it, only as
+/// many as it has to; what tells it apart stays, and one that shares nothing is left to be cut
+/// at its end.
+#[test]
+fn a_long_name_keeps_what_tells_it_apart() {
+    let (prod, stage) = ("sqldb-contoso-billing-prod", "sqldb-contoso-billing-stage");
+    let shared = shared_start(prod, stage);
+    assert_eq!(&prod[..shared], "sqldb-contoso-billing-");
+    assert_eq!(shared_start("orders", "orders2"), 0, "a part that is not whole is not shared");
+    let (Some(mut text), theme) = (Text::for_test(13.0), Theme::default()) else { return };
+    let mut ui = ui_for(&mut text, &theme);
+    let width = |ui: &mut Ui, s: &str| ui.text.measure(s, Face::Sans).ceil() as i32;
+    let all = width(&mut ui, prod);
+    let mut cut = |room: i32, shared: usize| azure::told_apart(&mut ui, prod, Face::Sans, shared, room).into_owned();
+    assert_eq!(cut(all, shared), prod);
+    assert_eq!(cut(all - 1, shared), "…contoso-billing-prod");
+    assert_eq!(cut(1, shared), "…prod", "no more goes than what is shared");
+    assert_eq!(cut(1, 0), prod);
 }

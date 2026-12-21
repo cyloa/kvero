@@ -45,6 +45,8 @@ macro_rules! ui {
     };
 }
 
+mod azure;
+mod azure_menu;
 mod chart;
 mod chart_setup;
 mod compare;
@@ -61,6 +63,8 @@ mod operation;
 mod panes;
 mod pins;
 mod pointer;
+mod query_store;
+mod query_watch;
 mod range;
 mod results;
 mod schema;
@@ -74,8 +78,10 @@ mod tabs;
 mod testing;
 mod transactions;
 mod upload;
+mod views;
 
 pub use modal::{Choice, Confirm, Modal, Modals};
+pub use query_store::{LogsList, StoreList};
 pub use tab_menu::TabFinder;
 pub use tabs::TabSet;
 #[cfg(feature = "testing")]
@@ -119,6 +125,8 @@ pub struct Options {
     pub history: Option<PathBuf>,
     /// The session file: the tabs are restored from it and saved to it.
     pub session: Option<PathBuf>,
+    /// The folder the Azure view keeps its listing of each cloud in; None keeps none.
+    pub azure: Option<PathBuf>,
     /// Where relative paths in the file prompt start until a file is opened or saved: the
     /// folder the app was started in.
     pub base_dir: PathBuf,
@@ -247,13 +255,27 @@ pub struct AppState {
     /// The starter queries an empty editor on Azure Monitor Logs lists, as the last frame drew
     /// them.
     starters: crate::starters::StarterList,
+    /// The activity bar at the window's left, as the last frame drew it.
+    activity: crate::activity::ActivityBar,
+    /// The Azure view's listings under way, and whether the engine is yet to be told of what
+    /// they built.
+    azure: azure::AzureRuns,
+    /// What waits for the answers about a Query Store.
+    store: query_store::StoreState,
+    /// The watch of who runs a database's queries.
+    watch: query_watch::Watch,
 }
 
 impl AppState {
     /// The state with `text` set up for the UI fonts, sending to `link`. The first tab opens on
     /// the most recently used connection (or the first, or Local), without connecting.
     pub fn new(opts: Options, text: Text, link: Box<dyn EngineLink>) -> AppState {
-        let conns = Connections::load(opts.connections, opts.recent, opts.ssh_config);
+        let mut conns = Connections::load(opts.connections, opts.recent, opts.ssh_config);
+        // The listed connections from the cache, before the first `SetConfig` and the restore:
+        // the engine answers an id it does not know with `OpenFailed`. Every one is built until
+        // the restored tabs say which they use.
+        conns.read_azure(opts.azure);
+        conns.build_azure(&|_| true);
         let seen = SeenProfiles::of(&conns);
         let mut s = AppState {
             text,
@@ -306,24 +328,46 @@ impl AppState {
             range_lit: None,
             range_hover: false,
             starters: Default::default(),
+            activity: Default::default(),
+            azure: Default::default(),
+            store: Default::default(),
+            watch: Default::default(),
         };
+        s.panes.bar = s.views().len() > 1;
         s.send_config();
         if let Some(e) = s.conns.load_error.clone() {
             s.note(format!("connections.toml: {e}"), true, Instant::now());
         }
         if !s.restore_session() {
-            let first =
-                s.conns.recent.iter().find_map(|id| s.conns.get(id)).or_else(|| s.conns.list().first().cloned()).unwrap_or_else(kvero_engine::local_connection);
+            let first = s
+                .conns
+                .recent
+                .iter()
+                .find_map(|id| s.conns.standing_for(id))
+                .or_else(|| s.conns.profiles().first().cloned())
+                .unwrap_or_else(kvero_engine::local_connection);
             s.open_tab(TabKind::User { proposed: false }, first, tabs::Place::End);
         }
         s.starting_filler();
+        // Now that the tabs say which listed connections they use.
+        s.rebuild_azure();
+        s.seen = SeenProfiles::of(&s.conns);
+        s.send_config();
         s.rebuild_sidebar();
         s.apply_font();
         s.settle();
         s
     }
 
+    /// Sends `cmd` to the engine, after a `SetConfig` the Azure view's listing left due: a
+    /// command that names a connection a row offers finds it there (PLAN-AZURE-VIEW
+    /// section 5).
     fn send(&self, cmd: Command) {
+        if matches!(cmd, Command::SetConfig { .. }) {
+            self.azure.config_due.set(false);
+        } else if self.azure.config_due.get() {
+            self.send_config();
+        }
         self.link.send(cmd);
     }
 
@@ -544,6 +588,9 @@ impl AppState {
                 true
             }
             Event::AzureTargets { find, result } => self.targets_found(host, *find, result),
+            Event::AzureListed { list, result } => self.azure_listed(host, *list, result, now),
+            Event::AzurePartListed { list, part } => self.azure_part(host, *list, part, now),
+            Event::AzureListDone { list } => self.azure_list_done(host, *list, now),
             Event::Prompt { prompt, kind } => {
                 let d = PromptDialog::new(*prompt, kind.clone(), &self.secrets.status());
                 self.push_modal(host, Modal::Prompt(Box::new(d)));
@@ -567,6 +614,8 @@ impl AppState {
                 true
             }
             Event::Upload { upload, event } => self.upload_event(host, *upload, event, now),
+            Event::Watching { watch, event } => self.watch_event(host, *watch, event, now),
+            Event::QueryHashed { job, result } => self.query_hashed(host, *job, result, now),
             Event::ExportProgress { export, rows } => self.export_progress(*export, *rows),
             Event::ExportDone { export, end } => self.export_done(*export, end, now),
             Event::Error(error) => {
@@ -577,6 +626,7 @@ impl AppState {
                 if self.schema_arrived(connection, request, result, now) {
                     self.mcp_tables_arrived(connection, request, result, now);
                 }
+                self.store_answered(host, connection, request, result.as_ref().err(), now);
                 true
             }
             Event::Script(e) => self.script_event(e, now),
@@ -652,8 +702,11 @@ impl AppState {
             Action::Export => self.open_export(host, now),
             Action::Focus { back } => {
                 // From the part that has the keyboard, past results that have nothing to focus.
+                // A sidebar folded away is passed by as well.
+                let skip =
+                    |f: Focus, s: &AppState| (f == Focus::Results && !s.tabs.active().results_focusable()) || (f == Focus::Sidebar && s.panes.side_folded);
                 let mut f = self.focus_in_use().next(back);
-                if f == Focus::Results && !self.tabs.active().results_focusable() {
+                while skip(f, self) {
                     f = f.next(back);
                 }
                 self.set_focus(host, f);
@@ -679,6 +732,9 @@ impl AppState {
             Action::Copy { headers } => self.copy_cells(host, RowFormat::SpreadsheetTsv { header: headers }, now),
             Action::McpRequests => self.open_mcp_card(host, now),
             Action::TimeRange => self.range_list(range::ListFrom::Bar, now),
+            Action::QueryStore => self.open_store_list(host, now),
+            Action::ToggleSidebar => self.toggle_sidebar(host, now),
+            Action::ShowView(v) => self.show_view(host, v, true),
         }
     }
 

@@ -11,11 +11,12 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
 use crate::driver::{DbError, Stage, TimeRange};
 
+use super::azure::{self, AzField, AzScope, AzValue, CloudConfig};
 use super::endpoint::endpoint_problem;
 use super::fields::{put, read_connection, read_script, read_ssh, run_problem, write_script, write_ssh};
 use super::model::{
-    ConnField, Connection, DbAuth, ENTRA_NEEDS_A_NAME, JumpError, MAX_SCRIPT_TIMEOUT, MAX_WAIT, Reach, Script, ScriptField, SshField, SshProfile, TlsMode,
-    generate_id, is_ip_address, jump_chain, valid_guid, valid_id, valid_tenant,
+    Cloud, ConnField, Connection, DbAuth, ENTRA_NEEDS_A_NAME, JumpError, LOCAL_ID, MAX_SCRIPT_TIMEOUT, MAX_WAIT, Reach, Script, ScriptField, SshField,
+    SshProfile, TlsMode, generate_id, is_ip_address, jump_chain, valid_guid, valid_id, valid_tenant,
 };
 use super::{ConfigError, Field, Problem, Severity, Subject, parse_doc, read_file};
 
@@ -46,6 +47,10 @@ struct Model {
     ssh_shape: Option<Problem>,
     /// The same for `script`, a table of `[script.<name>]` tables.
     script_shape: Option<Problem>,
+    /// The Azure view's tables, `[azure.<cloud>]` and those under them.
+    azure: Vec<CloudConfig>,
+    /// The same for `azure`, a table of `[azure.<cloud>]` tables.
+    azure_shape: Option<Problem>,
 }
 
 /// Tables by their names, as `[ssh.<name>]` and `[script.<name>]` hold them.
@@ -61,6 +66,7 @@ struct Shapes<'d> {
     connection_shape: Option<Problem>,
     ssh_shape: Option<Problem>,
     script_shape: Option<Problem>,
+    azure: Option<&'d Item>,
 }
 
 /// Named tables (`[ssh.<name>]`, `[script.<name>]`) under the entry `key` at the top of the
@@ -98,6 +104,7 @@ fn read_shapes(doc: &DocumentMut) -> Shapes<'_> {
         connection_shape: None,
         ssh_shape: None,
         script_shape: None,
+        azure: None,
     };
     for (key, item) in doc.iter() {
         match key {
@@ -112,6 +119,7 @@ fn read_shapes(doc: &DocumentMut) -> Shapes<'_> {
                 s.problems.extend(problems);
             }
             "connection" => {}
+            "azure" => s.azure = Some(item),
             other => {
                 s.problems.push(Problem::at(&Subject::File, Field::Other(other.into()), "unknown entry, ignored", Severity::Warning));
             }
@@ -210,6 +218,11 @@ fn read_tables(shapes: Shapes) -> Model {
         }
     }
     ssh.retain(|p| !looping.contains(&p.name));
+    let azure = shapes.azure.map(azure::read_azure).unwrap_or_default();
+    problems.extend(azure.problems);
+    let ssh_names: Vec<&str> = ssh.iter().map(|p| p.name.as_str()).collect();
+    let script_names: Vec<&str> = scripts.iter().map(|s| s.name.as_str()).collect();
+    problems.extend(azure::missing_names(&azure.clouds, &ssh_names, &script_names));
     Model {
         ssh,
         scripts,
@@ -219,6 +232,8 @@ fn read_tables(shapes: Shapes) -> Model {
         connection_shape: shapes.connection_shape,
         ssh_shape: shapes.ssh_shape,
         script_shape: shapes.script_shape,
+        azure: azure.clouds,
+        azure_shape: azure.shape,
     }
 }
 
@@ -284,6 +299,14 @@ fn stand_in_id(at: usize, taken: &[&str]) -> String {
 fn check_connection(c: &Connection) -> Vec<Problem> {
     let s = c.subject();
     let mut problems = Vec::new();
+    if c.id == LOCAL_ID {
+        problems.push(Problem::at(
+            &s,
+            ConnField::Id,
+            format!("\"{LOCAL_ID}\" is Kvero's own Local connection; give the profile another id"),
+            Severity::Skipped,
+        ));
+    }
     if c.name.trim().is_empty() {
         problems.push(Problem::at(&s, ConnField::Name, "missing", Severity::Skipped));
     }
@@ -354,6 +377,9 @@ fn check_connection(c: &Connection) -> Vec<Problem> {
     problems.extend(unusable(c).into_iter().map(|u| Problem::at(&s, u.field, u.message, u.severity)));
     if c.auth().is_entra() && c.tenant.as_deref().is_some_and(|t| !valid_tenant(t)) {
         problems.push(Problem::at(&s, ConnField::Tenant, "a domain or a GUID: letters, digits, '.' and '-' only", Severity::Warning));
+    }
+    if c.auth() == DbAuth::EntraCli && c.subscription.as_deref().is_some_and(|t| !valid_guid(t.trim())) {
+        problems.push(Problem::at(&s, ConnField::Subscription, "a subscription's ID, a GUID; the login is refused until it is fixed", Severity::Warning));
     }
     problems
 }
@@ -601,6 +627,73 @@ impl ConnectionsFile {
         self.model.scripts.iter().find(|s| s.name == name)
     }
 
+    /// The Azure view's tables of every cloud the file names.
+    pub fn azure_clouds(&self) -> &[CloudConfig] {
+        &self.model.azure
+    }
+
+    /// The `[azure.<cloud>]` table: the view of `cloud` is set up when the file has one.
+    pub fn azure(&self, cloud: Cloud) -> Option<&CloudConfig> {
+        self.model.azure.iter().find(|c| c.cloud == cloud)
+    }
+
+    /// Sets up the Azure view of `cloud` ("Use the Azure CLI"): writes `[azure.<cloud>]`, which
+    /// says nothing else, so everything listed starts closed to MCP.
+    pub fn enable_azure(&mut self, cloud: Cloud) -> Result<(), Vec<Problem>> {
+        if self.azure(cloud).is_some() {
+            return Ok(());
+        }
+        self.azure_writable()?;
+        self.azure_shows(cloud)?;
+        azure::make_view(self.doc.as_table_mut(), cloud).map_err(|p| vec![p])?;
+        self.reread();
+        Ok(())
+    }
+
+    /// Writes one setting of the Azure view at `scope` (a menu's choice), or removes it for
+    /// `None`, so that what is under the scope inherits it. An SSH profile or a script it names
+    /// must be in the file; tenants are GUIDs.
+    pub fn set_azure(&mut self, cloud: Cloud, scope: &AzScope, field: AzField, value: Option<AzValue>) -> Result<(), Vec<Problem>> {
+        self.azure_writable()?;
+        self.azure_shows(cloud)?;
+        let subject = Subject::Azure(format!("azure.{}", azure::cloud_key(cloud)));
+        let wrong = |m: String| Err(vec![Problem::at(&subject, field, m, Severity::Skipped)]);
+        let ids = match scope {
+            AzScope::View => vec![],
+            AzScope::Tenant(t) | AzScope::Subscription(t) | AzScope::Target { id: t, .. } => vec![t.as_str()],
+            AzScope::Server { tenant, .. } | AzScope::Database { tenant, .. } => vec![tenant.as_str()],
+        };
+        if let Some(bad) = ids.iter().find(|i| !valid_guid(i)) {
+            return wrong(format!("\"{bad}\" is not a GUID"));
+        }
+        match (field, &value) {
+            (AzField::Ssh, Some(AzValue::Text(n))) if self.ssh_profile(n).is_none() => return wrong(format!("no SSH profile \"{n}\"")),
+            (AzField::Before, Some(AzValue::Text(n))) if self.script(n).is_none() => return wrong(format!("no script \"{n}\"")),
+            (AzField::McpTenants, Some(AzValue::List(ts))) if ts.iter().any(|t| !valid_guid(t)) => return wrong("a list of tenant IDs (GUIDs)".into()),
+            _ => {}
+        }
+        azure::write_azure(self.doc.as_table_mut(), cloud, scope, field, value.as_ref()).map_err(|p| vec![p])?;
+        self.reread();
+        Ok(())
+    }
+
+    /// Writes to `[azure.*]` are refused while `azure` has a shape they can't be written to.
+    fn azure_writable(&self) -> Result<(), Vec<Problem>> {
+        self.model.azure_shape.as_ref().map_or(Ok(()), |p| Err(vec![p.clone()]))
+    }
+
+    /// Writes for a cloud the Azure view does not show are refused: its table in the file is not
+    /// read, so one made here could take its place.
+    fn azure_shows(&self, cloud: Cloud) -> Result<(), Vec<Problem>> {
+        match cloud {
+            Cloud::Global => Ok(()),
+            Cloud::China => {
+                let subject = Subject::Azure(format!("azure.{}", azure::cloud_key(cloud)));
+                Err(vec![Problem::new(&subject, None, "the Azure view does not show Azure China yet", Severity::Skipped)])
+            }
+        }
+    }
+
     /// What is wrong in the file: skipped entries and warnings.
     pub fn problems(&self) -> &[Problem] {
         &self.model.problems
@@ -776,7 +869,8 @@ impl ConnectionsFile {
     }
 
     /// Replaces the script named `old_name`. A rename keeps the table's place in the file and
-    /// follows into every connection and SSH profile that names the old name in `before`.
+    /// follows into every connection, SSH profile and `[azure.*]` table that names the old name in
+    /// `before`.
     pub fn update_script(&mut self, old_name: &str, s: Script) -> Result<(), Vec<Problem>> {
         if self.script(old_name).is_none() {
             return Err(vec![Problem::new(&Subject::Script(old_name.to_string()), None, "no such script", Severity::Skipped)]);
@@ -824,6 +918,9 @@ impl ConnectionsFile {
                 }
             }
         }
+        if renamed {
+            azure::rename_azure(self.doc.as_table_mut(), AzField::Before, old_name, &s.name);
+        }
         self.reread();
         Ok(())
     }
@@ -838,7 +935,7 @@ impl ConnectionsFile {
     }
 
     /// Replaces the profile named `old_name`. A rename keeps the table's place in the file and
-    /// follows into every connection and jump that used the old name.
+    /// follows into every connection, jump and `[azure.*]` table that used the old name.
     pub fn update_ssh(&mut self, old_name: &str, p: SshProfile) -> Result<(), Vec<Problem>> {
         if self.ssh_profile(old_name).is_none() {
             return Err(vec![Problem::new(&Subject::Ssh(old_name.to_string()), None, "no such SSH profile", Severity::Skipped)]);
@@ -880,6 +977,9 @@ impl ConnectionsFile {
                     put(t, ConnField::Ssh, Some(&p.name));
                 }
             }
+        }
+        if renamed {
+            azure::rename_azure(self.doc.as_table_mut(), AzField::Ssh, old_name, &p.name);
         }
         self.reread();
         Ok(())

@@ -1546,6 +1546,7 @@ fn every_field_round_trips() {
         auth: DbAuth::EntraCli,
         tenant: Some("contoso.com".into()),
         account: Some("ann@contoso.com".into()),
+        subscription: Some("cccccccc-3333-4333-8333-cccccccccccc".into()),
         app_id: Some("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa".into()),
         workspace: Some("bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb".into()),
         cloud: Cloud::China,
@@ -1585,6 +1586,7 @@ user = "report"
 auth = "entra-cli"
 tenant = "contoso.com"
 account = "ann@contoso.com"
+subscription = "cccccccc-3333-4333-8333-cccccccccccc"
 app_id = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
 workspace = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"
 cloud = "china"

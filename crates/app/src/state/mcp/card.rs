@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use kvero_core::assist::check;
 use kvero_core::assist::{Response, UserText, refusal};
+use kvero_core::config::azure::fingerprint;
 use kvero_core::config::{Connection, Env};
 use kvero_core::driver::{Language, TimeRange};
 use kvero_core::query::outline;
@@ -28,6 +29,8 @@ pub struct RequestCard {
     pub call: CallRef,
     /// The connection's profile as the card shows it (its name, environment and grants).
     profile: Connection,
+    /// Where it runs and as whom, the SSH hosts on the way included, as the card was made.
+    fingerprint: u64,
     session: Option<usize>,
     timed: Option<usize>,
 }
@@ -108,7 +111,9 @@ impl AppState {
         let p = self.mcp.queued().get(i)?;
         let conn = self.mcp_profile(&p.connection)?;
         let says = self.conns.get(&p.connection)?.env;
-        Some(request_card(p, conn, says, self.mcp.estimate(p.call), (i, self.mcp.waiting()), &self.theme, now))
+        let fingerprint = fingerprint(&conn, self.conns.file.ssh_profiles());
+        let on = On { conn, says, fingerprint };
+        Some(request_card(p, on, self.mcp.estimate(p.call), (i, self.mcp.waiting()), &self.theme, now))
     }
 
     /// The open card's place in the queue, after requests joined it without the window's doing
@@ -131,13 +136,22 @@ impl AppState {
         let Some(at) = self.modals.iter().position(|m| matches!(m, Modal::Card(_))) else { return };
         let Modal::Card(rc) = &self.modals[at] else { return };
         let call = rc.call;
-        let shown = rc.profile.clone();
+        let (shown, print) = (rc.profile.clone(), rc.fingerprint);
+        let ssh = self.conns.file.ssh_profiles();
         let queue = self.mcp.queued();
         match queue.position(call) {
             // Its connection's profile changed (its name, its environment and with it whether
-            // grants are offered): the card is made again, and waits a moment again.
-            Some(i) if queue.get(i).and_then(|p| self.mcp_profile(&p.connection)).is_some_and(|c| c != shown) => {
-                let Some(fresh) = self.build_card(i, now) else { return };
+            // grants are offered), or an SSH host it goes through: the card is made again, and
+            // waits a moment again.
+            Some(i) if queue.get(i).and_then(|p| self.mcp_profile(&p.connection)).is_some_and(|c| c != shown || fingerprint(&c, ssh) != print) => {
+                let Some(mut fresh) = self.build_card(i, now) else { return };
+                // Its account or target changed under the card (`az` moved the subscription to
+                // another account, the profile's host or its SSH host was edited): the card says
+                // so, so the user reads again where it runs.
+                if fresh.fingerprint != print {
+                    let value = "the connection's account or target changed since the card first showed: read again where it runs".to_string();
+                    fresh.card.facts.insert(0, Fact { label: "Changed".into(), value, pill: None });
+                }
                 self.modals.replace(host, at, Modal::Card(Box::new(fresh)));
             }
             Some(i) => {
@@ -216,7 +230,7 @@ impl AppState {
                         if let Some(how) = grant
                             && let Some(conn) = self.mcp_profile(&p.connection)
                         {
-                            self.mcp.grant(p.call.bridge, &conn, how, now);
+                            self.mcp.grant(p.call.bridge, &conn, self.conns.file.ssh_profiles(), how, now);
                         }
                         let sql = p.sql.clone();
                         self.mcp_approved(host, Approved { pending: p, source: HistorySource::McpApproved, sql, send_back: true }, true);
@@ -260,20 +274,20 @@ impl AppState {
     }
 }
 
-/// The card of request `p`, on connection `conn` as grants and the card take it: its profile,
-/// but production while its MCP tab works on a session opened there, when the profile `says`
-/// another environment now. `estimate` is the planner's, if one came; `place` is the
-/// request's index among those waiting, and how many wait. Its buttons wait a moment from
-/// `now` ([`ARM_DELAY`]).
-fn request_card(
-    p: &Pending,
+/// Where a request runs, as its card takes it.
+struct On {
+    /// The profile as grants take it: production while its MCP tab works on a session opened
+    /// there, when the profile `says` another environment now.
     conn: Connection,
     says: Option<Env>,
-    estimate: Option<&Estimate>,
-    place: (usize, usize),
-    theme: &Theme,
-    now: Instant,
-) -> RequestCard {
+    fingerprint: u64,
+}
+
+/// The card of request `p`, which runs `on` a connection. `estimate` is the planner's, if one
+/// came; `place` is the request's index among those waiting, and how many wait. Its buttons wait
+/// a moment from `now` ([`ARM_DELAY`]).
+fn request_card(p: &Pending, on: On, estimate: Option<&Estimate>, place: (usize, usize), theme: &Theme, now: Instant) -> RequestCard {
+    let On { conn, says, fingerprint } = on;
     let (i, waiting) = place;
     let dialect = conn.engine;
     let title = match p.ask {
@@ -347,7 +361,7 @@ fn request_card(
         "Every request on this connection gets a card: grants exist on dev and staging only.".to_string()
     });
     card.arm(now + ARM_DELAY);
-    RequestCard { card, call: p.call, profile: conn, session, timed }
+    RequestCard { card, call: p.call, profile: conn, fingerprint, session, timed }
 }
 
 /// Who asks, as the card's subtitle says it: the MCP client's name (already made fit to show)
@@ -374,16 +388,19 @@ fn estimate_fact(e: &Estimate) -> Fact {
 
 #[cfg(test)]
 mod tests {
+    use kvero_core::config::McpAccess;
     use kvero_core::driver::Engine;
 
     use super::*;
 
-    fn shop(env: Env) -> Connection {
+    /// A connection taken as `env`, whose profile says `says`.
+    fn shop(env: Env, says: Env) -> On {
         let mut c = Connection::new(Engine::Postgres);
         c.id = "shop".into();
         c.name = "Shop dev".into();
         c.env = Some(env);
-        c
+        c.mcp = McpAccess::Run;
+        On { conn: c, says: Some(says), fingerprint: 0 }
     }
 
     fn asked(ask: Ask, now: Instant) -> Pending {
@@ -409,7 +426,7 @@ mod tests {
         let now = Instant::now();
         let p = asked(Ask::Run, now);
         let estimate = Estimate { rows: Some(1200.0), cost: None };
-        let rc = request_card(&p, shop(Env::Dev), Some(Env::Dev), Some(&estimate), (1, 3), &Theme::default(), now);
+        let rc = request_card(&p, shop(Env::Dev, Env::Dev), Some(&estimate), (1, 3), &Theme::default(), now);
         let c = &rc.card;
         assert_eq!(c.title, "An MCP client asks to run SQL on Shop dev");
         assert_eq!(c.subtitle, "Claude Code via MCP · ~/shop");
@@ -433,7 +450,7 @@ mod tests {
     #[test]
     fn a_plan_on_a_session_opened_on_prod_offers_no_grant() {
         let now = Instant::now();
-        let rc = request_card(&asked(Ask::Explain, now), shop(Env::Prod), Some(Env::Dev), None, (0, 1), &Theme::default(), now);
+        let rc = request_card(&asked(Ask::Explain, now), shop(Env::Prod, Env::Dev), None, (0, 1), &Theme::default(), now);
         let c = &rc.card;
         assert_eq!(c.title, "An MCP client asks for the plan of a statement on Shop dev");
         assert_eq!(c.tag.as_deref(), Some("plan only"));

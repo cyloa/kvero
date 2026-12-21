@@ -2,8 +2,10 @@
 //! what a token says about itself, and the tokens kept in memory until shortly before they run
 //! out. Azure SQL sends one at its login; Azure Monitor Logs with every request
 //! (`PLAN-APPINSIGHTS.md` section 4). Each asks for a token of its own [`Resource`], and the
-//! tokens are kept by resource and tenant, so a SQL connection and an Azure Monitor one in the
-//! same tenant each get their own, and ten tabs of either run `az` once. An `entra-token`
+//! tokens are kept by resource and by whom they are for ([`TokenFor::key`]): the tenant and the
+//! account, or the subscription `az` was asked with. A SQL connection and an Azure Monitor one in
+//! the same tenant each get their own, two accounts in one tenant each theirs, and ten tabs of
+//! either run `az` once. An `entra-token`
 //! connection logs in with a token the user pastes instead, kept for the connection until it
 //! runs out or is refused. [`Entra`] is what a connect is given to get either.
 //!
@@ -26,7 +28,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use kvero_core::config::{AzureTargetKind, Cloud, Connection, DbAuth, valid_tenant};
+use kvero_core::config::{AzureTargetKind, Cloud, Connection, DbAuth, valid_guid, valid_tenant};
 use kvero_core::driver::{DbError, Stage};
 use kvero_core::secrets::Secret;
 use serde_json::Value;
@@ -264,17 +266,53 @@ impl AzCli {
 
     /// A fresh token for `resource` from `az`, for `tenant` when given (else for the tenant of
     /// `az`'s default subscription).
+    #[cfg(test)]
     pub(crate) async fn token(&self, resource: Resource, tenant: Option<&str>) -> Result<Token, DbError> {
+        self.token_for(resource, tenant, None).await
+    }
+
+    /// A fresh token for `resource` from `az`, asked by `subscription` when given, which brings
+    /// the account `az` keeps for it and its tenant; else by `tenant`, which `az` answers for
+    /// the account of its default subscription; else for the tenant of that subscription. `az`
+    /// takes one of `--subscription` and `--tenant`, never both.
+    pub(crate) async fn token_for(&self, resource: Resource, tenant: Option<&str>, subscription: Option<&str>) -> Result<Token, DbError> {
+        if let Some(s) = subscription
+            && !valid_guid(s)
+        {
+            return Err(token_error(format!("the subscription \"{s}\" is not a subscription's ID (a GUID)")));
+        }
+        // Also beside a subscription, where it is no argument of this run: a message names it in
+        // the `az login` the user is told to run.
         if let Some(t) = tenant
             && !valid_tenant(t)
         {
             return Err(token_error(format!("the tenant \"{t}\" is not a domain or a GUID (letters, digits, '.' and '-' only)")));
         }
-        let mut cmd = std::process::Command::new(&self.program);
-        cmd.args(["account", "get-access-token", "--resource", resource.url, "--output", "json"]);
-        if let Some(t) = tenant {
-            cmd.args(["--tenant", t]);
+        let mut args = vec!["account", "get-access-token", "--resource", resource.url, "--output", "json"];
+        match (subscription, tenant) {
+            (Some(s), _) => args.extend(["--subscription", s]),
+            (None, Some(t)) => args.extend(["--tenant", t]),
+            (None, None) => {}
         }
+        let shown = format!("az account get-access-token --resource {}", resource.url);
+        let stdout = self.run(&args, resource, tenant, &shown).await?;
+        answer(&stdout)
+    }
+
+    /// The subscriptions and tenants `az` is signed in to in `cloud`, from `az account list`,
+    /// which reads `az`'s own profile file and needs no network. Signed out, it prints `[]`.
+    pub(crate) async fn accounts(&self, cloud: Cloud) -> Result<kvero_core::config::azure::AzAccounts, DbError> {
+        let resource = Resource::resource_manager(cloud);
+        let stdout = self.run(&["account", "list", "--output", "json"], resource, None, "az account list").await?;
+        crate::azure_view::read_accounts(&stdout, cloud)
+    }
+
+    /// Runs `az` with `args` for `resource`'s cloud: a fixed argument list, no terminal, the
+    /// time limit, the process group ended on a cancel; its stdout on success, else the error
+    /// its stderr picks. `shown` is the command a message tells the user to run in a terminal.
+    async fn run(&self, args: &[&str], resource: Resource, tenant: Option<&str>, shown: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, DbError> {
+        let mut cmd = std::process::Command::new(&self.program);
+        cmd.args(args);
         let dir = self.config_dir(resource);
         if let Some(dir) = &dir {
             prepare(dir, resource.az_cloud)
@@ -322,13 +360,13 @@ impl AzCli {
             Ok(Err(e)) => return Err(token_error(format!("the Azure CLI (az) could not be run: {e}"))),
             Ok(Ok(status)) => status,
         };
-        if status.success() { answer(&stdout) } else { Err(self.failure(&stderr, status, resource, tenant, dir.as_deref())) }
+        if status.success() { Ok(stdout) } else { Err(self.failure(&stderr, status, resource, tenant, dir.as_deref(), shown)) }
     }
 
     /// The error for an `az` that ended with `status`, run in `dir` when not the user's own
     /// folder. Its stderr picks the message and is not part of it: only an `AADSTS` code is
     /// taken over, which is safe to show and what the user or their admin looks up.
-    fn failure(&self, stderr: &[u8], status: ExitStatus, resource: Resource, tenant: Option<&str>, dir: Option<&Path>) -> DbError {
+    fn failure(&self, stderr: &[u8], status: ExitStatus, resource: Resource, tenant: Option<&str>, dir: Option<&Path>, shown: &str) -> DbError {
         let sign_in = self.sign_in(resource, tenant);
         match (aadsts(stderr), contains(stderr, b"az login")) {
             (Some(code), _) => {
@@ -342,7 +380,7 @@ impl AzCli {
             (None, false) => {
                 let code = status.code().map(|c| format!("exit code {c}")).unwrap_or_else(|| "ended by a signal".to_string());
                 let with = dir.map(|d| format!(" with AZURE_CONFIG_DIR set to {}", d.display())).unwrap_or_default();
-                token_error(format!("the Azure CLI failed ({code}); `az account get-access-token --resource {}`{with} in a terminal shows why", resource.url))
+                token_error(format!("the Azure CLI failed ({code}); `{shown}`{with} in a terminal shows why"))
             }
         }
     }
@@ -434,29 +472,54 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     find(hay, needle).is_some()
 }
 
-/// Which token a connection needs: for what resource and tenant, and the account it has to be
-/// for when the profile names one. A session that asks again for every request (Azure Monitor
-/// Logs) keeps it.
+/// Which token a connection needs: for what resource and tenant, the account it has to be for
+/// when the profile names one, and the subscription `az` is asked by when it names one. A
+/// session that asks again for every request (Azure Monitor Logs) keeps it.
 #[derive(Clone, Debug)]
 pub(crate) struct TokenFor {
     pub(crate) resource: Resource,
-    /// Passed to `az` as `--tenant`; none: the tenant of `az`'s default subscription.
+    /// Passed to `az` as `--tenant` unless there is a subscription; none: the tenant of `az`'s
+    /// default subscription. A GUID is checked against the token's tenant.
     pub(crate) tenant: Option<String>,
     /// Checked against the token's names.
     pub(crate) account: Option<String>,
+    /// Passed to `az` as `--subscription`: `az` cannot be told the account, only a subscription,
+    /// which brings the account it keeps for it (PLAN-AZURE-VIEW section 4).
+    pub(crate) subscription: Option<String>,
 }
 
 impl TokenFor {
-    /// A token for `resource` with `conn`'s tenant and account; blank ones are none.
+    /// A token for `resource` with `conn`'s tenant, account and subscription; blank ones are
+    /// none.
     pub(crate) fn of(conn: &Connection, resource: Resource) -> TokenFor {
         let field = |f: &Option<String>| f.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
-        TokenFor { resource, tenant: field(&conn.tenant), account: field(&conn.account) }
+        TokenFor { resource, tenant: field(&conn.tenant), account: field(&conn.account), subscription: field(&conn.subscription) }
     }
 
-    /// Where the token is kept: by resource and tenant (no tenant is one too), the tenant
-    /// without case.
+    /// Where the token is kept: by resource, and by the tenant and account where it names an
+    /// account, whatever subscription asked (every subscription of that account in that tenant
+    /// can use it); an account without a tenant goes by its subscription too, as the subscription
+    /// then decides the tenant of the token; else by the subscription and the tenant it was
+    /// checked for; else by the tenant (no tenant is one too). Without case. Two connects for two
+    /// accounts so never share a token, nor do two for subscriptions that could be of two
+    /// tenants, nor two that name two tenants.
     fn key(&self) -> String {
-        format!("{} {}", self.resource.url, self.tenant.as_deref().unwrap_or_default().to_ascii_lowercase())
+        let low = |s: &Option<String>| s.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+        let url = self.resource.url;
+        match (&self.account, &self.subscription) {
+            (Some(_), Some(_)) if low(&self.tenant).is_empty() => format!("{url} subscription {} account {}", low(&self.subscription), low(&self.account)),
+            (Some(_), _) => format!("{url} tenant {} account {}", low(&self.tenant), low(&self.account)),
+            (None, Some(_)) => format!("{url} subscription {} tenant {}", low(&self.subscription), low(&self.tenant)),
+            (None, None) => format!("{url} tenant {}", low(&self.tenant)),
+        }
+    }
+
+    /// Which run of `az` a caller waits for: one for its key that asks the same way. Asked by
+    /// tenant, `az` answers for its default subscription's account and not for the one the key
+    /// names, so a caller with a subscription must not take that run's refusal for its own.
+    fn run_key(&self) -> String {
+        let by = if self.subscription.is_some() { "subscription" } else { "tenant" };
+        format!("{} by {by}", self.key())
     }
 }
 
@@ -470,16 +533,16 @@ pub(crate) struct Entra {
 }
 
 /// The tokens Entra logins got, kept in memory until shortly before they run out, so that ten
-/// connections to one tenant run `az` once. One per resource and tenant asked for (no tenant
-/// is one too); each run of `az` replaces it. What is kept is asked for through [`Entra`].
+/// connections to one tenant run `az` once. One per [`TokenFor::key`] asked for; each run of
+/// `az` replaces it. What is kept is asked for through [`Entra`].
 #[derive(Default)]
 pub(crate) struct Tokens {
     kept: Mutex<HashMap<String, Token>>,
-    /// The run of `az` going on for each resource and tenant: connections that ask meanwhile
+    /// The run of `az` going on for each [`TokenFor::run_key`]: connections that ask meanwhile
     /// (the tabs of a restored session) wait for that one run and take its answer, a failure
     /// too, instead of each starting `az` after the other.
     running: Mutex<HashMap<String, Arc<Run>>>,
-    /// For each resource and tenant, a hash of the token the server last refused for being the
+    /// For each key, a hash of the token the server last refused for being the
     /// token it is ([`Entra::refused`]). `az` has a cache of its own and may hand that token
     /// out again; while it does, the token is not sent. Only a hash is kept, not the token.
     refused: Mutex<HashMap<String, u64>>,
@@ -551,9 +614,9 @@ impl Entra {
         self.token(&TokenFor::of(conn, resource), fresh).await
     }
 
-    /// A token for `want`: the one kept for its resource and tenant while it is good for a
-    /// while yet ([`MARGIN_SECS`]) and is for its account, if it names one; else a fresh one
-    /// from the Azure CLI, which is kept in its place. `fresh` always runs `az` (or waits for
+    /// A token for `want`: the one kept for its key while it is good for a while yet
+    /// ([`MARGIN_SECS`]) and is for its account, if it names one; else a fresh one from the
+    /// Azure CLI, checked and kept in its place. `fresh` always runs `az` (or waits for
     /// the run going on). A token for another account than `want`'s is an error, and so is the
     /// token the server refused when `az` hands it out again ([`Entra::refused`]): it is not
     /// sent a second time, and the user is told to sign in again.
@@ -572,7 +635,6 @@ impl Entra {
                 self.cli.sign_in(want.resource, want.tenant.as_deref())
             )));
         }
-        self.check_account(&token, want)?;
         Ok(token)
     }
 
@@ -597,12 +659,22 @@ impl Entra {
         if self.tokens.was_refused(&key, &token.secret) {
             return Ok(None);
         }
-        self.check_account(&token, want)?;
         Ok(Some(token))
     }
 
-    /// Whether `token` is for `want`'s account, when the connection names one.
-    fn check_account(&self, token: &Token, want: &TokenFor) -> Result<(), DbError> {
+    /// Whether `token` is for `want`: its tenant (the `tid` claim, else `az`'s word) the tenant
+    /// `want` names when that is a GUID, and its account the account `want` names. A token that
+    /// is not is an error, and is not kept.
+    fn check(&self, token: &Token, want: &TokenFor) -> Result<(), DbError> {
+        if let Some(tenant) = want.tenant.as_deref().filter(|t| valid_guid(t))
+            && let Some(tid) = token.tenant.as_deref()
+            && !tid.trim().eq_ignore_ascii_case(tenant)
+        {
+            return Err(token_error(format!(
+                "the Azure CLI gave a token of tenant {tid}, the connection is for tenant {tenant}: run {}, then try again",
+                self.cli.sign_in(want.resource, Some(tenant))
+            )));
+        }
         let Some(account) = want.account.as_deref() else { return Ok(()) };
         match token.account() {
             None => Err(token_error(format!(
@@ -610,6 +682,12 @@ impl Entra {
                  leave the connection's account empty to connect anyway"
             ))),
             Some(_) if token.is_for(account) => Ok(()),
+            // Asked by tenant, `az` answers for the account of its default subscription.
+            Some(who) if want.subscription.is_none() && want.tenant.is_some() => Err(token_error(format!(
+                "the Azure CLI answers for {who}, the account of its default subscription, and the connection expects {account}: \
+                 make one of {account}'s subscriptions the default with `az account set --subscription <its ID>`, or sign in as {account} with {}",
+                self.cli.sign_in(want.resource, want.tenant.as_deref())
+            ))),
             Some(who) => Err(token_error(format!(
                 "the Azure CLI is signed in as {who}, the connection expects {account}: sign in as {account} with {}, \
                  or change the connection's account",
@@ -633,16 +711,18 @@ impl Entra {
     }
 
     /// A token from the Azure CLI for `want`, whose key is `key`: from the run of `az` going on
-    /// for its resource and tenant if there is one, else from a new run. Callers that ask
-    /// meanwhile take that run's answer, a failure too, so a failing `az` fails them all at once
-    /// instead of each running it after the other. A new token is kept, unless it is the
-    /// refused one.
+    /// for it ([`TokenFor::run_key`]) if there is one, else from a new run. Callers that ask meanwhile take that
+    /// run's answer, a failure too, so a failing `az` fails them all at once instead of each
+    /// running it after the other. A new token is checked against `want` ([`Entra::check`])
+    /// before it is kept, and kept unless it is the refused one.
     async fn run_az(&self, want: &TokenFor, key: &str) -> Result<Token, DbError> {
         let tokens = &self.tokens;
-        let run = tokens.running.lock().unwrap().entry(key.to_string()).or_default().clone();
+        let run_key = want.run_key();
+        let run = tokens.running.lock().unwrap().entry(run_key.clone()).or_default().clone();
         let answer = run
             .get_or_init(|| async {
-                let answer = self.cli.token(want.resource, want.tenant.as_deref()).await;
+                let answer = self.cli.token_for(want.resource, want.tenant.as_deref(), want.subscription.as_deref()).await;
+                let answer = answer.and_then(|t| self.check(&t, want).map(|()| t));
                 if let Ok(t) = &answer
                     && !tokens.was_refused(key, &t.secret)
                 {
@@ -656,8 +736,8 @@ impl Entra {
             .clone();
         // The run is over: whoever asks next starts a new one.
         let mut running = tokens.running.lock().unwrap();
-        if running.get(key).is_some_and(|r| Arc::ptr_eq(r, &run)) {
-            running.remove(key);
+        if running.get(&run_key).is_some_and(|r| Arc::ptr_eq(r, &run)) {
+            running.remove(&run_key);
         }
         answer
     }

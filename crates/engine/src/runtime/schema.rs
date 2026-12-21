@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use kvero_core::assist::check::{self, Purpose};
 use kvero_core::assist::shape::{self, DescribeScope, Described, DescribedTable, SchemaLimit};
 use kvero_core::driver::{Column, DbError, FromSchema, SchemaSource, Stage};
+use kvero_core::query_store::QueryHash;
 use kvero_core::schema::{SchemaPath, SchemaRequest, TableInfo};
 use tokio::sync::mpsc;
 
@@ -34,6 +35,11 @@ pub(super) enum SchemaJob {
         page: u32,
     },
     Estimate {
+        job: u64,
+        sql: String,
+    },
+    /// The query that gives the hash of a Query Store query ([`super::Command::HashQuery`]).
+    HashQuery {
         job: u64,
         sql: String,
     },
@@ -145,6 +151,10 @@ impl Core {
                 SchemaJob::Estimate { job, sql } => {
                     let result = session.with(&self, async |s| estimate(s, &sql).await).await;
                     self.ev.send(Event::Estimated { job, result });
+                }
+                SchemaJob::HashQuery { job, sql } => {
+                    let result = session.with(&self, async |s| s.texts(&sql).await).await;
+                    self.ev.send(Event::QueryHashed { job, result: result.map(|rows| QueryHash::read(&rows)) });
                 }
                 SchemaJob::FromSchema { columns, reply } => {
                     if let Ok(found) = session.with(&self, async |s| s.schema_of(&columns).await).await {

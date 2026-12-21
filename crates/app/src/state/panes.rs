@@ -4,7 +4,7 @@ use kvero_ui::widgets::splitter::Splitter;
 use kvero_ui::widgets::{Host, Input, Ui};
 use kvero_ui::window::CursorIcon;
 
-use crate::layout::{self, Body, Layout};
+use crate::layout::{self, Body, Layout, Side};
 
 use super::pointer::Capture;
 
@@ -24,6 +24,11 @@ pub(super) struct Panes {
     /// The results pane takes the editor's room (the strip's Maximize); a click in the editor,
     /// or its keys, give it back.
     pub(super) maximized: bool,
+    /// The activity bar shows (there is more than one view to pick).
+    pub(super) bar: bool,
+    /// The sidebar is folded away (Ctrl+B, or a click on the view that shows); its divider
+    /// keeps its position for when it comes back.
+    pub(super) side_folded: bool,
     /// Where the last frame put each part of the window.
     pub(super) layout: Layout,
     /// What the pointer drags: it takes the moves and the release wherever they are.
@@ -43,6 +48,8 @@ impl Panes {
             edit_split: layout::editor_splitter(),
             chart_split: layout::chart_splitter(),
             maximized: false,
+            bar: true,
+            side_folded: false,
             layout: Layout::default(),
             capture: None,
             pointer: (-1.0, -1.0),
@@ -58,7 +65,8 @@ impl Panes {
     /// Lays the window out for the frame about to be drawn, the column under the tabs as
     /// `body` says ([`layout::compute`]); the dividers learn where they are.
     pub(super) fn lay_out(&mut self, ui: &mut Ui, body: Body) -> Layout {
-        layout::compute(self.w, self.h, ui, &mut self.side_split, &mut self.edit_split, &mut self.chart_split, body)
+        let side = Side { bar: self.bar, folded: self.side_folded };
+        layout::compute(self.w, self.h, ui, side, &mut self.side_split, &mut self.edit_split, &mut self.chart_split, body)
     }
 
     /// The resize arrow of the divider under the pointer, or of the one being dragged.

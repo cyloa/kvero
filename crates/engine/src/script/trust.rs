@@ -40,6 +40,9 @@ pub(crate) enum Whose {
     Connection(String),
     /// An SSH profile, by its name.
     Ssh(String),
+    /// Where the Azure view set the script for the databases under it (PLAN-AZURE-VIEW
+    /// section 7): `azure:<cloud>:<server's host>` or `azure:<cloud>:<subscription>`.
+    Scope(String),
 }
 
 impl Whose {
@@ -47,12 +50,13 @@ impl Whose {
         match self {
             Whose::Connection(_) => "connection",
             Whose::Ssh(_) => "ssh",
+            Whose::Scope(_) => "azure",
         }
     }
 
     fn name(&self) -> &str {
         match self {
-            Whose::Connection(n) | Whose::Ssh(n) => n,
+            Whose::Connection(n) | Whose::Ssh(n) | Whose::Scope(n) => n,
         }
     }
 }
@@ -79,6 +83,7 @@ impl Entry {
         let whose = match kind {
             "connection" => Whose::Connection(name),
             "ssh" => Whose::Ssh(name),
+            "azure" => Whose::Scope(name),
             _ => return None,
         };
         Some(Entry { whose, script, digest })

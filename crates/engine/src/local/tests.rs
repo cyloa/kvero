@@ -730,12 +730,106 @@ async fn pins_map_types_replace_tables_and_clean_up() {
     assert_eq!(names("b"), ["b1"]);
 
     assert!(local.pin_sink("sqlite_x", false).is_err());
-    local.drop_table("orders").await.unwrap();
+    local.drop_tables(vec!["orders".into()]).await.unwrap();
     drop(conn);
     drop(local);
     assert!(!path.exists(), "the scratch file is removed with the engine");
     let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
     assert!(left.is_empty(), "its log files too: {left:?}");
+}
+
+/// A watch's two tables: named by the first number that is free, also of a table of the user's
+/// and of a pin that has no table yet; a statement written once, and its query once it is known,
+/// for what was seen before as well; and the two queries that read them.
+#[tokio::test]
+async fn a_watch_keeps_what_it_saw() {
+    use kvero_core::query_store::watch::{in_total_text, over_time_text};
+    let dir = tempfile::tempdir().unwrap();
+    let local = Local::create(dir.path()).unwrap();
+    let conn = open_connection(local.path(), &OPTIONS).unwrap();
+    conn.execute_batch("CREATE TABLE Watch_Shop_1 (x); CREATE TABLE watch_shop_2_texts (x); CREATE INDEX Watch_Shop_3_statement ON Watch_Shop_1 (x)").unwrap();
+    let table = local.begin_watch("shop", vec!["watch_shop_4".into()]).await.unwrap();
+    assert_eq!(table, "watch_shop_5");
+    assert_eq!(local.begin_watch("my shop", vec![]).await.unwrap(), "watch_my_shop_1");
+
+    let seen = |login: &str| Seen {
+        login: login.into(),
+        original_login: None,
+        computer: Some("PC-7".into()),
+        program: Some("it's.exe".into()),
+        address: None,
+        context: None,
+        session: 61,
+        request_ms: 1500,
+        wait: Some("LCK_M_X".into()),
+        blocked_by: Some("batch".into()),
+        key: None,
+        statement: "SELECT 1".into(),
+    };
+    let look = |time: &str, seconds: f64, seen: Vec<(Seen, i64, Option<i64>)>| Look { time_utc: time.into(), seconds, seen, ..Look::default() };
+    let first = Look {
+        statements: vec![(1, "SELECT 1".into()), (2, "SELECT 2".into())],
+        ..look("2026-12-18 09:30:59", 1.0, vec![(seen("web"), 1, None), (seen("jobs"), 2, None)])
+    };
+    let wait = Duration::from_millis(50);
+    assert!(local.keep_watched(&table, vec![first], wait).await.unwrap().is_empty());
+
+    // While another session writes into Local, what was seen comes back, and is written with
+    // what is seen next once that session is done, in its order.
+    conn.execute_batch("BEGIN IMMEDIATE; CREATE TABLE held (x)").unwrap();
+    let later = vec![Look { queries: vec![(1, 42)], ..Look::default() }, look("2026-12-18 09:31:00", 2.0, vec![(seen("web"), 1, Some(42))])];
+    let left = local.keep_watched(&table, later, wait).await.unwrap();
+    assert_eq!((left.len(), left[0].queries.len(), left[1].seen.len()), (2, 1, 1));
+    conn.execute_batch("COMMIT").unwrap();
+    assert!(local.keep_watched(&table, left, wait).await.unwrap().is_empty());
+
+    let rows = |sql: &str| -> Vec<String> {
+        let mut st = conn.prepare(sql).unwrap();
+        let n = st.column_count();
+        let row = |r: &rusqlite::Row<'_>| (0..n).map(|i| r.get::<_, Value>(i).map(|v| format!("{v:?}"))).collect::<Result<Vec<_>, _>>();
+        st.query_map([], row).unwrap().map(|r| r.unwrap().join(" ")).collect()
+    };
+    let time = rows(&over_time_text(&table));
+    assert_eq!(time.len(), 3, "{time:?}");
+    assert!(time.contains(&r#"Text("2026-12-18 09:31:00") Text("web") Real(2.0)"#.to_string()), "{time:?}");
+    let total = rows(&in_total_text(&table));
+    assert_eq!(total.len(), 2, "one line for both looks at the same query: {total:?}");
+    assert!(total[0].starts_with(r#"Text("web") Text("it's.exe") Null Integer(42) Real(3.0) Real(75.0) Integer(2)"#), "{}", total[0]);
+    assert_eq!(
+        rows("SELECT statement, query_id, text FROM watch_shop_5_texts"),
+        [r#"Integer(1) Integer(42) Text("SELECT 1")"#, r#"Integer(2) Null Text("SELECT 2")"#]
+    );
+
+    // Nothing of a look that does not fit is kept: the statement is there already.
+    let twice = Look { statements: vec![(1, "again".into())], ..look("2026-12-18 09:31:01", 1.0, vec![(seen("web"), 1, None)]) };
+    assert!(local.keep_watched(&table, vec![twice], wait).await.is_err());
+    assert_eq!(rows("SELECT COUNT(*) FROM watch_shop_5"), ["Integer(3)"]);
+    local.drop_tables(vec![table.clone(), format!("{table}_texts")]).await.unwrap();
+    assert_eq!(rows("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'watch_shop_5%'"), ["Integer(0)"], "its index too");
+}
+
+/// A watch that cannot make its tables, as another session writes into Local, leaves the writer
+/// as it was: no transaction is open that its next pin would fail in, or its next drop be undone
+/// with. A watch's short wait for such a session is not the writer's from then on.
+#[test]
+fn a_watch_that_does_not_start_leaves_no_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.db");
+    let open = || open_connection(&path, &OPTIONS).unwrap();
+    let other = open();
+    let mut writer = Writer { conn: open(), current: HashMap::new() };
+    let wait = Duration::from_millis(20);
+    writer.conn.busy_timeout(wait).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE; CREATE TABLE held (x)").unwrap();
+    assert!(is_busy(&writer.begin_watch("shop", &[]).unwrap_err()));
+    assert!(writer.conn.is_autocommit());
+    other.execute_batch("COMMIT").unwrap();
+
+    let table = writer.begin_watch("shop", &[]).unwrap();
+    assert!(writer.conn.is_autocommit());
+    writer.keep_watched(&table, &[Look::default()], Duration::ZERO).unwrap();
+    let usual: i64 = writer.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+    assert_eq!(usual, 20);
 }
 
 /// Local is told by its id alone, exactly as written: the connection the list shows for it is

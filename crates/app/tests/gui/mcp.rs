@@ -274,3 +274,46 @@ fn a_login_refused_for_its_rights_is_forgotten_when_it_changes() {
     r.rewrite_config(&ERP.replace("ERP dev", "ERP development").replace("writer", "reader"));
     assert!(r.mcp_refused_none(), "another login is checked anew");
 }
+
+/// PLAN-AZURE-VIEW section 7: a name `list_connections` showed a bridge stands for that
+/// connection there; once it stands for another (a listed resource's name passing to another,
+/// two profiles renamed), a request by it is refused as for a connection not open to MCP, until
+/// the client lists again.
+#[test]
+fn a_name_that_passed_to_another_connection_is_refused_until_listed_again() {
+    let Some(mut r) = Rig::builder().connections(MCP_CONNECTIONS).mcp("/home/me/shop").scripted() else { return };
+    let c = r.request(Request::ListConnections);
+    assert_eq!(r.answer(c)["connections"][0]["name"], "Shop dev");
+    let path = connections_path(r.dir.path());
+    let text = std::fs::read_to_string(&path).unwrap();
+    let swapped = text.replacen("name = \"Shop dev\"", "name = \"Shop old\"", 1).replacen("name = \"Shop two\"", "name = \"Shop dev\"", 1);
+    std::fs::write(&path, swapped).unwrap();
+    r.window_focus_at(true, r.now());
+    assert_eq!(r.conns().find("dev2").map(|c| c.name.as_str()), Some("Shop dev"));
+    let c = r.request(Request::Describe { connection: "Shop dev".into(), filter: None, page: 0 });
+    assert_eq!(r.answer(c)["refused"], kvero_core::assist::refusal::NOT_OPEN_TO_MCP);
+    let c = r.request(Request::ListConnections);
+    r.answer(c);
+    r.request(Request::Describe { connection: "Shop dev".into(), filter: None, page: 0 });
+    let describe = commands(&r.rec, "Describe");
+    assert!(describe.last().is_some_and(|d| d.contains("connection: \"dev2\"")), "listed again, it finds the one it stands for: {describe:?}");
+}
+
+/// Two profiles of one name: the name means the first, before a listing and after it.
+#[test]
+fn one_name_for_two_profiles_means_the_first_after_a_listing_too() {
+    let file = MCP_CONNECTIONS.replace("Shop two", "Shop dev");
+    let Some(mut r) = Rig::builder().connections(&file).mcp("/home/me/shop").scripted() else { return };
+    let first = kvero_core::assist::shape::find_connection(r.conns().all(), "Shop dev").map(|c| c.id.clone()).unwrap();
+    let c = r.request(Request::ListConnections);
+    assert_eq!(
+        r.answer(c)["connections"].as_array().map(Vec::len),
+        Some(r.conns().all().iter().filter(|c| c.mcp != kvero_core::config::McpAccess::Off).count())
+    );
+    for name in ["Shop dev", " Shop dev "] {
+        let before = commands(&r.rec, "Describe").len();
+        r.request(Request::Describe { connection: name.into(), filter: None, page: 0 });
+        let describe = commands(&r.rec, "Describe");
+        assert!(describe.len() == before + 1 && describe[before].contains(&format!("connection: \"{first}\"")), "{name:?}: {describe:?}");
+    }
+}

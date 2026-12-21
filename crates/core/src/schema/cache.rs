@@ -13,6 +13,7 @@ use std::sync::Arc;
 use super::{ColumnInfo, RoutineInfo, SchemaPart, SchemaPath, SchemaRequest, TableInfo, TableObjects};
 use crate::driver::{Engine, Language};
 use crate::kql;
+use crate::query_store;
 
 /// What the cache knows about one level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,9 +40,9 @@ pub enum Arrival {
 /// it.
 ///
 /// A clear starts a new generation. The requests sent before it are still answered, so each
-/// send is noted with its generation and an answer from an older one is dropped. A key is sent
-/// at most once per generation (only while it is [`Lookup::Missing`]), and the schema session
-/// answers in the order sent, so an answer is for the oldest send of its key.
+/// send is noted with its generation and an answer from an older one is dropped. A key is on its
+/// way at most once per generation ([`Level::mark_loading`], [`Level::ask_again`]), and the schema
+/// session answers in the order sent, so an answer is for the oldest send of its key.
 #[derive(Clone, Debug)]
 struct Level<K, T> {
     generation: u64,
@@ -58,9 +59,18 @@ impl<K: Clone + Eq + Hash, T> Level<K, T> {
     fn lookup(&self, key: &K) -> Lookup<'_, T> {
         match self.loaded.get(key) {
             Some(v) => Lookup::Ready(v),
-            None if self.sent.get(key).and_then(VecDeque::back) == Some(&self.generation) => Lookup::Loading,
+            None if self.on_its_way(key) => Lookup::Loading,
             None => Lookup::Missing,
         }
+    }
+
+    /// Whether `key` was sent since the last clear and is not answered yet.
+    fn on_its_way(&self, key: &K) -> bool {
+        self.sent.get(key).and_then(VecDeque::back) == Some(&self.generation)
+    }
+
+    fn note_sent(&mut self, key: &K) {
+        self.sent.entry(key.clone()).or_default().push_back(self.generation);
     }
 
     /// Notes that `key` is sent, unless it is here or on its way; returns whether it is to be
@@ -68,9 +78,20 @@ impl<K: Clone + Eq + Hash, T> Level<K, T> {
     fn mark_loading(&mut self, key: &K) -> bool {
         let missing = matches!(self.lookup(key), Lookup::Missing);
         if missing {
-            self.sent.entry(key.clone()).or_default().push_back(self.generation);
+            self.note_sent(key);
         }
         missing
+    }
+
+    /// Notes that `key` is sent though it may be here, unless it is on its way; returns whether
+    /// it is to be sent. What is here stays until the answer takes its place, also when that is
+    /// a failure.
+    fn ask_again(&mut self, key: &K) -> bool {
+        let send = !self.on_its_way(key);
+        if send {
+            self.note_sent(key);
+        }
+        send
     }
 
     /// The answer for `key` arrived: `Some` the level, `None` a failure. An answer no send was
@@ -203,6 +224,13 @@ impl SchemaCache {
         self.levels.mark_loading(req)
     }
 
+    /// Notes that `req` is sent again, for a level that changes by itself on the server. Returns
+    /// whether it is to be sent: false when it is on its way. The level it holds stays until the
+    /// new one comes.
+    pub fn ask_again(&mut self, req: &SchemaRequest) -> bool {
+        self.levels.ask_again(req)
+    }
+
     /// `req`'s level arrived: stored under `req`. A part of another level than asked for is
     /// taken as a failure.
     pub fn apply(&mut self, req: &SchemaRequest, part: SchemaPart) -> Arrival {
@@ -269,6 +297,12 @@ impl SchemaCache {
     pub fn table_objects(&self, path: &SchemaPath, table: &str) -> Lookup<'_, TableObjects> {
         let req = SchemaRequest::TableObjects { path: path.clone(), table: table.to_string() };
         self.level(req, |p| if let SchemaPart::TableObjects(v) = p { Some(v) } else { None })
+    }
+
+    /// What the server says of `database`'s Query Store (`None`: the profile's database).
+    pub fn query_store(&self, database: &Option<String>) -> Lookup<'_, query_store::Status> {
+        let req = SchemaRequest::QueryStore { database: database.clone() };
+        self.level(req, |p| if let SchemaPart::QueryStore(v) = p { Some(&**v) } else { None })
     }
 
     /// The tables of every schema loaded, by their path.
@@ -355,6 +389,36 @@ mod tests {
 
     fn tables_at(path: SchemaPath) -> SchemaRequest {
         SchemaRequest::Tables { path }
+    }
+
+    /// A level that is asked for again stays until the answer comes, a failure leaves it, and no
+    /// second request goes out while one is on its way.
+    #[test]
+    fn a_level_asked_for_again_stays_until_the_answer() {
+        let mut cache = SchemaCache::new(Engine::Mssql);
+        let names = |cache: &SchemaCache| if let Lookup::Ready(v) = cache.databases() { v.join(" ") } else { String::new() };
+        let req = SchemaRequest::Databases;
+        assert!(cache.ask_again(&req), "also one that was never asked for");
+        assert!(!cache.ask_again(&req) && !cache.mark_loading(&req), "on its way");
+        assert_eq!(cache.lookup(&req), Lookup::Loading);
+        load(&mut cache, req.clone(), SchemaPart::Databases(vec!["shop".into()]));
+        assert!(!cache.mark_loading(&req));
+
+        assert!(cache.ask_again(&req));
+        assert!(!cache.ask_again(&req));
+        assert_eq!(names(&cache), "shop");
+        assert_eq!(cache.failed(&req), Arrival::Taken);
+        assert_eq!(names(&cache), "shop");
+        assert!(cache.ask_again(&req));
+        load(&mut cache, req.clone(), SchemaPart::Databases(vec!["shop".into(), "orders".into()]));
+        assert_eq!(names(&cache), "shop orders");
+
+        // One sent before a clear tells of the schema as it was.
+        assert!(cache.ask_again(&req));
+        cache.clear();
+        assert!(cache.mark_loading(&req));
+        assert_eq!(cache.apply(&req, SchemaPart::Databases(vec!["old".into()])), Arrival::Stale);
+        assert_eq!(cache.lookup(&req), Lookup::Loading);
     }
 
     /// A request goes out once; after a clear (F5) the answers to what was on its way are

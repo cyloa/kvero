@@ -138,7 +138,8 @@ impl QueryTab {
                     // The session still works where the profile pointed before it changed.
                     let profile = if self.session.deferred.is_some() { ProfileMark::Waiting } else { ProfileMark::Current };
                     let key = ResultKey { run, set: *set };
-                    let origin = self.run.origin_of(engine, key, statement.unwrap_or_default(), first, &out.results, profile);
+                    let mut origin = self.run.origin_of(engine, key, statement.unwrap_or_default(), first, &out.results, profile);
+                    origin.database = self.session.info.as_ref().and_then(|i| i.database.clone());
                     let mut view = ResultView::new(rs, origin);
                     if let Some(i) = out.before.iter().position(|(s, _)| *s == view.sql) {
                         view.chart.set_before(out.before.remove(i).1);
@@ -246,7 +247,8 @@ impl QueryTab {
             let (earlier, rest) = self.output.results.split_at_mut(first + k);
             let r = &mut rest[0];
             // Each statement gives the one result it made, so running it again gives it back.
-            r.narrow(self.run.origin_of(engine, r.key(), at.clone(), true, earlier, r.profile));
+            let origin = ResultOrigin { database: r.database.clone(), ..self.run.origin_of(engine, r.key(), at.clone(), true, earlier, r.profile) };
+            r.narrow(origin);
             r.set_render(self.run.hint(engine, &self.editor, at));
         }
     }
@@ -299,7 +301,8 @@ impl RunState {
     /// What result `key` of the run is ([`ResultOrigin`]), coming after `earlier` among the
     /// tab's results: it came from the statement at `at` of the run's text, and `first` says
     /// whether it is the first result that statement gives, which running the statement again
-    /// gives back. `profile`: whether the tab's profile connects where the session does.
+    /// gives back. `profile`: whether the tab's profile connects where the session does. Which
+    /// database the session is in is the tab's to say.
     fn origin_of(&self, engine: Engine, key: ResultKey, at: Range<usize>, first: bool, earlier: &[ResultView], profile: ProfileMark) -> ResultOrigin {
         let text = self.text.as_ref();
         let sql = text.map_or_else(String::new, |c| c.sql.get(at.clone()).unwrap_or(&c.sql).trim().to_string());
@@ -319,6 +322,7 @@ impl RunState {
             source,
             range: self.range,
             profile,
+            database: None,
         }
     }
 }

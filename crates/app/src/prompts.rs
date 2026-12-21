@@ -341,22 +341,21 @@ impl PromptDialog {
             }
             // PLAN-CONNECT-SCRIPT section 7: a program named in connections.toml, which may have
             // changed in a synced folder, never runs without the user's word.
-            PromptKind::RunScript { name, profile, script, command, kept } => {
-                let whose = match profile {
-                    Some(p) => format!("The SSH profile {p}"),
-                    None => name.clone(),
+            PromptKind::RunScript { name, profile, scope, script, command, kept } => {
+                let says = match (profile, scope) {
+                    (Some(p), _) => format!("The SSH profile {p} runs the script {script} before connecting to {name}."),
+                    // Set in the Azure view above the connection: the answer holds for the
+                    // whole place it was set.
+                    (None, Some(s)) => format!("The script {script} runs before connecting to {s}, here {name}."),
+                    (None, None) => format!("{name} runs the script {script} before connecting."),
                 };
-                let to = if profile.is_some() { format!(" to {name}") } else { String::new() };
-                blocks.push(Block::Text(format!("{whose} runs the script {script} before connecting{to}. It runs on this computer, as you:")));
+                blocks.push(Block::Text(format!("{says} It runs on this computer, as you:")));
                 blocks.push(Block::Code(command.clone()));
-                blocks.push(Block::Text(
-                    if *kept {
-                        "Kvero asks again when the program or its arguments change."
-                    } else {
-                        "The connection is not saved yet, so Kvero asks again next time."
-                    }
-                    .to_string(),
-                ));
+                blocks.push(Block::Text(match (*kept, scope) {
+                    (true, Some(s)) => format!("Your answer holds for {s}. Kvero asks again when the program or its arguments change."),
+                    (true, None) => "Kvero asks again when the program or its arguments change.".to_string(),
+                    (false, _) => "The connection is not saved yet, so Kvero asks again next time.".to_string(),
+                }));
                 // As for a host key, Enter must not run it: "Don't run" is the default button.
                 form.add_button_left("Run", ButtonKind::Normal, Choice::AllowOnce);
                 let cancel = form.add_button("Don't run", ButtonKind::Normal, Choice::Cancel);
@@ -650,7 +649,7 @@ mod tests {
             host: "db".into(),
             reason: "protocol version".into(),
         };
-        let script = PromptKind::RunScript { name: "ERP".into(), profile: None, script: "vpn".into(), command: "vpn up".into(), kept: true };
+        let script = PromptKind::RunScript { name: "ERP".into(), profile: None, scope: None, script: "vpn".into(), command: "vpn up".into(), kept: true };
         let round = KeyboardInteractive { target: t.clone(), name: String::new(), instructions: String::new(), prompts: vec![("Code:".into(), true)] };
         let secret = "Secret { secret: Secret(***), remember: false }";
         let cases: [(PromptKind, &[&str], &str, bool); 8] = [

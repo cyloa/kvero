@@ -4,7 +4,8 @@
 //! every step, as the window would, so the grid's geometry (which decides fetching more rows) is
 //! real.
 //!
-//! One module per feature: `forms` (the connection form, one taller than the window, the
+//! One module per feature: `activity_bar` (the strip of views left of the sidebar, folding the
+//! sidebar away, and their keys and session), `forms` (the connection form, one taller than the window, the
 //! engine's questions and where typed secrets go), `azure_form` (the connection form for Azure Monitor Logs and its test's steps), `azure_logs`
 //! (a KQL run on the real engine against a fake query API: its time range, rows and cost, the
 //! tables with data first in the tree, and errors marked in place), `azure_mcp` (the MCP
@@ -23,7 +24,8 @@
 //! `kql_completion` (completion in a KQL tab, through the pipes), `kql_errors` (a KQL error
 //! that names no place: the name marked, what was meant, classic names rewritten), `kql_tree`
 //! (a workspace's tree: a table's latest rows, a column's description), `operation` ("Show this
-//! operation" on a row of a result on Azure Monitor Logs), `starters` (the starter queries of a
+//! operation" on a row of a result on Azure Monitor Logs), `query_store` (SQL Server's Query
+//! Store: its place in the tree and its list, a query's row, and the watch), `starters` (the starter queries of a
 //! tab on Azure Monitor Logs), `ssh` (SSH logins and a jump chain), `ssh_prompts` (the way an
 //! SSH question shows, and when a changed key was trusted), `stale_result` (the result of the
 //! run before, kept dimmed while a run has none yet, and nothing acting on it or on the result
@@ -38,10 +40,10 @@
 //!
 //! No password is ever printed: secrets are compared, and the messages say which one differed.
 //!
-//! Six tests are ignored. `snapshots::snapshots`, `snapshots::chart_snapshots`,
-//! `snapshots::time_range_snapshots` and `forms::dialog_snapshots` write PPM images of the main
-//! states, of the chart view, of the time range and of the dialogs to `$KVERO_SNAPSHOT_DIR` (default
-//! `$TMPDIR/kvero-app-snapshots`). Two need Docker: `end_to_end::end_to_end_through_ssh`,
+//! Eleven tests are ignored. Nine write PPM images to `$KVERO_SNAPSHOT_DIR` (default
+//! `$TMPDIR/kvero-app-snapshots`) for a person to look at: those of `snapshots` (the main states,
+//! the time range, the chart view, the switcher, the tabs, the tabs past the window's width and
+//! the Azure view), `forms::dialog_snapshots` and `query_store::query_store_snapshots`. Two need Docker: `end_to_end::end_to_end_through_ssh`,
 //! with the rig of `docker`, and `ssh::a_jump_chain_asks_each_hop_once_and_remembers_it`, with
 //! two sshds of its own. All run with `cargo test -p kvero --test gui -- --ignored`.
 
@@ -79,9 +81,11 @@ use serde_json::Value;
 mod docker;
 mod support;
 
+mod activity_bar;
 mod azure_form;
 mod azure_logs;
 mod azure_mcp;
+mod azure_view;
 mod chart;
 mod confirmations;
 mod connect_script;
@@ -105,6 +109,7 @@ mod named_instance;
 mod operation;
 mod pins;
 mod profiles;
+mod query_store;
 mod results;
 mod row_details;
 mod runs;

@@ -10,6 +10,7 @@ use std::time::Instant;
 use kvero_core::assist::check::{self, Purpose};
 use kvero_core::assist::shape::{self, DescribeScope, LoadedTables, SchemaLimit};
 use kvero_core::assist::{Request, Response, refusal};
+use kvero_core::config::azure::fingerprint;
 use kvero_core::config::{Connection, Env, McpAccess};
 use kvero_core::driver::{DbError, Engine, Language, TimeRange};
 use kvero_core::kql;
@@ -63,7 +64,12 @@ impl AppState {
                 return self.mcp.answer(call, &Response::Welcome);
             }
             Request::Cancel { call: c } => return self.mcp_cancel(host, CallRef { bridge: call.bridge, call: c }, now),
-            Request::ListConnections => return self.mcp.answer(call, &Response::Connections(shape::connections(self.conns.list()))),
+            Request::ListConnections => {
+                // The names it is shown, and what each stands for now.
+                let shown = self.conns.all().iter().filter(|c| c.mcp != McpAccess::Off).map(|c| (c.name.clone(), c.id.clone()));
+                self.mcp.bridge(call.bridge).showed(shown);
+                return self.mcp.answer(call, &Response::Connections(shape::connections(self.conns.all())));
+            }
             Request::Describe { connection, filter, page } => {
                 let Some(conn) = self.mcp_connection(call, &connection) else { return };
                 let scope = DescribeScope::new(&conn, filter.as_deref(), page);
@@ -113,8 +119,10 @@ impl AppState {
     /// `kvero --exec`, where the id wins (`crate::exec`). The client is never shown an id
     /// (`list_connections` gives names only), so the name it was shown has to find its
     /// connection even when another connection's id happens to read the same.
-    fn mcp_connection(&self, call: CallRef, name: &str) -> Option<Connection> {
-        let conn = shape::find_connection(self.conns.list(), name).cloned();
+    fn mcp_connection(&mut self, call: CallRef, name: &str) -> Option<Connection> {
+        // A name shown for another connection than the one it finds now (a listed resource's
+        // name that passed to another): refused, and the client lists again.
+        let conn = shape::find_connection(self.conns.all(), name).cloned().filter(|c| !self.mcp.bridge(call.bridge).name_moved(name, &c.id));
         if conn.is_none() {
             self.mcp.answer(call, &Response::Refused(refusal::NOT_OPEN_TO_MCP));
         }
@@ -234,7 +242,7 @@ impl AppState {
     fn mcp_grant_or_queue(&mut self, conn: &Connection, pending: Pending, now: Instant) -> bool {
         let call = pending.call;
         let profile = self.mcp_profile(&conn.id).unwrap_or_else(|| conn.clone());
-        if self.mcp.covers(call.bridge, &profile, now) {
+        if self.mcp.covers(call.bridge, &profile, self.conns.file.ssh_profiles(), now) {
             let sql = pending.sql.clone();
             let a = Approved { pending, source: HistorySource::McpGranted, sql, send_back: true };
             if let Some(tab) = self.mcp_to_lane(a) {
@@ -471,12 +479,26 @@ impl AppState {
     /// longer open for runs, and sends the granted ones on connections without grants now back
     /// to the card ([`crate::mcp_hub::Hub::follow_profiles`]), by what the profiles say now.
     pub(in crate::state) fn mcp_follow_profiles(&mut self, host: &mut dyn Host, now: Instant) {
+        // A grant ends with the target and login it was given for, and with what lets a
+        // connection have grants, so it does not come back when a profile that was prod or
+        // closed for a while is as it was; what it covered and had not started goes back to the
+        // card. The profile decides, not a session the MCP tab still has open on prod.
+        let prints: HashMap<String, u64> = self
+            .mcp
+            .granted()
+            .into_iter()
+            .filter_map(|id| {
+                let c = self.conns.find(&id).filter(|c| grants_allowed(c))?;
+                Some((id, fingerprint(c, self.conns.file.ssh_profiles())))
+            })
+            .collect();
+        let changed = self.mcp.end_changed_grants(&|id| prints.get(id).copied());
         let standing: HashMap<String, Standing> = self
             .mcp
             .connections()
             .into_iter()
             .map(|id| {
-                let s = Standing { closed: self.mcp_closed_for_runs(&id), grants: self.mcp_grants_allowed(&id) };
+                let s = Standing { closed: self.mcp_closed_for_runs(&id), grants: self.mcp_grants_allowed(&id) && !changed.contains(&id) };
                 (id, s)
             })
             .collect();

@@ -877,3 +877,186 @@ fn tab_overflow_snapshots() {
         s(&mut r, "05-pinned-overflow");
     }
 }
+
+/// The Azure view with names as organizations give them, which do not fit the sidebar: told
+/// apart, whole in the tooltip, a tree longer than the sidebar between the headers that stay,
+/// what the filter found and that it found nothing, a sign-in that ended, and the menus.
+fn azure_long_names(variant: &str, theme: Theme, scale: f32) {
+    use super::azure_view::*;
+    use kvero::sidebar::{AzKind, AzNode};
+    use kvero_core::config::azure::{AzAccounts, Query};
+    let s = |r: &mut Rig, name: &str| r.snap(&format!("azure-{name}-{variant}"));
+    let file = format!("{SET_UP}\n[azure.global.subscription.{SUB}]\nmcp = \"run\"\nenv = \"prod\"\n");
+    let Some(mut r) = Rig::builder().connections(&file).theme(theme, scale).scripted() else { return };
+    r.fix_wall_clock(SystemTime::now());
+    r.chord("m", M::CONTROL | M::SHIFT);
+    let list = listing(&r);
+    let mut accounts = AzAccounts { subscriptions: vec![subscription(SUB, "Contoso Platform Production", TENANT)], tenants: Vec::new() };
+    accounts.subscriptions[0].account.name = "ann@contoso.com".into();
+    r.event(Event::AzureListed { list, result: Ok(accounts.clone()) });
+    let server_name = "sql-contoso-platform-prod-weu-001";
+    let apps: Vec<_> = ["billing", "orders", "shipping"]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| app(SUB, &format!("appi-contoso-platform-{n}-prod-weu"), &format!("9f4a0000-0000-4000-8000-00000000000{i}")))
+        .collect();
+    let mut sql = vec![server(SUB, server_name), server(SUB, "sql-contoso-platform-prod-weu-002")];
+    sql.push(database(SUB, "sql-contoso-platform-prod-weu-002", "archive"));
+    for n in ["billing", "catalog", "customers", "identity", "invoices", "orders", "payments", "pricing", "reporting", "shipping", "stock", "support"] {
+        for env in ["prod", "stage"] {
+            sql.push(database(SUB, server_name, &format!("sqldb-contoso-platform-{n}-{env}")));
+        }
+    }
+    r.event(Event::AzurePartListed { list, part: Box::new(answered(TENANT, Query::Monitor, SUB, apps)) });
+    r.event(Event::AzurePartListed { list, part: Box::new(answered(TENANT, Query::Sql, SUB, sql)) });
+    r.event(Event::AzureListDone { list });
+    let host = AzNode::Server(SUB.into(), format!("{server_name}.database.windows.net"));
+    for n in [AzNode::Subscription(SUB.into()), AzNode::Kind(SUB.into(), AzKind::Apps), AzNode::Kind(SUB.into(), AzKind::SqlServers), host] {
+        open(&mut r, &n);
+    }
+    r.focus(Focus::Sidebar);
+    let first = AzNode::Resource(db_id(&r, &format!("{server_name}/sqldb-contoso-platform-billing-prod")));
+    let rect = r.sidebar().row_rect(&node(&r, &first).unwrap()).unwrap();
+    r.rest_on(rect.x + 60, rect.y + rect.h / 2);
+    s(&mut r, "12-long-names");
+    r.send(Input::WheelLines { x: 0.0, y: -5.0, mods: NONE });
+    r.pass(Duration::from_millis(1000));
+    r.wake(r.now());
+    s(&mut r, "13-long-tree-scrolled");
+    r.type_text("invoices");
+    s(&mut r, "14-filter-long-names");
+    let row = node(&r, &AzNode::Resource(db_id(&r, &format!("{server_name}/sqldb-contoso-platform-invoices-prod")))).unwrap();
+    let rect = r.sidebar().row_rect(&row).unwrap();
+    r.click(rect.x + 60, rect.y + rect.h / 2, MouseButton::Right);
+    s(&mut r, "15-row-menu");
+    r.menu_pick("MCP ▸");
+    s(&mut r, "16-second-menu");
+    r.key(NamedKey::Escape, NONE);
+    r.key(NamedKey::Escape, NONE);
+    r.type_text("zzz");
+    s(&mut r, "17-no-match");
+    r.key(NamedKey::Escape, NONE);
+    refresh(&mut r);
+    let list = listing(&r);
+    r.event(Event::AzureListed { list, result: Ok(accounts) });
+    let mut failed = answered(TENANT, Query::Sql, SUB, vec![]);
+    failed.named.clear();
+    failed.error = Some(format!("the Azure CLI could not get a token (AADSTS700082, tenant {TENANT}): run `az login --tenant {TENANT}`, then try again"));
+    r.event(Event::AzurePartListed { list, part: Box::new(failed) });
+    r.key(NamedKey::Home, NONE);
+    r.pass(Duration::from_millis(1000));
+    r.wake(r.now());
+    r.draw();
+    let rect = r.sidebar().row_rect(&node(&r, &AzNode::Subscription(SUB.into())).unwrap()).unwrap();
+    r.rest_on(rect.x + 60, rect.y + rect.h / 2);
+    s(&mut r, "18-sign-in-ended-while-listing");
+}
+
+/// The Azure view: before it is set up, while its first listing runs, not signed in, a listed
+/// tree of two tenants with a server open, the filter, a failed part beside a gone resource,
+/// the marks of SQL rows with a mark's tooltip, and the tree by resource group with workspaces
+/// and the header's menu.
+#[test]
+#[ignore = "writes snapshot images to look at; see the file header"]
+fn azure_view_snapshots() {
+    use super::azure_view::*;
+    use kvero::sidebar::{AzKind, AzNode};
+    use kvero_core::config::azure::{AzAccounts, Query};
+    for (variant, theme, scale) in variants() {
+        let s = |r: &mut Rig, name: &str| r.snap(&format!("azure-{name}-{variant}"));
+        let Some(mut r) = Rig::builder().theme(theme.clone(), scale).scripted() else { return };
+        r.chord("m", M::CONTROL | M::SHIFT);
+        s(&mut r, "01-not-set-up");
+
+        let Some(mut r) = Rig::builder().connections(SET_UP).theme(theme.clone(), scale).scripted() else { return };
+        r.chord("m", M::CONTROL | M::SHIFT);
+        s(&mut r, "02-listing");
+        let list = listing(&r);
+        r.event(Event::AzureListed { list, result: Ok(AzAccounts::default()) });
+        r.event(Event::AzureListDone { list });
+        s(&mut r, "03-not-signed-in");
+
+        let Some(mut r) = Rig::builder().connections(SET_UP).theme(theme.clone(), scale).scripted() else { return };
+        r.fix_wall_clock(SystemTime::now());
+        r.chord("m", M::CONTROL | M::SHIFT);
+        two_tenants(&mut r);
+        s(&mut r, "04-tenants");
+        for n in [
+            AzNode::Tenant(TENANT.into()),
+            AzNode::Subscription(SUB.into()),
+            AzNode::Kind(SUB.into(), AzKind::Apps),
+            AzNode::Kind(SUB.into(), AzKind::SqlServers),
+            AzNode::Server(SUB.into(), "shop-sql.database.windows.net".into()),
+        ] {
+            open(&mut r, &n);
+        }
+        r.switch_to("shop-sql/orders");
+        r.focus(Focus::Sidebar);
+        s(&mut r, "05-tree");
+        r.type_text("bill");
+        s(&mut r, "06-filter");
+        r.key(NamedKey::Escape, NONE);
+
+        refresh(&mut r);
+        let list = listing(&r);
+        let accounts =
+            AzAccounts { subscriptions: vec![subscription(SUB, "Contoso Prod", TENANT), subscription(SUB2, "Fabrikam Dev", T2)], tenants: Vec::new() };
+        r.event(Event::AzureListed { list, result: Ok(accounts) });
+        r.event(Event::AzurePartListed { list, part: Box::new(answered(TENANT, Query::Monitor, SUB, vec![])) });
+        let mut failed = answered(TENANT, Query::Sql, SUB, vec![]);
+        failed.named.clear();
+        failed.error = Some("Azure Resource Graph refused (403 AuthorizationFailed). Azure said: No.".into());
+        r.event(Event::AzurePartListed { list, part: Box::new(failed) });
+        r.event(Event::AzureListDone { list });
+        s(&mut r, "07-failed-and-gone");
+
+        let file = format!("{SET_UP}\n[azure.global.tenant.{TENANT}]\nhide = true\n\n[azure.global.tenant.{T2}]\nhide = true\n");
+        let Some(mut r) = Rig::builder().connections(&file).theme(theme.clone(), scale).scripted() else { return };
+        r.chord("m", M::CONTROL | M::SHIFT);
+        two_tenants(&mut r);
+        s(&mut r, "11-all-hidden");
+
+        let Some(mut r) = Rig::builder().connections(SET_UP).theme(theme.clone(), scale).scripted() else { return };
+        r.fix_wall_clock(SystemTime::now());
+        r.chord("m", M::CONTROL | M::SHIFT);
+        sql_tree(&mut r);
+        let row = node(&r, &AzNode::Server(SUB.into(), "shop-sql.database.windows.net".into())).unwrap();
+        let rect = r.sidebar().row_rect(&row).unwrap();
+        r.send(Input::PointerMove { x: f64::from(rect.x + 60), y: f64::from(rect.y + rect.h / 2) });
+        if let Some(due) = r.wake_deadline() {
+            r.pass(Duration::from_millis(600));
+            r.wake(due.max(r.now()));
+        }
+        s(&mut r, "08-sql-marks");
+
+        let Some(mut r) = Rig::builder().connections(SET_UP).theme(theme.clone(), scale).scripted() else { return };
+        r.chord("m", M::CONTROL | M::SHIFT);
+        let list = listing(&r);
+        r.event(Event::AzureListed { list, result: Ok(super::azure_view::accounts()) });
+        let ws = workspace(SUB, "shop-logs", "8e3f0000-0000-4000-8000-000000000000");
+        let mut ai = app(SUB, "shop-ai", APP);
+        ai.workspace = Some(ws.arm_id.clone());
+        let mut crm = app(SUB, "crm-ai", "9f4a0000-0000-4000-8000-000000000000");
+        crm.resource_group = "crm".into();
+        r.event(Event::AzurePartListed { list, part: Box::new(answered(TENANT, Query::Monitor, SUB, vec![ai, ws, crm])) });
+        r.event(Event::AzurePartListed {
+            list,
+            part: Box::new(answered(TENANT, Query::Sql, SUB, vec![server(SUB, "shop-sql"), database(SUB, "shop-sql", "orders")])),
+        });
+        r.event(Event::AzureListDone { list });
+        let header = r.sidebar().row_rect(&Row::Section(kvero::sidebar::Section::Azure)).unwrap();
+        r.click(header.x + 30, header.y + header.h / 2, MouseButton::Right);
+        r.menu_pick("Log Analytics workspaces");
+        r.click(header.x + 30, header.y + header.h / 2, MouseButton::Right);
+        r.menu_pick("Group by resource group");
+        for n in
+            [AzNode::Subscription(SUB.into()), AzNode::Group(SUB.into(), "shop".into()), AzNode::Server(SUB.into(), "shop-sql.database.windows.net".into())]
+        {
+            open(&mut r, &n);
+        }
+        s(&mut r, "09-by-group");
+        r.click(header.x + 30, header.y + header.h / 2, MouseButton::Right);
+        s(&mut r, "10-header-menu");
+        azure_long_names(variant, theme, scale);
+    }
+}

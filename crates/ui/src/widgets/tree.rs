@@ -53,6 +53,8 @@ pub struct Node {
     /// A heading that groups its children (Tables, Views): its label quieter and smaller, its
     /// detail a count.
     pub heading: bool,
+    /// Something is wrong with what it says: its icon in the error colour.
+    pub warns: bool,
 }
 
 impl Node {
@@ -67,7 +69,14 @@ impl Node {
             icon: None,
             icon_slot: false,
             heading: false,
+            warns: false,
         }
+    }
+
+    /// With a warning before the label: something is wrong with what it says.
+    pub fn warning(mut self) -> Node {
+        self.warns = true;
+        self.with_icon(Icon::Warning)
     }
 
     /// With `icon` before the label.
@@ -459,7 +468,7 @@ impl Tree {
                     // Icons carry the shape, the text's colour: brighter on the cursor's row.
                     let ink = if lit.focused { t.fg } else { t.fg_muted };
                     if let Some(icon) = n.icon {
-                        icons::draw_in(c, ui, icon, rr, x, ink);
+                        icons::draw_in(c, ui, icon, rr, x, if n.warns { t.error } else { ink });
                     }
                     if n.icon.is_some() || n.icon_slot {
                         x += ui.px(ICON_SIZE + MARK_GAP);

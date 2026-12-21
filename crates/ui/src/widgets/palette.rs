@@ -52,11 +52,14 @@ pub struct PaletteItem {
     /// A short word in a column of its own before the secondary text (a connection's engine).
     /// Items that have one are laid out in columns.
     pub kind: String,
+    /// It cannot be used now, and its secondary text says why: drawn faint. It can be chosen
+    /// all the same, for the caller to say so.
+    pub dim: bool,
 }
 
 impl PaletteItem {
     pub fn new(text: &str, secondary: &str) -> PaletteItem {
-        PaletteItem { text: text.into(), secondary: secondary.into(), color: None, extra: String::new(), tag: None, kind: String::new() }
+        PaletteItem { text: text.into(), secondary: secondary.into(), color: None, extra: String::new(), tag: None, kind: String::new(), dim: false }
     }
 }
 
@@ -121,7 +124,7 @@ fn draw_columns(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &
     }
     // The matched characters are bolder, so wider than the column was measured: the text may
     // take half the gap after it.
-    let marked = Marked { text: &it.text, face: Face::Sans, marks, color: t.fg, mark: t.accent_text };
+    let marked = Marked { text: &it.text, face: Face::Sans, marks, color: if it.dim { t.fg_faint } else { t.fg }, mark: t.accent_text };
     draw_marked(c, ui, (x0 + cols.text, ui.text_y(r, Face::Sans)), marked, cols.tag - cols.text - ui.px(DETAIL_GAP / 2.0));
     if let Some((word, swatch)) = &it.tag {
         chip(c, ui, r, x0 + cols.tag, word, Face::Tiny, *swatch);
@@ -150,7 +153,7 @@ fn draw_item(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &[us
         x = dot(c, ui, r, x, DOT_SIZE, color, true) + ui.px(GAP);
     }
     let ty = ui.text_y(r, face);
-    let marked = Marked { text: &it.text, face, marks, color: t.fg, mark: t.accent_text };
+    let marked = Marked { text: &it.text, face, marks, color: if it.dim { t.fg_faint } else { t.fg }, mark: t.accent_text };
     let text_w = marked_width(ui, &marked).ceil() as i32;
     let tag_w = it.tag.as_ref().map_or(0, |(w, _)| chip_width(ui, w, Face::Tiny) + ui.px(GAP));
     let sec_face = Face::MonoTiny;
@@ -243,14 +246,15 @@ impl Palette {
     }
 
     /// Replaces the items (they arrived late, as a recent list read on a worker); the query
-    /// stays and the highlight stays on its item if it is still there. Items found past their
-    /// line before are dropped: they were the old items'.
+    /// stays and the highlight stays on its item if it is still there, or one with its text (its
+    /// detail changed). Items found past their line before are dropped: they were the old items'.
     pub fn set_items(&mut self, items: Vec<PaletteItem>) {
         let keep = self.current().map(|i| self.items[i].clone());
         self.items = items;
         self.past = None;
         self.rank();
-        if let Some(k) = keep.and_then(|it| self.ranked.iter().position(|(i, _)| self.items[*i] == it)) {
+        let at = |same: &dyn Fn(&PaletteItem) -> bool| self.ranked.iter().position(|(i, _)| same(&self.items[*i]));
+        if let Some(k) = keep.and_then(|it| at(&|i| *i == it).or_else(|| at(&|i| i.text == it.text))) {
             self.rows.cursor = Some(k);
         }
     }
@@ -318,9 +322,15 @@ impl Palette {
                 Some((found_for, found)) if *found_for == q => found.iter().copied().filter(|&i| !lined.get(i).copied().unwrap_or(true)).collect(),
                 _ => Vec::new(),
             };
-            // Ties go to the shorter text, then to the caller's order (recent first): the extra
-            // words' length says nothing about the item.
-            scored.sort_by(|a, b| b.1.cmp(&a.1).then(self.items[a.0].text.len().cmp(&self.items[b.0].text.len())).then(a.0.cmp(&b.0)));
+            // A greyed item comes after all that can be chosen, however well it matches: Enter
+            // takes the first. Ties go to the shorter text, then to the caller's order (recent
+            // first): the extra words' length says nothing about the item.
+            scored.sort_by(|a, b| {
+                (self.items[a.0].dim.cmp(&self.items[b.0].dim))
+                    .then(b.1.cmp(&a.1))
+                    .then(self.items[a.0].text.len().cmp(&self.items[b.0].text.len()))
+                    .then(a.0.cmp(&b.0))
+            });
             scored.truncate(MAX_RESULTS);
             let mut ranked: Vec<(usize, Vec<usize>)> = scored
                 .into_iter()
@@ -479,6 +489,23 @@ mod tests {
     use crate::widgets::MemoryHost;
     use crate::window::{ModifiersState, MouseButton};
     use std::time::Instant;
+
+    /// An item that cannot be chosen comes after those that can, however well it matches: Enter
+    /// takes the first.
+    #[test]
+    fn greyed_items_rank_last() {
+        let (Some(mut text), theme, mut host) = (Text::for_test(14.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let greyed = PaletteItem { dim: true, ..PaletteItem::new("Who runs what", "needs a right") };
+        let mut p = Palette::new(vec![greyed, PaletteItem::new("Slow queries, and who ran them", "")], "");
+        p.set_query("who");
+        let names: Vec<String> = p.results().map(|(it, _)| it.text.clone()).collect();
+        assert_eq!(names, ["Slow queries, and who ran them", "Who runs what"]);
+        let enter = Input::named(NamedKey::Enter, ModifiersState::empty());
+        assert_eq!(p.handle(&mut ui, &mut host, &enter), Reply::Action(PaletteAction::Chosen { index: 1, alt: false }));
+        p.set_query("");
+        assert_eq!(p.results().next().unwrap().0.text, "Who runs what", "without a query the caller's order stays");
+    }
 
     /// Typing ranks; empty keeps the caller's order; keys move; Enter and Ctrl+Enter choose; a
     /// click outside closes.

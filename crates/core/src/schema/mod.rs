@@ -23,6 +23,7 @@ pub use complete::{Candidate, CandidateKind, Completions, KqlCompletions, KqlErr
 pub use statement::{latest_rows, select_first_rows, sql_name};
 
 use crate::driver::{ColumnKind, Engine};
+use crate::query_store;
 
 /// Where tables live. `None` on a level means the connection's current one (PostgreSQL's single
 /// database, MySQL's `USE`d database) or that the engine has no such level (MySQL and SQLite
@@ -283,6 +284,11 @@ pub enum SchemaRequest {
         path: SchemaPath,
         table: String,
     },
+    /// What a SQL Server says of a database's Query Store: whether it records, the server's
+    /// version and what the login may read of it.
+    QueryStore {
+        database: Option<String>,
+    },
 }
 
 /// A loaded level, the answer to a [`SchemaRequest`], which names where it is: the part holds
@@ -296,6 +302,7 @@ pub enum SchemaPart {
     Columns(Vec<ColumnInfo>),
     Routines(Vec<RoutineInfo>),
     TableObjects(TableObjects),
+    QueryStore(Box<query_store::Status>),
 }
 
 impl SchemaPart {
@@ -309,6 +316,7 @@ impl SchemaPart {
                 | (SchemaRequest::Columns { .. }, SchemaPart::Columns(_))
                 | (SchemaRequest::Routines { .. }, SchemaPart::Routines(_))
                 | (SchemaRequest::TableObjects { .. }, SchemaPart::TableObjects(_))
+                | (SchemaRequest::QueryStore { .. }, SchemaPart::QueryStore(_))
         )
     }
 }

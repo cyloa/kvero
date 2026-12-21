@@ -12,6 +12,7 @@ fn question(profile: Option<&str>, kept: bool) -> PromptKind {
     PromptKind::RunScript {
         name: "ACME ERP".into(),
         profile: profile.map(Into::into),
+        scope: None,
         script: "acme-fw".into(),
         command: "~/bin/allow-me --rule kvero".into(),
         kept,

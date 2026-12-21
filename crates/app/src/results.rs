@@ -161,8 +161,8 @@ pub struct ResultKey {
 
 /// What a result came from, and what follows from that: its key, the statement it came from and
 /// the SQL that gives it again, its name on its sub-tab and its place in the editor, the time
-/// range its run was sent with, and whether the tab's profile still connects where it came
-/// from. The tab works it out as the result's columns come, all at once, and works it out again
+/// range its run was sent with, whether the tab's profile still connects where it came from,
+/// and the database its session was in. The tab works it out as the result's columns come, all at once, and works it out again
 /// for the results of a SQL Server batch that turns out to have one statement per result
 /// ([`ResultView::narrow`]).
 pub struct ResultOrigin {
@@ -173,6 +173,7 @@ pub struct ResultOrigin {
     pub source: Option<(Range<usize>, u64)>,
     pub range: Option<RunRange>,
     pub profile: ProfileMark,
+    pub database: Option<String>,
 }
 
 /// One result set of a run, with its grid and the statement that produced it. A fully loaded
@@ -203,6 +204,9 @@ pub struct ResultView {
     /// but a pin or a full export does not run the SQL again then: that would read from the new
     /// place, not the one they came from ([`crate::tab::QueryTab::rerun_of`]).
     pub profile: ProfileMark,
+    /// The database the session was in as the result came, where it said: what a name without
+    /// a database in the statement meant.
+    pub database: Option<String>,
     /// The time range its run was sent with, made absolute (Azure Monitor Logs): a pin or a
     /// full export of the result sends the same one.
     pub range: Option<RunRange>,
@@ -219,7 +223,7 @@ pub struct ResultView {
 impl ResultView {
     /// Result set `set`, which came as `origin` says.
     pub fn new(set: ResultSet, origin: ResultOrigin) -> ResultView {
-        let ResultOrigin { key, sql, rerun, name, source, range, profile } = origin;
+        let ResultOrigin { key, sql, rerun, name, source, range, profile, database } = origin;
         let mut grid = Grid::new();
         // The grid has its own size (`grid_size` in the settings), in the UI's family.
         grid.set_face(Face::Grid);
@@ -237,6 +241,7 @@ impl ResultView {
             filter,
             view: ViewState::default(),
             profile,
+            database,
             range,
             stats: None,
             chart: chart::ChartView::default(),
@@ -249,7 +254,7 @@ impl ResultView {
     /// `origin`, of its own statement, in place of the batch's. It is the same result of the
     /// same run, under the same key.
     pub fn narrow(&mut self, origin: ResultOrigin) {
-        let ResultOrigin { key, sql, rerun, name, source, range, profile } = origin;
+        let ResultOrigin { key, sql, rerun, name, source, range, profile, database } = origin;
         debug_assert_eq!(key, self.key, "the same result, narrowed");
         self.sql = sql;
         self.rerun = rerun;
@@ -257,6 +262,7 @@ impl ResultView {
         self.source = source;
         self.range = range;
         self.profile = profile;
+        self.database = database;
     }
 
     /// What names this result and no other ([`ResultKey`]).
@@ -677,6 +683,7 @@ impl ResultOrigin {
             source: None,
             range: None,
             profile: ProfileMark::Current,
+            database: None,
         }
     }
 }

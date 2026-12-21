@@ -162,6 +162,27 @@ pub fn operation_query(kind: AzureTargetKind, id: &str, window: Option<AbsoluteR
     q
 }
 
+/// The query that finds the calls of a SQL statement in an application's telemetry, by a piece
+/// of its text ([`crate::query_store::fragment`]): which operation sent it, for which signed-in
+/// user, from which role, over the last `ago` (`24h`). The SQL SDKs send the statement's text
+/// only when they are told to; without it this finds nothing. The piece is a string literal,
+/// whatever it holds.
+pub fn dependencies_query(kind: AzureTargetKind, piece: &str, ago: &str) -> String {
+    let piece = string_literal(piece);
+    match kind {
+        AzureTargetKind::App => format!(
+            "dependencies\n| where timestamp > ago({ago})\n| where type contains \"SQL\" and data contains {piece}\n\
+             | summarize calls = count(), avg_ms = avg(duration), max_ms = max(duration), last_call = max(timestamp) \
+             by cloud_RoleName, operation_Name, user_AuthenticatedId, target\n| order by max_ms desc"
+        ),
+        AzureTargetKind::Workspace => format!(
+            "AppDependencies\n| where TimeGenerated > ago({ago})\n| where DependencyType contains \"SQL\" and Data contains {piece}\n\
+             | summarize calls = count(), avg_ms = avg(DurationMs), max_ms = max(DurationMs), last_call = max(TimeGenerated) \
+             by AppRoleName, OperationName, UserAuthenticatedId, Target\n| order by max_ms desc"
+        ),
+    }
+}
+
 /// A query an empty editor offers to start from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Starter {
@@ -490,6 +511,25 @@ mod tests {
 
     /// An App Insights resource offers every starter; a workspace those whose table it has, and
     /// every one while its tables are not known.
+    /// The search for a statement's calls names what each kind of target has, its piece is a
+    /// literal whatever it holds, and it filters on its own time, so the tab's range is not sent.
+    #[test]
+    fn the_calls_of_a_statement_name_what_the_target_has() {
+        for kind in KINDS {
+            let fx = Fixture::of(kind);
+            let table = match kind {
+                AzureTargetKind::App => "dependencies",
+                AzureTargetKind::Workspace => "AppDependencies",
+            };
+            for piece in ["FROM dbo.orders WHERE id =", "it's", "a\\b | take 1"] {
+                let q = dependencies_query(kind, piece, "7d");
+                check(&q, &fx, &[table]);
+                assert!(q.contains(&string_literal(piece)), "{q}");
+                assert!(q.contains(&format!("{} > ago(7d)", time_column(kind))), "{q}");
+            }
+        }
+    }
+
     #[test]
     fn a_workspace_offers_what_it_has() {
         let titles = |v: Vec<&Starter>| v.into_iter().map(|s| s.title).collect::<Vec<_>>();

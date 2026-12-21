@@ -13,6 +13,7 @@
 
 // Azure Monitor Logs: KQL over HTTPS (PLAN-APPINSIGHTS).
 mod azure_logs;
+mod azure_view;
 mod cancel;
 mod catalog;
 mod delivery;
@@ -41,17 +42,18 @@ mod watch;
 
 /// What the connection form's "Find…" lists ([`Command::FindAzureTargets`]).
 pub use azure_logs::{AzureResource, AzureResources};
+pub use azure_view::ListScope;
 pub use history::{History, HistoryEntry, HistoryLimits, HistoryRun, NewHistoryEntry, Source as HistorySource};
 /// The proxy settings of [`EngineOptions::proxy`].
 pub use http::ProxyEnv;
 /// The SSH types that appear in [`PromptKind`] and [`Answer`].
 pub use kvero_ssh::{ChainHop, Destination, HopChain, HostKeyDecision, KeyboardInteractive, LoginTarget, SshEnv, UnknownHostKey};
-pub use local::{LOCAL_CONNECTION_ID, PinColumn, PinInfo, Pinned, local_connection};
+pub use local::{LOCAL_CONNECTION_ID, PinColumn, PinInfo, Pinned, Watched, local_connection};
 pub use prompt::{Answer, PromptKind};
 pub use runtime::{
     Command, Delivery, Engine, EngineOptions, Estimate, Event, ExportId, ExportSource, JobEnd, PinRequest, PinStage, RefreshId, Refusal, RunEvent, RunId,
     SessionId, Split, TabEvent, TabId, TabState, TargetColumn, TemporaryEvent, UploadEvent, UploadId, UploadPrepared, UploadSource, UploadSpec, UploadStage,
-    Uploaded, Wake,
+    Uploaded, Wake, WatchEnd, WatchEvent, WatchId, WatchRequest,
 };
 pub use script::{ScriptEvent, ScriptReason};
 pub use session::{SessionInfo, SignedIn, TxState};

@@ -2,15 +2,16 @@
 //! and the Ctrl+R search.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use kvero_core::driver::RunRange;
-use kvero_engine::{History, HistoryLimits, LOCAL_CONNECTION_ID};
+use kvero_engine::{History, HistoryLimits};
 use kvero_ui::widgets::{Host, Reply};
 
+use crate::azure_tree::TreeAsk;
 use crate::history::{HistoryView, one_line};
 use crate::keymap::Focus;
-use crate::sidebar::{HistoryLine, Row, SideAction};
+use crate::sidebar::{AzNode, AzRow, HistoryLine, Row, SideAction, View};
 use crate::tab::TabKind;
 
 use super::{AppState, Modal};
@@ -83,8 +84,31 @@ impl SideHistory {
 
 impl AppState {
     pub(super) fn rebuild_sidebar(&mut self) {
+        let cloud = kvero_core::config::Cloud::Global;
+        self.sidebar.set_azure_set_up(self.conns.azure(cloud).is_some());
+        // The Azure view's tree, only while it shows: its rows are made for what is open.
+        if self.sidebar.view() == View::Azure
+            && let Some(a) = self.conns.azure(cloud)
+        {
+            let running = self.azure.running(cloud);
+            let sidebar = &self.sidebar;
+            let open = |n: &AzNode| sidebar.is_open(n);
+            let ask = TreeAsk {
+                cfg: self.conns.file.azure(cloud),
+                listing: running,
+                failed: self.azure.failed_of(cloud),
+                open: &open,
+                filter: sidebar.filter(),
+                now: self.wall(),
+                profiles: self.conns.profiles(),
+                show: self.azure.show,
+            };
+            let tree = crate::azure_tree::build(a, &ask);
+            let at = a.listing.oldest(None).map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+            self.sidebar.set_azure(tree.rows, tree.notes, running, at);
+        }
         let history = self.history.path().map(|_| self.side_history.lines());
-        self.sidebar.rebuild(self.conns.list(), self.pins.list(), self.pins.under_way(), history);
+        self.sidebar.rebuild(self.conns.profiles(), self.pins.list(), self.pins.under_way(), history);
     }
 
     /// The sidebar's history is the active connection's, as of the last run: read again when the
@@ -118,21 +142,38 @@ impl AppState {
     fn side_action(&mut self, host: &mut dyn Host, a: SideAction, now: Instant) {
         match a {
             SideAction::Activate(Row::Conn { id, .. }, alt) => self.open_connection(host, &id, alt),
+            SideAction::Activate(Row::Button(crate::sidebar::Button::UseAzureCli), _) => self.use_azure_cli(host, kvero_core::config::Cloud::Global, now),
+            SideAction::Activate(Row::Button(crate::sidebar::Button::CopySignIn), _) => self.azure_sign_in(host, now),
             SideAction::Activate(Row::Local, _) => {
                 self.local_tab(host);
             }
             SideAction::Activate(Row::Pin(name), _) if self.pins.get(&name).is_none() => {
                 self.note(format!("{name} is still being pinned"), false, now);
             }
+            SideAction::Activate(Row::Pin(name), _) if self.pins.get(&name).is_some_and(|p| p.watch.is_some()) => self.open_who_ran(host, &name, now),
             SideAction::Activate(Row::Pin(name), _) => self.query_pin(host, &name),
             SideAction::Activate(Row::History(id), new_tab) => self.side_history_chosen(host, id, new_tab, now),
             SideAction::Delete(Row::Conn { id, .. }) => self.confirm_delete(host, &id),
             SideAction::Delete(Row::Pin(name)) if self.pins.is_pinning(&name) => self.cancel_pin(&name),
             SideAction::Delete(Row::Pin(name)) => self.confirm_drop(host, &name),
             SideAction::Edit(Row::Conn { id, .. }) => self.edit_connection(host, &id, false),
-            SideAction::Tree(a) => self.tree_action(host, a),
+            SideAction::Tree(a) => self.tree_action(host, a, now),
             SideAction::LoadSchema => self.load_schema_roots(true),
-            SideAction::Folded => self.touched(),
+            SideAction::Activate(Row::Az(AzRow { node: AzNode::Resource(id), .. }), alt) => self.open_connection(host, &id, alt),
+            SideAction::Folded => {
+                self.touched();
+                // The tree's rows under a header are made once it opens.
+                if self.sidebar.view() == View::Azure {
+                    if let Some(node) = self.sidebar.take_opened() {
+                        self.azure_opened(&node);
+                    }
+                    self.rebuild_sidebar();
+                }
+            }
+            SideAction::Refresh(Row::Az(r)) => self.refresh_azure(Some(&r.node)),
+            SideAction::Refresh(_) => self.refresh_azure(None),
+            SideAction::StopListing => self.stop_azure(host, now),
+            SideAction::Filter => self.rebuild_sidebar(),
             SideAction::Menu(row, at) => self.side_menu(row, at),
             _ => {}
         }
@@ -174,8 +215,7 @@ impl AppState {
     /// that tab's ([`AppState::range_from_history`]).
     pub(super) fn history_chosen(&mut self, host: &mut dyn Host, sql: &str, connection: &str, range: Option<RunRange>, new_tab: bool, now: Instant) {
         let tab = if new_tab {
-            let conn = if connection == LOCAL_CONNECTION_ID { Some(kvero_engine::local_connection()) } else { self.conns.get(connection) };
-            let conn = conn.unwrap_or_else(|| self.tabs.active().connection().clone());
+            let conn = self.conns.standing_for(connection).unwrap_or_else(|| self.tabs.active().connection().clone());
             let t = self.open_tab(TabKind::User { proposed: false }, conn, super::tabs::Place::Beside);
             t.editor.set_text(sql);
             let end = t.editor.field().end();

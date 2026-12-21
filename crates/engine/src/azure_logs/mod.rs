@@ -31,6 +31,7 @@
 //!   the session went with it.
 
 mod errors;
+pub(crate) mod graph;
 mod parse;
 mod schema;
 // The targets the account can read, for the connection form's "Find…".

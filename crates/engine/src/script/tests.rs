@@ -335,7 +335,7 @@ impl Asked {
 
 /// A connect context over `dir`, with `scripts` and `ssh` profiles and nothing to connect to,
 /// whose questions are answered "Run".
-fn ctx(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> ConnectCtx {
+pub(crate) fn ctx(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> ConnectCtx {
     asking(dir, scripts, ssh).0
 }
 
@@ -378,6 +378,8 @@ fn asking(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> (ConnectCtx
         proxy: Arc::new(crate::http::ProxyEnv::none()),
         scripts,
         script_runs: Arc::new(ScriptRuns::new(None, crate::runtime::script_env(dir), Some(dir.join("state").join("trusted-scripts")))),
+        script_scopes: Arc::default(),
+        graph: Arc::default(),
     };
     (ctx, asked)
 }
@@ -630,7 +632,7 @@ async fn connects_that_fail_together_run_the_script_once() {
 /// What a question whether a script may run asks: for whom, which script, its command line, and
 /// whether the answer is kept.
 fn question(k: &PromptKind) -> (String, Option<String>, String, String, bool) {
-    let PromptKind::RunScript { name, profile, script, command, kept } = k else { panic!("{k:?}") };
+    let PromptKind::RunScript { name, profile, script, command, kept, .. } = k else { panic!("{k:?}") };
     (name.clone(), profile.clone(), script.clone(), command.clone(), *kept)
 }
 
@@ -800,4 +802,43 @@ fn needs_omits_empty_connection_id() {
     ctx.purpose = ConnectFor::Test { saved: None, password: None };
     let got = needs(&ctx, &conn).unwrap();
     assert!(matches!(&got[0].owner, Owner::Connection { id: None, .. }));
+}
+
+/// PLAN-AZURE-VIEW section 7: a script the Azure view set on a subscription is asked about once
+/// for the subscription and kept for it, so another server's database does not ask; but its
+/// `first` run is shared only by the databases of one server, since it opens each server's
+/// firewall. A profile with the same script keeps its own question.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_built_connection_is_let_run_where_its_script_was_set() {
+    use kvero_core::config::azure::ScriptScope;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let (mut ctx, asked) = asking(dir.path(), vec![logging("fw", &log, ScriptWhen::First)], Vec::new());
+    let scope = ScriptScope { key: "azure:global:sub-1".into(), label: "the SQL databases of the subscription Contoso Prod".into() };
+    let db = |id: &str, name: &str, host: &str| {
+        let mut c = Connection::new(Engine::Mssql);
+        (c.id, c.name, c.host, c.before) = (id.into(), name.into(), Some(host.into()), Some("fw".into()));
+        c
+    };
+    let orders = db("az:orders", "shop-sql/orders", "shop-sql.database.windows.net");
+    let stock = db("az:stock", "shop-sql/stock", "shop-sql.database.windows.net");
+    let crm = db("az:crm", "crm-sql/crm", "crm-sql.database.windows.net");
+    ctx.script_scopes = Arc::new([&orders, &stock, &crm].iter().map(|c| (c.id.clone(), scope.clone())).collect());
+
+    before(&ctx, &orders, &mut |_| {}).await.unwrap();
+    let PromptKind::RunScript { name, scope: said, .. } = &asked.questions()[0] else { panic!() };
+    assert_eq!((name.as_str(), said.as_deref()), ("shop-sql/orders", Some(scope.label.as_str())));
+    before(&ctx, &stock, &mut |_| {}).await.unwrap();
+    assert_eq!(lines(&log).len(), 1, "the same server: its run is shared");
+    before(&ctx, &crm, &mut |_| {}).await.unwrap();
+    assert_eq!(lines(&log).len(), 2, "another server runs it for itself");
+    assert_eq!(asked.questions().len(), 1, "the subscription was let run once");
+    let record = std::fs::read_to_string(dir.path().join("state").join("trusted-scripts")).unwrap();
+    assert!(record.starts_with("azure azure:global:sub-1 fw "), "{record}");
+
+    // A profile naming the script is asked about for itself.
+    let profile = connection(Some("fw"), None);
+    before(&ctx, &profile, &mut |_| {}).await.unwrap();
+    assert_eq!(asked.questions().len(), 2);
 }

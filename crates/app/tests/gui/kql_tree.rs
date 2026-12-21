@@ -65,4 +65,14 @@ fn a_table_shows_its_latest_rows_and_a_column_what_it_holds() {
     r.pass(Duration::from_millis(600));
     r.wake(due.max(r.now()));
     assert_eq!(r.tooltip(), Some("TimeGenerated · datetime\nDate and time when request processing started."));
+
+    // With the sidebar folded away the editor is there, and no row of the tree speaks.
+    r.send(Input::PointerMove { x: 900.0, y: 400.0 });
+    r.chord("b", M::CONTROL);
+    r.draw();
+    r.send(Input::PointerMove { x: f64::from(x), y: f64::from(y + 2) });
+    let due = r.wake_deadline();
+    r.pass(Duration::from_millis(600));
+    r.wake(due.unwrap_or(r.now()).max(r.now()));
+    assert_eq!(r.tooltip(), None);
 }

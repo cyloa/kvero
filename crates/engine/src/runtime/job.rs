@@ -42,7 +42,8 @@ enum Step {
     /// It waits for its turn, or works between the steps below: a cancel only marks it.
     #[default]
     Waiting,
-    /// Its session is being opened ([`Ticket::open`]); this gives the opening up.
+    /// Its session is being opened ([`Ticket::open`]), or it waits for its next time
+    /// ([`Ticket::wait_until`]); this gives that up.
     Connecting(Rc<Notify>),
     /// It works on its session ([`Ticket::running`]); this interrupts what it sent.
     Running(CancelHandle),
@@ -105,6 +106,14 @@ impl Ticket {
             () = abort.notified() => None,
             r = open => Some(r),
         }
+    }
+
+    /// Waits until `at`, unless the command is cancelled before: [`Halt::Cancelled`] then.
+    pub(super) async fn wait_until(&self, at: Instant) -> Result<(), Halt> {
+        self.check()?;
+        let woken = self.open(tokio::time::sleep_until(at.into())).await;
+        woken.ok_or(Halt::Cancelled)?;
+        self.check()
     }
 
     /// The command works on a session that `cancel` interrupts, until the guard is dropped.

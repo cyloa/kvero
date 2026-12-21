@@ -152,8 +152,8 @@ impl HistoryView {
         for (i, (e, (text, was_cut))) in lines.into_iter().enumerate() {
             let mut sec = Vec::new();
             if all {
-                // Local's profile comes from `get` as the others' do.
-                sec.push(conns.get(&e.connection).map_or_else(|| e.connection.clone(), |c| c.name));
+                // Local's profile comes from there as the others' do.
+                sec.push(conns.standing_for(&e.connection).map_or_else(|| e.connection.clone(), |c| c.name));
             }
             // The client's SQL says so: run from its card, edited, under a grant, or rejected.
             let source = match e.source {
