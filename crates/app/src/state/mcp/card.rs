@@ -227,6 +227,11 @@ impl AppState {
     }
 }
 
+/// On the card of a request that runs on a login nothing shows to only read
+/// ([`Connection::mcp_every_run_asks`]).
+const ENTRA_WARNING: &str = "This login uses Entra ID and may be able to write through a group, which Kvero cannot check. \
+    A rollback does not undo everything on SQL Server: read the SQL before you approve it.";
+
 /// Where a request runs, as its card takes it.
 struct On {
     /// The profile as grants take it: production while its MCP tab works on a session opened
@@ -289,6 +294,9 @@ fn request_card(p: &Pending, on: On, place: (usize, usize), theme: &Theme, now: 
         _ => verdict.detail.push_str(", each read-only and rolled back"),
     }
     card.verdict = Some(verdict);
+    if conn.mcp_every_run_asks() {
+        card.warnings.push(ENTRA_WARNING.into());
+    }
     if !p.note.trim().is_empty() {
         card.note = Some(p.note.trim().to_string());
         card.note_label = "The client's note".into();
@@ -311,6 +319,8 @@ fn request_card(p: &Pending, on: On, place: (usize, usize), theme: &Theme, now: 
     card.position = Some((i, waiting));
     card.hint = Some(if grants_allowed(&conn) {
         format!("Grants run later requests of this session without a card, at most {GRANT_RATE} a minute.")
+    } else if conn.mcp_every_run_asks() {
+        "Every request on this connection gets a card: it signs in with Entra ID.".to_string()
     } else {
         "Every request on this connection gets a card: grants exist on dev and staging only.".to_string()
     });

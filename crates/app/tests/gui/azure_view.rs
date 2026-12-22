@@ -1153,11 +1153,10 @@ fn a_second_menu_says_what_is_inherited_and_goes_back() {
     assert_eq!(r.menu_lit().as_deref(), Some("MCP for the whole account ▸"));
 }
 
-/// SQL databases of the view sign in with Entra ID, so MCP clients never run on them: the MCP menu
-/// and the row's tooltip say so where the level is set, and an App Insights resource runs as it is
-/// set.
+/// SQL databases of the view sign in with Entra ID, so every MCP run on them asks: the MCP menu and
+/// the row's tooltip say so where the level is set, and not for an App Insights resource.
 #[test]
-fn the_view_says_that_sql_databases_run_nothing_over_mcp() {
+fn the_view_says_that_sql_databases_have_no_grants() {
     let file = format!("{SET_UP}mcp = \"run\"\nmcp_tenants = [\"{TENANT}\"]\n");
     let Some(mut r) = Rig::builder().connections(&file).scripted() else { return };
     r.chord("m", M::CONTROL | M::SHIFT);
@@ -1170,7 +1169,7 @@ fn the_view_says_that_sql_databases_run_nothing_over_mcp() {
     }
     let (app, db) = (AzNode::Resource(APP_CONN.into()), AzNode::Resource(db_id(&r, "shop-sql/orders")));
     let says = |r: &Rig, n: &AzNode| look(r, n).tip.unwrap().lines().find(|l| l.starts_with("MCP: ")).unwrap().to_string();
-    assert_eq!(says(&r, &db), "MCP: run, from the whole account, but as schema: it signs in with Entra ID");
+    assert_eq!(says(&r, &db), "MCP: run, from the whole account; every run asks, without grants");
     assert_eq!(says(&r, &app), "MCP: run, from the whole account");
 
     let mut run_says = |n: Option<&AzNode>| {
@@ -1185,10 +1184,10 @@ fn the_view_says_that_sql_databases_run_nothing_over_mcp() {
         why
     };
     for sql in [&server, &db] {
-        assert_eq!(run_says(Some(sql)), "as schema: SQL databases sign in with Entra ID");
+        assert_eq!(run_says(Some(sql)), "also explain and run, each approved here, without grants");
     }
     for wide in [Some(&sub), None] {
-        assert_eq!(run_says(wide), "also explain and run, each approved here; SQL databases as schema");
+        assert_eq!(run_says(wide), "also explain and run, each approved here; no grants on SQL databases");
     }
     assert_eq!(run_says(Some(&app)), "also explain and run, each approved here");
 }

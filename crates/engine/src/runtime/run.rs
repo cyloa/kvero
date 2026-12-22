@@ -16,7 +16,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use kvero_core::assist::check::{self, Purpose};
-use kvero_core::assist::refusal;
 use kvero_core::config::{Connection, Env};
 use kvero_core::driver::{DbError, Engine, Message, RangeAsk, RunRange, Sink, SqlPosition, Stage, Summary};
 use kvero_core::sql::{Batch, ClientCommand};
@@ -26,7 +25,6 @@ use super::grid::{GridLimits, GridSink, PageEnd};
 use super::job::{Halt, Ticket};
 use super::protocol::{Delivery, RunEvent, RunId, Split};
 use super::tab::{Seat, Tab, Told};
-use crate::driver::Rights;
 use crate::history::{Ran, Recorder, Source};
 use crate::session::DriverSession;
 
@@ -312,7 +310,8 @@ impl Core {
             Ok(statements) => match self
                 .on_session_state(tab, seat, ticket, async |s, state| {
                     // SQL Server's sessions for the client are not read-only on the server: only a
-                    // login that is shown to do no more than read runs anything of the client's.
+                    // login that is shown to do no more than read runs anything of the client's, but
+                    // for what the user approved for an Entra login ([`crate::driver::Rights::refuse`]).
                     // Asked before each run, as its rights may have changed since the last one; a
                     // right it gets after the answer is missed by every batch of this run.
                     if matches!(plan.kind, Kind::Client { .. }) {
@@ -321,16 +320,14 @@ impl Core {
                         if ticket.cancelled() {
                             return Err(Stop::Cancelled);
                         }
-                        match rights.map_err(Stop::Failed)? {
-                            Rights::ReadOnly => {}
-                            Rights::Writes => return Err(Stop::Refused(refusal::RIGHTS)),
+                        if let Some((why, note)) = rights.map_err(Stop::Failed)?.refuse(plan.source) {
                             // The user reads the reason in the tab: it can hold what the server
                             // said, which the client is not told.
-                            Rights::Unknown { why, note } => {
+                            if let Some(note) = note {
                                 let text = format!("Nothing ran: what the login can do could not be established ({note}).");
                                 tab.run_event(plan.run, RunEvent::Message(Message::warning(text)));
-                                return Err(Stop::Refused(why));
                             }
+                            return Err(Stop::Refused(why));
                         }
                     }
                     if let Some(text) = state.lost_note() {

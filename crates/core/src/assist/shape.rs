@@ -24,12 +24,11 @@ pub const LISTING_PAGE: usize = 500;
 /// hundred tokens, and a page stays well under 25,000, a usual limit for one tool answer.
 pub const DETAIL_PAGE: usize = 15;
 
-/// The connections the client sees: every profile not set to `off`, in the file's order, each with
-/// the level in effect ([`Connection::mcp_level`]).
+/// The connections the client sees: every profile not set to `off`, in the file's order.
 pub fn connections(list: &[Connection]) -> Vec<ConnectionEntry> {
     list.iter()
         .filter(|c| c.mcp != McpAccess::Off)
-        .map(|c| ConnectionEntry { name: Ident::profile_name(c), engine: c.engine.key(), env: c.env.map(|e| e.key()), access: c.mcp_level().key() })
+        .map(|c| ConnectionEntry { name: Ident::profile_name(c), engine: c.engine.key(), env: c.env.map(|e| e.key()), access: c.mcp.key() })
         .collect()
 }
 
@@ -482,7 +481,6 @@ pub fn plan_within(engine: Engine, limit: &SchemaLimit, sql: &str, edit_kept: bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::DbAuth;
     use crate::driver::Engine;
     use crate::schema::{ColumnExtra, ForeignKey, IndexInfo, TableExtra};
 
@@ -500,15 +498,6 @@ mod tests {
         let entries = connections(&list);
         let shown: Vec<(&str, &str)> = entries.iter().map(|e| (e.name.as_str(), e.access)).collect();
         assert_eq!(shown, [("shop", "schema"), ("Shop dev", "run")]);
-        // An Entra ID login on SQL Server never runs, whatever its level says; one on Azure Monitor
-        // Logs does, and so does another login on SQL Server.
-        let on = |engine, auth| Connection { engine, auth, ..conn("c", McpAccess::Run) };
-        let access = |c| connections(&[c])[0].access;
-        assert_eq!(access(on(Engine::Mssql, DbAuth::EntraCli)), "schema");
-        assert_eq!(access(on(Engine::Mssql, DbAuth::EntraToken)), "schema");
-        assert_eq!(access(on(Engine::Mssql, DbAuth::Sql)), "run");
-        assert_eq!(access(on(Engine::Mssql, DbAuth::Windows)), "run");
-        assert_eq!(access(on(Engine::AzureLogs, DbAuth::EntraCli)), "run");
         assert_eq!(find_connection(&list, "ACME prod"), None, "off is not there at all");
         assert_eq!(find_connection(&list, "id-ACME prod"), None);
         assert_eq!(find_connection(&list, "shop").unwrap().name, "shop");

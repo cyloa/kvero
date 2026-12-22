@@ -135,7 +135,9 @@ not react to a key: the key brings it into view first.
 
 On `dev` and `staging` connections, the card offers an option to allow read-only runs for the
 remainder of the client session or for 15 minutes (rate-limited to 60 runs per minute). On `prod`
-and connections without an environment, every run requires individual approval.
+and connections without an environment, every run requires individual approval. So it does on a SQL
+Server connection that signs in with Microsoft Entra ID, whatever its environment: its card warns that
+the login may be able to write (see [below](#execution-and-data-isolation)).
 
 A grant is for the connection as it was when you gave it. It ends, and later runs get a card again,
 when the profile's target, account or an SSH host on the way changes, when its environment is no
@@ -185,12 +187,12 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
 - On engines that support it (PostgreSQL and MySQL), each statement is verified as a single
   statement via server-side prepare.
 - Queries execute inside a read-only transaction that is always rolled back.
-- On SQL Server, `run` and `explain` need a login that is seen to only read, because
-  `BEGIN TRAN ... ROLLBACK` does not undo all side effects. Kvero asks the server before each
-  request. Nothing runs when the login can write, when that cannot be established, or when the
-  check fails or takes longer than 30 seconds. The client is told which of these it was. If nothing
-  could be established, the MCP tab shows where and why, with the server's own words if there were
-  any.
+- On SQL Server, `run` and `explain` need a login that is seen to only read, because `BEGIN TRAN ...
+  ROLLBACK` does not undo all side effects. Kvero asks the server before each request. Nothing runs
+  when the login can write, when that cannot be established (but for the one case of Entra logins
+  below), or when the check fails or takes longer than 30 seconds. The client is told which of these
+  it was. If nothing could be established, the MCP tab shows where and why, with the server's own
+  words if there were any.
   - **The login can write:** it has a permission, role or ownership beyond reading, connecting and
     viewing definitions or state, on the server or in any database it can open. On Azure SQL
     Database only the connection's own database is asked. Kvero knows the permissions that only
@@ -198,11 +200,6 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
     `db_datawriter`, is enough, whatever is denied beside it. A permission granted on a table,
     column or schema does not count when a `DENY` takes it back.
   - **It cannot be established:** the login may have rights that Kvero is not shown. That holds for
-    - every Microsoft Entra login, since how rights through its groups show is not documented.
-      Kvero does not ask the server or you then: it refuses `run` and `explain` as they come, and
-      `list_connections` shows the connection with access `schema`. That holds for every SQL
-      database the Azure view lists. A SQL database in Fabric has no other logins, so MCP runs do
-      not work there;
     - a Windows login that SQL Server lists any Windows group for. Windows puts every user in
       some, so expect this for most;
     - a login denied `VIEW DEFINITION` on anything, or reading the system catalog
@@ -211,6 +208,16 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
       shown can still let it in, so that the one it uses is read-only is not enough;
     - a user of a contained database that has no login;
     - a connection to `master` on Azure SQL Database.
+  - **An Entra login is yours to decide:** how rights through its groups show is not documented, so
+    no Microsoft Entra login is ever shown to only read. When the check finds nothing that writes, and
+    the groups are all that is open, a request runs if you approved it on its card or edited it
+    there. The card says that the login may be able to write, and there are no grants. The checks of
+    the statement hold as anywhere: what Kvero recognizes as a write is refused before it gets a
+    card. What is left is a side effect it does not recognize, such as that of a function of your
+    own, with a right the login has through a group. This holds for every SQL database the Azure
+    view lists, and for SQL databases in Fabric, which have no other logins. An Entra login that is
+    found to write, such as the server's Entra admin, or that one of the points above applies to, is
+    refused.
   - **What the check leaves out:** `tempdb`; a database the login cannot open, for example one that
     is offline, being restored or a mirror; `EXECUTE` on a type or an XML schema; and what `public`
     and `guest` may do with SQL Server's own objects, where a permission somebody granted looks
@@ -223,7 +230,8 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
   - The check is tested with SQL logins on SQL Server 2017, 2019, 2022 and 2025. What it asks of
     Azure SQL Database, Managed Instance, older servers and Windows or Entra logins follows
     Microsoft's documentation and has not been tried on real ones.
-  - Use a SQL login with `db_datareader` in the databases it needs, and `SHOWPLAN` for `explain`.
+  - Best is a SQL login with `db_datareader` in the databases it needs, and `SHOWPLAN` for `explain`.
+    An Entra login needs the same rights.
 - MCP tabs never prompt to approve pre-connect scripts; if a connection or its SSH profile uses a
   `before` script that has not been approved yet, the MCP connect fails until you open and approve
   it once in Kvero (see [`scripts.md`](scripts.md)). The same holds for an Azure CLI named in

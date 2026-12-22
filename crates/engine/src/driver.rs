@@ -25,11 +25,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kvero_core::assist::refusal;
 use kvero_core::assist::shape::PlanStep;
 use kvero_core::driver::{AbsoluteRange, CancelHandle, Column, DbError, Engine, Flow, FromSchema, Message, RunNote, Sink, Stage, Summary};
 use kvero_core::result::Chunk;
 
 use crate::cancel::{Stall, Watching};
+use crate::history::Source;
 use crate::session::{SessionInfo, SessionLimits, TxState};
 
 /// An open database session of one engine.
@@ -191,17 +193,38 @@ pub trait Driver {
     }
 }
 
-/// What the login of a session that runs the client's SQL can do ([`Driver::rights`]). Only the
-/// first lets anything of the client's run.
+/// What the login of a session that runs the client's SQL can do ([`Driver::rights`]), and with it
+/// what of the client's runs ([`Rights::refuse`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Rights {
     /// Nothing but read, as far as the check looks.
     ReadOnly,
     /// It holds a right that changes something.
     Writes,
+    /// All that the check is told of only reads, but a Microsoft Entra login may have more through
+    /// a group, which it is not told of. `note` is as for `Unknown`.
+    Grouped { note: String },
     /// Neither is established: `why` is what the client is told ([`kvero_core::assist::refusal`]),
     /// and `note` what the user can read of it, which may hold the server's own words.
     Unknown { why: &'static str, note: String },
+}
+
+impl Rights {
+    /// Why a run of the client's that came by `source` does not run with these rights, if it does
+    /// not: what the client is told, and what the user can read of it where there is more to say.
+    ///
+    /// [`Rights::Grouped`] is for the user to decide, run by run: only what they approved on its
+    /// card, which says that the login may write, or edited and ran themselves goes on. A grant
+    /// does not cover it, and the app gives none there.
+    pub fn refuse(self, source: Source) -> Option<(&'static str, Option<String>)> {
+        match self {
+            Rights::ReadOnly => None,
+            Rights::Grouped { .. } if matches!(source, Source::McpApproved | Source::McpEdited) => None,
+            Rights::Grouped { note } => Some((refusal::RIGHTS_UNKNOWN, Some(note))),
+            Rights::Writes => Some((refusal::RIGHTS, None)),
+            Rights::Unknown { why, note } => Some((why, Some(note))),
+        }
+    }
 }
 
 /// What [`Driver::load_in`] sends, piece by piece.
@@ -522,6 +545,24 @@ mod tests {
     use crate::delivery::ResultWriter;
     use kvero_core::driver::{ColumnKind, Engine, MessageLevel};
     use kvero_core::result::ChunkBuilder;
+
+    /// Only a login that is shown to read runs whatever comes. One that may be in a group runs what
+    /// the user let run by itself; a login that writes, or of which nothing is established, runs
+    /// nothing, also when the user approved it.
+    #[test]
+    fn what_the_user_approves_runs_on_a_login_that_may_be_in_a_group() {
+        let approved = [Source::McpApproved, Source::McpEdited];
+        for source in [Source::User, Source::McpApproved, Source::McpEdited, Source::McpGranted, Source::McpRejected] {
+            let note = || "the server: because".to_string();
+            assert_eq!(Rights::ReadOnly.refuse(source), None);
+            let grouped = (!approved.contains(&source)).then(|| (refusal::RIGHTS_UNKNOWN, Some(note())));
+            assert_eq!(Rights::Grouped { note: note() }.refuse(source), grouped, "{source:?}");
+            assert_eq!(Rights::Writes.refuse(source), Some((refusal::RIGHTS, None)), "{source:?}");
+            for why in [refusal::RIGHTS_UNKNOWN, refusal::RIGHTS_UNANSWERED, refusal::RIGHTS_LATE] {
+                assert_eq!(Rights::Unknown { why, note: note() }.refuse(source), Some((why, Some(note()))), "{source:?}");
+            }
+        }
+    }
 
     /// What reached the sink; with `stop`, it stops the first result at its first rows.
     #[derive(Default)]

@@ -6,6 +6,10 @@ use super::*;
 const REPLICA: &str = "[[connection]]\nid = \"dev\"\nname = \"ACME ERP reporting\"\nengine = \"postgres\"\nenv = \"dev\"\nhost = \"db.acme.example\"\n\
 user = \"report\"\ndatabase = \"erp\"\nmcp = \"run\"\n";
 
+/// A SQL Server login with Entra ID, whose card has a warning and no grants.
+const ENTRA: &str = "[[connection]]\nid = \"az\"\nname = \"ACME ERP reporting\"\nengine = \"mssql\"\nenv = \"dev\"\n\
+host = \"acme.database.windows.net\"\nauth = \"entra-cli\"\ndatabase = \"erp\"\nmcp = \"run\"\n";
+
 /// The smallest window the app allows, and a usual one.
 const SIZES: [(u32, u32); 2] = [(480, 300), (1200, 800)];
 
@@ -21,7 +25,12 @@ fn long_sql() -> String {
 
 /// The card of a run of `sql` with `note`, open in a window of `size`.
 fn card_rig(size: (u32, u32), sql: &str, note: &str) -> Option<Rig> {
-    let mut r = Rig::builder().connections(REPLICA).window(size.0, size.1).mcp("/home/me/shop").mcp_client("claude-code").scripted()?;
+    card_rig_on(REPLICA, size, sql, note)
+}
+
+/// [`card_rig`], on the connection of `file`.
+fn card_rig_on(file: &str, size: (u32, u32), sql: &str, note: &str) -> Option<Rig> {
+    let mut r = Rig::builder().connections(file).window(size.0, size.1).mcp("/home/me/shop").mcp_client("claude-code").scripted()?;
     r.request(Request::Run { connection: "ACME ERP reporting".into(), sql: sql.into(), note: note.into(), timespan: None });
     r.open_card();
     Some(r)
@@ -29,6 +38,20 @@ fn card_rig(size: (u32, u32), sql: &str, note: &str) -> Option<Rig> {
 
 fn wheel(r: &mut Rig, y: f32) {
     r.send(Input::WheelLines { x: 0.0, y, mods: NONE });
+}
+
+/// The warning of an Entra login takes no room from what the user decides by: the SQL and the
+/// reason field show below it, in the smallest window too.
+#[test]
+fn the_warning_of_an_entra_login_leaves_the_sql_in_view() {
+    for size in SIZES {
+        for (sql, note) in [("SELECT 1".to_string(), String::new()), (long_sql(), long_note())] {
+            let Some(r) = card_rig_on(ENTRA, size, &sql, &note) else { return };
+            let c = &r.card().unwrap().card;
+            assert_eq!(c.warnings.len(), 1);
+            assert!(c.decision_shows(), "{size:?}");
+        }
+    }
 }
 
 /// Whatever the client wrote, the card opens with rows of the SQL, the reason field and both
@@ -164,15 +187,16 @@ fn mcp_card_snapshots() {
     let parts = "SELECT count(*) FROM orders; SELECT count(*) FROM customers;\nSELECT max(day)\n  FROM orders;";
     let many = format!("{}\n{}", "SELECT 1; ".repeat(9), "SELECT 2; ".repeat(3));
     for size in SIZES.into_iter().chain([(700, 480)]) {
-        for (what, sql, note) in [
-            ("short", two, short),
-            ("parts", parts, short),
-            ("many", &many, short),
-            ("long-note", two, &long_note()),
-            ("long-sql", &long_sql(), short),
-            ("long-both", &long_sql(), &long_note()),
+        for (what, file, sql, note) in [
+            ("short", REPLICA, two, short),
+            ("parts", REPLICA, parts, short),
+            ("many", REPLICA, &many, short),
+            ("long-note", REPLICA, two, &long_note()),
+            ("long-sql", REPLICA, &long_sql(), short),
+            ("long-both", REPLICA, &long_sql(), &long_note()),
+            ("entra", ENTRA, two, short),
         ] {
-            let Some(mut r) = card_rig(size, sql, note) else { return };
+            let Some(mut r) = card_rig_on(file, size, sql, note) else { return };
             r.wait_armed();
             r.draw();
             r.snap(&format!("mcp-card-{what}-{}", size.0));

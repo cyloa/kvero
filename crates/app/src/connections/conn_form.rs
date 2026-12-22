@@ -97,7 +97,8 @@ fn id_where(target: AzureTargetKind) -> &'static str {
 }
 
 /// Said under the MCP choice `run` for a SQL Server login with Entra ID.
-const MCP_ENTRA_NOTE: &str = "as schema: an Entra ID login never runs over MCP; a SQL login that can only read does";
+const MCP_ENTRA_NOTE: &str = "An Entra ID login may be able to write through a group, which Kvero cannot check: every MCP run asks you, \
+    and there are no grants. A SQL login that can only read can have them.";
 
 /// Said under the MCP choice when a connection is first opened to the client.
 pub const MCP_SETUP_NOTE: &str = "An MCP client needs the setup of `kvero mcp --print-config` once; \
@@ -779,20 +780,18 @@ impl ConnForm {
         self.mcp_note();
     }
 
-    /// The note under the MCP choice, by what counts most: that the login chosen in the form never
-    /// runs ([`Connection::mcp_level`]), why the engine refused the saved one, or what is left to
-    /// set up.
+    /// The note under the MCP choice: why the engine refused the login; else that every run on it
+    /// asks ([`Connection::mcp_every_run_asks`]), and what is left to set up.
     fn mcp_note(&mut self) {
         let i = self.fields.mcp.field();
-        if self.draft.mcp_level() != self.draft.mcp {
-            return self.dialog.form.set_message(i, Some(MCP_ENTRA_NOTE), true);
-        }
         if let Some(why) = self.mcp_problem.as_deref().filter(|_| self.draft.mcp == McpAccess::Run) {
             let why = format!("MCP runs are refused here: {why}");
             return self.dialog.form.set_message(i, Some(&why), true);
         }
-        let note = (self.draft.mcp != McpAccess::Off && self.mcp_before == McpAccess::Off).then_some(MCP_SETUP_NOTE);
-        self.dialog.form.set_message(i, note, false);
+        let asks = (self.draft.mcp == McpAccess::Run && self.draft.mcp_every_run_asks()).then_some(MCP_ENTRA_NOTE);
+        let setup = (self.draft.mcp != McpAccess::Off && self.mcp_before == McpAccess::Off).then_some(MCP_SETUP_NOTE);
+        let notes: Vec<&str> = asks.into_iter().chain(setup).collect();
+        self.dialog.form.set_message(i, (!notes.is_empty()).then(|| notes.join(" ")).as_deref(), false);
     }
 
     /// The SSH choice changed. The host field's hint follows it, and the TLS choice shows the mode
@@ -1407,15 +1406,17 @@ mod tests {
         assert_eq!((other.engine, other.account, other.tenant), (Engine::Postgres, None, None), "only SQL Server has them");
     }
 
-    /// `run` for a SQL Server login with Entra ID says that it is open as `schema`, as long as both
-    /// are chosen; an Azure Monitor Logs resource, which has no other login, runs.
+    /// `run` for a SQL Server login with Entra ID says that every run asks, as long as both are
+    /// chosen, beside what is left to set up; an Azure Monitor Logs resource, which only reads, does
+    /// not. That the engine refused the login counts for more.
     #[test]
-    fn an_entra_login_says_that_it_does_not_run_over_mcp() {
+    fn an_entra_login_says_that_every_mcp_run_asks() {
         let mut c = Connection::new(Engine::Mssql);
         c.auth = DbAuth::EntraCli;
-        let mut form = ConnForm::new(c, None, &file(), &[]);
+        let mut form = ConnForm::new(c.clone(), None, &file(), &[]);
         let note = |form: &ConnForm| form.dialog.form.message(form.fields.mcp.field()).map(str::to_string);
-        for (level, says) in [(2, MCP_ENTRA_NOTE), (1, MCP_SETUP_NOTE), (2, MCP_ENTRA_NOTE)] {
+        let both = format!("{MCP_ENTRA_NOTE} {MCP_SETUP_NOTE}");
+        for (level, says) in [(2, both.as_str()), (1, MCP_SETUP_NOTE), (2, both.as_str())] {
             form.dialog.form.set_choice(form.fields.mcp.field(), level);
             form.relayout();
             assert_eq!(note(&form).as_deref(), Some(says));
@@ -1425,9 +1426,14 @@ mod tests {
         form.relayout();
         assert_eq!((form.to_save().auth, note(&form).as_deref()), (DbAuth::Sql, Some(MCP_SETUP_NOTE)));
 
+        c.mcp = McpAccess::Run;
+        let mut open = ConnForm::new(c, None, &file(), &[]);
+        assert_eq!(note(&open).as_deref(), Some(MCP_ENTRA_NOTE), "set up before");
+        open.mcp_problem("it can write");
+        assert_eq!(note(&open).as_deref(), Some("MCP runs are refused here: it can write"));
         let mut logs = Connection::new(Engine::AzureLogs);
         logs.mcp = McpAccess::Run;
-        assert_ne!(note(&ConnForm::new(logs, None, &file(), &[])).as_deref(), Some(MCP_ENTRA_NOTE));
+        assert_eq!(note(&ConnForm::new(logs, None, &file(), &[])), None);
     }
 
     /// A listed resource saved as a profile names the subscription `az` is asked by, which the
