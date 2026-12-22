@@ -357,7 +357,7 @@ fn unanswered<D: Driver>(driver: &mut D, tally: &mut Tally<'_>, watching: Option
 }
 
 /// A sink that drops everything, for the engine's own statements, and for a plan that no grid
-/// shows (the request card's estimate).
+/// shows (the estimate of a run).
 pub(crate) struct Quiet;
 
 impl Sink for Quiet {
