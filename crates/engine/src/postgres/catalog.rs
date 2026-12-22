@@ -34,42 +34,108 @@ pub(super) struct CatalogType {
 /// How deep types over types are followed: a domain over an array of a domain is three.
 const TYPE_DEPTH: u32 = 8;
 
-/// [`order_of`] for the type of id `oid`, read from `catalog` where tokio-postgres does not
-/// know it: an enum by its values, a composite type field by field, a range and a multirange by
-/// their element type, a domain as its base, an array by its elements.
-pub(super) fn order_by_id(oid: u32, catalog: &HashMap<u32, CatalogType>, depth: u32) -> Option<Order> {
-    if let Some(t) = Type::from_oid(oid) {
-        return order_of(&t);
+/// How long the name of a composite type's collation may be ([`Order::name`]), which spells out
+/// the order of every field of every type within it. A type is expanded for each field that uses
+/// it, so a few types of many fields within each other would grow without limit, on the core
+/// thread and again wherever the name is written or read. Two levels of a hundred fields each
+/// stay well below it.
+const MAX_RECORD: usize = 256 * 1024;
+
+/// How long the names of the collations of one result's columns may be together.
+const MAX_RESULT: usize = 16 * 1024 * 1024;
+
+/// An order, and the length of its collation's name.
+#[derive(Clone, Debug)]
+struct Built {
+    order: Order,
+    size: usize,
+}
+
+impl Built {
+    /// An order made of no other type of the database's own, whose name is written to measure it.
+    fn plain(order: Order) -> Built {
+        Built { size: order.name().len(), order }
     }
-    let t = catalog.get(&oid).filter(|_| depth < TYPE_DEPTH)?;
-    match (t.kind.as_str(), t.element, t.base) {
-        ("e", _, _) => Some(Order::enumeration(t.labels.clone(), TextRules::EXACT)),
-        ("c", _, _) => Some(Order::record(t.fields.iter().map(|&f| value_by_id(f, catalog, depth + 1)).collect())),
-        ("r", _, _) => t.subtype.map(|e| Order::range(element_by_id(e, catalog, depth + 1))),
-        ("m", _, _) => t.subtype.map(|e| Order::multirange(element_by_id(e, catalog, depth + 1))),
-        ("d", _, Some(base)) => order_by_id(base, catalog, depth + 1),
-        (_, Some(element), _) => Some(Order::array(element_by_id(element, catalog, depth + 1))),
-        _ => None,
+
+    /// `of` its element, whose collation's name `prefix` stands before.
+    fn over(self, prefix: &str, of: fn(Order) -> Order) -> Built {
+        Built { order: of(self.order), size: prefix.len() + self.size }
+    }
+
+    /// A composite type of `fields`; None when its collation's name would be longer than
+    /// [`MAX_RECORD`].
+    fn record(fields: Vec<Built>) -> Option<Built> {
+        // Each field's name follows its length, an underscore before each of the two.
+        let size = fields.iter().fold("record".len(), |size, f| size.saturating_add(f.size + f.size.to_string().len() + 2));
+        (size <= MAX_RECORD).then(|| Built { order: Order::record(fields.into_iter().map(|f| f.order).collect()), size })
     }
 }
 
-/// How a value of the type of id `oid` compares as a field of a composite value: as
-/// [`order_by_id`] has it (an array field as an array), else as an array's element would.
-fn value_by_id(oid: u32, catalog: &HashMap<u32, CatalogType>, depth: u32) -> Order {
-    order_by_id(oid, catalog, depth).unwrap_or_else(|| element_by_id(oid, catalog, depth))
+/// The orders of the types tokio-postgres does not know, by their definitions in `catalog`. Each
+/// type is built once for each depth it is met at and shared by the fields and columns that use
+/// it.
+struct TypeOrders<'a> {
+    catalog: &'a HashMap<u32, CatalogType>,
+    /// What [`TypeOrders::by_id`] built, by the type's id and depth.
+    built: HashMap<(u32, u32), Option<Built>>,
 }
 
-/// [`element_order`] for the type of id `oid`, read from `catalog` where tokio-postgres does
-/// not know it.
-fn element_by_id(oid: u32, catalog: &HashMap<u32, CatalogType>, depth: u32) -> Order {
-    if let Some(t) = Type::from_oid(oid) {
-        return element_order(&t);
+impl TypeOrders<'_> {
+    fn new(catalog: &HashMap<u32, CatalogType>) -> TypeOrders<'_> {
+        TypeOrders { catalog, built: HashMap::new() }
     }
-    let Some(t) = catalog.get(&oid).filter(|_| depth < TYPE_DEPTH) else { return Order::Bytes };
-    match (t.kind.as_str(), t.element, t.base) {
-        ("d", _, Some(base)) => element_by_id(base, catalog, depth + 1),
-        (_, Some(_), _) => Order::Bytes,
-        _ => order_by_id(oid, catalog, depth).unwrap_or_else(|| Order::element(ColumnKind::from_type_name(Engine::Postgres, &t.name), text_rules_of(&t.name))),
+
+    /// [`order_of`] for the type of id `oid`, read from the catalog where tokio-postgres does not
+    /// know it: an enum by its values, a composite type field by field, a range and a multirange
+    /// by their element type, a domain as its base, an array by its elements. None, so that its
+    /// values compare as text, also for a composite type too large to spell out
+    /// ([`MAX_RECORD`]).
+    fn by_id(&mut self, oid: u32, depth: u32) -> Option<Built> {
+        if let Some(t) = Type::from_oid(oid) {
+            return order_of(&t).map(Built::plain);
+        }
+        if let Some(built) = self.built.get(&(oid, depth)) {
+            return built.clone();
+        }
+        let built = self.build(oid, depth);
+        self.built.insert((oid, depth), built.clone());
+        built
+    }
+
+    fn build(&mut self, oid: u32, depth: u32) -> Option<Built> {
+        let t = self.catalog.get(&oid).filter(|_| depth < TYPE_DEPTH)?;
+        match (t.kind.as_str(), t.element, t.base) {
+            ("e", _, _) => Some(Built::plain(Order::enumeration(t.labels.clone(), TextRules::EXACT))),
+            ("c", _, _) => Built::record(t.fields.iter().map(|&f| self.value_by_id(f, depth + 1)).collect()),
+            ("r", _, _) => t.subtype.map(|e| self.element_by_id(e, depth + 1).over("range_", Order::range)),
+            ("m", _, _) => t.subtype.map(|e| self.element_by_id(e, depth + 1).over("multirange_", Order::multirange)),
+            ("d", _, Some(base)) => self.by_id(base, depth + 1),
+            (_, Some(element), _) => Some(self.element_by_id(element, depth + 1).over("array_", Order::array)),
+            _ => None,
+        }
+    }
+
+    /// How a value of the type of id `oid` compares as a field of a composite value: as
+    /// [`TypeOrders::by_id`] has it (an array field as an array), else as an array's element
+    /// would.
+    fn value_by_id(&mut self, oid: u32, depth: u32) -> Built {
+        self.by_id(oid, depth).unwrap_or_else(|| self.element_by_id(oid, depth))
+    }
+
+    /// [`element_order`] for the type of id `oid`, read from the catalog where tokio-postgres
+    /// does not know it.
+    fn element_by_id(&mut self, oid: u32, depth: u32) -> Built {
+        if let Some(t) = Type::from_oid(oid) {
+            return Built::plain(element_order(&t));
+        }
+        let Some(t) = self.catalog.get(&oid).filter(|_| depth < TYPE_DEPTH) else { return Built::plain(Order::Bytes) };
+        match (t.kind.as_str(), t.element, t.base) {
+            ("d", _, Some(base)) => self.element_by_id(base, depth + 1),
+            (_, Some(_), _) => Built::plain(Order::Bytes),
+            _ => self
+                .by_id(oid, depth)
+                .unwrap_or_else(|| Built::plain(Order::element(ColumnKind::from_type_name(Engine::Postgres, &t.name), text_rules_of(&t.name)))),
+        }
     }
 }
 
@@ -136,9 +202,16 @@ pub(super) fn type_source(c: &Column) -> Option<u32> {
     }
 }
 
-/// Per column, the order `catalog` gives its type.
+/// Per column, the order `catalog` gives its type; none for the columns past [`MAX_RESULT`].
 pub(super) fn orders_of(columns: &[Column], catalog: &HashMap<u32, CatalogType>) -> Vec<FromSchema> {
-    columns.iter().map(|c| FromSchema { order: type_source(c).and_then(|oid| order_by_id(oid, catalog, 0)), ..FromSchema::default() }).collect()
+    let mut orders = TypeOrders::new(catalog);
+    let mut left = MAX_RESULT;
+    let order = |c| {
+        let built = type_source(c).and_then(|oid| orders.by_id(oid, 0)).filter(|b| b.size <= left)?;
+        left -= built.size;
+        Some(built.order)
+    };
+    columns.iter().map(order).map(|order| FromSchema { order, ..FromSchema::default() }).collect()
 }
 
 /// The savepoint the read in a transaction of the user's runs in.
@@ -227,3 +300,105 @@ impl PgSession {
 
 /// How long a request of the read in a transaction waits for the server.
 const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    const INT4: u32 = 23;
+    const TEXT: u32 = 25;
+    const DATE: u32 = 1082;
+    /// `int4[]`.
+    const INT4_ARRAY: u32 = 1007;
+
+    fn of_kind(kind: &str, name: &str) -> CatalogType {
+        CatalogType { kind: kind.into(), element: None, base: None, name: name.into(), labels: Vec::new(), subtype: None, fields: Vec::new() }
+    }
+
+    fn composite(fields: Vec<u32>) -> CatalogType {
+        CatalogType { fields, ..of_kind("c", "composite") }
+    }
+
+    fn column(oid: u32) -> Column {
+        Column::new("c", "t", ColumnKind::Text).with_schema_source(Some(SchemaSource::PostgresType(oid)))
+    }
+
+    /// The order of a column of the type of id `oid`, whose measured size is its name's.
+    fn order(oid: u32, catalog: &HashMap<u32, CatalogType>) -> Option<Order> {
+        let built = TypeOrders::new(catalog).by_id(oid, 0);
+        if let Some(b) = &built {
+            assert_eq!(b.size, b.order.name().len(), "{}", b.order.name());
+        }
+        let order = orders_of(&[column(oid)], catalog).remove(0).order;
+        assert_eq!(order, built.map(|b| b.order));
+        order
+    }
+
+    /// Types within types sort by all their parts: an enum by its values, a domain as its base,
+    /// an array and a range by their elements, a composite field by field.
+    #[test]
+    fn types_order_by_their_definitions() {
+        let catalog = HashMap::from([
+            (90_001, CatalogType { labels: vec!["sad".into(), "ok".into(), "happy".into()], ..of_kind("e", "mood") }),
+            (90_002, CatalogType { base: Some(90_001), ..of_kind("d", "my_mood") }),
+            (90_003, CatalogType { element: Some(90_002), ..of_kind("b", "_my_mood") }),
+            (90_004, CatalogType { subtype: Some(90_001), ..of_kind("r", "moods") }),
+            (90_005, CatalogType { subtype: Some(DATE), ..of_kind("m", "days") }),
+            (90_006, composite(vec![INT4, TEXT, 90_002, 90_003, INT4_ARRAY])),
+            (90_007, composite(vec![90_006, 90_004, 90_006])),
+            (90_008, of_kind("b", "citext")),
+            (90_009, CatalogType { element: Some(90_008), ..of_kind("b", "_citext") }),
+        ]);
+        let named = |oid| order(oid, &catalog).map(|o| o.name());
+        let mood = "enum_x_736164_6f6b_6861707079";
+        assert_eq!(named(90_001).as_deref(), Some(mood));
+        assert_eq!(named(90_002).as_deref(), Some(mood));
+        assert_eq!(named(90_003), Some(format!("array_{mood}")));
+        assert_eq!(named(90_004), Some(format!("range_{mood}")));
+        assert_eq!(named(90_005).as_deref(), Some("multirange_date"));
+        let inner = format!("record_7_decimal_6_binary_{}_{mood}_{}_array_{mood}_13_array_decimal", mood.len(), mood.len() + 6);
+        assert_eq!(named(90_006), Some(inner.clone()));
+        assert_eq!(named(90_007), Some(format!("record_{0}_{inner}_{1}_range_{mood}_{0}_{inner}", inner.len(), mood.len() + 6)));
+        assert_eq!((named(90_008), named(90_010), named(INT4)), (None, None, None));
+        assert_eq!(named(90_009), Some(format!("array_{}", Order::element(ColumnKind::Text, text_rules_of("citext")).name())));
+        let record = order(90_006, &catalog).unwrap();
+        assert_eq!(record.compare("(9,a,sad,,)", "(10,a,sad,,)"), Ordering::Less);
+        assert_eq!(record.compare("(1,a,happy,,)", "(1,a,ok,,)"), Ordering::Greater);
+        assert_eq!(record.compare("(1,a,ok,\"{ok,sad}\",)", "(1,a,ok,\"{ok,ok}\",)"), Ordering::Less);
+    }
+
+    /// Composite types of 40 fields each, every field of the next one: the two innermost levels
+    /// are spelled out (1600 fields), eight are not. Each type is built once, so neither the
+    /// orders nor their names take long, whatever the depth and the number of columns; what is
+    /// too large compares as text.
+    #[test]
+    fn nested_types_of_many_fields_stay_small() {
+        let nested = |levels: u32| -> HashMap<u32, CatalogType> {
+            (0..levels).map(|i| (90_000 + i, composite(vec![if i + 1 < levels { 90_001 + i } else { INT4 }; 40]))).collect()
+        };
+        let two = order(90_000, &nested(2)).unwrap();
+        let leaves = Order::record(vec![Order::record(vec![Order::element(ColumnKind::Integer, TextRules::EXACT); 40]); 40]);
+        assert_eq!(two, leaves);
+
+        let start = Instant::now();
+        for levels in [3, 8, 20] {
+            let catalog = nested(levels);
+            let found = orders_of(&vec![column(90_000); 100], &catalog);
+            let sizes: usize = found.iter().filter_map(|f| f.order.as_ref()).map(|o| o.name().len()).sum();
+            assert!(sizes <= MAX_RESULT, "{levels} levels: {sizes}");
+            for f in found.iter().filter_map(|f| f.order.as_ref()) {
+                assert!(f.name().len() <= MAX_RECORD, "{levels} levels");
+                assert_eq!(f.compare("(1,2)", "(1,3)"), Ordering::Less, "no value of the type: byte-wise");
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+
+        // A result of many columns, each just small enough.
+        let found = orders_of(&vec![column(90_000); 2000], &nested(2));
+        let sizes: usize = found.iter().filter_map(|f| f.order.as_ref()).map(|o| o.name().len()).sum();
+        assert!(found[0].order.is_some() && found[1999].order.is_none() && sizes <= MAX_RESULT, "{sizes}");
+    }
+}
