@@ -26,6 +26,7 @@ use super::grid::{GridLimits, GridSink, PageEnd};
 use super::job::{Halt, Ticket};
 use super::protocol::{Delivery, RunEvent, RunId, Split};
 use super::tab::{Seat, Tab, Told};
+use crate::driver::Rights;
 use crate::history::{Ran, Recorder, Source};
 use crate::session::DriverSession;
 
@@ -53,6 +54,14 @@ pub(super) struct McpRun {
 
 /// How long an MCP tab's result may wait paused on a production connection.
 const MCP_PROD_PAUSE: Duration = Duration::from_secs(60);
+
+/// How long the check of a login's rights before an MCP run may take ([`Driver::rights`]), unless
+/// a test says otherwise. Asked for the first time, a server with 40 databases of 200 tables took
+/// about 6 s, and a fifth of a second from then on; this leaves room for a server several times as
+/// large, or a busy one. Each wait for a lock has its own, shorter limit.
+///
+/// [`Driver::rights`]: crate::driver::Driver::rights
+pub(super) const RIGHTS_WITHIN: Duration = Duration::from_secs(30);
 
 /// What [`Core::run_statements`] carries out.
 pub(super) struct RunPlan {
@@ -302,18 +311,26 @@ impl Core {
             Err(why) => Err(Stop::Refused(why)),
             Ok(statements) => match self
                 .on_session_state(tab, seat, ticket, async |s, state| {
-                    // SQL Server's sessions for the client are not read-only on the server: a login
-                    // that can write runs nothing of the client's. Asked before each run, as its
-                    // rights may have changed since the last one; a right it gets after the answer
-                    // is missed.
+                    // SQL Server's sessions for the client are not read-only on the server: only a
+                    // login that is shown to do no more than read runs anything of the client's.
+                    // Asked before each run, as its rights may have changed since the last one; a
+                    // right it gets after the answer is missed by every batch of this run.
                     if matches!(plan.kind, Kind::Client { .. }) {
-                        let can_write = s.can_write().await;
+                        let rights = s.rights(self.rights_within).await;
                         // Cancelled meanwhile, whatever became of the question.
                         if ticket.cancelled() {
                             return Err(Stop::Cancelled);
                         }
-                        if can_write.map_err(Stop::Failed)? {
-                            return Err(Stop::Refused(refusal::RIGHTS));
+                        match rights.map_err(Stop::Failed)? {
+                            Rights::ReadOnly => {}
+                            Rights::Writes => return Err(Stop::Refused(refusal::RIGHTS)),
+                            // The user reads the reason in the tab: it can hold what the server
+                            // said, which the client is not told.
+                            Rights::Unknown { why, note } => {
+                                let text = format!("Nothing ran: what the login can do could not be established ({note}).");
+                                tab.run_event(plan.run, RunEvent::Message(Message::warning(text)));
+                                return Err(Stop::Refused(why));
+                            }
                         }
                     }
                     if let Some(text) = state.lost_note() {

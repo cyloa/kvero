@@ -759,8 +759,9 @@ pub enum RunEvent {
     /// The plan of a statement of a [`Command::McpRun`] for [`Purpose::Explain`], before its
     /// [`RunEvent::StatementDone`].
     Explained(Result<Vec<PlanStep>, DbError>),
-    /// The engine refused the client's SQL before anything reached the server; the run ends
-    /// without statements.
+    /// The engine refused the client's SQL before anything of it reached the server; the run ends
+    /// without statements. Where the server was asked first, a [`RunEvent::Message`] before this
+    /// may tell the user what it said.
     McpRefused(&'static str),
     /// A batch ended; an error's position points into the run's SQL.
     StatementDone {

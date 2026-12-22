@@ -184,18 +184,42 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
 - On engines that support it (PostgreSQL and MySQL), each statement is verified as a single
   statement via server-side prepare.
 - Queries execute inside a read-only transaction that is always rolled back.
-- On SQL Server, logins that can write are refused for `run` and `explain`, because
+- On SQL Server, `run` and `explain` need a login that is seen to only read, because
   `BEGIN TRAN ... ROLLBACK` does not undo all side effects. Kvero asks the server before each
-  request, so a right granted or revoked since the last one counts; one granted after the answer,
-  while the statement starts, is missed.
-  - What counts is a permission, role or ownership beyond reading, connecting and viewing
-    definitions or state: on the server, and in every database the login can open except `tempdb`.
-    On Azure SQL Database it is the connection's own database. A permission that a `DENY` takes
-    back does not count, nor do those everyone (`public`) has on SQL Server's own procedures.
-  - A login that cannot see all of its rights is refused as well: one denied `VIEW DEFINITION` or
-    reading the system catalog (`db_denydatareader`), one without `VIEW ANY DATABASE`, and a user
-    of a contained database that has no login.
-  - Use a login with `db_datareader` in the databases it needs, and `SHOWPLAN` for `explain`.
+  request. Nothing runs when the login can write, when that cannot be established, or when the
+  check fails or takes longer than 30 seconds. The client is told which of these it was. If nothing
+  could be established, the MCP tab shows where and why, with the server's own words if there were
+  any.
+  - **The login can write:** it has a permission, role or ownership beyond reading, connecting and
+    viewing definitions or state, on the server or in any database it can open. On Azure SQL
+    Database only the connection's own database is asked. Kvero knows the permissions that only
+    read; any other counts as writing. Membership in a fixed role that writes, such as
+    `db_datawriter`, is enough, whatever is denied beside it. A permission granted on a table,
+    column or schema does not count when a `DENY` takes it back.
+  - **It cannot be established:** the login may have rights that Kvero is not shown. That holds for
+    - every Microsoft Entra login, since how rights through its groups show is not documented. A
+      SQL database in Fabric has no other logins, so MCP runs do not work there;
+    - a Windows login that SQL Server lists any Windows group for. Windows puts every user in
+      some, so expect this for most;
+    - a login denied `VIEW DEFINITION` on anything, or reading the system catalog
+      (`db_denydatareader`);
+    - a login without `VIEW ANY DATABASE`, as shared hosts often have it: a database that is not
+      shown can still let it in, so that the one it uses is read-only is not enough;
+    - a user of a contained database that has no login;
+    - a connection to `master` on Azure SQL Database.
+  - **What the check leaves out:** `tempdb`; a database the login cannot open, for example one that
+    is offline, being restored or a mirror; `EXECUTE` on a type or an XML schema; and what `public`
+    and `guest` may do with SQL Server's own objects, where a permission somebody granted looks
+    like the many the server comes with. On Azure SQL Managed Instance it also leaves out who owns
+    an endpoint or a Service Broker object.
+  - A database that is starting, being recovered or changing its state, or whose only seat is
+    taken, may open a moment later, so the request is refused; send it again.
+  - A permission granted after the check is not noticed before the next request: all batches of the
+    request under way can use it.
+  - The check is tested with SQL logins on SQL Server 2017, 2019, 2022 and 2025. What it asks of
+    Azure SQL Database, Managed Instance, older servers and Windows or Entra logins follows
+    Microsoft's documentation and has not been tried on real ones.
+  - Use a SQL login with `db_datareader` in the databases it needs, and `SHOWPLAN` for `explain`.
 - MCP tabs never prompt to approve pre-connect scripts; if a connection or its SSH profile uses a
   `before` script that has not been approved yet, the MCP connect fails until you open and approve
   it once in Kvero (see [`scripts.md`](scripts.md)). The same holds for an Azure CLI named in

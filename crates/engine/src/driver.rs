@@ -163,12 +163,12 @@ pub trait Driver {
         Ok(vec![FromSchema::default(); columns.len()])
     }
 
-    /// For a session that runs the client's SQL, asked before each of its runs: whether its login
-    /// can write now. Only SQL Server's sessions for the client are not read-only on the server,
-    /// so only it has to ask; the others send nothing. An error when there was no answer: the
-    /// question was cancelled, or the connection lost.
-    async fn can_write(&mut self) -> Result<bool, DbError> {
-        Ok(false)
+    /// For a session that runs the client's SQL, asked before each of its runs: what its login can
+    /// do now, told within `within`. Only SQL Server's sessions for the client are not read-only
+    /// on the server, so only it has to ask; the others send nothing. An error when the question
+    /// was cancelled, the connection lost, or somebody else's lock in the way.
+    async fn rights(&mut self, _within: Duration) -> Result<Rights, DbError> {
+        Ok(Rights::ReadOnly)
     }
 
     /// Work of the driver's own after the run's end was reported, which neither holds that end
@@ -189,6 +189,19 @@ pub trait Driver {
     async fn load_in(&mut self, _table: &str, _load: &mut LoadIn<'_>, _out: &mut Tally<'_>) -> Result<(), DbError> {
         Err(DbError::new(Stage::Driver, format!("{} has no bulk load", Self::ENGINE.label())))
     }
+}
+
+/// What the login of a session that runs the client's SQL can do ([`Driver::rights`]). Only the
+/// first lets anything of the client's run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Rights {
+    /// Nothing but read, as far as the check looks.
+    ReadOnly,
+    /// It holds a right that changes something.
+    Writes,
+    /// Neither is established: `why` is what the client is told ([`kvero_core::assist::refusal`]),
+    /// and `note` what the user can read of it, which may hold the server's own words.
+    Unknown { why: &'static str, note: String },
 }
 
 /// What [`Driver::load_in`] sends, piece by piece.

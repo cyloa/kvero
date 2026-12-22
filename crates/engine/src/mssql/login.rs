@@ -435,7 +435,7 @@ pub(crate) async fn connect(ctx: &ConnectCtx, conn: &Connection, progress: &mut 
         None => login::log_in(ctx, conn, user, &mut login, &mut *progress).await?.0,
     };
     let tls = login.level != EncryptionLevel::Off;
-    let mut s = MssqlSession::start(client, link, tls, login.legacy);
+    let mut s = MssqlSession::start(client, link, conn.auth(), tls, login.legacy);
     // The token that logged in, which a renewal after a refusal may have replaced.
     s.signed_in = login.entra.map(|e| e.who);
     s.load_info().await;

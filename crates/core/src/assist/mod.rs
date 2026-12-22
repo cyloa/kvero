@@ -534,9 +534,20 @@ pub mod refusal {
     pub const EMPTY: &str = "there is no SQL to run";
     pub const EXPLAIN_TAKES_THE_STATEMENT: &str = "explain takes the statement itself, without EXPLAIN";
     pub const GO_COUNT: &str = "GO with a count repeats the batch; it is not run over MCP";
-    pub const RIGHTS: &str = "the login of this SQL Server connection can write (a permission beyond reading, in a database it \
-        can open or on the server), or may not see whether it can, so run and explain are refused for it; a login that can only \
-        read is needed";
+    /// The login of a SQL Server connection holds a right that changes something.
+    pub const RIGHTS: &str = "the login of this SQL Server connection can write (it has a permission beyond reading, in a database \
+        it can open or on the server), so run and explain are refused for it; a login that can only read is needed";
+    /// Nothing says that such a login can write, and nothing that it cannot: as long as it stays
+    /// as it is, no check of it will tell.
+    pub const RIGHTS_UNKNOWN: &str = "it cannot be established that the login of this SQL Server connection only reads (it does not \
+        see all of its own rights, or may have some through a Windows or Microsoft Entra group), so run and explain are refused for \
+        it; a SQL login that can only read, and may see its rights, is needed";
+    /// The server did not tell this time, which says nothing of the login.
+    pub const RIGHTS_UNANSWERED: &str = "what the login of this SQL Server connection can do could not be established this time (the \
+        server did not answer the check in full, or a database is changing its state); nothing ran, and the request can be sent \
+        again; the user sees the reason in the app";
+    pub const RIGHTS_LATE: &str = "the check of what the login of this SQL Server connection can do took too long and was stopped; \
+        nothing ran, and the request can be sent again";
     pub const BAD_ARGUMENTS: &str = "the arguments of the call are not what the tool takes";
     pub const UNKNOWN_CALL: &str = "the app does not know this request";
     pub const QUEUE_FULL: &str = "too many requests are waiting for the user; wait for the earlier ones";

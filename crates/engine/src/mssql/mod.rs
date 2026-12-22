@@ -44,7 +44,7 @@
 //!
 //! The parts: `login.rs` connects and logs in, `response.rs` reads what the server answers,
 //! `values.rs` names the types and decodes the values, `schema.rs` answers the schema tree,
-//! `rights.rs` asks whether the login can write, `alias.rs` names a result's alias types,
+//! `rights.rs` asks what the login can do, `alias.rs` names a result's alias types,
 //! `browser.rs` asks the SQL Server Browser.
 
 mod alias;
@@ -56,12 +56,13 @@ mod schema;
 mod values;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt;
+use kvero_core::assist::refusal;
 use kvero_core::assist::shape::PlanStep;
-use kvero_core::driver::{Column, DbError, Engine, ErrorCode, Flow, Message, Sink, Stage};
-use kvero_core::result::Chunk;
-use kvero_core::value::Cell;
+use kvero_core::config::DbAuth;
+use kvero_core::driver::{Column, DbError, Engine, Message, Stage};
 use tiberius::{BatchItem, Client};
 use tokio_util::compat::Compat;
 
@@ -69,11 +70,11 @@ pub(crate) use self::login::connect;
 use self::response::{Response, Verdict, column, failed};
 /// For the tests against a server, which cannot bring one of every edition.
 #[cfg(any(test, feature = "testing"))]
-pub use self::rights::can_write as rights_batch;
+pub use self::rights::question as rights_batch;
 use self::values::plain_text;
 use crate::cancel::Flag;
 use crate::delivery::ResultWriter;
-use crate::driver::{self, Driver, Shell, Tally, Work};
+use crate::driver::{self, Driver, Rights, Shell, Tally, Work};
 use crate::session::{SessionInfo, Transport, TxState};
 use crate::watch::Watch;
 
@@ -92,6 +93,8 @@ pub struct MssqlSession {
     /// `SERVERPROPERTY('EngineEdition')`: 5 is Azure SQL Database, where a session sees its own
     /// database only.
     edition: Option<i32>,
+    /// How it logged in, which tells whether its rights may come from a group ([`rights`]).
+    auth: DbAuth,
     /// Whom an Entra ID login signed in as (see `SessionInfo::signed_in`).
     signed_in: Option<crate::SignedIn>,
     tls: bool,
@@ -102,11 +105,11 @@ pub struct MssqlSession {
 }
 
 impl MssqlSession {
-    fn start(client: TdsClient, watch: Watch, tls: bool, legacy_tls: bool) -> MssqlSession {
+    fn start(client: TdsClient, watch: Watch, auth: DbAuth, tls: bool, legacy_tls: bool) -> MssqlSession {
         let cancel = Arc::new(Flag::default());
         let attention = client.attention_handle();
         let shell = Shell::network(cancel.handle(move || attention.signal()));
-        MssqlSession { client: Box::new(client), cancel, shell, database: None, version: None, edition: None, signed_in: None, tls, legacy_tls, watch }
+        MssqlSession { client: Box::new(client), cancel, shell, database: None, version: None, edition: None, auth, signed_in: None, tls, legacy_tls, watch }
     }
 
     async fn load_info(&mut self) {
@@ -232,21 +235,6 @@ impl Described {
     }
 }
 
-/// Keeps the number a question of the driver's own is answered with: the first cell.
-#[derive(Default)]
-struct Answer(Option<i64>);
-
-impl Sink for Answer {
-    fn columns(&mut self, _: &[Column]) {}
-    fn rows(&mut self, chunk: Chunk) -> Flow {
-        if let (None, true, Cell::Int(n)) = (self.0, chunk.rows() > 0, chunk.cell(0, 0)) {
-            self.0 = Some(n);
-        }
-        Flow::Continue
-    }
-    fn message(&mut self, _: Message) {}
-}
-
 impl Driver for MssqlSession {
     const ENGINE: Engine = Engine::Mssql;
 
@@ -368,31 +356,53 @@ impl Driver for MssqlSession {
         Ok(described.into_iter().filter(|d| !d.hidden).map(|d| column(d.name.unwrap_or_default(), d.system_type)).collect())
     }
 
-    /// Whether the login can change anything, for a session that runs an MCP client's SQL
-    /// (PLAN-MCP section 7); the other servers' sessions for the client are read-only. `BEGIN
-    /// TRAN … ROLLBACK TRAN` undoes ordinary writes but not all of them, so such a login is
-    /// refused. What counts is [`rights`]'s. A question the server refuses counts as yes, which
-    /// also refuses a member of `db_denydatareader`: it may not read `sys.objects`. One that got
-    /// no answer (a cancel, a lost connection, a lock somebody else holds) says nothing of the
-    /// login, and is the error it ended with.
+    /// What the login can do, for a session that runs an MCP client's SQL (PLAN-MCP section 7);
+    /// the other servers' sessions for the client are read-only. `BEGIN TRAN … ROLLBACK TRAN`
+    /// undoes ordinary writes but not all of them, so only a login that is shown to do no more
+    /// than read is let through. What shows it is [`rights`]'s.
+    ///
+    /// A check that was cancelled, lost its connection, or waited in vain for somebody else's
+    /// lock is the error it ended with. After any other error, and without the answer expected,
+    /// nothing is known of the login.
     ///
     /// It runs as any batch of the session's does ([`driver::counted`]), so a cancel reaches it,
-    /// and one the server does not answer ends it.
-    async fn can_write(&mut self) -> Result<bool, DbError> {
-        let mut answer = Answer::default();
-        let summary = driver::counted(self, Work::Run(rights::can_write(self.edition)), &mut answer).await;
+    /// and one the server does not answer ends it with the session. After `within` it is
+    /// cancelled the same way, so by then the server has stopped it, or the session is given up.
+    async fn rights(&mut self, within: Duration) -> Result<Rights, DbError> {
+        let sql = rights::question(self.edition, self.auth);
+        let cancel = self.shell.cancel();
+        let mut answer = rights::Answer::default();
+        let mut late = false;
+        let summary = {
+            let check = driver::counted(self, Work::Run(&sql), &mut answer);
+            tokio::pin!(check);
+            tokio::select! {
+                summary = &mut check => summary,
+                () = tokio::time::sleep(within) => {
+                    late = true;
+                    cancel.cancel();
+                    check.await
+                }
+            }
+        };
+        if summary.cancelled && late {
+            let mut note = format!("the server did not answer within {} s", within.as_secs());
+            if !self.is_alive() {
+                note.push_str(", nor the cancel after it, so the session was closed; the next run connects again");
+            }
+            return Ok(Rights::Unknown { why: refusal::RIGHTS_LATE, note });
+        }
         if summary.cancelled {
             return Err(DbError::new(Stage::Query, "the check of the login's rights was cancelled"));
         }
         match summary.error {
-            // 1222: the wait for a lock timed out. 1205: the batch was chosen to end a deadlock.
-            Some(mut e) if !self.is_alive() || matches!(e.code, Some(ErrorCode::Number(1222 | 1205))) => {
+            Some(mut e) if !self.is_alive() || rights::ends(&e) => {
                 // Its line is one of the check's, not of the client's SQL.
                 e.position = None;
                 Err(e)
             }
-            Some(_) => Ok(true),
-            None => Ok(answer.0 != Some(0)),
+            Some(e) => Ok(Rights::Unknown { why: refusal::RIGHTS_UNANSWERED, note: e.message }),
+            None => answer.read(),
         }
     }
 
@@ -419,7 +429,7 @@ impl Driver for MssqlSession {
     }
 
     /// SQL Server has no read-only transaction: the client's statement runs in one that is rolled
-    /// back, and a login that can write is refused ([`Driver::can_write`]).
+    /// back, and only a login that is shown to do no more than read gets there ([`Driver::rights`]).
     fn read_only_tx(&self) -> Option<(&'static str, &'static str)> {
         Some(("BEGIN TRAN", "IF @@TRANCOUNT > 0 ROLLBACK TRAN"))
     }

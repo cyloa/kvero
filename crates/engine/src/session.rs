@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::azure_logs::AzureLogsSession;
 use crate::catalog::{self, Catalog};
-use crate::driver::{self, Driver, Work};
+use crate::driver::{self, Driver, Rights, Work};
 use crate::mssql::MssqlSession;
 use crate::mysql::MysqlSession;
 use crate::postgres::PgSession;
@@ -379,10 +379,10 @@ impl DriverSession {
         dispatch!(self, s => s.schema_in_transaction(columns).await)
     }
 
-    /// For a session that runs the client's SQL: whether its login can write now (see
-    /// [`Driver::can_write`]).
-    pub async fn can_write(&mut self) -> Result<bool, DbError> {
-        dispatch!(self, s => s.can_write().await)
+    /// For a session that runs the client's SQL: what its login can do now (see
+    /// [`Driver::rights`]).
+    pub async fn rights(&mut self, within: Duration) -> Result<Rights, DbError> {
+        dispatch!(self, s => s.rights(within).await)
     }
 
     /// The statements around a statement of the client's (see [`Driver::read_only_tx`]).

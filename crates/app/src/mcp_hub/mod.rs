@@ -195,10 +195,11 @@ pub struct Hub {
     next_job: u64,
     /// The MCP tabs, each with the connection it is for and what it does for the clients.
     lanes: HashMap<TabId, McpLane>,
-    /// Connections whose last MCP run the engine refused for the login's rights (a SQL Server
-    /// login that can write), with why: the profile form says so. The engine asks anew before
-    /// each run, so it holds until a run there passes the check, or the profile connects
-    /// elsewhere or as another login (`AppState::config_changed`).
+    /// Connections whose login the engine refused for its rights (a SQL Server login that can
+    /// write, or that nothing shows to only read), with which of the two it was last: the profile
+    /// form says so. A check that failed says nothing of the login and is not kept. The engine
+    /// asks anew before each run, so it holds until a run there passes the check, or the profile
+    /// connects elsewhere or as another login (`AppState::config_changed`).
     refused: HashMap<String, &'static str>,
     /// KQL requests waiting for their tables to load, at most [`QUEUE_LIMIT`].
     parked: Vec<Parked>,
@@ -323,13 +324,12 @@ impl Hub {
         self.lanes.get(&tab)?.active.as_ref().filter(|a| a.spec.run == run && matches!(a.phase, Phase::Running)).map(|a| &a.spec)
     }
 
-    /// Why the engine refused the last MCP run on connection `id` for its login's rights, if it
-    /// did.
+    /// What the engine has against the login of connection `id`, if it refused it for its rights.
     pub fn refusal(&self, id: &str) -> Option<&'static str> {
         self.refused.get(id).copied()
     }
 
-    /// Whether the engine refused the last MCP run on any connection for its login's rights.
+    /// Whether the engine has refused the login of any connection for its rights.
     pub fn any_refusal(&self) -> bool {
         !self.refused.is_empty()
     }
@@ -671,7 +671,9 @@ impl Hub {
             RunEvent::McpRefused(reason) => {
                 a.set_answered();
                 let (call, connection) = (a.spec.call, a.spec.connection.clone());
-                if *reason == refusal::RIGHTS {
+                // What holds of the login until it is changed. That the check failed this time
+                // is told to the client only: the next one may pass.
+                if matches!(*reason, refusal::RIGHTS | refusal::RIGHTS_UNKNOWN) {
                     self.refused.insert(connection, reason);
                 }
                 self.answer(call, &Response::Refused(reason));
@@ -959,6 +961,44 @@ mod tests {
         hub.run_event(5, 12, &RunEvent::Done { summary: Summary::default(), recorded: false }, now, &conns, &schemas);
         assert!(told.take().is_empty(), "Done after McpRefused does not answer again");
         assert!(hub.lanes[&5].active.is_none() && !hub.call_in_use(call2) && hub.may_start(5, Activity::Idle));
+    }
+
+    /// What the engine has against a login is kept with which of the two it is, so that nobody
+    /// reads that a login writes of which that is not known. A check that failed or took too long
+    /// is told to the client and not kept, and leaves what was known before. A run that starts has
+    /// passed the check. The words of the server that the engine gives the user before a refusal
+    /// do not reach the client.
+    #[test]
+    fn a_refusal_for_the_rights_is_kept_only_where_it_is_the_logins() {
+        let (mut hub, told) = hub();
+        let conns = Connections::load(std::path::PathBuf::new(), None, None);
+        let schemas = Schemas::default();
+        let now = Instant::now();
+        let mut n = 0;
+        let mut refused = |hub: &mut Hub, reason: &'static str| {
+            n += 1;
+            hub.lane(5, "dev").sent(active(n, 10 + n), approved(1, n, HistorySource::McpApproved));
+            hub.run_event(5, 10 + n, &RunEvent::Started, now, &conns, &schemas);
+            let server = RunEvent::Message(kvero_core::driver::Message::warning("error of the server: CANARY"));
+            hub.run_event(5, 10 + n, &server, now, &conns, &schemas);
+            hub.run_event(5, 10 + n, &RunEvent::McpRefused(reason), now, &conns, &schemas);
+            hub.run_event(5, 10 + n, &RunEvent::Done { summary: Summary::default(), recorded: false }, now, &conns, &schemas);
+            assert_eq!(told.take(), [(n, Response::Refused(reason))], "the reason alone, once");
+        };
+        for failed in [refusal::RIGHTS_UNANSWERED, refusal::RIGHTS_LATE] {
+            refused(&mut hub, failed);
+            assert!(hub.refusal("dev").is_none() && !hub.any_refusal(), "{failed}");
+        }
+        for known in [refusal::RIGHTS, refusal::RIGHTS_UNKNOWN, refusal::RIGHTS] {
+            refused(&mut hub, known);
+            assert_eq!(hub.refusal("dev"), Some(known));
+            refused(&mut hub, refusal::RIGHTS_LATE);
+            assert_eq!(hub.refusal("dev"), Some(known), "as before");
+        }
+        hub.lane(5, "dev").sent(active(90, 100), approved(1, 90, HistorySource::McpApproved));
+        hub.run_event(5, 100, &RunEvent::Started, now, &conns, &schemas);
+        hub.run_event(5, 100, &RunEvent::StatementStarted { index: 0, range: 0..1 }, now, &conns, &schemas);
+        assert!(!hub.any_refusal(), "the run passed the check");
     }
 
     /// `connections.toml` in a folder of its own with the profile "dev", which the user changes

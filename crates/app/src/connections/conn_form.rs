@@ -770,7 +770,7 @@ impl ConnForm {
     }
 
     /// Says under the MCP choice why MCP runs on this connection are refused (a SQL
-    /// Server login that can write).
+    /// Server login that can write, or that nothing shows to only read).
     pub fn mcp_problem(&mut self, why: &str) {
         self.mcp_problem = Some(why.to_string());
         self.mcp_note();
