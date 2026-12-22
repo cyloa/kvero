@@ -17,7 +17,8 @@
 //! `narrow_sidebar` (names before what stands beside them in the smallest window), `history`,
 //! `legacy_tls` (the question about outdated TLS and where its answer is saved), `windows_login`
 //! (SQL Server's Windows login in the connection form), `named_instance`
-//! (a SQL Server instance typed into the host), `files` (files and the session), `unsaved` (changes
+//! (a SQL Server instance typed into the host), `moved_logins` (kept passwords follow what our own forms
+//! change, and not what the file does), `files` (files and the session), `unsaved` (changes
 //! not in a tab's file: the dot for them, and saving them on closing), `file_picker` (Browse…
 //! beside every field that takes a file, and what the system's file dialog answers),
 //! `recent_files` (the files opened or saved last, under Open's field), `first_connection` (the
@@ -135,6 +136,7 @@ mod mcp_opening;
 mod mcp_questions;
 mod mcp_requests;
 mod menus;
+mod moved_logins;
 mod named_instance;
 mod narrow_sidebar;
 mod no_where;

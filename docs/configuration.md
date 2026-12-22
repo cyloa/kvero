@@ -97,6 +97,27 @@ Passwords are never written to `connections.toml`:
 - **No keyring:** If no keyring service is available (or `KVERO_KEYRING=off` is set), Kvero prompts
   once per session and keeps secrets in memory.
 
+### When a login goes to another server
+
+`connections.toml` may come from a synced folder, so a change in it is not taken as your word on
+where a saved password may go. Kvero records what each one was given for: engine, host, port or
+instance, user, TLS mode and `tls_ca`, and the SSH hosts on the way. For an SSH password it is the
+profile's host, port and user, and its jump hosts.
+
+- When the file names something else, the saved password is not sent. The password question comes
+  instead and names the old and the new server. With **Remember** ticked, your answer replaces the
+  saved password; without it, it holds until Kvero closes.
+- A stricter TLS mode alone (such as `prefer` to `verify`) asks nothing.
+- What you change in Kvero's own forms is your word: the saved password goes along.
+- Key passphrases are not part of this, as they never leave your computer.
+- A Windows login (`auth = "windows"`) has no saved password, but signs you in to whatever server
+  is named. It follows the same rules: Kvero asks once before it goes to another server.
+- An Entra ID token has rules of its own (see
+  [Entra ID notes](#entra-id-notes-azure-sql)).
+
+The first start of a version with this check takes the servers in `connections.toml` at that time as
+the ones your saved passwords and Windows logins are for.
+
 ### TLS modes and certificates
 
 | `tls` | Encrypted | Certificate checked |
@@ -129,6 +150,13 @@ Entra ID logins fetch a token before opening a network connection, so **Test** s
 token" stage first. If `az` is not signed in, Kvero prompts you to run `az login` (with `--tenant`
 if the connection specifies one). Tokens from `az` are cached in memory until shortly before they
 expire, so multiple connections in the same tenant only invoke `az` once.
+
+A token opens every Azure SQL database your account may open, so it goes without a question only to
+Azure SQL's own servers: hosts under `database.windows.net`, `database.usgovcloudapi.net`, and
+`database.chinacloudapi.cn`, checked against the certificates your computer trusts. For any other
+host, and for a connection with a `tls_ca` of its own, Kvero asks once per connection and host
+before it runs `az`. A pasted token (`auth = "entra-token"`) is asked for again when the connection
+names another host that is not Azure SQL's.
 
 Servers in Azure China (`*.database.chinacloudapi.cn`) and Azure Government
 (`*.database.usgovcloudapi.net`) are recognized by their hostname. See
@@ -421,7 +449,7 @@ platforms.
 | Purpose | Linux | Windows |
 | --- | --- | --- |
 | Config (`connections.toml`, `settings.toml`, `colors.toml`) | `~/.config/kvero/` | `%APPDATA%\kvero\` |
-| State (`history.db`, `session`, `trusted-host-keys`, `trusted-scripts`, `mcp-agreed.toml`) | `~/.local/state/kvero/` | `%LOCALAPPDATA%\kvero\state\` |
+| State (`history.db`, `session`, `trusted-host-keys`, `trusted-scripts`, `mcp-agreed.toml`, `credential-targets`) | `~/.local/state/kvero/` | `%LOCALAPPDATA%\kvero\state\` |
 | Cache | `~/.cache/kvero/` | `%LOCALAPPDATA%\kvero\cache\` |
 | Runtime (Local scratch DB, MCP control socket) | `$XDG_RUNTIME_DIR/kvero/` (fallback `~/.cache/kvero/run/`) | `%LOCALAPPDATA%\kvero\run\` |
 
@@ -438,6 +466,8 @@ State files:
   [`scripts.md`](scripts.md)), and the approved Azure CLI of [`settings.toml`](#settingstoml)
 - `mcp-agreed.toml`: how far you agreed to open each connection to MCP clients (see
   [`mcp.md`](mcp.md#when-connectionstoml-changes-outside-kvero))
+- `credential-targets`: which server each saved password and login was given for (see
+  [When a login goes to another server](#when-a-login-goes-to-another-server)); it holds no password
 - `azure/global.json`: the Azure view's last listing, so its rows and connections are there at the
   next start (see [`azure.md`](azure.md))
 - Runtime files (including the **Local** scratch database) are removed on exit.

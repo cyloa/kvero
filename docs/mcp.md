@@ -158,6 +158,9 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
   `before` script that has not been approved yet, the MCP connect fails until you open and approve
   it once in Kvero (see [`scripts.md`](scripts.md)). The same holds for an Azure CLI named in
   `settings.toml` (see [`configuration.md`](configuration.md#settingstoml)).
+- Nor do they prompt when a login goes to another server than it was given for (see
+  [`configuration.md`](configuration.md#when-a-login-goes-to-another-server)): the MCP connect fails
+  until you open the connection once in Kvero.
 
 You see the full result rows in the grid, while the MCP client receives only:
 - Column names and types

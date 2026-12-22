@@ -29,12 +29,16 @@ pub struct SshProfile {
     pub jump: Option<Box<SshProfile>>,
     /// The client that carries the profile's streams.
     pub via: Via,
+    /// Something of the caller's about this host, which the questions of its login hand back as
+    /// it is ([`HopChain::note`]). Nothing here reads it. Like the rest of the profile, another
+    /// note makes it another session.
+    pub note: Option<String>,
 }
 
 impl SshProfile {
     /// A profile for `host` with defaults for everything else.
     pub fn new(name: impl Into<String>, host: impl Into<String>, auth: SshAuth) -> Self {
-        SshProfile { name: name.into(), host: host.into(), port: None, user: None, auth, jump: None, via: Via::Builtin }
+        SshProfile { name: name.into(), host: host.into(), port: None, user: None, auth, jump: None, via: Via::Builtin, note: None }
     }
 
     /// The jump hosts on the way to this host, the nearest first: its own jump host, then that

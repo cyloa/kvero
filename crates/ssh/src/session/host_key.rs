@@ -609,6 +609,7 @@ mod tests {
             hops: vec![hop_of("bastion", "bastion.example"), hop_of("test", "test-server"), hop_of("inner", "inner.example")],
             asking: 1,
             to: Some(Destination::new("db.example", 5432, "Shop")),
+            note: Some("the caller's".into()),
         };
         let hop = Hop { chain: chain.clone(), ..test_hop(crate::SshAuth::Password { password: None }) };
         let answers = Answers::host_key(HostKeyDecision::AcceptOnce);

@@ -11,10 +11,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kvero_core::assist::shape::PlanStep;
-use kvero_core::config::{self, Connection, JumpError, SshAuth as ConfigAuth};
+use kvero_core::config::{self, Connection, DbAuth, JumpError, SshAuth as ConfigAuth};
 use kvero_core::driver::{AbsoluteRange, Blocked, CancelHandle, Column, DbError, Engine, HostKeyFailure, Obstacle, Sink, Stage, Summary};
 use kvero_core::schema::{ColumnInfo, SchemaPart, SchemaPath, SchemaRequest, TableDetails, TableInfo};
-use kvero_core::secrets::{Secret, SecretKey, Secrets};
+use kvero_core::secrets::{Lookup, Secret, SecretKey, Secrets};
+use kvero_core::targets::{Place, Target};
 use kvero_ssh::{Cause, Destination, HostKeyError, SshAuth, SshError, SshManager, SshProfile, Unreached, Via};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -124,6 +125,10 @@ pub(crate) struct ConnectCtx {
     /// What keeps the engine's requests to Azure Resource Graph within the account's quota,
     /// shared by "Find…" and the Azure view.
     pub graph: Arc<crate::azure_logs::graph::Limiter>,
+    /// For a connection test, how the connection its form was opened from logs in and where it
+    /// goes, as it is saved: what is kept for that goes with the test too, to the server the user
+    /// typed in the form.
+    pub saved_target: Option<(DbAuth, Target)>,
     /// An Azure Monitor Logs endpoint behind an SSH host may be `localhost`
     /// ([`EngineOptions::endpoint_behind_ssh`](crate::EngineOptions::endpoint_behind_ssh)).
     #[cfg(feature = "testing")]
@@ -196,6 +201,12 @@ impl ConnectFor {
     /// Whether a script the user has not let run yet is asked about, and the Azure CLI the
     /// settings name: not for an MCP tab, which refuses them.
     pub fn asks_scripts(&self) -> bool {
+        !matches!(self, ConnectFor::Mcp)
+    }
+
+    /// Whether the user is asked where something kept for a login was given for another server:
+    /// not for an MCP tab, which refuses it.
+    pub fn asks_moved(&self) -> bool {
         !matches!(self, ConnectFor::Mcp)
     }
 }
@@ -512,12 +523,20 @@ fn host_key_failure(e: HostKeyError) -> Option<HostKeyFailure> {
     })
 }
 
-/// Looks up a secret off the core thread: the keyring talks D-Bus and may block. Secrets are
-/// kept only through the prompt bridge and the queue of the secrets' changes
-/// ([`crate::secret_queue`]), which keeps them in order.
-pub(crate) async fn lookup_secret(secrets: &Arc<Secrets>, key: SecretKey) -> Option<Secret> {
+/// Looks up a secret for a login that goes to `target` ([`Secrets::lookup`]), off the core
+/// thread: the keyring talks D-Bus and may block. Secrets are kept only through the prompt
+/// bridge and the queue of the secrets' changes ([`crate::secret_queue`]), which keeps them in
+/// order.
+pub(crate) async fn lookup_secret(secrets: &Arc<Secrets>, key: SecretKey, target: Target) -> Lookup {
     let secrets = secrets.clone();
-    tokio::task::spawn_blocking(move || secrets.get(&key)).await.ok().flatten()
+    tokio::task::spawn_blocking(move || secrets.lookup(&key, &target)).await.unwrap_or(Lookup::Nothing)
+}
+
+/// The refusal of a connect that asks nothing (an MCP tab's), where the user would be asked
+/// because what is kept for the login was given for another server ([`Place::moved`]).
+pub(crate) fn given_elsewhere(stage: Stage, place: &Place, what: &str) -> DbError {
+    let why = place.moved_text(what).unwrap_or_default();
+    DbError::new(stage, format!("{why} Open the connection in Kvero once to log in there.")).with_obstacle(Some(Obstacle::GivenElsewhere))
 }
 
 /// The configured profiles a connection through the one named `name` goes through, `name`
@@ -536,24 +555,44 @@ fn jump_chain<'p>(profiles: &'p [config::SshProfile], name: &str) -> Result<Vec<
 
 /// The SSH layer's profile for the configured one named `name`, with stored secrets filled in
 /// and the jump chain resolved. The SSH layer takes the same [`Secret`] type, so a stored one
-/// goes in as the store handed it out.
+/// goes in as the store handed it out. A stored password that was given for another host stays
+/// here: the SSH layer asks for one, and hands the question the place the profile goes to
+/// (its `note`), which says so.
 pub(crate) async fn ssh_profile(ctx: &ConnectCtx, name: &str) -> Result<SshProfile, DbError> {
     let chain = jump_chain(&ctx.ssh_profiles, name)?;
     let mut built: Option<SshProfile> = None;
     for p in chain.into_iter().rev() {
+        let mut note = None;
         let auth = match p.auth {
             ConfigAuth::Agent => SshAuth::Agent,
             ConfigAuth::Key => match &p.key {
                 Some(k) => SshAuth::KeyFile {
                     path: kvero_platform::paths::expand_tilde(k),
-                    passphrase: lookup_secret(&ctx.secrets, SecretKey::key_passphrase(&p.name)).await,
+                    passphrase: match lookup_secret(&ctx.secrets, SecretKey::key_passphrase(&p.name), Target::default()).await {
+                        Lookup::Fits(phrase) => Some(phrase),
+                        _ => None,
+                    },
                 },
                 // No file named: what `ssh` would do. The agent, ssh_config's IdentityFile or
                 // else the default key files, then keyboard-interactive and a password, which
                 // ask through the prompter.
                 None => SshAuth::Default,
             },
-            ConfigAuth::Password => SshAuth::Password { password: lookup_secret(&ctx.secrets, SecretKey::ssh_password(&p.name)).await },
+            ConfigAuth::Password => {
+                let target = Target::ssh(&ctx.ssh_profiles, &p.name);
+                let (password, moved) = match lookup_secret(&ctx.secrets, SecretKey::ssh_password(&p.name), target.clone()).await {
+                    Lookup::Fits(password) => (Some(password), None),
+                    Lookup::Moved(m) => (None, Some(m)),
+                    Lookup::Nothing => (None, None),
+                };
+                let place = Place { target, moved };
+                // A session the user logged in to is there for an MCP tab too.
+                if place.moved.is_some() && !ctx.purpose.asks_moved() && p.via == config::SshVia::Builtin && !ctx.ssh.is_open(&p.name).await {
+                    return Err(given_elsewhere(Stage::SshAuth, &place, "saved SSH password"));
+                }
+                note = Some(place.to_note());
+                SshAuth::Password { password }
+            }
         };
         let mut sp = SshProfile::new(p.name.clone(), p.host.clone(), auth);
         sp.port = p.port;
@@ -563,6 +602,7 @@ pub(crate) async fn ssh_profile(ctx: &ConnectCtx, name: &str) -> Result<SshProfi
             config::SshVia::System => Via::System,
         };
         sp.jump = built.take().map(Box::new);
+        sp.note = note;
         built = Some(sp);
     }
     built.ok_or_else(|| DbError::new(Stage::SshTcp, kvero_core::config::no_ssh_profile(name)))

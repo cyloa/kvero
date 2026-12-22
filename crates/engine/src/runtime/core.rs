@@ -13,6 +13,7 @@ use kvero_core::config::{self, Cloud, Connection, Settings};
 use kvero_core::driver::{DbError, Stage};
 use kvero_core::query_store::hash_text;
 use kvero_core::secrets::{Secret, Secrets};
+use kvero_core::targets::Target;
 use kvero_ssh::{SshManager, SshOptions};
 use tokio::sync::mpsc;
 
@@ -112,6 +113,9 @@ pub(super) struct Core {
 
 impl Core {
     pub(super) fn new(opts: EngineOptions, ev: EventTx) -> Rc<Core> {
+        if let Err(e) = opts.secrets.record_at(opts.credential_targets, &opts.connections, &opts.ssh) {
+            log::warn!("the record of the servers the kept passwords are for could not be written: {e}");
+        }
         let (kept, writer) = SecretQueue::new(opts.secrets.clone(), ev.clone());
         let secret_writes = tokio::task::spawn_local(writer);
         let prompts = Arc::new(PromptHub::new(ev.clone(), kept.clone()));
@@ -197,6 +201,7 @@ impl Core {
             script_runs: self.script_runs.clone(),
             script_scopes: self.script_scopes.borrow().clone(),
             graph: self.graph.clone(),
+            saved_target: None,
             #[cfg(feature = "testing")]
             endpoint_behind_ssh: self.endpoint_behind_ssh,
         }
@@ -433,6 +438,10 @@ impl Core {
             }
         }
         drop(by_id);
+        // The app starts the engine before it told it of any profile: these are the first then.
+        if let Err(e) = self.secrets.first_targets(&connections, &ssh) {
+            log::warn!("the record of the servers the kept passwords are for could not be written: {e}");
+        }
         *self.connections.borrow_mut() = connections;
         *self.ssh_profiles.borrow_mut() = ssh;
         *self.scripts.borrow_mut() = scripts;
@@ -513,7 +522,9 @@ impl Core {
             // A script's answer is kept for a connection that is saved; the form's id is known
             // to be one only if the engine has it. A typed password is the test's alone: the
             // drivers keep neither it nor one asked for when it is refused.
-            let saved = self.connections.borrow().iter().any(|c| c.id == conn.id && !conn.id.is_empty()).then(|| conn.id.clone());
+            let saved = self.connections.borrow().iter().find(|c| c.id == conn.id && !conn.id.is_empty()).cloned();
+            ctx.saved_target = saved.as_ref().map(|c| (c.auth(), Target::of(c, &self.ssh_profiles.borrow())));
+            let saved = saved.map(|c| c.id);
             ctx.purpose = ConnectFor::Test { saved, password };
             session::connect(&ctx, &conn, &mut progress).await
         };

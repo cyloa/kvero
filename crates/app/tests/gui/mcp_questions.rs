@@ -70,8 +70,8 @@ fn a_question_raised_by_the_client_says_so_first() {
         PromptKind::HostKey(key),
         PromptKind::SshPassword { target: target.clone(), can_remember: true },
         PromptKind::KeyPassphrase { target, key: "id_ed25519".into(), can_remember: false },
-        PromptKind::DatabasePassword { connection: connection.clone(), name: name.clone(), user: "app".into(), retry: false },
-        PromptKind::EntraToken { connection: connection.clone(), name: name.clone(), again: false },
+        PromptKind::DatabasePassword { connection: connection.clone(), name: name.clone(), user: "app".into(), retry: false, place: Box::default() },
+        PromptKind::EntraToken { connection: connection.clone(), name: name.clone(), again: false, place: Box::default() },
         PromptKind::LegacyTls { connection, name: name.clone(), host: "db".into(), reason: "refused".into() },
         PromptKind::RunScript { name, profile: None, scope: None, script: "fw".into(), command: "fw --allow".into(), kept: true },
     ];

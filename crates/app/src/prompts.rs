@@ -13,9 +13,11 @@
 //! commands sit on lines of their own in the monospace face, with a Copy button each. A command
 //! shows whole, its rows wrapped, and no character in it hides ([`command_lines`]).
 
+use kvero_core::config::DbAuth;
 use kvero_core::driver::{DbError, HostKeyFailure, Stage};
 use kvero_core::query::{visible, visible_text};
 use kvero_core::secrets::{KeyringStatus, Secret};
+use kvero_core::targets::Place;
 use kvero_engine::{Answer, HopChain, HostKeyDecision, KeyboardInteractive, LoginTarget, PromptKind, UnknownHostKey};
 use kvero_ssh::HostKeyError;
 use kvero_ui::metrics::PANEL_WIDE;
@@ -62,7 +64,7 @@ enum Choice {
     HostOnce,
     /// The host key is trusted and saved in known_hosts.
     HostSave,
-    /// What the question asks to allow (outdated TLS, a script) is allowed this time.
+    /// What the question asks to allow (outdated TLS, a script, a login) is allowed this time.
     AllowOnce,
     /// Allowed, and saved: in the profile, or for a connection test in its form.
     AllowSave,
@@ -91,6 +93,29 @@ impl Choice {
 
 /// Said under the question for a pasted Entra ID token.
 pub const ENTRA_TOKEN_NOTE: &str = "A token for https://database.windows.net/, as `az account get-access-token --resource https://database.windows.net/` prints it. Kept in memory until it runs out, never stored.";
+
+/// Why Kvero asks before a login goes to the server of `place`, and what that server could do
+/// with it: for the question whether it may ([`PromptKind::HandOver`]) and the one for a token
+/// to paste. `None` for a token that goes to one of Azure SQL's own servers.
+pub fn handed_over(auth: DbAuth, place: &Place) -> Option<String> {
+    const TOKEN: &str = "Whoever gets the token can open every Azure SQL database your account may open, until it runs out.";
+    let host = place.target.address();
+    let what = match auth {
+        DbAuth::Windows => "Windows login",
+        DbAuth::EntraToken => "pasted token",
+        _ => "Entra ID token",
+    };
+    let mut says: Vec<String> = place.moved_text(what).into_iter().collect();
+    if auth == DbAuth::Windows {
+        says.push("It signs you in as your Windows user, and a server under someone else's control could try to use that elsewhere.".to_string());
+    } else if let Some(ca) = &place.target.ca {
+        let ca = visible(ca);
+        says.push(format!("{host} proves its name with the CA certificates of {ca} instead of this computer's, so it may not be Azure's. {TOKEN}"));
+    } else if !place.target.is_azure_sql() {
+        says.push(format!("{host} is not one of Azure SQL's own servers, such as those under database.windows.net. {TOKEN}"));
+    }
+    (!says.is_empty()).then(|| says.join(" "))
+}
 
 /// What the dialog says where no keyring is available, by whether the engine keeps the answer
 /// in memory all the same (`kept`). A connection's database password is kept until Kvero
@@ -310,6 +335,10 @@ impl PromptDialog {
             // The question names the SSH profile that logs in: two profiles may reach the same
             // host as the same user. "Remember" only where the engine would look it up again.
             PromptKind::SshPassword { target: t, can_remember: kept } => {
+                if let Some(moved) = kvero_engine::ssh_place(t).and_then(|p| p.moved_text("saved SSH password")) {
+                    blocks.push(Block::Text(moved));
+                    wide = true;
+                }
                 blocks.push(login_hops(t));
                 secrets.push(form.add_password(&format!("Password for {}@{}", t.user, t.host)));
                 if can_remember && *kept {
@@ -370,7 +399,11 @@ impl PromptDialog {
                     message: String::new(),
                 }
             }
-            PromptKind::DatabasePassword { connection, name, user, retry } => {
+            PromptKind::DatabasePassword { connection, name, user, retry, place } => {
+                if let Some(moved) = place.moved_text("saved password") {
+                    blocks.push(Block::Text(moved));
+                    wide = true;
+                }
                 secrets.push(form.add_password(&format!("Password for {user}")));
                 // A connection test asks for a connection of no id: the engine keeps nothing of
                 // its answer, so there is nothing to remember.
@@ -390,12 +423,16 @@ impl PromptDialog {
                 keys = answer_keys("connects");
                 Heading {
                     title: "Database password".to_string(),
-                    subtitle: name.clone(),
+                    subtitle: format!("{name} · {}", place.target.address()),
                     question: format!("Password for {user} on {name}"),
                     message: m.trim().to_string(),
                 }
             }
-            PromptKind::EntraToken { name, again, .. } => {
+            PromptKind::EntraToken { name, again, place, .. } => {
+                if let Some(says) = handed_over(DbAuth::EntraToken, place) {
+                    blocks.push(Block::Text(says));
+                    wide = true;
+                }
                 secrets.push(form.add_password("Access token"));
                 // Never remembered: the engine keeps it in memory until it runs out.
                 let mut m = String::new();
@@ -406,7 +443,12 @@ impl PromptDialog {
                 form.add_button("Cancel", ButtonKind::Normal, Choice::Cancel);
                 form.add_button("Connect", ButtonKind::Primary, Choice::Secret);
                 keys = answer_keys("connects");
-                Heading { title: "Entra ID token".to_string(), subtitle: name.clone(), question: format!("Access token for {name}"), message: m }
+                Heading {
+                    title: "Entra ID token".to_string(),
+                    subtitle: format!("{name} · {}", place.target.address()),
+                    question: format!("Access token for {name}"),
+                    message: m,
+                }
             }
             PromptKind::LegacyTls { connection, name, host, reason } => {
                 blocks.push(Block::Text(format!(
@@ -485,6 +527,29 @@ impl PromptDialog {
                     question: "Run this program as the Azure CLI?".to_string(),
                     message: String::new(),
                 }
+            }
+            // As for a script: the server a connection names may have changed in a synced folder.
+            PromptKind::HandOver { name, auth, place, kept } => {
+                blocks.extend(handed_over(*auth, place).map(Block::Text));
+                blocks.push(Block::Text(
+                    if *kept {
+                        "Kvero asks again when the connection names another server."
+                    } else {
+                        "The connection is not saved yet, so Kvero asks again next time."
+                    }
+                    .to_string(),
+                ));
+                let (host, name) = (place.target.address(), visible(name));
+                let (title, question, yes, no) = match auth {
+                    DbAuth::Windows => ("Windows login", format!("Sign in to {host} as your Windows user?"), "Sign in", "Don't sign in"),
+                    _ => ("Entra ID token", format!("Send your Entra ID token to {host}?"), "Send", "Don't send"),
+                };
+                // Enter must not send it: the safe button is the default one.
+                form.add_button_left(yes, ButtonKind::Normal, Choice::AllowOnce);
+                let cancel = form.add_button(no, ButtonKind::Normal, Choice::Cancel);
+                form.set_default(cancel);
+                wide = true;
+                Heading { title: title.to_string(), subtitle: format!("{name} · {host}"), question, message: String::new() }
             }
         };
         let mut dialog = FormDialog::new(&heading.title, &heading.message, form);
@@ -664,6 +729,8 @@ pub fn host_key_note(e: &DbError) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kvero_core::driver::Engine;
+    use kvero_core::targets::{Moved, Target};
     use kvero_ui::text::Text;
     use kvero_ui::theme::Theme;
     use kvero_ui::widgets::MemoryHost;
@@ -759,7 +826,7 @@ mod tests {
 
         let mut d = PromptDialog::new(
             5,
-            PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "report".into(), retry: true },
+            PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "report".into(), retry: true, place: Box::default() },
             &KeyringStatus::Available,
         );
         assert!(d.dialog.message.contains("not accepted"));
@@ -849,6 +916,77 @@ mod tests {
         );
     }
 
+    /// A password question names the server it goes to. One asked because the login goes to
+    /// another server than the kept password was given for says so first, naming both.
+    #[test]
+    fn a_password_question_says_where_the_login_goes() {
+        let at = |host: &str| Target { engine: Some(Engine::Postgres), host: host.into(), port: Some(5432), user: Some("report".into()), ..Target::default() };
+        let ask = |moved: Option<Moved>| {
+            let place = Box::new(Place { target: at("new.example"), moved });
+            PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "report".into(), retry: false, place }
+        };
+        let shown = |kind: PromptKind| {
+            let d = PromptDialog::new(1, kind, &KeyringStatus::Available);
+            (d.dialog.subtitle.clone(), d.dialog.body.block_text(0).map(str::to_string))
+        };
+        assert_eq!(shown(ask(None)), ("ERP · new.example:5432".to_string(), None));
+        let given = "The saved password was given for report@old.example:5432, and the login now goes to report@new.example:5432. It was not sent there.";
+        let moved = Moved { from: Some(at("old.example")) };
+        assert_eq!(shown(ask(Some(moved.clone()))), ("ERP · new.example:5432".to_string(), Some(given.to_string())));
+
+        let place = Place { target: at("new.example"), moved: Some(moved) };
+        let chain = kvero_engine::HopChain { note: Some(place.to_note()), ..Default::default() };
+        let target = LoginTarget { profile: "jump".into(), user: "report".into(), host: "new.example".into(), port: 5432, chain };
+        let (_, text) = shown(PromptKind::SshPassword { target, can_remember: true });
+        assert_eq!(text, Some(given.replace("saved password", "saved SSH password")));
+    }
+
+    fn token_to(host: &str) -> Box<Place> {
+        Box::new(Place { target: Target { host: host.into(), ..Target::default() }, moved: None })
+    }
+
+    /// The question whether a login may go to a server says to which and what for, and Enter,
+    /// pressed at once, does not send it.
+    #[test]
+    fn a_login_is_handed_over_only_by_its_button() {
+        let token = "Whoever gets the token can open every Azure SQL database your account may open, until it runs out.";
+        let at = |host: &str| Target { host: host.into(), ..Target::default() };
+        let ca = Target { ca: Some("/synced/ca.pem".into()), ..at("shop.database.windows.net") };
+        let moved = Some(Moved { from: Some(at("sql01")) });
+        let cases = [
+            (
+                DbAuth::Windows,
+                Place { target: at("sql02"), moved: moved.clone() },
+                "Sign in to sql02 as your Windows user?",
+                "The Windows login was given for sql01, and the login now goes to sql02. It was not sent there. It signs you in as your Windows user, and a server under someone else's control could try to use that elsewhere.".to_string(),
+            ),
+            (
+                DbAuth::EntraCli,
+                *token_to("sql.example"),
+                "Send your Entra ID token to sql.example?",
+                format!("sql.example is not one of Azure SQL's own servers, such as those under database.windows.net. {token}"),
+            ),
+            (
+                DbAuth::EntraCli,
+                Place { target: ca, moved: None },
+                "Send your Entra ID token to shop.database.windows.net?",
+                format!("shop.database.windows.net proves its name with the CA certificates of /synced/ca.pem instead of this computer's, so it may not be Azure's. {token}"),
+            ),
+        ];
+        for (auth, place, question, says) in cases {
+            let mut d = PromptDialog::new(1, PromptKind::HandOver { name: "ERP".into(), auth, place: Box::new(place), kept: true }, &KeyringStatus::Available);
+            assert_eq!(d.title(), question);
+            assert_eq!(d.dialog.body.block_text(0), Some(says.as_str()));
+            assert!(d.dialog.body.block_text(1).is_some_and(|t| t.starts_with("Kvero asks again when")));
+            let answers: Vec<String> = (0..).map_while(|i| d.dialog.form.button(i)).map(|c| format!("{:?}", d.answer_for(c))).collect();
+            assert_eq!(answers, ["Allow { remember: false }", "Cancel"]);
+            assert!(matches!(press(&mut d, Input::named(NamedKey::Enter, NONE)), Ok(Some(Answer::Cancel))));
+        }
+        assert_eq!(handed_over(DbAuth::EntraToken, &token_to("shop.database.windows.net")), None, "nothing to warn of");
+        let pasted = Place { target: at("shop.example"), moved };
+        assert!(handed_over(DbAuth::EntraToken, &pasted).unwrap().starts_with("The pasted token was given for sql01, "));
+    }
+
     /// Each question's buttons, in order, answer what they are named for, whichever question
     /// they are on; Esc answers as the safe button does (a host key is rejected, the rest
     /// cancelled). The questions that ask to trust or allow something are wide.
@@ -883,7 +1021,12 @@ mod tests {
             (PromptKind::SshPassword { target: t.clone(), can_remember: false }, &["Cancel", secret], "Cancel", false),
             (PromptKind::KeyPassphrase { target: t, key: "/keys/id".into(), can_remember: false }, &["Cancel", secret], "Cancel", false),
             (PromptKind::KeyboardInteractive(round), &["Cancel", "Secrets([Secret(***)])"], "Cancel", false),
-            (PromptKind::EntraToken { connection: None, name: "ERP".into(), again: false }, &["Cancel", secret], "Cancel", false),
+            (
+                PromptKind::EntraToken { connection: None, name: "ERP".into(), again: false, place: token_to("shop.database.windows.net") },
+                &["Cancel", secret],
+                "Cancel",
+                false,
+            ),
         ];
         for (kind, buttons, esc, wide) in cases {
             let what = format!("{kind:?}");
@@ -925,7 +1068,7 @@ mod tests {
     /// token ran out or was refused.
     #[test]
     fn a_pasted_token_is_never_remembered() {
-        let kind = |again| PromptKind::EntraToken { connection: Some("erp".into()), name: "ERP".into(), again };
+        let kind = |again| PromptKind::EntraToken { connection: Some("erp".into()), name: "ERP".into(), again, place: token_to("shop.database.windows.net") };
         let mut d = PromptDialog::new(1, kind(false), &KeyringStatus::Available);
         assert!(d.remember.is_none());
         assert_eq!(d.dialog.message, ENTRA_TOKEN_NOTE);
@@ -952,8 +1095,11 @@ mod tests {
             assert!(d.dialog.message.contains("not kept"), "{}", d.dialog.message);
             assert!(!d.dialog.message.contains("until Kvero quits"), "{}", d.dialog.message);
         }
-        let d =
-            PromptDialog::new(2, PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "report".into(), retry: false }, &none);
+        let d = PromptDialog::new(
+            2,
+            PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "report".into(), retry: false, place: Box::default() },
+            &none,
+        );
         assert!(d.dialog.message.contains("kept in memory until Kvero quits"), "{}", d.dialog.message);
     }
 
@@ -970,6 +1116,7 @@ mod tests {
             name: "Shop".into(),
             user: "u".into(),
             retry: true,
+            place: Box::default(),
         };
         let mut d = PromptDialog::new(1, test(""), &KeyringStatus::Available);
         assert!(d.remember.is_none());
@@ -1019,6 +1166,7 @@ mod tests {
             hops: vec![hop("bastion", "bastion.example", 2222), hop("mid", "mid.internal", 22), hop("db-host", "db-host.internal", 22)],
             asking,
             to: Some(kvero_engine::Destination::new("10.0.0.7", 5432, "Shop")),
+            note: None,
         }
     }
 
@@ -1094,7 +1242,7 @@ mod tests {
         assert_eq!(shown(d.hops()), [("you", "this machine", HopState::Here), ("gw", "gw · asking", HopState::Asking)]);
         let d = PromptDialog::new(
             5,
-            PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "u".into(), retry: false },
+            PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "u".into(), retry: false, place: Box::default() },
             &KeyringStatus::Available,
         );
         assert!(d.hops().is_empty());

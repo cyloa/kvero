@@ -242,7 +242,7 @@ impl SshManager {
             };
             hops.push(here);
             let asking = hops.len() - 1;
-            hop.chain = HopChain { hops: hops.iter().chain(&way.after).cloned().collect(), asking, to: way.to };
+            hop.chain = HopChain { hops: hops.iter().chain(&way.after).cloned().collect(), asking, to: way.to, note: profile.note.clone() };
             let session = session::connect(&inner.env, &inner.opts, self.prompter.clone(), &hop, transport).await?;
             let (users, rx) = watch::channel(0usize);
             let live = Arc::new(Live { session, profile: profile.clone(), hops, users });

@@ -188,6 +188,7 @@ impl Harness {
                         PromptKind::EntraToken { connection, again, .. } => format!("entra token {} again={again}", connection.as_deref().unwrap_or("(none)")),
                         PromptKind::RunScript { name, script, .. } => format!("run script {script} for {name}"),
                         PromptKind::RunAzureCli { program } => format!("run azure cli {program}"),
+                        PromptKind::HandOver { name, auth, place, .. } => format!("{} login of {name} at {}", auth.key(), place.target.address()),
                     });
                     let a = (self.answer)(&kind);
                     self.send(Command::Answer { prompt, answer: a });
@@ -746,11 +747,12 @@ pub fn hold_core(h: &mut Harness, tab: TabId) {
 }
 
 /// Answers host keys with "trust once", database passwords and pasted Entra ID tokens with
-/// `password`, and lets every script before connecting and the Azure CLI of the settings run.
+/// `password`, lets every script before connecting and the Azure CLI of the settings run, and
+/// every login go where it goes.
 pub fn answers(password: &'static str) -> Answerer {
     Box::new(move |k| match k {
         PromptKind::HostKey(_) => Answer::HostKey(HostKeyDecision::AcceptOnce),
-        PromptKind::RunScript { .. } | PromptKind::RunAzureCli { .. } => Answer::Allow { remember: false },
+        PromptKind::RunScript { .. } | PromptKind::RunAzureCli { .. } | PromptKind::HandOver { .. } => Answer::Allow { remember: false },
         PromptKind::DatabasePassword { .. } | PromptKind::EntraToken { .. } => {
             Answer::Secret { secret: kvero_core::secrets::Secret::new(password), remember: false }
         }

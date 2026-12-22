@@ -282,7 +282,7 @@ impl ScriptRuns {
 
     /// The answer to `question`: that of the one going on, else of a new one, `ask`. A connect
     /// that asked and gave up (a cancelled tab) leaves the question to one that still waits.
-    async fn answer(&self, question: Question, ask: impl Future<Output = bool>) -> bool {
+    pub(crate) async fn answer(&self, question: Question, ask: impl Future<Output = bool>) -> bool {
         let mut ask = Some(ask);
         loop {
             // The question going on, or a new one of this connect's.

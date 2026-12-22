@@ -369,6 +369,8 @@ pub(crate) async fn connect(ctx: &ConnectCtx, conn: &Connection, progress: &mut 
     // An Entra ID login's token goes only to a server whose certificate is checked against its
     // name: refused before the Azure CLI runs.
     kvero_core::config::connect_check(conn)?;
+    // Nor to a server the user has not let it go to, and so for the Windows user's sign-in.
+    crate::handover::allowed(ctx, conn).await?;
     // The login is always encrypted; `off` leaves the rest of the session plain. Only `verify`
     // checks the certificate (`TrustServerCertificate=false`), against the name in the profile.
     let tls_config = if conn.tls() == TlsMode::Verify {

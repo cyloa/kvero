@@ -197,7 +197,7 @@ fn prompt_dialogs() {
 
     r.event(Event::Prompt {
         prompt: 10,
-        kind: PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "report".into(), retry: true },
+        kind: PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "report".into(), retry: true, place: Box::default() },
     });
     r.key(NamedKey::Escape, NONE);
     assert!(answers(&rec)[3].contains("prompt: 10, answer: Cancel"), "{:?}", answers(&rec));
@@ -526,7 +526,7 @@ fn a_tests_password_stays_out_of_memory_and_the_keyring() {
 
     // The test's password question comes after the form closed: the engine asks it for a
     // connection of no id, and the answer goes back as for any question.
-    let kind = PromptKind::DatabasePassword { connection: None, name: "Shop".into(), user: "u".into(), retry: true };
+    let kind = PromptKind::DatabasePassword { connection: None, name: "Shop".into(), user: "u".into(), retry: true, place: Box::default() };
     r.event(Event::Prompt { prompt: 7, kind });
     let p = r.modal_mut::<PromptDialog>();
     assert!(!p.remember(), "a test keeps nothing: Remember is not offered");
@@ -932,9 +932,19 @@ fn dialog_snapshots() {
         r.key(NamedKey::Escape, NONE);
         r.event(Event::Prompt {
             prompt: 4,
-            kind: PromptKind::DatabasePassword { connection: Some("c".into()), name: "ACME ERP prod".into(), user: "report".into(), retry: true },
+            kind: PromptKind::DatabasePassword {
+                connection: Some("c".into()),
+                name: "ACME ERP prod".into(),
+                user: "report".into(),
+                retry: true,
+                place: moved_logins::place(Some("old.acme.example")),
+            },
         });
         r.snap(&format!("d13-db-password-{variant}"));
+        r.key(NamedKey::Escape, NONE);
+        let place = moved_logins::place(Some("old.acme.example"));
+        r.event(Event::Prompt { prompt: 5, kind: PromptKind::HandOver { name: "ACME ERP prod".into(), auth: DbAuth::EntraCli, place, kept: true } });
+        r.snap(&format!("d13-hand-over-{variant}"));
         r.key(NamedKey::Escape, NONE);
         let tab = r.tabs()[0].id();
         let changed = HostKeyFailure::Changed {

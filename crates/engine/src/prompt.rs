@@ -18,12 +18,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use kvero_core::config::DbAuth;
 use kvero_core::secrets::{Secret, SecretKey};
+use kvero_core::targets::{Place, Target};
 use kvero_ssh::{HostKeyDecision, KeyboardInteractive, LoginTarget, PromptFuture, Prompter, UnknownHostKey};
 use tokio::sync::oneshot;
 
 use crate::runtime::{Event, EventTx};
-use crate::secret_queue::SecretQueue;
+use crate::secret_queue::{Answered, SecretQueue};
 
 /// What the user is asked.
 #[derive(Clone, Debug)]
@@ -33,7 +35,9 @@ pub enum PromptKind {
     /// The password of an SSH login; `target.profile` names the SSH profile that logs in.
     /// Answer with [`Answer::Secret`]. With `remember`, the engine keeps it in the keyring under
     /// that profile once the profile's login worked. `can_remember` says whether that is any
-    /// use: only the password of a profile that logs in by password is looked up again.
+    /// use: only the password of a profile that logs in by password is looked up again. The
+    /// question of such a profile says in its chain where the profile goes, and that a password
+    /// kept for it was given for another place ([`ssh_place`]).
     SshPassword { target: LoginTarget, can_remember: bool },
     /// The passphrase of the key file `key`, for the SSH login `target`. Answer with
     /// [`Answer::Secret`]; `remember` and `can_remember` as for [`PromptKind::SshPassword`]:
@@ -45,14 +49,16 @@ pub enum PromptKind {
     /// The database password of a connection, which the keyring does not hold (or held a wrong
     /// one, then `retry` is set). Answer with [`Answer::Secret`]; `remember` stores it in the
     /// keyring under the connection's id. `connection` is the id the answer is kept under:
-    /// `None` for a connection test with a typed password, which keeps nothing.
-    DatabasePassword { connection: Option<String>, name: String, user: String, retry: bool },
+    /// `None` for a connection test with a typed password, which keeps nothing. `place` is where
+    /// the password goes, and that the one kept was given for another place, when it was.
+    DatabasePassword { connection: Option<String>, name: String, user: String, retry: bool, place: Box<Place> },
     /// An Entra ID access token to paste for the connection (`auth = "entra-token"`). Answer
     /// with [`Answer::Secret`]; `remember` is ignored: the engine keeps the token in memory
     /// until it runs out (until the app closes when the token does not say), never in the
     /// keyring. `again` says that the token pasted before ran out or was refused. `connection`
-    /// as for [`PromptKind::DatabasePassword`].
-    EntraToken { connection: Option<String>, name: String, again: bool },
+    /// as for [`PromptKind::DatabasePassword`]. `place` is where the token goes, and that one
+    /// pasted before, still good, was for another server.
+    EntraToken { connection: Option<String>, name: String, again: bool, place: Box<Place> },
     /// A SQL Server refused the TLS handshake (`reason`, the error as it came), as one does that
     /// knows only TLS 1.0 or 1.1 or old ciphers: may the connection try again with those
     /// allowed (`tls_legacy`)? Answer with [`Answer::Allow`]. "Remember" is the UI's to keep, in
@@ -91,6 +97,12 @@ pub enum PromptKind {
         /// The program, its `~` expanded.
         program: String,
     },
+    /// May the login of the connection `name` go to the server of `place`: a SQL Server Windows
+    /// login (`auth`) that has not gone there before, or the Entra ID token of an `entra-cli`
+    /// login, to a host that is not one of Azure SQL's own? Answer with [`Answer::Allow`] to go
+    /// on; anything else does not, and the connect fails. `kept` says whether the engine records
+    /// the answer, as for [`PromptKind::RunScript`].
+    HandOver { name: String, auth: DbAuth, place: Box<Place>, kept: bool },
 }
 
 /// The user's answer to a [`PromptKind`].
@@ -102,9 +114,9 @@ pub enum Answer {
         remember: bool,
     },
     Secrets(Vec<Secret>),
-    /// Go on as [`PromptKind::LegacyTls`], [`PromptKind::RunScript`] or
-    /// [`PromptKind::RunAzureCli`] asks; `remember` asks the UI to save outdated TLS in the
-    /// profile (the engine records a program's answer itself).
+    /// Go on as [`PromptKind::LegacyTls`], [`PromptKind::RunScript`], [`PromptKind::RunAzureCli`]
+    /// or [`PromptKind::HandOver`] asks; `remember` asks the UI to save outdated TLS in the
+    /// profile (the engine records the other answers itself).
     Allow {
         remember: bool,
     },
@@ -112,29 +124,40 @@ pub enum Answer {
     Cancel,
 }
 
-/// What the engine keeps of the answer to a question.
+/// Where the login of a [`PromptKind::SshPassword`] goes as the SSH profile names it, and that
+/// a password kept for the profile was given for another place. `None` for a login whose
+/// password the engine keeps nothing of.
+pub fn ssh_place(target: &LoginTarget) -> Option<Place> {
+    target.chain.note.as_deref().and_then(Place::from_note)
+}
+
+/// What the engine keeps of the answer to a question. The target is where the login goes that
+/// asked: the secret is used again only there.
 enum Keep {
     Nothing,
     /// A database password, under its connection: for the session, and with "Remember" in the
     /// keyring too. A connection test's question names no connection, and keeps nothing.
-    Password(SecretKey),
+    Password(SecretKey, Option<Target>),
     /// The SSH profile's own password or passphrase, which the engine hands back the next time:
     /// with "Remember", held until the login of `profile` ended, and kept if it worked.
     AfterLogin {
         profile: String,
         key: SecretKey,
+        target: Option<Target>,
     },
 }
 
 impl Keep {
     fn of(kind: &PromptKind) -> Keep {
         match kind {
-            PromptKind::DatabasePassword { connection: Some(connection), .. } => Keep::Password(SecretKey::database(connection)),
+            PromptKind::DatabasePassword { connection: Some(connection), place, .. } => {
+                Keep::Password(SecretKey::database(connection), Some(place.target.clone()))
+            }
             PromptKind::SshPassword { target, can_remember: true } => {
-                Keep::AfterLogin { profile: target.profile.clone(), key: SecretKey::ssh_password(&target.profile) }
+                Keep::AfterLogin { profile: target.profile.clone(), key: SecretKey::ssh_password(&target.profile), target: ssh_place(target).map(|p| p.target) }
             }
             PromptKind::KeyPassphrase { target, can_remember: true, .. } => {
-                Keep::AfterLogin { profile: target.profile.clone(), key: SecretKey::key_passphrase(&target.profile) }
+                Keep::AfterLogin { profile: target.profile.clone(), key: SecretKey::key_passphrase(&target.profile), target: None }
             }
             _ => Keep::Nothing,
         }
@@ -146,8 +169,8 @@ impl Keep {
         let Answer::Secret { secret, remember } = answer else { return };
         match self {
             Keep::Nothing => {}
-            Keep::Password(key) => secrets.answered(key, secret.clone(), *remember),
-            Keep::AfterLogin { profile, key } => secrets.hold(&profile, key, remember.then(|| secret.clone())),
+            Keep::Password(key, target) => secrets.answered(Answered { key, secret: secret.clone(), target }, *remember),
+            Keep::AfterLogin { profile, key, target } => secrets.hold(&profile, Answered { key, secret: secret.clone(), target }, *remember),
         }
     }
 }
@@ -297,7 +320,7 @@ mod tests {
 
     fn database_question(connection: &str) -> PromptKind {
         let connection = (!connection.is_empty()).then(|| connection.to_string());
-        PromptKind::DatabasePassword { connection, name: "Shop".into(), user: "u".into(), retry: false }
+        PromptKind::DatabasePassword { connection, name: "Shop".into(), user: "u".into(), retry: false, place: Box::default() }
     }
 
     /// An answer is kept as its question says the moment it arrives, before the login that

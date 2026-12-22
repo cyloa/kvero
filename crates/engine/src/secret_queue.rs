@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use kvero_core::driver::{DbError, Stage};
 use kvero_core::secrets::{Secret, SecretKey, SecretOp, Secrets};
+use kvero_core::targets::Target;
 use tokio::sync::mpsc;
 
 use crate::runtime::{Event, EventTx};
@@ -36,7 +37,17 @@ struct State {
     writes: Option<mpsc::UnboundedSender<SecretOp>>,
     /// The SSH secrets answered with "Remember" for a login under way, by the name of the
     /// profile that logs in; the SSH manager logs a profile in once at a time.
-    held: HashMap<String, Vec<(SecretKey, Secret)>>,
+    held: HashMap<String, Vec<Answered>>,
+}
+
+/// A secret the user answered a login's question with.
+#[derive(Clone)]
+pub(crate) struct Answered {
+    /// What it is kept under.
+    pub key: SecretKey,
+    pub secret: Secret,
+    /// Where the login goes that it was given for.
+    pub target: Option<Target>,
 }
 
 impl SecretQueue {
@@ -70,9 +81,9 @@ impl SecretQueue {
 
     fn change_in(&self, state: &mut State, op: SecretOp) {
         for list in state.held.values_mut() {
-            list.retain_mut(|(key, _)| match op.follow(key) {
+            list.retain_mut(|held| match op.follow(&held.key) {
                 Some(followed) => {
-                    *key = followed;
+                    held.key = followed;
                     true
                 }
                 None => false,
@@ -84,27 +95,28 @@ impl SecretQueue {
         }
     }
 
-    /// A database password answered at its question, kept under `key`: for this session, and
-    /// with `remember` in the keyring too.
-    pub fn answered(&self, key: SecretKey, secret: Secret, remember: bool) {
+    /// A database password answered at its question: kept for this session, and with `remember`
+    /// in the keyring too.
+    pub fn answered(&self, Answered { key, secret, target }: Answered, remember: bool) {
         let mut state = self.state();
         if remember {
-            self.change_in(&mut state, SecretOp::Remember { key, secret });
+            self.change_in(&mut state, SecretOp::Remember { key, secret, target });
         } else {
-            // Kept in memory only: nothing for the keyring, and it does not block.
-            let _ = self.secrets.set(&key, secret, false);
+            // Kept in memory only: nothing for the keyring, whose own stays for where it was
+            // given, and it does not block.
+            self.secrets.hold(&key, secret, target);
         }
     }
 
-    /// An SSH secret answered at a question of `profile`'s login, to be kept under `key` once the
-    /// login worked: `secret` when the answer has "Remember", else nothing. The last answer
-    /// counts, so one without "Remember" lets go of what an earlier question held.
-    pub fn hold(&self, profile: &str, key: SecretKey, secret: Option<Secret>) {
+    /// An SSH secret answered at a question of `profile`'s login, to be kept once the login
+    /// worked, when the answer has "Remember" (`remember`). The last answer counts, so one
+    /// without it lets go of what an earlier question held.
+    pub fn hold(&self, profile: &str, answered: Answered, remember: bool) {
         let mut state = self.state();
         let list = state.held.entry(profile.to_string()).or_default();
-        list.retain(|(k, _)| *k != key);
-        if let Some(secret) = secret {
-            list.push((key, secret));
+        list.retain(|a| a.key != answered.key);
+        if remember {
+            list.push(answered);
         }
     }
 
@@ -119,8 +131,8 @@ impl SecretQueue {
         let mut state = self.state();
         let held = state.held.remove(profile).unwrap_or_default();
         if ok {
-            for (key, secret) in held {
-                self.change_in(&mut state, SecretOp::Remember { key, secret });
+            for Answered { key, secret, target } in held {
+                self.change_in(&mut state, SecretOp::Remember { key, secret, target });
             }
         }
     }
@@ -148,6 +160,10 @@ mod tests {
         (queue, secrets, tokio::spawn(writer), events)
     }
 
+    fn answer(key: &SecretKey, secret: &str) -> Answered {
+        Answered { key: key.clone(), secret: Secret::new(secret), target: None }
+    }
+
     /// Whether the keyring, not this session's copy, holds `want` under `key` (`None`: nothing).
     fn keyring_holds(secrets: &Secrets, key: &SecretKey, want: Option<&str>) -> bool {
         secrets.forget_session(key);
@@ -161,10 +177,10 @@ mod tests {
     async fn a_remembered_answer_takes_its_place_among_the_changes() {
         let (queue, secrets, writer, events) = slow_queue();
         let (key, other) = (SecretKey::database("c"), SecretKey::database("d"));
-        queue.answered(key.clone(), Secret::new("pw"), true);
+        queue.answered(answer(&key, "pw"), true);
         queue.change(SecretOp::Delete(key.clone()));
         assert!(secrets.get(&key).is_none(), "the session's copy goes at once");
-        queue.answered(key.clone(), Secret::new("pw2"), true);
+        queue.answered(answer(&key, "pw2"), true);
         queue.change(SecretOp::Rename { from: key.clone(), to: other.clone() });
         assert!(secrets.get(&other).is_some_and(|s| s.expose() == "pw2"), "the session's copy is under the new name at once");
         queue.close();
@@ -180,10 +196,10 @@ mod tests {
     async fn an_answer_without_remember_is_not_overwritten_by_an_earlier_remember() {
         let (queue, secrets, writer, _events) = slow_queue();
         let key = SecretKey::database("c");
-        queue.answered(key.clone(), Secret::new("typo"), true);
+        queue.answered(answer(&key, "typo"), true);
         // The server refused it, and the user answered again, without "Remember".
         secrets.forget_session(&key);
-        queue.answered(key.clone(), Secret::new("right"), false);
+        queue.answered(answer(&key, "right"), false);
         queue.close();
         writer.await.unwrap();
         assert!(secrets.get(&key).is_some_and(|s| s.expose() == "right"), "the session keeps the newer one");
@@ -197,7 +213,7 @@ mod tests {
         let (queue, secrets, writer, _events) = slow_queue();
         let (from, to) = (SecretKey::ssh_password("jump"), SecretKey::ssh_password("gateway"));
         queue.login_started("jump");
-        queue.hold("jump", from.clone(), Some(Secret::new("pw")));
+        queue.hold("jump", answer(&from, "pw"), true);
         queue.change(SecretOp::Rename { from: from.clone(), to: to.clone() });
         assert!(secrets.get(&to).is_none(), "nothing is kept before the login worked");
         queue.login_ended("jump", true);
@@ -205,14 +221,14 @@ mod tests {
 
         let phrase = SecretKey::key_passphrase("bastion");
         queue.login_started("bastion");
-        queue.hold("bastion", phrase.clone(), Some(Secret::new("phrase")));
+        queue.hold("bastion", answer(&phrase, "phrase"), true);
         queue.change(SecretOp::Delete(phrase.clone()));
         queue.login_ended("bastion", true);
         assert!(secrets.get(&phrase).is_none(), "deleted while held: kept nowhere");
 
         let pw = SecretKey::ssh_password("web");
         queue.login_started("web");
-        queue.hold("web", pw.clone(), Some(Secret::new("typo")));
+        queue.hold("web", answer(&pw, "typo"), true);
         queue.login_ended("web", false);
         assert!(secrets.get(&pw).is_none(), "a login that failed keeps nothing");
 

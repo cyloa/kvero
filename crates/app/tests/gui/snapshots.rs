@@ -367,7 +367,13 @@ SELECT * FROM kinds;"));
         r.key(NamedKey::Escape, NONE);
         r.event(Event::Prompt {
             prompt: 4,
-            kind: PromptKind::DatabasePassword { connection: Some("c".into()), name: "ACME ERP prod".into(), user: "report".into(), retry: true },
+            kind: PromptKind::DatabasePassword {
+                connection: Some("c".into()),
+                name: "ACME ERP prod".into(),
+                user: "report".into(),
+                retry: true,
+                place: moved_logins::place(None),
+            },
         });
         r.snap(&format!("13-db-password-{variant}"));
         r.key(NamedKey::Escape, NONE);

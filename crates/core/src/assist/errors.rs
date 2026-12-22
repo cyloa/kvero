@@ -12,7 +12,7 @@
 //! string or a name [`ClientNames::name`] accepted.
 
 use super::{ClientNames, ErrorCode, ErrorPosition, Ident, SafeError, SqlState};
-use crate::driver::{DbError, Engine, KqlCode, Stage};
+use crate::driver::{DbError, Engine, KqlCode, Obstacle, Stage};
 
 /// The error for the client of a statement in `sql` (the text the client sent, which the error's
 /// position points into).
@@ -24,6 +24,10 @@ pub fn safe_error(engine: Engine, e: &DbError, sql: &str) -> SafeError {
         && let Some(k) = known(MSSQL, n)
     {
         return SafeError { code, message: k.1, position: None, ident: None };
+    }
+    if e.obstacle == Some(Obstacle::GivenElsewhere) {
+        let message = "the connection failed: the user has not let its login go to this server yet; they have to open the connection in Kvero";
+        return SafeError { code, message, position: None, ident: None };
     }
     if let Some(m) = stage_message(e.stage) {
         return SafeError { code, message: m, position: None, ident: None };
@@ -523,6 +527,16 @@ fn name_in(engine: Engine, message: &str, sql: &str) -> Option<Ident> {
 mod tests {
     use super::*;
     use crate::driver::SqlPosition;
+
+    /// A login that stayed here because the connection goes to another server now says so, not
+    /// which: the text the user reads names both.
+    #[test]
+    fn a_login_given_for_another_server_says_what_to_do() {
+        let e = DbError::new(Stage::Login, "It was given for old.acme.example").with_obstacle(Some(Obstacle::GivenElsewhere));
+        let s = safe_error(Engine::Postgres, &e, "SELECT 1");
+        assert_eq!(s.message, "the connection failed: the user has not let its login go to this server yet; they have to open the connection in Kvero");
+        assert!(s.code.is_none() && s.position.is_none() && s.ident.is_none());
+    }
 
     /// A KQL error goes to the client as its kind and its code, never with the server's text,
     /// which may quote a value.

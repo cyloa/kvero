@@ -18,7 +18,7 @@ use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use kvero_core::config::{Connection, ConnectionsFile, Settings};
+use kvero_core::config::{Connection, ConnectionsFile, DbAuth, Settings};
 use kvero_core::driver::{DbError, Engine as Kind, Flow, Message, MessageLevel, Sink};
 use kvero_core::export::{ExportSink, RowFormat, TsvOptions};
 use kvero_core::query::{visible, visible_text};
@@ -133,18 +133,29 @@ fn ask(kind: &PromptKind, t: &mut dyn Console) -> Answer {
                 _ => Answer::HostKey(HostKeyDecision::Reject),
             }
         }
-        PromptKind::SshPassword { target, .. } => hidden(t, &format!("SSH password for {}@{} (profile {}): ", target.user, target.host, target.profile), false),
+        PromptKind::SshPassword { target, .. } => {
+            if let Some(moved) = kvero_engine::ssh_place(target).and_then(|p| p.moved_text("saved SSH password")) {
+                say(t, &moved);
+            }
+            hidden(t, &format!("SSH password for {}@{} (profile {}): ", target.user, target.host, target.profile), false)
+        }
         PromptKind::KeyPassphrase { target, key, .. } => hidden(t, &format!("Passphrase for {} (profile {}): ", key.display(), target.profile), false),
         PromptKind::KeyboardInteractive(round) => ask_for_server(round, t),
-        PromptKind::DatabasePassword { name, user, retry, .. } => {
+        PromptKind::DatabasePassword { name, user, retry, place, .. } => {
             if *retry {
                 say(t, "The password was not accepted.");
             }
-            hidden(t, &format!("Password for {user} on {name}: "), false)
+            if let Some(moved) = place.moved_text("saved password") {
+                say(t, &moved);
+            }
+            hidden(t, &format!("Password for {user} on {name} ({}): ", place.target.address()), false)
         }
-        PromptKind::EntraToken { name, again, .. } => {
+        PromptKind::EntraToken { name, again, place, .. } => {
             if *again {
                 say(t, "The token pasted before ran out or was not accepted.");
+            }
+            if let Some(says) = crate::prompts::handed_over(DbAuth::EntraToken, place) {
+                say(t, &says);
             }
             hidden(t, &format!("Entra ID access token for {name} (kept until it runs out, never stored): "), false)
         }
@@ -186,6 +197,17 @@ fn ask(kind: &PromptKind, t: &mut dyn Console) -> Answer {
                 say(t, &format!("  {line}"));
             }
             match t.read("Run it? [y/N]: ", true) {
+                Ok(a) if a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes") => Answer::Allow { remember: false },
+                _ => Answer::Cancel,
+            }
+        }
+        // As for a script.
+        PromptKind::HandOver { name, auth, place, .. } => {
+            if let Some(says) = crate::prompts::handed_over(*auth, place) {
+                say(t, &says);
+            }
+            let what = if *auth == DbAuth::Windows { "Sign in as your Windows user" } else { "Send your Entra ID token" };
+            match t.read(&format!("{what} to {} for {}? [y/N]: ", place.target.address(), visible(name)), true) {
                 Ok(a) if a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes") => Answer::Allow { remember: false },
                 _ => Answer::Cancel,
             }
@@ -371,6 +393,7 @@ pub fn main(args: &[String]) -> i32 {
 mod tests {
     use super::*;
     use kvero_core::driver::{Obstacle, Stage};
+    use kvero_core::targets::{Moved, Place, Target};
     use kvero_engine::{LoginTarget, UnknownHostKey};
 
     /// A console that keeps what it is told and shows, and has one answer for every question.
@@ -478,18 +501,25 @@ mod tests {
             command: name(),
             kept: false,
         };
+        let to = |ca: Option<String>| Target { host: name(), user: Some(name()), ca, ..Target::default() };
+        let place = || Box::new(Place { target: to(Some(name())), moved: Some(Moved { from: Some(to(None)) }) });
+        let mut moved = target();
+        moved.chain.note = Some(place().to_note());
         for kind in [
             PromptKind::HostKey(key),
             PromptKind::SshPassword { target: target(), can_remember: false },
             PromptKind::KeyPassphrase { target: target(), key: name().into(), can_remember: false },
             PromptKind::KeyboardInteractive(round),
-            PromptKind::DatabasePassword { connection: None, name: name(), user: name(), retry: true },
-            PromptKind::EntraToken { connection: None, name: name(), again: true },
+            PromptKind::DatabasePassword { connection: None, name: name(), user: name(), retry: true, place: place() },
+            PromptKind::EntraToken { connection: None, name: name(), again: true, place: place() },
             PromptKind::LegacyTls { connection: None, name: name(), host: name(), reason: evil() },
             script(true, false),
             script(false, true),
             script(false, false),
             PromptKind::RunAzureCli { program: name() },
+            PromptKind::HandOver { name: name(), auth: DbAuth::Windows, place: place(), kept: true },
+            PromptKind::HandOver { name: name(), auth: DbAuth::EntraCli, place: place(), kept: true },
+            PromptKind::SshPassword { target: moved, can_remember: true },
         ] {
             let what = format!("{kind:?}");
             let (said, _) = asked(kind);

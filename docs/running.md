@@ -32,9 +32,10 @@ Exit codes:
 `DELETE` or `UPDATE` without a `WHERE`, as the window does.
 
 Interactive prompts (passwords, SSH passphrases, pasted Entra ID tokens, unknown SSH host keys,
-legacy TLS confirmation, unapproved pre-connect scripts, and an unapproved Azure CLI named in
-`settings.toml`) are asked on the terminal. Without a terminal, prompts are declined and the run
-fails. Press `Ctrl+C` to cancel a prompt.
+legacy TLS confirmation, unapproved pre-connect scripts, an unapproved Azure CLI named in
+`settings.toml`, and logins that go to
+[another server](configuration.md#when-a-login-goes-to-another-server)) are asked on the terminal.
+Without a terminal, prompts are declined and the run fails. Press `Ctrl+C` to cancel a prompt.
 
 When an SSH server asks questions of its own (keyboard-interactive login), Kvero first says which
 server asks, and every line from it starts with `(user@host)`. A question without that is Kvero's.

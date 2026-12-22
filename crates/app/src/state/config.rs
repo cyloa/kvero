@@ -6,6 +6,7 @@ use std::time::Instant;
 use kvero_core::config::{ConnField, Connection, Problem, Script, SshProfile, jump_chain};
 use kvero_core::driver::{DbError, Engine as Kind, Stage};
 use kvero_core::secrets::{Secret, SecretKey, SecretOp};
+use kvero_core::targets::{Target, followed};
 use kvero_engine::{AzureResource, AzureResources, Command, LOCAL_CONNECTION_ID, SessionInfo, TabId};
 use kvero_ui::widgets::palette::{Palette, PaletteItem};
 use kvero_ui::widgets::{ButtonKind, Host};
@@ -246,6 +247,7 @@ impl AppState {
             Err(EditError::Unsaved(e)) => return self.note(e, true, now),
         };
         self.conns.agree_to_copy(&new_id, id);
+        self.follow_targets(None);
         self.config_changed(host, now);
         self.sidebar.select(&Row::Conn { id: new_id.clone(), grouped: self.conns.file.connection(&new_id).is_some_and(|c| c.group.is_some()) });
         // The copy opens with the cursor in its name: the usual change is the name and the
@@ -276,6 +278,18 @@ impl AppState {
                     }
                 }
             }
+        }
+    }
+
+    /// The user changed the profiles in one of our forms: what is kept for their logins goes
+    /// where they do now, as the user said so ([`followed`]). Sent before the engine is told of
+    /// the profiles, so the tabs that connect again find it. A change of the file by itself does
+    /// not come here: its logins are asked about.
+    fn follow_targets(&self, renamed: Option<(&str, &str)>) {
+        let old = (self.seen.connections.as_slice(), self.seen.ssh.as_slice());
+        let changes = followed(old, (self.conns.file.connections(), self.conns.file.ssh_profiles()), renamed);
+        if !changes.is_empty() {
+            self.send(Command::Secret(SecretOp::Follow(changes)));
         }
     }
 
@@ -533,8 +547,10 @@ impl AppState {
         self.conns.agree_to_profile(&id);
         // The typed password goes under the connection's id.
         if let Some(pw) = f.password() {
-            self.send(Command::Secret(SecretOp::Remember { key: SecretKey::database(&id), secret: Secret::new(pw) }));
+            let target = Some(Target::of(&c, self.conns.file.ssh_profiles()));
+            self.send(Command::Secret(SecretOp::Remember { key: SecretKey::database(&id), secret: Secret::new(pw), target }));
         }
+        self.follow_targets(None);
         self.pop_modal(host);
         let reconnect = self.config_changed(host, now);
         let grouped = c.group.is_some();
@@ -655,6 +671,7 @@ impl AppState {
         }
         if let Some(before) = before {
             self.follow_ssh_secrets(&before, &p);
+            self.follow_targets(Some((&before.name, &p.name)));
         }
         self.pop_modal(host);
         self.config_changed(host, now);

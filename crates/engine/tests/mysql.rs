@@ -549,11 +549,11 @@ fn tls_and_staged(o: Other) {
             "CREATE USER 'native'@'%' IDENTIFIED BY 'native-pw'; GRANT ALL ON app.* TO 'native'@'%'"
         },
     );
-    let mut h = engine(&rig, Vec::new(), |e| e.secrets = stored(&[("a", MY_PASSWORD), ("n", "native-pw")]));
+    let native = Connection { user: Some("native".into()), ..rig.other_connection("n", o) };
+    let saved = vec![rig.other_connection("a", o), native.clone()];
+    let mut h = engine(&rig, saved, |e| e.secrets = stored(&[("a", MY_PASSWORD), ("n", "native-pw")]));
     for (i, tls) in [(8, TlsMode::Off), (9, TlsMode::Require)] {
-        let mut n = rig.other_connection("n", o);
-        n.user = Some("native".into());
-        n.tls = Some(tls);
+        let n = Connection { tls: Some(tls), ..native.clone() };
         let (_, r) = test_steps(&mut h, i, n, &rig);
         assert!(r.is_ok(), "native {tls:?}: {r:?}");
     }
