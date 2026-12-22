@@ -617,7 +617,7 @@ impl AppState {
                 }
                 self.mcp.run_event(*tab, *run, event, now, &self.conns, &self.schemas);
                 let redraw = self.tab_event(host, *tab, *session, tab_ev, now);
-                if matches!(event, RunEvent::Started) {
+                if matches!(event, RunEvent::StatementStarted { index: 0, .. }) {
                     self.mcp_estimate(*tab, *run);
                 }
                 if matches!(event, RunEvent::Done { .. } | RunEvent::ResultState { state: ResultState::Paused, .. }) && self.mcp.has_waiting(*tab) {

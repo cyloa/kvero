@@ -24,6 +24,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
+use kvero_core::config::azure::fingerprint;
 use kvero_core::config::{Connection, SshAuth, SshProfile, TlsMode};
 use kvero_core::driver::{DbError, Engine as Kind, Message, QueryStats, RunRange, Stage, Summary};
 use kvero_core::result::{ResultSet, ResultState};
@@ -83,6 +84,8 @@ pub struct Harness {
     pub last_run: std::collections::HashMap<TabId, u64>,
     /// The number the harness gave the last run it sent; they rise, as the app's do.
     pub next_run: RunId,
+    /// Where each connection it started with goes, by its id: what an approved run is held to.
+    pub targets: std::collections::HashMap<String, u64>,
 }
 
 /// An event in one line, without row data.
@@ -148,8 +151,9 @@ impl Harness {
         if opts.settings.azure_cli.is_none() {
             opts.settings.azure_cli = Some(kvero_engine::testing::no_azure_cli(&scratch));
         }
+        let targets = opts.connections.iter().map(|c| (c.id.clone(), fingerprint(c, &opts.ssh))).collect();
         let (engine, events) = Engine::start(opts).expect("engine starts");
-        Harness { engine: Some(engine), events, answer, asked: Vec::new(), seen: Vec::new(), scratch, last_run: Default::default(), next_run: 0 }
+        Harness { engine: Some(engine), events, answer, asked: Vec::new(), seen: Vec::new(), scratch, last_run: Default::default(), next_run: 0, targets }
     }
 
     pub fn send(&self, c: Command) {

@@ -96,6 +96,9 @@ fn id_where(target: AzureTargetKind) -> &'static str {
     }
 }
 
+/// Said under the MCP choice `run` for a SQL Server login with Entra ID.
+const MCP_ENTRA_NOTE: &str = "as schema: an Entra ID login never runs over MCP; a SQL login that can only read does";
+
 /// Said under the MCP choice when a connection is first opened to the client.
 pub const MCP_SETUP_NOTE: &str = "An MCP client needs the setup of `kvero mcp --print-config` once; \
     `kvero mcp --check-sandbox`, run by the client, checks that its sandbox keeps other ways to the data closed.";
@@ -776,8 +779,14 @@ impl ConnForm {
         self.mcp_note();
     }
 
+    /// The note under the MCP choice, by what counts most: that the login chosen in the form never
+    /// runs ([`Connection::mcp_level`]), why the engine refused the saved one, or what is left to
+    /// set up.
     fn mcp_note(&mut self) {
         let i = self.fields.mcp.field();
+        if self.draft.mcp_level() != self.draft.mcp {
+            return self.dialog.form.set_message(i, Some(MCP_ENTRA_NOTE), true);
+        }
         if let Some(why) = self.mcp_problem.as_deref().filter(|_| self.draft.mcp == McpAccess::Run) {
             let why = format!("MCP runs are refused here: {why}");
             return self.dialog.form.set_message(i, Some(&why), true);
@@ -1396,6 +1405,29 @@ mod tests {
         form.relayout();
         let other = form.to_save();
         assert_eq!((other.engine, other.account, other.tenant), (Engine::Postgres, None, None), "only SQL Server has them");
+    }
+
+    /// `run` for a SQL Server login with Entra ID says that it is open as `schema`, as long as both
+    /// are chosen; an Azure Monitor Logs resource, which has no other login, runs.
+    #[test]
+    fn an_entra_login_says_that_it_does_not_run_over_mcp() {
+        let mut c = Connection::new(Engine::Mssql);
+        c.auth = DbAuth::EntraCli;
+        let mut form = ConnForm::new(c, None, &file(), &[]);
+        let note = |form: &ConnForm| form.dialog.form.message(form.fields.mcp.field()).map(str::to_string);
+        for (level, says) in [(2, MCP_ENTRA_NOTE), (1, MCP_SETUP_NOTE), (2, MCP_ENTRA_NOTE)] {
+            form.dialog.form.set_choice(form.fields.mcp.field(), level);
+            form.relayout();
+            assert_eq!(note(&form).as_deref(), Some(says));
+        }
+        let auth = form.fields.auth.as_ref().unwrap().field();
+        form.dialog.form.set_choice(auth, 0);
+        form.relayout();
+        assert_eq!((form.to_save().auth, note(&form).as_deref()), (DbAuth::Sql, Some(MCP_SETUP_NOTE)));
+
+        let mut logs = Connection::new(Engine::AzureLogs);
+        logs.mcp = McpAccess::Run;
+        assert_ne!(note(&ConnForm::new(logs, None, &file(), &[])).as_deref(), Some(MCP_ENTRA_NOTE));
     }
 
     /// A listed resource saved as a profile names the subscription `az` is asked by, which the

@@ -44,7 +44,7 @@ pub const GRANT_MINUTES: u64 = 15;
 /// Whether a connection can have grants: one open to MCP runs, on dev or staging. A profile
 /// without `env` gets none, and every run on prod gets a card.
 pub fn grants_allowed(conn: &Connection) -> bool {
-    conn.mcp == McpAccess::Run && matches!(conn.env, Some(Env::Dev | Env::Staging))
+    conn.mcp_level() == McpAccess::Run && matches!(conn.env, Some(Env::Dev | Env::Staging))
 }
 
 /// A connected bridge: one MCP client session.

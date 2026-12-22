@@ -5,16 +5,17 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Harness, answers, options, tab_state};
 use kvero_core::assist::check::Purpose;
-use kvero_core::assist::shape::PlanStep;
-use kvero_core::config::{Connection, McpAccess};
+use kvero_core::assist::shape::{DescribeScope, PlanStep};
+use kvero_core::config::{Connection, McpAccess, TlsMode};
 use kvero_core::driver::{Column, DbError, Engine as Kind, Flow, Message, Sink};
 use kvero_core::result::{Chunk, ResultState};
-use kvero_core::schema::{IndexPart, KeyKind, TableKind};
+use kvero_core::schema::{IndexPart, KeyKind, SchemaRequest, TableKind};
 use kvero_engine::testing::{DriverSession, OpenMode, SqliteSession};
 use kvero_engine::{Command, Event, History, HistoryLimits, HistorySource, Refusal, RunEvent, TabEvent, TabState};
 
@@ -87,9 +88,11 @@ fn describe_loads_what_the_profile_allows() {
     shop(&db);
     let mut with_details = connection("detailed", &db);
     with_details.mcp_details = true;
-    let mut h = Harness::start(options(dir.path(), vec![connection("shop", &db), with_details], Vec::new()), answers("unused"));
+    let plain = connection("shop", &db);
+    let mut h = Harness::start(options(dir.path(), vec![plain.clone(), with_details.clone()], Vec::new()), answers("unused"));
     let describe = |h: &mut Harness, job: u64, conn: &str, filter: Option<&str>| {
-        h.send(Command::Describe { job, connection: conn.into(), filter: filter.map(str::to_string), page: 0 });
+        let profile = if conn == "shop" { &plain } else { &with_details };
+        h.send(Command::Describe { job, connection: conn.into(), scope: DescribeScope::new(profile, filter, 0) });
         let Event::Described { result, .. } = h.wait_for(T, |e| matches!(e, Event::Described { job: j, .. } if *j == job)) else { unreachable!() };
         result.unwrap()
     };
@@ -128,6 +131,84 @@ fn describe_loads_what_the_profile_allows() {
     assert!(extra.columns.iter().any(|c| c.default.as_deref() == Some("'CANARY-default'")));
     let v = d.tables.iter().find(|t| t.info.name == "big_orders").unwrap();
     assert!(v.details.as_ref().unwrap().extra.as_ref().unwrap().definition.as_deref().unwrap().contains("CANARY-view"));
+}
+
+/// A `describe` shows what the profile let the client see when the call came, not what it says by
+/// the time the engine gets to it: the app compares the profile of then with the one at the
+/// answer, and one changed and changed back between the two would pass.
+#[test]
+fn describe_goes_by_the_limits_the_call_came_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("shop.sqlite");
+    shop(&db);
+    let asked = connection("shop", &db);
+    let mut now = asked.clone();
+    now.mcp_details = true;
+    let mut h = Harness::start(options(dir.path(), vec![now], Vec::new()), answers("unused"));
+    h.send(Command::Describe { job: 1, connection: "shop".into(), scope: DescribeScope::new(&asked, Some("orders"), 0) });
+    let Event::Described { result, .. } = h.wait_for(T, |e| matches!(e, Event::Described { .. })) else { unreachable!() };
+    let d = result.unwrap();
+    assert_eq!(d.tables.len(), 2);
+    assert!(d.tables.iter().all(|t| t.details.as_ref().unwrap().extra.is_none()), "{:?}", d.tables);
+}
+
+/// A server that takes connections and says nothing on them, until it is told to close them.
+/// Counts them.
+fn silent_server() -> (u16, Arc<AtomicU64>, std::sync::mpsc::Sender<()>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let taken = Arc::new(AtomicU64::new(0));
+    let (close, closed) = std::sync::mpsc::channel::<()>();
+    let count = taken.clone();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        l.set_nonblocking(true).unwrap();
+        loop {
+            if let Ok((s, _)) = l.accept() {
+                count.fetch_add(1, Ordering::SeqCst);
+                held.push(s);
+            }
+            match closed.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+                _ => return,
+            }
+        }
+    });
+    (port, taken, close)
+}
+
+/// The estimate of a run waits behind a load whose server does not answer, and the profile goes to
+/// another server meanwhile. What the user approved for the one is not planned on the other: a
+/// plan can call functions.
+#[test]
+fn an_estimate_is_not_planned_at_another_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let ((old, at_old, close_old), (new, at_new, close_new)) = (silent_server(), silent_server());
+    let on = |port: u16| {
+        let mut c = Connection::new(Kind::Postgres);
+        (c.id, c.name, c.mcp) = ("shop".into(), "shop".into(), McpAccess::Run);
+        (c.host, c.port, c.user, c.tls) = (Some("127.0.0.1".into()), Some(port), Some("reader".into()), Some(TlsMode::Off));
+        c
+    };
+    let mut h = Harness::start(options(dir.path(), vec![on(old)], Vec::new()), answers("unused"));
+    let target = h.targets["shop"];
+    h.send(Command::LoadSchema { connection: "shop".into(), request: SchemaRequest::Schemas { database: None } });
+    let deadline = Instant::now() + T;
+    while at_old.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the load connects");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.send(Command::Estimate { job: 1, connection: "shop".into(), sql: "SELECT 1".into(), target });
+    h.send(Command::SetConfig { connections: vec![on(new)], ssh: Vec::new(), scripts: Vec::new(), settings: h.default_settings(), script_scopes: Vec::new() });
+    drop(close_old);
+    // The new server ends what reaches it a little later, so that an estimate sent there fails.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        drop(close_new);
+    });
+    let Event::Estimated { result, .. } = h.wait_for(T, |e| matches!(e, Event::Estimated { .. })) else { unreachable!() };
+    assert_eq!(at_new.load(Ordering::SeqCst), 0, "nothing connects there for it");
+    assert_eq!(result.unwrap(), None);
 }
 
 /// A number for an MCP run, rising as the app's run numbers do.

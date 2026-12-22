@@ -52,7 +52,8 @@ fn the_schema_session_learns_whose_request_it_works_for() {
     r.wait_armed();
     r.press("Run");
     let tab = r.mcp_tab("shop");
-    r.start(tab);
+    let run = r.start(tab);
+    run.statement(&mut r, 0, 0..8);
     let cmds = r.rec.0.lock().unwrap();
     let asked: Vec<_> =
         cmds[before..].iter().filter_map(|c| if let Command::ForClient { client, command } = c { Some((client.as_str(), &**command)) } else { None }).collect();

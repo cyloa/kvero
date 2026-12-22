@@ -28,6 +28,7 @@ use common::ssh_server::{Login, Server, Spec};
 use common::{Harness, Outcome, answers, options};
 use kvero_core::assist::check::Purpose;
 use kvero_core::assist::refusal;
+use kvero_core::assist::shape::DescribeScope;
 use kvero_core::config::{Cloud, Connection, SshAuth, SshProfile};
 use kvero_core::driver::{AbsoluteRange, ColumnKind, Engine as Kind, MessageLevel, RangeAsk, RunRange, SqlPosition, Stage, TimeRange};
 use kvero_core::export::{ExportFile, RowFormat, TsvOptions};
@@ -860,7 +861,7 @@ fn a_workspace_says_which_tables_have_data() {
     tables(&mut a);
     assert_eq!(usages(&a), 1);
     // `describe` lists the tables without it.
-    a.h.send(Command::Describe { job: 4, connection: "logs".into(), filter: Some("AppRequests".into()), page: 0 });
+    a.h.send(Command::Describe { job: 4, connection: "logs".into(), scope: DescribeScope::new(&Connection::new(Kind::AzureLogs), Some("AppRequests"), 0) });
     let Event::Described { result, .. } = a.h.wait_for(T, |e| matches!(e, Event::Described { job: 4, .. })) else { unreachable!() };
     let d = result.unwrap();
     let t = d.tables.iter().find(|t| t.info.name == "AppRequests").unwrap();
@@ -1224,10 +1225,10 @@ fn huge_retry_after_and_describe_respect_metadata_backoff() {
         }
     });
     let mut a = azure(fake, FakeAz::numbered(3600), Target::Workspace, |_| {});
-    a.h.send(Command::Describe { job: 1, connection: "logs".into(), filter: None, page: 0 });
+    a.h.send(Command::Describe { job: 1, connection: "logs".into(), scope: DescribeScope::new(&Connection::new(Kind::AzureLogs), None, 0) });
     let ev1 = a.h.wait_for(T, |e| matches!(e, Event::Described { job: 1, .. }));
     assert!(matches!(ev1, Event::Described { result: Err(_), .. }), "{ev1:?}");
-    a.h.send(Command::Describe { job: 2, connection: "logs".into(), filter: None, page: 0 });
+    a.h.send(Command::Describe { job: 2, connection: "logs".into(), scope: DescribeScope::new(&Connection::new(Kind::AzureLogs), None, 0) });
     let ev2 = a.h.wait_for(T, |e| matches!(e, Event::Described { job: 2, .. }));
     assert!(matches!(ev2, Event::Described { result: Err(_), .. }), "{ev2:?}");
     assert_eq!(calls.load(Ordering::SeqCst), 1, "second describe should hit backoff, not /metadata again");

@@ -130,6 +130,14 @@ impl Rig {
             .collect()
     }
 
+    /// Keeps the desktop notifications from here on: the names of the connections, in order.
+    pub fn notifications(&mut self) -> Arc<Mutex<Vec<String>>> {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let log = told.clone();
+        self.app.set_notifier(Box::new(move |name: &str| log.lock().unwrap().push(name.to_string())));
+        told
+    }
+
     /// How many requests wait for the user.
     pub fn mcp_waiting(&self) -> usize {
         self.app.mcp().waiting()

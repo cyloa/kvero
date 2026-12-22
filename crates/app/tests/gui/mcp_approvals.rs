@@ -6,7 +6,7 @@
 use kvero::mcp_hub::{GrantFor, PROFILE_CHANGED};
 use kvero_core::assist::refusal;
 use kvero_core::assist::shape::PlanStep;
-use kvero_core::config::azure::{AzAccounts, AzItem, ItemKind, PartAnswer, Query};
+use kvero_core::config::azure::{AzAccounts, AzItem, ItemKind, PartAnswer, Query, fingerprint};
 use kvero_core::driver::{Column, ColumnKind};
 use kvero_core::schema::{ColumnInfo, KeyKind, SchemaPart, SchemaRequest};
 
@@ -626,7 +626,13 @@ fn shop_ai_in(sub: &str) -> PartAnswer {
 /// The app with a listing under way that has `shop-ai` in the first subscription, open to runs,
 /// and that listing's number.
 fn listed() -> Option<(Rig, u64)> {
-    let mut r = Rig::builder().connections(&format!("[azure.global]\nmcp = \"run\"\nmcp_tenants = [\"{TENANT}\"]\n")).mcp("/home/me/shop").scripted()?;
+    listed_with("")
+}
+
+/// [`listed`], with `more` set for the whole view.
+fn listed_with(more: &str) -> Option<(Rig, u64)> {
+    let file = format!("[azure.global]\nmcp = \"run\"\nmcp_tenants = [\"{TENANT}\"]\n{more}");
+    let mut r = Rig::builder().connections(&file).mcp("/home/me/shop").scripted()?;
     r.chord("m", M::CONTROL | M::SHIFT);
     let list = listing(&r);
     let mut both: AzAccounts = accounts();
@@ -673,6 +679,83 @@ fn a_card_a_listing_left_behind_approves_nothing_elsewhere() {
     r.press("Run");
     assert_eq!(r.answer_to(c).expect("answered")["refused"], PROFILE_CHANGED);
     assert_eq!((commands(&r.rec, "McpRun").len(), r.answers_to(c)), (0, 1));
+}
+
+/// A listing moves a connection while the user looks at another window and thinks the grant there
+/// holds. The requests it covered wait for the card now, which the user is told as of any other
+/// that waits: once, however many they are and whether the tabs follow with that part of the
+/// listing or later. Not if the user looks at the window, where the badge shows it.
+#[test]
+fn a_request_that_goes_back_to_the_card_is_told_to_a_user_elsewhere() {
+    for (front, later) in [(false, false), (false, true), (true, false)] {
+        let Some((mut r, list)) = listed_with("env = \"dev\"\n") else { return };
+        let told = r.notifications();
+        assert!(r.grant(&r.conns().get(APP_CONN).unwrap(), GrantFor::Session));
+        r.window_focus_at(front, r.now());
+        r.request(traces());
+        let loads = client_loads(&r);
+        tables_come(&mut r, APP_CONN, &loads);
+        let a = r.start(r.mcp_tab(APP_CONN));
+        a.statement(&mut r, 0, 0..15);
+        let calls = [r.request(traces()), r.request(traces())];
+        assert_eq!((r.mcp_waiting(), told.lock().unwrap().len()), (0, 0), "the grant covers them");
+
+        if later {
+            moves_in_the_listing(&mut r, list);
+        } else {
+            r.pass(Duration::from_secs(2));
+            r.event(Event::AzurePartListed { list, part: Box::new(shop_ai_in(SUB_2)) });
+        }
+        assert_eq!(r.mcp_waiting(), 2);
+        assert!(calls.iter().all(|c| r.answer_to(*c).is_none()), "they wait for the user");
+        let once: &[&str] = if front { &[] } else { &["shop-ai"] };
+        assert_eq!(*told.lock().unwrap(), once, "front {front}, later {later}");
+        r.event(Event::AzureListDone { list });
+        assert_eq!(*told.lock().unwrap(), once, "at the listing's end; front {front}, later {later}");
+    }
+}
+
+/// A request that comes after the listing moved the connection has a card for the new place, and
+/// runs there once approved, though the MCP tab is still open on the old one: that tab connects
+/// anew first, also from a paused result.
+#[test]
+fn a_run_approved_for_the_new_place_waits_for_no_later_part() {
+    for paused in [false, true] {
+        let Some((mut r, list)) = listed() else { return };
+        r.request(traces());
+        let loads = client_loads(&r);
+        tables_come(&mut r, APP_CONN, &loads);
+        on_card(&mut r, "Run");
+        let tab = r.mcp_tab(APP_CONN);
+        let a = r.start(tab);
+        if paused {
+            a.statement(&mut r, 0, 0..15);
+            a.columns(&mut r, 0, &["a"]);
+            a.rows(&mut r, 0, &[1]);
+            a.pause(&mut r, 0);
+        } else {
+            one_row(&mut r, &a);
+        }
+        let opened = r.opens(tab);
+        moves_in_the_listing(&mut r, list);
+        let c = r.request(traces());
+        let loads = client_loads(&r)[loads.len()..].to_vec();
+        tables_come(&mut r, APP_CONN, &loads);
+        on_card(&mut r, "Run");
+        if paused {
+            a.cancelled(&mut r, &[0]);
+        }
+        assert!(r.answer_to(c).is_none(), "paused {paused}: {:?}", r.answer_to(c));
+        assert_eq!((r.opens(tab), r.sent_mcp_runs(tab).len()), (opened + 1, 2), "paused {paused}: on a new session");
+        let account = r.rec.0.lock().unwrap().iter().rev().find_map(|c| match c {
+            Command::SetConfig { connections, .. } => connections.iter().find(|c| c.id == APP_CONN).and_then(|c| c.account.clone()),
+            _ => None,
+        });
+        assert_eq!(account.as_deref(), Some("bob@contoso.com"), "the engine knows the new place first");
+        let b = r.start(tab);
+        one_row(&mut r, &b);
+        assert_eq!(r.answer_to(c).expect("answered")["statements"][0]["outcome"], "ok", "paused {paused}");
+    }
 }
 
 /// What is under way on a connection ends as the listing moves it, also before the tabs and the
@@ -736,8 +819,8 @@ fn a_request_nobody_approved_is_not_planned() {
     assert_eq!(planned(&r), []);
 }
 
-/// Once an approved run has started its estimate is asked for, of the SQL that runs, and shows in
-/// the run's messages. The client hears nothing of it.
+/// Once the first statement of an approved run has started its estimate is asked for, of the SQL
+/// that runs, and shows in the run's messages. The client hears nothing of it.
 #[test]
 fn an_approved_run_shows_its_estimate() {
     let Some(mut r) = rig(&keys("")) else { return };
@@ -746,6 +829,7 @@ fn an_approved_run_shows_its_estimate() {
     assert_eq!(planned(&r), [], "the engine may still refuse the run");
     let tab = r.mcp_tab("dev");
     let a = r.start(tab);
+    a.statement(&mut r, 0, 0..SQL.len());
     let [(job, sql)] = &planned(&r)[..] else { panic!("one estimate: {:?}", planned(&r)) };
     assert_eq!(sql, SQL);
     r.event(Event::Estimated { job: *job, result: Ok(Some(kvero_engine::Estimate { rows: Some(1200.0), cost: Some(35.4) })) });
@@ -760,13 +844,60 @@ fn an_approved_run_shows_its_estimate() {
     r.request(run("SELECT 2 AS b"));
     on_card(&mut r, "Run");
     let b = r.start(tab);
-    let late = planned(&r)[1].0;
     one_row(&mut r, &b);
+    let late = planned(&r)[1].0;
     r.request(run("SELECT 3 AS c"));
     on_card(&mut r, "Run");
     r.start(tab);
     r.event(Event::Estimated { job: late, result: Ok(Some(kvero_engine::Estimate { rows: Some(7.0), cost: None })) });
     assert_eq!(said(&r), 0);
+}
+
+/// The estimate is planned on a session of its own. Asked for while the run's session connects, it
+/// would connect beside it: two questions for one password, and two failed logins with a wrong
+/// one. So nothing is planned until the first statement goes out, nor for a run that never gets
+/// that far, and a run of several statements is planned once.
+#[test]
+fn a_run_is_planned_once_its_session_is_open() {
+    let Some(mut r) = rig(&keys("")) else { return };
+    let c = r.request(run(TWO));
+    on_card(&mut r, "Run");
+    let tab = r.mcp_tab("dev");
+    let a = r.begin(tab);
+    a.state(&mut r, TabState::Connecting);
+    assert_eq!(planned(&r), [], "the run waits for its session");
+    a.failed(&mut r, DbError::new(Stage::Login, "password authentication failed"));
+    assert!(r.answer_to(c).is_some());
+    assert_eq!(planned(&r), [], "it never had one");
+
+    r.request(run(TWO));
+    on_card(&mut r, "Run");
+    let a = r.start(tab);
+    assert_eq!(planned(&r), []);
+    for (i, range) in [0..13, 15..28].into_iter().enumerate() {
+        a.statement(&mut r, i, range);
+        a.statement_done(&mut r, i, Summary::default());
+        assert_eq!(planned(&r).iter().map(|(_, sql)| sql.as_str()).collect::<Vec<_>>(), [TWO], "statement {i}");
+    }
+}
+
+/// The estimate goes with the place the user approved the run for: the engine plans nothing at
+/// another one.
+#[test]
+fn an_estimate_names_the_place_it_was_approved_for() {
+    let Some(mut r) = rig(&keys("")) else { return };
+    r.request(run(SQL));
+    on_card(&mut r, "Run");
+    let approved = fingerprint(&r.conns().get("dev").unwrap(), &[]);
+    let a = r.start(r.mcp_tab("dev"));
+    a.statement(&mut r, 0, 0..SQL.len());
+    let targets: Vec<u64> = r.rec.0.lock().unwrap().iter().filter_map(estimate_target).collect();
+    assert_eq!(targets, [approved]);
+}
+
+fn estimate_target(c: &Command) -> Option<u64> {
+    let Command::ForClient { command, .. } = c else { return None };
+    if let Command::Estimate { target, .. } = &**command { Some(*target) } else { None }
 }
 
 /// An edited request is planned as edited. What a grant runs and what only gets its plan are not
@@ -781,8 +912,8 @@ fn only_runs_the_user_approved_one_by_one_are_estimated() {
     r.editor_mut(i).set_text("SELECT 5 AS edited");
     r.key(NamedKey::Enter, M::CONTROL);
     let a = r.start(tab);
-    assert_eq!(planned(&r).iter().map(|(_, sql)| sql.as_str()).collect::<Vec<_>>(), ["SELECT 5 AS edited"]);
     one_row(&mut r, &a);
+    assert_eq!(planned(&r).iter().map(|(_, sql)| sql.as_str()).collect::<Vec<_>>(), ["SELECT 5 AS edited"]);
 
     r.request(Request::Explain { connection: "Shop dev".into(), sql: SQL.into(), note: String::new() });
     on_card(&mut r, "Get plan");

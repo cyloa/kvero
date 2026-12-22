@@ -44,8 +44,10 @@ pub const PROFILE_CHANGED: &str = "the connection's profile was changed while th
 /// it does not run, and a run on it does not tell what it found.
 pub fn open_for_runs(conn: Option<&Connection>) -> Result<&Connection, &'static str> {
     let conn = conn.ok_or(refusal::NOT_OPEN_TO_MCP)?;
-    match conn.mcp {
+    match conn.mcp_level() {
         McpAccess::Run => Ok(conn),
+        // Set to `run`, which its login does not allow.
+        McpAccess::Schema if conn.mcp == McpAccess::Run => Err(refusal::RIGHTS_ENTRA),
         McpAccess::Schema => Err(refusal::NEEDS_RUN),
         McpAccess::Off => Err(refusal::NOT_OPEN_TO_MCP),
     }
@@ -203,6 +205,9 @@ pub struct Hub {
     refused: HashMap<String, &'static str>,
     /// KQL requests waiting for their tables to load, at most [`QUEUE_LIMIT`].
     parked: Vec<Parked>,
+    /// Requests a grant covered that went back to wait for the user, and the user is not told yet
+    /// ([`Hub::take_returned`]).
+    returned: Vec<CallRef>,
 }
 
 impl Default for Hub {
@@ -217,6 +222,7 @@ impl Default for Hub {
             lanes: HashMap::new(),
             refused: HashMap::new(),
             parked: Vec::new(),
+            returned: Vec::new(),
         }
     }
 }
@@ -304,9 +310,25 @@ impl Hub {
         out
     }
 
-    /// Request `p` waits for the user again, where it stood by its arrival.
-    pub fn put_back(&mut self, p: Pending) {
+    /// Request `p`, which a grant covered, waits for the user after all, where it stood by its
+    /// arrival. The user is to be told of it as of any request that waits
+    /// ([`Hub::take_returned`]).
+    pub fn give_back(&mut self, p: Pending) {
+        self.returned.push(p.call);
         self.queue.put_back(p);
+    }
+
+    /// The connections of the requests given back to the user since this was last asked, each
+    /// once. One answered meanwhile (its connection was closed) does not count.
+    pub fn take_returned(&mut self) -> Vec<String> {
+        let returned = std::mem::take(&mut self.returned);
+        let mut ids: Vec<String> = Vec::new();
+        for p in self.queue.iter().filter(|p| returned.contains(&p.call)) {
+            if !ids.contains(&p.connection) {
+                ids.push(p.connection.clone());
+            }
+        }
+        ids
     }
 
     /// The waiting request `call`, taken out to be answered.
@@ -524,7 +546,7 @@ impl Hub {
             ended.push((p.call, ends(&p.connection, p.target).unwrap_or(PROFILE_CHANGED)));
         }
         for p in unapproved {
-            self.queue.put_back(p);
+            self.give_back(p);
         }
         for (call, why) in ended {
             self.answer(call, &Response::Refused(why));
@@ -554,6 +576,7 @@ impl Hub {
             self.answer(call, &Response::Refused(why));
         }
         // A granted run sent and not started is stopped, and waits for the card.
+        let mut back = Vec::new();
         for (&tab, lane) in &mut self.lanes {
             let Some(Phase::Sent(p)) = lane.active.as_ref().map(|a| &a.phase) else { continue };
             if p.source != HistorySource::McpGranted || of(&p.pending.connection).grants {
@@ -561,13 +584,14 @@ impl Hub {
             }
             let p = p.pending.clone();
             stops.extend(lane.stop().map(|run| Stop { tab, run }));
-            self.queue.put_back(p);
+            back.push(p);
         }
         // So do the granted requests waiting for their tab.
         for lane in self.lanes.values_mut() {
-            for p in lane.ungranted(|id| !of(id).grants) {
-                self.queue.put_back(p);
-            }
+            back.extend(lane.ungranted(|id| !of(id).grants));
+        }
+        for p in back {
+            self.give_back(p);
         }
         // Requests on a connection closed to runs, waiting for the user or for their tab.
         let closed: Vec<(CallRef, &'static str)> = self

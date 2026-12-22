@@ -8,6 +8,8 @@
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 
+use kvero::mcp_hub::GrantFor;
+use kvero_core::assist::refusal;
 use kvero_engine::{Delivery, Engine, History, HistoryLimits, HistorySource, Split};
 
 use super::*;
@@ -714,4 +716,42 @@ fn canary(r: &Rig) {
     for line in r.answer_lines() {
         assert!(!line.contains("CANARY") && !line.contains("canary-1@"), "a value reached the client: {line}");
     }
+}
+
+/// A SQL Server connection that signs in with Entra ID cannot have its rights established, whatever
+/// the server says. A run or a plan on it is refused as it comes: no card, no notification,
+/// nothing sent. The list says so beforehand, and the schema tools work.
+#[test]
+fn runs_on_an_entra_login_are_refused_before_the_card() {
+    let sql = |id: &str, name: &str, login: &str| {
+        format!(
+            "[[connection]]\nid = \"{id}\"\nname = \"{name}\"\nengine = \"mssql\"\nenv = \"dev\"\nhost = \"{id}\"\ndatabase = \"orders\"\nmcp = \"run\"\n{login}\n"
+        )
+    };
+    let file =
+        [sql("cli", "Cli", "auth = \"entra-cli\""), sql("token", "Token", "auth = \"entra-token\""), sql("login", "Login", "user = \"reader\"")].concat();
+    let Some(mut r) = Rig::builder().connections(&file).mcp("/home/me/shop").scripted() else { return };
+    let told = r.notifications();
+    r.window_focus_at(false, r.now());
+
+    let c = r.request(Request::ListConnections);
+    let list = r.answer_to(c).unwrap();
+    let access = |name: &str| list["connections"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap()["access"].clone();
+    assert_eq!([access("Cli"), access("Token"), access("Login")], ["schema", "schema", "run"], "{list}");
+
+    for name in ["Cli", "Token"] {
+        let before = r.rec.0.lock().unwrap().len();
+        let run = Request::Run { connection: name.into(), sql: "SELECT 1".into(), note: String::new(), timespan: None };
+        let plan = Request::Explain { connection: name.into(), sql: "SELECT 1".into(), note: String::new() };
+        for ask in [run, plan] {
+            let c = r.request(ask);
+            assert_eq!(r.answer_to(c).expect("answered at once")["refused"], refusal::RIGHTS_ENTRA, "{name}");
+        }
+        assert_eq!((r.mcp_waiting(), told.lock().unwrap().len(), r.rec.0.lock().unwrap().len()), (0, 0, before), "{name}");
+        assert!(!r.grant(&r.conns().get(name.to_lowercase().as_str()).unwrap(), GrantFor::Session), "{name}: nothing to grant");
+        let check = r.request(Request::CheckSql { connection: name.into(), sql: "SELECT 1".into() });
+        assert!(r.answer_to(check).is_none(), "{name}: with the engine");
+    }
+    r.request(Request::Run { connection: "Login".into(), sql: "SELECT 1".into(), note: String::new(), timespan: None });
+    assert_eq!((r.mcp_waiting(), told.lock().unwrap().len()), (1, 1), "a SQL login still asks the user");
 }

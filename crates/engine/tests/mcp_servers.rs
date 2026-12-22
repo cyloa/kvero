@@ -72,13 +72,13 @@ fn check(h: &mut Harness, job: u64, conn: &str, sql: &str) -> Result<Vec<Column>
 }
 
 fn estimate(h: &mut Harness, job: u64, conn: &str, sql: &str) -> Result<Option<kvero_engine::Estimate>, DbError> {
-    h.send(Command::Estimate { job, connection: conn.into(), sql: sql.into() });
+    h.send(Command::Estimate { job, connection: conn.into(), sql: sql.into(), target: h.targets[conn] });
     let Event::Estimated { result, .. } = h.wait_for(T, |e| matches!(e, Event::Estimated { job: j, .. } if *j == job)) else { unreachable!() };
     result
 }
 
 fn describe(h: &mut Harness, sent: &mut Sent, job: u64, conn: &Connection, filter: Option<&str>) -> serde_json::Value {
-    h.send(Command::Describe { job, connection: conn.id.clone(), filter: filter.map(str::to_string), page: 0 });
+    h.send(Command::Describe { job, connection: conn.id.clone(), scope: DescribeScope::new(conn, filter, 0) });
     let Event::Described { result, .. } = h.wait_for(T, |e| matches!(e, Event::Described { job: j, .. } if *j == job)) else { unreachable!() };
     let d = result.unwrap_or_else(|e| panic!("describe: {e}"));
     let scope = DescribeScope::new(conn, filter, 0);
@@ -1694,6 +1694,30 @@ fn rewriting_proxy(target: u16) -> (u16, Rules) {
         }
     });
     (port, rules)
+}
+
+/// The estimate of a run is asked for once its first statement started. The run's session has
+/// asked for the password by then and logged in with it, so the schema session the estimate opens
+/// asks nothing, and a wrong saved password is tried once. (Asked for as the run started, both
+/// sessions connected at the same time and asked, and both sent the wrong one.)
+#[test]
+#[ignore = "needs Docker; see the file header"]
+fn postgres_estimate_asks_for_no_second_password() {
+    let rig = Rig::start(&[PgTls::Off]);
+    let wrong: &[(&str, &str)] = &[("pgq", "not-the-password")];
+    for saved in [&[], wrong] {
+        let mut c = opened(rig.direct("pgq", 0), false);
+        c.tls = Some(kvero_core::config::TlsMode::Off);
+        let mut h = harness(&rig, vec![c], saved);
+        h.send(Command::OpenMcp { tab: 1, session: 0, connection: "pgq".into() });
+        let run = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let sql = "SELECT * FROM generate_series(1, 3)";
+        h.send(Command::McpRun { tab: 1, run, sql: sql.into(), purpose: Purpose::Run, source: HistorySource::McpApproved, range: None });
+        h.wait_for(T, |e| matches!(e.run(), Some((1, _, RunEvent::StatementStarted { index: 0, .. }))));
+        assert_eq!(h.asked.len(), 1, "{:?}", h.asked);
+        assert!(estimate(&mut h, 1, "pgq", sql).unwrap().is_some());
+        assert_eq!(h.asked.len(), 1, "with {} saved: {:?}", saved.len(), h.asked);
+    }
 }
 
 /// R3: when the `BEGIN READ ONLY` of a run's estimate fails after it opened the transaction,

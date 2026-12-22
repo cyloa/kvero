@@ -179,8 +179,9 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
   PostgreSQL calls those declared `IMMUTABLE`, and `STABLE` ones for its estimates; MySQL and MariaDB
   run some subqueries. No function of the list is called that way, but one of your own can be.
 - On PostgreSQL and MySQL, the messages of a run you approved on its card show the planner's
-  estimate of its rows and cost. It is asked for once the run has started: nothing of a request is
-  planned before you approve it. The client is not told the estimate.
+  estimate of its rows and cost. It is asked for once the first statement has started: nothing of a
+  request is planned before you approve it, nor anywhere but where you approved it to run. The
+  client is not told the estimate.
 - On engines that support it (PostgreSQL and MySQL), each statement is verified as a single
   statement via server-side prepare.
 - Queries execute inside a read-only transaction that is always rolled back.
@@ -197,8 +198,11 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
     `db_datawriter`, is enough, whatever is denied beside it. A permission granted on a table,
     column or schema does not count when a `DENY` takes it back.
   - **It cannot be established:** the login may have rights that Kvero is not shown. That holds for
-    - every Microsoft Entra login, since how rights through its groups show is not documented. A
-      SQL database in Fabric has no other logins, so MCP runs do not work there;
+    - every Microsoft Entra login, since how rights through its groups show is not documented.
+      Kvero does not ask the server or you then: it refuses `run` and `explain` as they come, and
+      `list_connections` shows the connection with access `schema`. That holds for every SQL
+      database the Azure view lists. A SQL database in Fabric has no other logins, so MCP runs do
+      not work there;
     - a Windows login that SQL Server lists any Windows group for. Windows puts every user in
       some, so expect this for most;
     - a login denied `VIEW DEFINITION` on anything, or reading the system catalog

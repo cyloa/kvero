@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::ssh_server::{Login, Server, Spec};
 use common::{Harness, options};
+use kvero_core::assist::shape::DescribeScope;
 use kvero_core::config::{Connection, SshAuth, SshProfile};
 use kvero_core::driver::{DbError, Engine as Kind, HostKeyFailure, Stage};
 use kvero_core::schema::SchemaRequest;
@@ -117,7 +118,7 @@ fn asked_for(client: Option<&str>) -> Vec<(Option<String>, PromptKind)> {
     let connection = "shop".to_string();
     match client {
         Some(client) => {
-            let command = Box::new(Command::Describe { job: 1, connection, filter: None, page: 0 });
+            let command = Box::new(Command::Describe { job: 1, connection, scope: DescribeScope::new(&shop(), None, 0) });
             h.send(Command::ForClient { client: client.into(), command });
         }
         None => h.send(Command::LoadSchema { connection, request: SchemaRequest::Databases }),

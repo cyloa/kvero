@@ -87,8 +87,8 @@ impl AppState {
                 let Some(conn) = self.mcp_connection(call, &connection) else { return };
                 let scope = DescribeScope::new(&conn, filter.as_deref(), page);
                 let target = fingerprint(&conn, self.conns.file.ssh_profiles());
-                let job = self.mcp.job(Job::Describe { call, connection: conn.id.clone(), target, scope });
-                return self.send_for(call, Command::Describe { job, connection: conn.id, filter, page });
+                let job = self.mcp.job(Job::Describe { call, connection: conn.id.clone(), target, scope: scope.clone() });
+                return self.send_for(call, Command::Describe { job, connection: conn.id, scope });
             }
             Request::CheckSql { connection, sql } => {
                 let Some(conn) = self.mcp_connection(call, &connection) else { return };
@@ -169,9 +169,8 @@ impl AppState {
             // The user reads it in the editor and runs it there, with the login's full rights:
             // it has to read as it runs, the note (comment lines above it) too.
             ParkedAsk::Propose { sql, note, .. } => check::plain_text(sql).and_then(|()| fit_note(note)),
-            ParkedAsk::Ask(_) if conn.mcp != McpAccess::Run => Err(refusal::NEEDS_RUN),
             // Its SQL's check comes with the statements'.
-            ParkedAsk::Ask(p) => fit_note(&p.note),
+            ParkedAsk::Ask(p) => open_for_runs(Some(conn)).and_then(|_| fit_note(&p.note)),
         };
         if let Err(why) = checked {
             return self.mcp_refuse(call, why);
@@ -436,10 +435,20 @@ impl AppState {
     /// is ended first, as the next run would end it anyway. The tab then connects as the profile
     /// is now, and this is called again.
     pub(in crate::state) fn mcp_next(&mut self, tab: TabId) {
-        let Some(t) = self.tabs.get(tab) else { return };
-        if !self.mcp.may_start(tab, t.activity()) {
+        self.mcp_start_next(tab);
+        self.mcp_tell_returned();
+    }
+
+    /// [`AppState::mcp_next`], without telling the user of what went back to the card.
+    fn mcp_start_next(&mut self, tab: TabId) {
+        if !self.tabs.get(tab).is_some_and(|t| self.mcp.may_start(tab, t.activity())) {
             return;
         }
+        // While the Azure view lists, the profiles are ahead of the tabs for up to a second
+        // (`AppState::azure_changed`). What the user approved for the new place would be refused
+        // on a tab still at the old one.
+        self.follow_profile(tab, None);
+        let Some(t) = self.tabs.get(tab) else { return };
         if t.pending_profile().is_some()
             && let Some(stop) = self.mcp.end_paused(tab)
         {
@@ -456,12 +465,7 @@ impl AppState {
             // a tab whose session was opened on prod), grants do not count: it waits for the
             // user's card.
             if next.source == HistorySource::McpGranted && (moved || !self.mcp_grants_allowed(&next.pending.connection)) {
-                if !self.window_focused
-                    && let Some(c) = self.conns.get(&next.pending.connection)
-                {
-                    self.mcp.notify(&c.name);
-                }
-                self.mcp.put_back(next.pending);
+                self.mcp.give_back(next.pending);
                 continue;
             }
             // The user approved it for the place the card stood for, and no other.
@@ -492,8 +496,24 @@ impl AppState {
         }
     }
 
-    /// Run `run` of MCP tab `tab` started: what the planner expects it to read is asked for, for
-    /// its messages, so that a full scan of a large table shows while it can still be stopped.
+    /// A user who looks at another window is told of the requests that wait for them after a
+    /// grant covered them, once for a connection.
+    pub(in crate::state) fn mcp_tell_returned(&mut self) {
+        for id in self.mcp.take_returned() {
+            if !self.window_focused
+                && let Some(c) = self.conns.find(&id)
+            {
+                self.mcp.notify(&c.name);
+            }
+        }
+    }
+
+    /// The first statement of run `run` in MCP tab `tab` started: what the planner expects the run
+    /// to read is asked for, for its messages, so that a full scan of a large table shows while it
+    /// can still be stopped. Not before: it is planned on the connection's schema session, and
+    /// while the run's own session still connects, a second one beside it would ask the user the
+    /// same questions again, and send a wrong password twice.
+    ///
     /// Planning can call functions (PostgreSQL's `IMMUTABLE` and `STABLE` ones, MySQL's in some
     /// subqueries), so this comes after the user approved the run and never for the card. Runs a
     /// grant covers are left out, as nobody looks at them one by one.
@@ -501,9 +521,9 @@ impl AppState {
         let Some(a) = self.mcp.running(tab, run).filter(|s| s.ask == Ask::Run && s.source != HistorySource::McpGranted && s.dialect.plans_cheaply()) else {
             return;
         };
-        let (call, connection, sql) = (a.call, a.connection.clone(), a.sql.clone());
+        let (call, connection, sql, target) = (a.call, a.connection.clone(), a.sql.clone(), a.terms.target);
         let job = self.mcp.job(Job::Estimate { call, tab, run });
-        self.send_for(call, Command::Estimate { job, connection, sql });
+        self.send_for(call, Command::Estimate { job, connection, sql, target });
     }
 
     /// The estimate of run `run` in tab `tab` came: its messages say it, if it still shows. For the
@@ -556,7 +576,7 @@ impl AppState {
 
     /// The profiles changed: what was approved or asked for a connection that now goes elsewhere
     /// or is closed ends ([`crate::mcp_hub::Hub::end_outdated`]). Before the engine is told of the
-    /// new profiles.
+    /// new profiles. What goes back to the card is told after ([`AppState::mcp_tell_returned`]).
     pub(in crate::state) fn mcp_end_outdated(&mut self) {
         let stops = self.mcp.end_outdated(&self.conns);
         self.mcp_stop(stops);
@@ -591,6 +611,7 @@ impl AppState {
             .collect();
         let stops = self.mcp.follow_profiles(&standing);
         self.mcp_stop(stops);
+        self.mcp_tell_returned();
         // An open card shows the queue and the profiles as they are now: a card left on a
         // request answered here would close on Run and leave the next one waiting unseen.
         self.refresh_card(host, now);

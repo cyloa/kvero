@@ -914,6 +914,16 @@ impl Connection {
         if logins.contains(&self.auth) { self.auth } else { logins[0] }
     }
 
+    /// The MCP level in effect: the profile's, but never `run` on a SQL Server connection that
+    /// signs in with Entra ID. What such a login may do through its groups cannot be established
+    /// (docs/mcp.md), so the engine refuses its runs whatever the server answers.
+    pub fn mcp_level(&self) -> McpAccess {
+        match self.mcp {
+            McpAccess::Run if self.engine == Engine::Mssql && self.auth().is_entra() => McpAccess::Schema,
+            level => level,
+        }
+    }
+
     /// What an Azure Monitor Logs profile queries: the App Insights resource its `app_id`
     /// names, else the workspace its `workspace` names. `None` for other engines, and for a
     /// profile that names neither (the reader refuses one that names both).
