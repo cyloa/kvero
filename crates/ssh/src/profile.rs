@@ -9,7 +9,7 @@ use std::time::Duration;
 use kvero_platform::{paths, process};
 
 use crate::config::{HostConfig, SshConfig, Tokens, Who};
-use crate::known_hosts::HostKeyFiles;
+use crate::known_hosts::{self, HostKeyFiles};
 use crate::prompt::{ChainHop, HopChain, LoginTarget};
 use crate::{Secret, SshError};
 
@@ -348,7 +348,10 @@ pub(crate) fn hop_names(cfg: &SshConfig, env: &SshEnv, p: &SshProfile) -> Vec<Ho
 /// Applies ssh_config to `p`. A host that ssh_config reaches through a `ProxyCommand` is
 /// refused: the built-in client cannot run one, and connecting to the name directly would reach
 /// whatever it means locally. So is one whose `RevokedHostKeys` or `CASignatureAlgorithms`
-/// sits under a `Match` this client cannot judge ([`HostConfig::match_refusal`]).
+/// sits under a `Match` this client cannot judge ([`HostConfig::match_refusal`]). A host name or
+/// `HostKeyAlias` that known_hosts would read as more than the one host is refused here, before
+/// anything is connected or asked ([`known_hosts::check_name`]). The system ssh is given only
+/// names plainer than that ([`crate::system`]).
 pub(crate) fn resolve(cfg: &SshConfig, env: &SshEnv, p: &SshProfile) -> Result<Hop, SshError> {
     let hc = resolve_config(cfg, env, p);
     if let Some(message) = hc.match_refusal.clone() {
@@ -367,6 +370,13 @@ pub(crate) fn resolve(cfg: &SshConfig, env: &SshEnv, p: &SshProfile) -> Result<H
     let place = Place::of(&hc, env, p, Place::jump(&hc, p)?);
     let label = place.label();
     let Place { host, port, user, jump } = place;
+    // An option `ssh` cannot expand (a variable that is not set) or read (an unknown CA
+    // signature algorithm) ends `ssh` before it connects; so it ends this connection too.
+    let config_err = |message: String| SshError::Config { profile: p.name.clone(), message };
+    known_hosts::check_name(&host).map_err(|why| config_err(format!("the host name {why}")))?;
+    if let Some(alias) = &hc.host_key_alias {
+        known_hosts::check_name(alias).map_err(|why| config_err(format!("ssh_config's HostKeyAlias {why}")))?;
+    }
     let auth = p.auth.clone();
     // Expanded now that the host, port and user are final, the profile's own included. `ssh`
     // puts the host and a HostKeyAlias in lower case.
@@ -379,9 +389,6 @@ pub(crate) fn resolve(cfg: &SshConfig, env: &SshEnv, p: &SshProfile) -> Result<H
         host_key_alias: hc.host_key_alias.as_deref().map(str::to_ascii_lowercase),
         proxy_jump: jump.as_ref().map(|j| j.host.clone()).unwrap_or_default(),
     };
-    // An option `ssh` cannot expand (a variable that is not set) or read (an unknown CA
-    // signature algorithm) ends `ssh` before it connects; so it ends this connection too.
-    let config_err = |message: String| SshError::Config { profile: p.name.clone(), message };
     let mut identity_files = hc.identity_paths(&tokens).map_err(config_err)?;
     if identity_files.is_empty() {
         identity_files = default_identity_files(env);
@@ -823,6 +830,37 @@ mod tests {
         p.jump = Some(Box::new(SshProfile::new("j", "jump", SshAuth::Agent)));
         let h = resolve(&cfg, &env, &p).unwrap();
         assert_eq!(h.host_key_alias.as_deref(), Some("db-key"));
+    }
+
+    /// A host name that known_hosts would read as other hosts too is refused at the
+    /// configuration stage, before anything is connected or asked, wherever it comes from: the
+    /// profile, a `HostName` made from it, or a `HostKeyAlias`. An alias of ssh_config may be
+    /// called anything, as only what it stands for is looked up. An address with a zone, and a
+    /// name or alias of any script or with a port, resolve as before.
+    #[test]
+    fn a_host_name_that_covers_other_hosts_is_refused() {
+        let cfg = SshConfig::parse(
+            "Host lab,*\n HostName %h.example\nHost my,db\n HostName db.example\n\
+             Host aliased\n HostKeyAlias *.example\nHost fine\n HostKeyAlias [db.example]:2200\n",
+            Path::new("/"),
+        );
+        let env = local_env();
+        let hop = |host: &str| resolve(&cfg, &env, &SshProfile::new("x", host, SshAuth::Agent));
+        for (host, says) in [
+            ("db,bank.example", "the host name \"db,bank.example\" cannot be used"),
+            ("*", "the host name \"*\" cannot be used"),
+            ("@revoked", "the host name \"@revoked\" cannot be used"),
+            ("db\n*", "the host name \"db\\n*\" cannot be used"),
+            ("lab,*", "the host name \"lab,*.example\" cannot be used"),
+            ("aliased", "ssh_config's HostKeyAlias \"*.example\" cannot be used"),
+        ] {
+            let e = hop(host).err().unwrap();
+            assert_eq!(e.stage(), crate::Stage::Config, "{host}: {e}");
+            assert!(e.to_string().contains(says), "{host}: {e}");
+        }
+        for host in ["my,db", "fine", "DB.example", "fe80::1%eth0", "10.0.0.5", "b\u{fc}cher.example"] {
+            assert!(hop(host).is_ok(), "{host}: {:?}", hop(host).err());
+        }
     }
 
     /// B81: a `RevokedHostKeys` under `Match all` reaches the hop; one under a `Match` the

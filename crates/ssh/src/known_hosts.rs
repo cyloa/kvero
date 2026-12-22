@@ -442,9 +442,35 @@ impl Entry {
     }
 }
 
+/// Whether a known_hosts line can hold `name`, a host name or a [`lookup_name`], as that one
+/// host. The first field of a line is more than a name: `,` parts several, `*` and `?` stand for
+/// any characters, white space ends the field, and a `!`, `|`, `#` or `@` in front makes it a
+/// negation, a hash, a comment or a marker. A key saved under such a name would be trusted for
+/// other hosts too, or for none. The error says what is wrong with the name, after "the host
+/// name".
+///
+/// Those four signs mean nothing further into a name, and brackets, colons, `%` and letters of
+/// any script never do, so `[host]:port`, `fe80::1%eth0` and `bücher.example` are names as ever.
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
+    let bad = |why: String| Err(format!("{name:?} cannot be used: {why}"));
+    match name.chars().next() {
+        None => return bad("it is empty".to_owned()),
+        Some(c @ ('!' | '|' | '#' | '@')) => return bad(format!("known_hosts does not read a name that starts with \"{c}\" as the name of a host")),
+        Some(_) => {}
+    }
+    match name.chars().find(|c| matches!(c, ',' | '*' | '?') || c.is_whitespace() || c.is_control()) {
+        None => Ok(()),
+        Some(',') => bad("\",\" parts two names in known_hosts, so a key saved for it would be trusted for other hosts too".to_owned()),
+        Some(c @ ('*' | '?')) => bad(format!("\"{c}\" stands for any characters in known_hosts, so a key saved for it would be trusted for other hosts too")),
+        Some(_) => bad("it holds a space, a line break or another control character, which no host name has".to_owned()),
+    }
+}
+
 /// The line [`append`] writes for `name`, a [`lookup_name`], and the plain key of `key`; an
-/// error for a key that cannot be encoded, rather than a line that holds no key.
+/// error for a key that cannot be encoded, rather than a line that holds no key, and for a name
+/// that would make it a line about other hosts ([`check_name`]).
 pub fn entry_line(name: &str, key: &PublicKey) -> io::Result<String> {
+    check_name(name).map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, format!("the host name {why}")))?;
     let plain = keys::plain(key.key_data());
     let blob = keys::blob(plain).ok_or_else(|| io::Error::other("the key cannot be encoded"))?;
     Ok(format!("{name} {} {}", plain.algorithm().as_str(), BASE64.encode(&blob)))

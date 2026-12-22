@@ -67,6 +67,10 @@ matching hosts. You can also override the system files with `KVERO_GLOBAL_KNOWN_
   records the host, fingerprint, and date in `trusted-host-keys` (under the state directory; see
   [`configuration.md`](configuration.md#file-locations)) when you trust and save a key.
 
+A host name or `HostKeyAlias` that `known_hosts` would read as other hosts too is refused before
+connecting, with the character that is wrong: a `,`, `*`, `?` or white space anywhere in it, or a
+`!`, `|`, `#` or `@` in front.
+
 Both the built-in client and `via = "system"` accept host certificates signed by a CA trusted via
 `@cert-authority` (using a signature algorithm allowed by `CASignatureAlgorithms`), and reject
 certificates with invalid signatures or revoked CAs. If a certificate fails another check (such as
