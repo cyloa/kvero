@@ -3,7 +3,9 @@
 //! (and the old one after `REPLACE`), `SET PASSWORD …`, `SECRET = '…'`, `MEDIAPASSWORD = '…'`,
 //! `@…password… = '…'` parameters, SQL Server's `KEY_SOURCE` and `IDENTITY_VALUE`, SQLCipher's
 //! `KEY '…'` and `PRAGMA hexkey` (and the other key pragmas), connection strings with a
-//! `password=`, `pwd=` or `user:password@` in them, and `OPENROWSET`'s `'server';'user';'password'`.
+//! `password=`, `pwd=`, an account key, a SAS URL's `sig=` or `user:password@` in them,
+//! `OPENROWSET`'s `'server';'user';'password'`, and the commands with a password (`-P …`) in a text
+//! that calls `xp_cmdshell`.
 //! Every literal of a call to one of SQL Server's password procedures (`sp_password`,
 //! `sp_addlogin`, …) is masked, since they take the password by position, and so is every
 //! literal argument of a function that takes a passphrase or a key (`DECRYPTBYPASSPHRASE`,
@@ -28,17 +30,20 @@
 //! [`dynamic`].
 //!
 //! It works on the lexer's tokens, statement by statement as the [`Script`] cuts them for every
-//! pass, but in SQL Server piece by piece ([`Script::piece_statements`]): a piece holds every
-//! T-SQL statement written without `;` between them, and when in doubt the masking hides all
-//! of what it works on. String literals, quoted names and comments are told apart as the
-//! server would; the
-//! content of a MySQL executable comment is code to the lexer, so its secrets are found too. The
-//! text of a literal (a prepared statement, a setting's name) is read by the shared decoder,
-//! dollar quotes and escapes included. The literal after a password keyword is replaced by
-//! `'***'`. Where a statement names a password keyword but the literal cannot be located with
-//! certainty (a column called `password`, a form not known here), every string literal of that
-//! statement is masked: a history entry with too much hidden is better than one with a password
-//! in it.
+//! pass, but in SQL Server piece by piece ([`Script::piece_statements`]): a piece holds every T-SQL
+//! statement written without `;` between them, and when in doubt the masking hides all of what it
+//! works on. String literals, quoted names and comments are told apart as the server would; the
+//! content of a MySQL executable comment is code to the lexer, so its secrets are found too, and
+//! any other comment is read as the SQL it may hold (see [`comments`]). The text of a literal (a
+//! prepared statement, a setting's name) is read by the shared decoder, dollar quotes and escapes
+//! included. The literal after a password keyword is replaced by `'***'`. Where the statement takes
+//! a password and no column can stand (`ALTER LOGIN … WITH PASSWORD = …`, `IDENTIFIED BY …`, the
+//! arguments of `EXEC`), a bare word or one in double quotes is a password without its quotes, and
+//! masked as well; elsewhere it is a column's name and stays. Where a statement names a password
+//! keyword but the literal cannot be located with certainty (a column called `password`, a form not
+//! known here), every string literal of that statement is masked: a history entry with too much
+//! hidden is better than one with a password in it. A name in quotes (`[password]`) only does that
+//! where the statement writes rows or compares it: tools quote every column they list.
 //!
 //! An error kept beside such a statement can quote it, or the row it wrote:
 //! [`Redacted::mask_error`] masks what the masking took out of the statement wherever the error
@@ -53,11 +58,15 @@ use super::decode::{ident_text, string_text, string_texts};
 use super::lexer::{Token, TokenKind};
 use super::script::{Script, Stmt};
 
+mod comments;
 mod dynamic;
 mod rules;
 mod values;
 
-use rules::{Found, compared, find_secret, holds_password, is_password_procedure, is_secret_function, is_trigger, parameter, setting_read};
+use rules::{
+    Found, bare_values, compared, find_secret, is_operand, is_password_procedure, is_secret_function, is_shell, is_trigger, parameter, setting_read,
+    shell_passwords, writes_rows, written_secrets,
+};
 use values::{Assigned, assignment, value_len};
 
 /// What a masked literal is written as.
@@ -66,8 +75,8 @@ pub const MASK: &str = "'***'";
 /// `sql` with its secrets masked (see the module documentation), and what the masking took out
 /// of it.
 pub fn redact(dialect: Dialect, sql: &str) -> Redacted {
-    let Scan { text, changed, secrets, .. } = scan(dialect, sql);
-    Redacted::new(text, changed, secrets)
+    let scan = scan(dialect, sql);
+    Redacted::new(scan.text(sql), scan.changed(), scan.secrets)
 }
 
 /// A text with its secrets masked, as [`redact`] gives it.
@@ -172,12 +181,19 @@ impl Prepared {
     }
 }
 
+/// A part of a text that is masked.
+struct Edit {
+    range: Range<usize>,
+    /// What is written there.
+    with: String,
+    /// It is a literal that holds SQL with a secret, written again with that SQL masked.
+    sql: bool,
+}
+
 /// What masking a text found.
 struct Scan {
-    /// The text, its secrets masked.
-    text: String,
-    /// Something was masked.
-    changed: bool,
+    /// What is masked, in the order of the text.
+    edits: Vec<Edit>,
     /// What was masked ([`Redacted`]), values of any length.
     secrets: Vec<String>,
     /// It hands something to a secret function, a password procedure or a password keyword.
@@ -185,7 +201,27 @@ struct Scan {
     carriers: HashSet<Carrier>,
 }
 
-/// How a text is read when it is SQL held in a literal of another one.
+impl Scan {
+    /// Something was masked.
+    fn changed(&self) -> bool {
+        !self.edits.is_empty()
+    }
+
+    /// `src`, the text that was read, its secrets masked.
+    fn text(&self, src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        let mut at = 0;
+        for e in &self.edits {
+            out.push_str(&src[at..e.range.start]);
+            out.push_str(&e.with);
+            at = e.range.end;
+        }
+        out.push_str(&src[at..]);
+        out
+    }
+}
+
+/// How a text is read when it is SQL held in a literal or a comment of another one.
 #[derive(Default)]
 struct Context {
     /// The parameters `sp_executesql` declares for it, lower-cased: they are its prepared
@@ -195,6 +231,8 @@ struct Context {
     /// something to a secret function or a password keyword, where the pieces around it may
     /// hold the rest of the secret.
     every_literal: bool,
+    /// The carriers of the text around it.
+    carriers: HashSet<Carrier>,
 }
 
 /// `sql` with its secrets masked, whether it hands anything to a secret function, a password
@@ -217,9 +255,10 @@ fn scan_in(dialect: Dialect, sql: &str, cx: &Context) -> Scan {
         replaced: HashMap::new(),
         read: vec![false; code.len()],
         declared: cx.declared.clone(),
-        carriers: HashSet::new(),
+        carriers: cx.carriers.clone(),
         inner: Vec::new(),
         here: Vec::new(),
+        comments: Vec::new(),
     };
     let mut secretive = false;
     // `PREPARE s FROM @q` and `EXECUTE IMMEDIATE @q`: the prepared statement, and the variable
@@ -254,6 +293,13 @@ fn scan_in(dialect: Dialect, sql: &str, cx: &Context) -> Scan {
             r.carriers.insert(Carrier::Argument(key, None));
         }
     }
+    if dialect == Dialect::Mssql && code.iter().any(|t| is_shell(sql, t)) {
+        for st in &statements {
+            r.mask_commands(st);
+        }
+    }
+    let mut comments = comments::comments(sql, script.tokens());
+    r.read_comments(&mut comments);
     // What the text assigns to those variables and settings is the secret too. A variable
     // assigned from another one passes it on, so this goes on until no new carrier turns up.
     loop {
@@ -274,8 +320,8 @@ fn scan_in(dialect: Dialect, sql: &str, cx: &Context) -> Scan {
             r.masked[k] |= t.kind == TokenKind::String;
         }
     }
-    let changed = r.masked.contains(&true) || !r.replaced.is_empty();
-    Scan { text: r.text(), changed, secrets: r.secrets(), secretive, carriers: r.carriers }
+    r.mask_comments(comments);
+    r.scan(secretive)
 }
 
 /// The masking of one text, statement by statement.
@@ -295,49 +341,102 @@ struct Redactor<'a> {
     /// The parameters of this text, when it is `sp_executesql`'s statement ([`Context`]).
     declared: HashSet<String>,
     carriers: HashSet<Carrier>,
-    /// What the masking of the prepared statements in literals took out of them.
+    /// What the masking of the prepared statements in literals took out of them, of the
+    /// comments and of the commands of `xp_cmdshell`.
     inner: Vec<String>,
     /// PostgreSQL's `PREPARE p AS …`: each prepared statement, and the index in `code` of the
     /// first token of the statement that prepares it, which its parameters are found in.
     here: Vec<(Prepared, usize)>,
+    /// What is masked in the comments.
+    comments: Vec<Edit>,
 }
 
 impl Redactor<'_> {
-    /// The text with the masked tokens replaced: a literal by [`MASK`], anything else by `***`;
-    /// and a literal that holds SQL with a secret by that SQL masked ([`Redactor::replaced`]).
-    fn text(&self) -> String {
-        if !self.masked.contains(&true) && self.replaced.is_empty() {
-            return self.src.to_string();
-        }
-        let mut out = String::with_capacity(self.src.len());
-        let mut at = 0;
+    /// What the masking found. A masked literal is written as [`MASK`], anything else as `***`,
+    /// masked tokens without a gap between them as one; and a literal that holds SQL with a
+    /// secret as that SQL masked ([`Redactor::replaced`]). What was taken out is the text of
+    /// each of those, what a literal or a quoted name holds, the passwords written in it, and
+    /// what was taken out of the prepared statements in literals.
+    fn scan(mut self, secretive: bool) -> Scan {
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut secrets = std::mem::take(&mut self.inner);
+        // The masked token before this one, if this one follows without a gap.
+        let mut joined = None;
         for (k, t) in self.code.iter().enumerate() {
-            let with = if self.masked[k] {
-                if t.kind == TokenKind::String { MASK } else { "***" }
-            } else if let Some(sql) = self.replaced.get(&k) {
-                sql.as_str()
+            let literal = t.kind == TokenKind::String;
+            if self.masked[k] {
+                match edits.last_mut().filter(|_| joined == Some(t.start)) {
+                    Some(e) => {
+                        e.range.end = t.end;
+                        if literal {
+                            e.with = MASK.into();
+                        }
+                    }
+                    None => edits.push(Edit { range: t.start..t.end, with: if literal { MASK } else { "***" }.into(), sql: false }),
+                }
+                secrets.push(t.text(self.src).to_string());
+                let held = match t.kind {
+                    TokenKind::String => string_texts(self.src, t),
+                    TokenKind::QuotedIdent => vec![ident_text(self.src, t)],
+                    _ => Vec::new(),
+                };
+                for text in held {
+                    secrets.extend(written_secrets(&text).into_iter().map(|r| text[r].trim_matches(['\'', '"']).to_string()));
+                    secrets.push(text);
+                }
+                joined = Some(t.end);
             } else {
-                continue;
-            };
-            out.push_str(&self.src[at..t.start]);
-            out.push_str(with);
-            at = t.end;
-        }
-        out.push_str(&self.src[at..]);
-        out
-    }
-
-    /// What the masking took out: the text of each masked token and, for a literal, what it
-    /// holds; and what it took out of the prepared statements in literals.
-    fn secrets(&self) -> Vec<String> {
-        let mut out = self.inner.clone();
-        for (t, _) in self.code.iter().zip(&self.masked).filter(|(_, m)| **m) {
-            out.push(t.text(self.src).to_string());
-            if t.kind == TokenKind::String {
-                out.extend(string_texts(self.src, t));
+                joined = None;
+                if let Some(sql) = self.replaced.remove(&k) {
+                    edits.push(Edit { range: t.start..t.end, with: sql, sql: true });
+                }
             }
         }
-        out
+        // Several tokens masked as one are one secret (`p@ss!word`).
+        secrets.extend(edits.iter().filter(|e| !e.sql).map(|e| self.src[e.range.clone()].to_string()));
+        edits.append(&mut self.comments);
+        edits.sort_by_key(|e| e.range.start);
+        Scan { edits, secrets, secretive, carriers: self.carriers }
+    }
+
+    /// Masks the value at token `i` of statement `st`, with what is written against it: a
+    /// password typed without its quotes may be several tokens (`p@ss!word`), and so is one with
+    /// a quote in it (`'hun'ter2'`). Returns the index after it.
+    fn mask_written(&mut self, st: &Stmt, i: usize) -> usize {
+        let toks = st.tokens();
+        let mut next = i + 1;
+        // Inside what was masked with an earlier value, to its end.
+        if self.masked[st.at() + i] && toks.get(next).is_some_and(|t| t.start == toks[i].end && self.masked[st.at() + next]) {
+            return next;
+        }
+        if toks[i].kind != TokenKind::String || toks.get(next).is_some_and(|t| matches!(t.kind, TokenKind::Word | TokenKind::Number | TokenKind::String)) {
+            let ends = |t: &Token| matches!(t.kind, TokenKind::Comma | TokenKind::OpenParen | TokenKind::CloseParen | TokenKind::Delimiter);
+            while toks.get(next).is_some_and(|t| t.start == toks[next - 1].end && !ends(t)) {
+                next += 1;
+            }
+        }
+        self.masked[st.at() + i..st.at() + next].fill(true);
+        next
+    }
+
+    /// Masks the command lines with a password in statement `st` of a text that calls
+    /// `xp_cmdshell`: each literal that holds one ([`shell_passwords`]), and what is joined to one
+    /// that ends where the password goes (`'… -P ' + @pw`).
+    fn mask_commands(&mut self, st: &Stmt) {
+        let (src, toks) = (self.src, st.tokens());
+        for (i, t) in toks.iter().enumerate() {
+            if t.kind != TokenKind::String {
+                continue;
+            }
+            let text = string_text(src, t);
+            let passwords = shell_passwords(&text);
+            let Some(last) = passwords.last() else { continue };
+            self.masked[st.at() + i] = true;
+            if last.is_empty() && toks.get(i + 1).is_some_and(|t| t.is_op(src, "+")) {
+                self.mask_value(st, i + 2);
+            }
+            self.inner.extend(passwords.into_iter().map(str::to_string));
+        }
     }
 
     /// Looks at the string literal at `k` (in `code`) as the text of a statement to be prepared:
@@ -348,7 +447,7 @@ impl Redactor<'_> {
     fn mask_sql_literal(&mut self, k: usize) -> (bool, Vec<usize>) {
         let text = string_text(self.src, &self.code[k]);
         let inner = scan(self.dialect, &text);
-        if inner.changed {
+        if inner.changed() {
             self.masked[k] = true;
             self.inner.extend(inner.secrets);
         }
@@ -531,6 +630,9 @@ impl Redactor<'_> {
         // SQLCipher's `PRAGMA key` and `ATTACH … KEY`; a pragma behind EXPLAIN too, which SQLite
         // carries out while it prepares it.
         let keyed = head.verb_is(&["PRAGMA", "ATTACH"]);
+        // A bare word stands for a value here ([`bare_values`]).
+        let mut bare = keyed;
+        let mut rows = None;
         let pragma = head.verb_is(&["PRAGMA"]);
         let c = st.code();
         let mut all = false;
@@ -541,12 +643,18 @@ impl Redactor<'_> {
         let mut calls = false;
         let mut names = HashSet::new();
         for (i, t) in toks.iter().enumerate() {
-            if t.kind == TokenKind::String && holds_password(t.text(src)) {
+            if matches!(t.kind, TokenKind::String | TokenKind::QuotedIdent) && !written_secrets(t.text(src)).is_empty() {
                 self.masked[at + i] = true;
+            }
+            if t.kind == TokenKind::Word
+                && let Some(b) = bare_values(dialect, c, i)
+            {
+                bare = b;
             }
             if is_password_procedure(src, t) {
                 all = true;
                 procedure = true;
+                self.mask_procedure(st, i);
             }
             if t.is_word(src, &["OPENROWSET"]) {
                 openrowset = true;
@@ -579,14 +687,20 @@ impl Redactor<'_> {
             if !is_trigger(src, t, keyed) {
                 continue;
             }
-            let secret = find_secret(src, toks, i, pragma);
+            let secret = find_secret(src, toks, i, pragma, bare);
+            // A quoted name is a column or an option, which takes no value everywhere: the
+            // literals of a `SELECT` that only lists it are none of its.
+            if t.kind == TokenKind::QuotedIdent && matches!(secret, Found::Unknown) && !is_operand(c, i) && !*rows.get_or_insert_with(|| writes_rows(c)) {
+                continue;
+            }
             found |= !matches!(secret, Found::Nothing);
             match secret {
                 Found::At(j) => {
-                    self.masked[at + j] = true;
+                    let next = self.mask_written(st, j);
                     // MySQL's `IDENTIFIED BY 'new' REPLACE 'old'`: the current password follows.
-                    if c.word(j + 1, &["REPLACE"]) && c.kind(j + 2) == Some(TokenKind::String) {
-                        self.masked[at + j + 2] = true;
+                    let old = |k| k == TokenKind::String || (bare && matches!(k, TokenKind::Word | TokenKind::Number));
+                    if c.word(next, &["REPLACE"]) && c.kind(next + 1).is_some_and(old) {
+                        self.mask_written(st, next + 1);
                     }
                 }
                 Found::Parameter(j) => {
@@ -605,9 +719,19 @@ impl Redactor<'_> {
             }
         }
         if all {
+            // Between `VALUES` and the next clause double quotes hold a value: no column can be
+            // named there.
+            let mut values = false;
             for (i, t) in toks.iter().enumerate() {
                 match t.kind {
                     TokenKind::String => self.masked[at + i] = true,
+                    TokenKind::Word if t.is_word(src, &["VALUES"]) => values = true,
+                    TokenKind::Word if t.is_word(src, &["ON", "RETURNING", "SELECT", "SET"]) => values = false,
+                    TokenKind::QuotedIdent
+                        if values && t.text(src).starts_with('"') && !matches!(c.kind(i + 1), Some(TokenKind::Dot | TokenKind::OpenParen)) =>
+                    {
+                        self.masked[at + i] = true;
+                    }
                     // A password procedure takes its password by position, so any variable may be
                     // it; and any parameter may be the literal that would have been masked.
                     TokenKind::Variable if procedure || self.is_parameter(toks, i) => self.carry(st, i),
@@ -633,6 +757,33 @@ impl Redactor<'_> {
             }
         }
         found || all
+    }
+
+    /// Masks the arguments of the call of a password procedure at token `i` of statement `st`
+    /// that are no literals: T-SQL takes a bare word and one in double quotes for a string there
+    /// (`EXEC sp_addlogin bob, hunter2`).
+    fn mask_procedure(&mut self, st: &Stmt, i: usize) {
+        let (src, toks) = (self.src, st.tokens());
+        let c = st.code();
+        // Its name has at most four parts.
+        let mut first = i;
+        while first > i.saturating_sub(6) && (c.kind(first - 1) == Some(TokenKind::Dot) || c.kind(first) == Some(TokenKind::Dot)) {
+            first -= 1;
+        }
+        let called = first == 0
+            || c.word(first - 1, &["EXEC", "EXECUTE"])
+            || (first >= 3 && c.op(first - 1, "=") && c.kind(first - 2) == Some(TokenKind::Variable) && c.word(first - 3, &["EXEC", "EXECUTE"]));
+        if self.dialect != Dialect::Mssql || !called {
+            return;
+        }
+        for value in dynamic::argument_values(src, toks, i + 1) {
+            if value.len() == 1 && toks[value.start].is_word(src, &["NULL", "DEFAULT"]) {
+                continue;
+            }
+            for j in value {
+                self.masked[st.at() + j] |= toks[j].kind != TokenKind::Variable;
+            }
+        }
     }
 
     /// Masks what statement `st` assigns to a variable among the carriers (see [`assignment`]):
