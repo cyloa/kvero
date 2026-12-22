@@ -13,6 +13,7 @@ use kvero_core::config::{self, Cloud, Connection, Settings};
 use kvero_core::driver::{DbError, Stage};
 use kvero_core::query_store::hash_text;
 use kvero_core::secrets::{Secret, Secrets};
+use kvero_core::targets::Target;
 use kvero_ssh::{SshManager, SshOptions};
 use tokio::sync::mpsc;
 
@@ -85,6 +86,9 @@ pub(super) struct Core {
     /// A test's Resource Manager ([`EngineOptions::azure_base`]).
     #[cfg(feature = "testing")]
     azure_base: Option<(String, Option<String>)>,
+    /// A test's fake query API behind its SSH server ([`EngineOptions::endpoint_behind_ssh`]).
+    #[cfg(feature = "testing")]
+    endpoint_behind_ssh: bool,
     pub(super) tabs: RefCell<HashMap<super::TabId, Rc<Tab>>>,
     /// The schema session's task of each connection that has one, by the connection's id.
     pub(super) schema: RefCell<HashMap<String, mpsc::UnboundedSender<SchemaJob>>>,
@@ -109,6 +113,9 @@ pub(super) struct Core {
 
 impl Core {
     pub(super) fn new(opts: EngineOptions, ev: EventTx) -> Rc<Core> {
+        if let Err(e) = opts.secrets.record_at(opts.credential_targets, &opts.connections, &opts.ssh) {
+            log::warn!("the record of the servers the kept passwords are for could not be written: {e}");
+        }
         let (kept, writer) = SecretQueue::new(opts.secrets.clone(), ev.clone());
         let secret_writes = tokio::task::spawn_local(writer);
         let prompts = Arc::new(PromptHub::new(ev.clone(), kept.clone()));
@@ -145,6 +152,8 @@ impl Core {
             lists: RefCell::default(),
             #[cfg(feature = "testing")]
             azure_base: opts.azure_base,
+            #[cfg(feature = "testing")]
+            endpoint_behind_ssh: opts.endpoint_behind_ssh,
             tabs: RefCell::new(HashMap::new()),
             schema: RefCell::new(HashMap::new()),
             local,
@@ -160,23 +169,41 @@ impl Core {
     }
 
     fn ctx(&self) -> ConnectCtx {
+        self.ctx_for(ConnectFor::Tab, None)
+    }
+
+    /// `client`: the MCP client whose request opens the connection, if one does. Every question
+    /// of the connect says so then: the connection's own, the SSH hosts' and the Azure CLI's.
+    fn ctx_for(&self, purpose: ConnectFor, client: Option<&str>) -> ConnectCtx {
+        let (prompts, ssh) = match client {
+            Some(client) => {
+                let prompts = Arc::new(self.prompts.for_client(client));
+                let ssh = self.ssh.asking(Arc::new(HubPrompter::new(prompts.clone(), self.kept.clone())));
+                (prompts, ssh)
+            }
+            None => (self.prompts.clone(), self.ssh.clone()),
+        };
+        let trust = crate::script::CliTrust::new(self.script_runs.clone(), prompts.clone(), purpose.asks_scripts());
         ConnectCtx {
-            ssh: self.ssh.clone(),
+            ssh,
             ssh_profiles: self.ssh_profiles.borrow().clone(),
             secrets: self.secrets.clone(),
-            prompts: self.prompts.clone(),
-            purpose: ConnectFor::Tab,
+            prompts,
+            purpose,
             paused_timeout: self.paused_timeout.or(self.settings.borrow().paused_timeout()),
             memory_budget: self.settings.borrow().memory_budget_bytes(),
             entra: crate::entra::Entra {
                 tokens: self.entra.clone(),
-                cli: crate::entra::AzCli::new(self.settings.borrow().azure_cli.as_deref(), self.azure_cli_dir.clone()),
+                cli: crate::entra::AzCli::new(self.settings.borrow().azure_cli.as_deref(), self.azure_cli_dir.clone(), trust),
             },
             proxy: self.proxy.clone(),
             scripts: self.scripts.borrow().clone(),
             script_runs: self.script_runs.clone(),
             script_scopes: self.script_scopes.borrow().clone(),
             graph: self.graph.clone(),
+            saved_target: None,
+            #[cfg(feature = "testing")]
+            endpoint_behind_ssh: self.endpoint_behind_ssh,
         }
     }
 
@@ -192,13 +219,24 @@ impl Core {
     }
 
     pub(super) async fn open_session(&self, conn: &Connection, progress: &mut (dyn FnMut(Stage) + Send)) -> Result<DriverSession, DbError> {
+        self.open_session_for(None, conn, progress).await
+    }
+
+    /// [`Core::open_session`], for a request of the MCP client `client` if one is named: the
+    /// questions of the connect say so.
+    pub(super) async fn open_session_for(
+        &self,
+        client: Option<&str>,
+        conn: &Connection,
+        progress: &mut (dyn FnMut(Stage) + Send),
+    ) -> Result<DriverSession, DbError> {
         if is_local(&conn.id) {
             let path = self.local()?.path().to_path_buf();
             let s = session::open_local(path).await?;
             progress(Stage::File);
             return Ok(s);
         }
-        session::connect(&self.ctx(), conn, progress).await
+        session::connect(&self.ctx_for(ConnectFor::Tab, client), conn, progress).await
     }
 
     /// A session for an MCP tab: read-only on the server. Local is the app's own scratch
@@ -207,7 +245,7 @@ impl Core {
         if is_local(&conn.id) {
             return Err(DbError::new(Stage::Driver, refusal::NOT_RUNNABLE));
         }
-        let ctx = ConnectCtx { purpose: ConnectFor::Mcp, ..self.ctx() };
+        let ctx = self.ctx_for(ConnectFor::Mcp, None);
         session::connect_read_only(&ctx, conn, &mut |_| {}).await
     }
 
@@ -316,10 +354,16 @@ impl Core {
                     t.fetch_more();
                 }
             }
-            Command::LoadSchema { connection, request } => self.schema_job(connection, SchemaJob::Load(request)),
-            Command::Check { job, connection, sql } => self.schema_job(connection, SchemaJob::Check { job, sql }),
-            Command::Estimate { job, connection, sql } => self.schema_job(connection, SchemaJob::Estimate { job, sql }),
-            Command::Describe { job, connection, filter, page } => self.schema_job(connection, SchemaJob::Describe { job, filter, page }),
+            cmd @ (Command::LoadSchema { .. } | Command::Check { .. } | Command::Estimate { .. } | Command::Describe { .. }) => {
+                if let Some((connection, job)) = SchemaJob::of(cmd) {
+                    self.schema_job(connection, job);
+                }
+            }
+            Command::ForClient { client, command } => {
+                if let Some((connection, job)) = SchemaJob::of(*command) {
+                    self.schema_job(connection, SchemaJob::ForClient { client, job: Box::new(job) });
+                }
+            }
             Command::RecordRejected { connection, engine, sql } => self.history.borrow_mut().rejected(connection, engine, &sql),
             Command::Pin { pin, tab } => self.pin(pin, tab),
             Command::CancelPin { name } => self.cancel_pin(&name),
@@ -394,6 +438,10 @@ impl Core {
             }
         }
         drop(by_id);
+        // The app starts the engine before it told it of any profile: these are the first then.
+        if let Err(e) = self.secrets.first_targets(&connections, &ssh) {
+            log::warn!("the record of the servers the kept passwords are for could not be written: {e}");
+        }
         *self.connections.borrow_mut() = connections;
         *self.ssh_profiles.borrow_mut() = ssh;
         *self.scripts.borrow_mut() = scripts;
@@ -474,7 +522,9 @@ impl Core {
             // A script's answer is kept for a connection that is saved; the form's id is known
             // to be one only if the engine has it. A typed password is the test's alone: the
             // drivers keep neither it nor one asked for when it is refused.
-            let saved = self.connections.borrow().iter().any(|c| c.id == conn.id && !conn.id.is_empty()).then(|| conn.id.clone());
+            let saved = self.connections.borrow().iter().find(|c| c.id == conn.id && !conn.id.is_empty()).cloned();
+            ctx.saved_target = saved.as_ref().map(|c| (c.auth(), Target::of(c, &self.ssh_profiles.borrow())));
+            let saved = saved.map(|c| c.id);
             ctx.purpose = ConnectFor::Test { saved, password };
             session::connect(&ctx, &conn, &mut progress).await
         };

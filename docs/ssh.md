@@ -28,8 +28,12 @@ Kvero supports:
   `SSH_AUTH_SOCK=""` disables agent access.
 - **Key files:** Type the key's path in the SSH profile form, or choose it with **Browse…**, which
   starts in `~/.ssh`. Passphrase is prompted once and optionally saved to the keyring.
-- **Passwords:** Optionally saved to the keyring.
-- **Keyboard-interactive prompts:** Multi-round prompts (such as 2FA codes) open in a dialog.
+- **Passwords:** Optionally saved to the keyring. A saved password is sent only to the host, port and
+  user it was given for, through the same jump hosts; once `connections.toml` names others, Kvero
+  asks (see [`configuration.md`](configuration.md#when-a-login-goes-to-another-server)).
+- **Keyboard-interactive prompts:** Multi-round prompts (such as 2FA codes) open in a dialog. It
+  says which login asks, and marks the server's text and questions as the server's. Control and
+  invisible characters in them are written out (`\u{202e}`), and text past 16 lines is left out.
 
 Every interactive prompt (host key, password, or passphrase) displays the full connection chain
 (local machine, jump hosts, SSH host, and database) with the prompting host highlighted.
@@ -46,6 +50,11 @@ Environment variable expansion (`${NAME}`) is supported in `IdentityFile`, `User
 error (except in `Include`, which is skipped). Hosts configured with `ProxyCommand` are rejected by
 the built-in SSH client; use `via = "system"` instead. Other `ssh_config` directives are ignored.
 
+An `Include` that names a file that does not exist is skipped, as in OpenSSH. If the file (or the
+folder a wildcard is looked up in) exists but cannot be read, Kvero does not connect and names it,
+because a `RevokedHostKeys` in it would otherwise be missed. Files need not be UTF-8: a comment in
+another encoding does no harm.
+
 ## Host key verification
 
 Host keys are checked against `~/.ssh/known_hosts` and the system-wide files
@@ -57,6 +66,10 @@ matching hosts. You can also override the system files with `KVERO_GLOBAL_KNOWN_
 - **Unknown host:** Displays the key fingerprint with three choices: **Cancel** (default, so an
   accidental Enter does not trust the host), **Trust once**, or **Trust and save** (writes to your
   user `known_hosts` file, never the system file).
+- **Host known by another key:** If `known_hosts` lists the host, but only with keys of other types
+  than the one it presents, the same question becomes a warning. Kvero asks the server for the
+  recorded types first, so the recorded key is gone: the server was reinstalled, its key type was
+  replaced, or someone is intercepting the connection.
 - **Revoked key:** Keys marked `@revoked` in any user or system file, or listed in
   `RevokedHostKeys` (plain public keys or an `ssh-keygen -k` KRL matching keys, hashes, or
   certificates by serial or key ID), are rejected. If a configured `RevokedHostKeys` file cannot be
@@ -66,6 +79,10 @@ matching hosts. You can also override the system files with `KVERO_GLOBAL_KNOWN_
   was trusted if it was saved by Kvero. Because `known_hosts` does not store timestamps, Kvero
   records the host, fingerprint, and date in `trusted-host-keys` (under the state directory; see
   [`configuration.md`](configuration.md#file-locations)) when you trust and save a key.
+
+A host name or `HostKeyAlias` that `known_hosts` would read as other hosts too is refused before
+connecting, with the character that is wrong: a `,`, `*`, `?` or white space anywhere in it, or a
+`!`, `|`, `#` or `@` in front.
 
 Both the built-in client and `via = "system"` accept host certificates signed by a CA trusted via
 `@cert-authority` (using a signature algorithm allowed by `CASignatureAlgorithms`), and reject

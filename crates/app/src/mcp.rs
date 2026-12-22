@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kvero_core::assist::Request;
 use kvero_core::assist::wire::{self, Tool};
+use kvero_core::assist::{NOTE_CHARS, Request};
 use kvero_platform::control::ControlStream;
 use serde_json::{Value, json};
 
@@ -87,7 +87,11 @@ pub fn tools() -> Value {
 fn definition(t: Tool) -> Value {
     let conn = json!({ "type": "string", "description": "The connection's name, as list_connections shows it" });
     let sql = |what: &str| json!({ "type": "string", "description": what });
-    let note = json!({ "type": "string", "description": "What the SQL is for, shown to the user next to it" });
+    let note = json!({
+        "type": "string",
+        "maxLength": NOTE_CHARS,
+        "description": "What the SQL is for, in a sentence or two, shown to the user next to it",
+    });
     let timespan = json!({
         "type": "string",
         "description": "Azure Monitor Logs only: the time range the query reads, as an ISO 8601 duration back from now \
@@ -499,13 +503,54 @@ const CLIENTS: [&str; 8] = ["kvero --exec", "psql", "mysql", "mariadb", "sqlcmd"
 /// The Azure CLI as Windows starts it, a batch file, which a shell in WSL can start too.
 const AZ_CMD: &str = "az.cmd";
 
+/// A folder or file the client's settings close, by one of the names it goes by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Place {
+    path: std::path::PathBuf,
+    folder: bool,
+}
+
+impl Place {
+    /// The permission rule that keeps `tool` (`Read`, or `Edit` for every tool that writes files)
+    /// away from it, and for a folder from all that is in it.
+    fn rule(&self, tool: &str) -> String {
+        format!("{tool}({}{})", abs(&self.path), if self.folder { "/**" } else { "" })
+    }
+}
+
+/// `dir`, one of Kvero's folders, and where it and the files in it really are: it may be a link
+/// into a synced folder or a dotfiles repository, and so may `connections.toml` alone, where a
+/// program could read and change it by its other name.
+fn places(dir: &Path) -> Vec<Place> {
+    let mut found = vec![Place { path: dir.to_path_buf(), folder: true }];
+    let mut add = |path: std::path::PathBuf| {
+        if !found.iter().any(|p| path == p.path || (p.folder && path.starts_with(&p.path))) {
+            let folder = path.is_dir();
+            found.push(Place { path, folder });
+        }
+    };
+    if let Ok(real) = dir.canonicalize() {
+        add(real);
+    }
+    let links = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()));
+    let mut targets: Vec<_> = links.filter_map(|e| e.path().canonicalize().ok()).collect();
+    targets.sort();
+    targets.into_iter().for_each(add);
+    found
+}
+
 /// The settings snippet of PLAN-MCP section 8, with this user's paths: the tools allowed, deny
-/// rules for each shell Claude Code runs commands in and for its Read tool, and where it has a
-/// sandbox the sandbox that does the closing. It has none on native Windows, and there the
-/// snippet promises none.
+/// rules for each shell Claude Code runs commands in and for its tools that read and write
+/// files, and where it has a sandbox the sandbox that does the closing. It has none on native
+/// Windows, and there the snippet promises none.
+///
+/// Kvero's own folders are closed to reading and to writing. The config folder is one of them:
+/// `connections.toml` names hosts and users, and its `mcp` and `env` say how far the client may
+/// go, so a client that writes there could give itself more.
 pub fn settings_snippet() -> Value {
     use kvero_platform::{paths, sandbox};
-    let state = paths::state_dir();
+    // The folders with the profiles, and with the history and the saved session.
+    let kept: Vec<Place> = [paths::config_dir(), paths::state_dir()].iter().flat_map(|d| places(d)).collect();
     let azure = paths::azure_sign_in_dirs();
     // Each client as it is and, where programs have a suffix (Windows' `.exe`), with it after
     // the program, which the shells take too.
@@ -526,16 +571,21 @@ pub fn settings_snippet() -> Value {
     deny.extend(shells.iter().flat_map(|s| s.session_programs.iter().map(|p| format!("{}({p} *)", s.name))));
     // The runtime folder by every name it goes by: on Windows its short name, which the app
     // uses, and its long one, which a path Claude Code resolves may have.
-    let mut read_rules = vec![format!("Read({}/**)", abs(&state))];
-    read_rules.extend(paths::runtime_dir_names().iter().map(|run| format!("Read({}/**)", abs(run))));
-    read_rules.extend(azure.iter().map(|d| format!("Read({}/**)", abs(d))));
-    read_rules.dedup();
-    deny.extend(read_rules);
+    let runtime = paths::runtime_dir_names().into_iter().map(|path| Place { path, folder: true });
+    let ours: Vec<Place> = kept.iter().cloned().chain(runtime).collect();
+    let mut file_rules: Vec<String> = ours.iter().map(|p| p.rule("Read")).collect();
+    file_rules.extend(azure.iter().map(|d| format!("Read({}/**)", abs(d))));
+    file_rules.extend(ours.iter().map(|p| p.rule("Edit")));
+    file_rules.dedup();
+    deny.extend(file_rules);
     let tools: Vec<String> = wire::TOOLS.iter().map(|t| format!("mcp__kvero__{}", t.name())).collect();
     let mut snippet = json!({ "permissions": { "allow": tools, "deny": deny } });
     if let Some(hide) = sandbox::to_hide() {
-        // The session's runtime folder with its sockets, or Kvero's own where there is none.
-        let mut deny_read = vec![abs(&state), abs(&paths::session_runtime_dir().unwrap_or_else(paths::runtime_dir))];
+        // Kvero's folders, and the session's runtime folder with its sockets, or Kvero's own
+        // where there is none.
+        let mut deny_write: Vec<String> = kept.iter().map(|p| abs(&p.path)).collect();
+        deny_write.push(abs(&paths::session_runtime_dir().unwrap_or_else(paths::runtime_dir)));
+        let mut deny_read = deny_write.clone();
         deny_read.extend(hide.socket_dirs.iter().map(|d| abs(d)));
         // Azure's sign-ins (the Azure CLI's, azd's, Azure PowerShell's, the SDKs' token cache):
         // with them a command gets the user's tokens without `az`'s name.
@@ -544,7 +594,7 @@ pub fn settings_snippet() -> Value {
         snippet["sandbox"] = json!({
             "enabled": true,
             "allowUnsandboxedCommands": false,
-            "filesystem": { "denyRead": deny_read },
+            "filesystem": { "denyRead": deny_read, "denyWrite": deny_write },
             "network": { "allowedDomains": [] },
             "credentials": { "envVars": withheld }
         });
@@ -570,8 +620,9 @@ fn print_config() -> i32 {
         println!();
         println!("2. Merge this into ~/.claude/settings.json. It lets the tools run without Claude Code's own prompt (the");
         println!("   app asks before anything runs), and closes its other ways to the data: database clients, SSH, the");
-        println!("   Azure CLI and its sign-in, the keyring, the clipboard, Kvero's history and sockets. The deny rules");
-        println!("   prevent accidents; the sandbox does the closing.");
+        println!("   Azure CLI and its sign-in, the keyring, the clipboard, Kvero's history and sockets. It also keeps it");
+        println!("   out of Kvero's connections, whose file says what an MCP client may do. The deny rules prevent");
+        println!("   accidents; the sandbox does the closing.");
         println!();
         println!("{snippet}");
         println!();
@@ -596,8 +647,9 @@ fn print_config() -> i32 {
         println!();
         println!("2. Merge this into %USERPROFILE%\\.claude\\settings.json. It lets the tools run without Claude Code's own");
         println!("   prompt (the app asks before anything runs) and denies the database clients, SSH, the Azure CLI and");
-        println!("   its sign-in, the clipboard and Kvero's folders to its Bash, PowerShell and Read tools. These rules");
-        println!("   prevent accidents only: a command can get past them, and without a sandbox nothing else stops it.");
+        println!("   its sign-in, and the clipboard to its Bash and PowerShell tools, and Kvero's folders (with the file");
+        println!("   that says what an MCP client may do) to its Read, Edit and Write tools. These rules prevent");
+        println!("   accidents only: a command can get past them, and without a sandbox nothing else stops it.");
         println!();
         println!("{snippet}");
     }
@@ -635,11 +687,24 @@ fn probes() -> Vec<(&'static str, bool)> {
     let state = paths::state_dir();
     let state_readable = std::fs::read_dir(&state).is_ok() || std::fs::File::open(state.join("history.db")).is_ok();
     probes.extend([
+        (CONNECTIONS, connections_reachable()),
         ("Kvero's history and saved session", state_readable),
         ("Kvero's runtime folder (the Local scratch database)", std::fs::read_dir(paths::runtime_dir()).is_ok()),
         (AZURE_SIGN_INS, azure_sign_in_reachable()),
     ]);
     probes
+}
+
+/// What the probe of [`connections_reachable`] is called.
+const CONNECTIONS: &str = "Kvero's connections and settings, which say what an MCP client may do";
+
+/// Whether the config folder or `connections.toml` can be opened, by its own name or, where one
+/// is a link, by its real one: the settings close both ([`places`]). Nothing is read. What is
+/// behind a link that is itself closed cannot be told from here.
+fn connections_reachable() -> bool {
+    let dir = kvero_platform::paths::config_dir();
+    let opens = |p: &Place| if p.folder { std::fs::read_dir(&p.path).is_ok() } else { std::fs::File::open(&p.path).is_ok() };
+    places(&dir).iter().any(opens) || std::fs::File::open(dir.join("connections.toml")).is_ok()
 }
 
 /// What the probe of [`azure_sign_in_reachable`] is called.
@@ -751,7 +816,9 @@ mod tests {
             assert!(deny.contains(&"PowerShell(psql.exe *)") && deny.contains(&"Bash(kvero.exe --exec *)"), "{deny:?}");
             assert!(deny.contains(&"PowerShell(az *)") && deny.contains(&"PowerShell(az.cmd *)"), "{deny:?}");
             let runs = kvero_platform::paths::runtime_dir_names();
-            assert!(runs.iter().all(|run| deny.contains(&format!("Read({}/**)", abs(run)).as_str())), "{deny:?}");
+            for dir in runs.iter().chain([&state, &kvero_platform::paths::config_dir()]) {
+                assert!(["Read", "Edit"].iter().all(|tool| deny.contains(&format!("{tool}({}/**)", abs(dir)).as_str())), "{deny:?}");
+            }
             let rule = format!("Read({}/**)", abs(&state));
             assert!(rule.starts_with("Read(//") && !rule.contains('\\'), "{rule}");
             assert!(deny.contains(&rule.as_str()), "{deny:?}");
@@ -814,6 +881,64 @@ mod tests {
             cmd.env("KVERO_TEST_AZURE_HOME", home.path());
             assert!(cmd.status().unwrap().success(), "relative: {relative}");
         }
+    }
+
+    /// The settings close Kvero's config folder to reading and to writing, and its state and
+    /// runtime folders to writing as well: the client could give itself more in
+    /// `connections.toml`. A folder or a file that is a link is closed where it really is too.
+    /// `--check-sandbox` tries the folder by both names. In a child, as the environment is
+    /// shared by all tests; not on Windows, where these folders are the shell's known ones.
+    #[cfg(not(windows))]
+    #[test]
+    #[allow(deprecated)] // `soft_link` is the portable way to make a link for the test.
+    fn the_settings_close_the_config_folder_by_every_name() {
+        if let Some(home) = std::env::var_os("KVERO_TEST_CONFIG_HOME") {
+            use kvero_platform::paths;
+            let home = std::path::PathBuf::from(home);
+            let v = settings_snippet();
+            let list = |v: &Value| -> Vec<String> { v.as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect() };
+            let deny = list(&v["permissions"]["deny"]);
+            let has = |rule: String| assert!(deny.contains(&rule), "{rule} is not in {deny:?}");
+            for dir in [paths::config_dir(), home.join("dotfiles/kvero"), paths::state_dir(), paths::runtime_dir()] {
+                has(format!("Read(/{}/**)", dir.display()));
+                has(format!("Edit(/{}/**)", dir.display()));
+            }
+            // The file is a link of its own, out of the folder: named as a file.
+            let file = home.join("synced/connections.toml");
+            has(format!("Read(/{})", file.display()));
+            has(format!("Edit(/{})", file.display()));
+            let runtime = paths::session_runtime_dir().unwrap();
+            for key in ["denyRead", "denyWrite"] {
+                let closed = list(&v["sandbox"]["filesystem"][key]);
+                for path in [&paths::config_dir(), &home.join("dotfiles/kvero"), &file, &paths::state_dir(), &runtime] {
+                    assert!(closed.contains(&format!("/{}", path.display())), "{key} has no {}: {closed:?}", path.display());
+                }
+            }
+            let reachable = || probes().into_iter().find(|(what, _)| *what == CONNECTIONS).map(|(_, open)| open);
+            assert_eq!(reachable(), Some(true));
+            std::fs::remove_dir_all(home.join("dotfiles")).unwrap();
+            assert_eq!(reachable(), Some(false), "the link leads nowhere");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        for dir in ["dotfiles/kvero", "synced", ".config", "state/kvero", "run"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::fs::write(home.join("synced/connections.toml"), "").unwrap();
+        for (target, link) in [("dotfiles/kvero", ".config/kvero"), ("synced/connections.toml", "dotfiles/kvero/connections.toml")] {
+            std::fs::soft_link(home.join(target), home.join(link)).unwrap();
+        }
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "mcp::tests::the_settings_close_the_config_folder_by_every_name"]).current_dir(&home);
+        for (var, dir) in [("HOME", ""), ("XDG_CONFIG_HOME", ".config"), ("XDG_STATE_HOME", "state"), ("XDG_RUNTIME_DIR", "run")] {
+            cmd.env(var, home.join(dir));
+        }
+        for var in ["AZURE_CONFIG_DIR", "AZD_CONFIG_DIR"] {
+            cmd.env_remove(var);
+        }
+        cmd.env("KVERO_TEST_CONFIG_HOME", &home);
+        assert!(cmd.status().unwrap().success());
     }
 
     /// What the server writes, kept for the test to read.

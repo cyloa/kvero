@@ -432,7 +432,7 @@ fn unusable(c: &Connection) -> Vec<Unusable> {
                     refuse(field, Stage::Driver, "not an ID: a GUID such as aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa".to_string());
                 }
             }
-            if let Some(why) = c.endpoint.as_deref().and_then(|e| endpoint_problem(e, c.cloud)) {
+            if let Some(why) = c.endpoint.as_deref().and_then(|e| endpoint_problem(e, c.cloud, c.ssh.as_deref())) {
                 refuse(ConnField::Endpoint, Stage::Tcp, why);
             }
         }
@@ -635,6 +635,25 @@ impl ConnectionsFile {
     /// The `[azure.<cloud>]` table: the view of `cloud` is set up when the file has one.
     pub fn azure(&self, cloud: Cloud) -> Option<&CloudConfig> {
         self.model.azure.iter().find(|c| c.cloud == cloud)
+    }
+
+    /// A file of the `[azure.*]` tables alone, with nothing in them but the keys that decide what
+    /// is open to an MCP client ([`AzField::OPENS`]).
+    pub(super) fn azure_openings(&self) -> ConnectionsFile {
+        let mut only = ConnectionsFile::default();
+        if let Some(item) = self.doc.get("azure") {
+            let mut item = item.clone();
+            if let Some(t) = item.as_table_like_mut() {
+                azure::keep_openings(t);
+            }
+            only.doc.insert("azure", item);
+            only.reread();
+        }
+        only
+    }
+
+    pub(super) fn document(&self) -> &DocumentMut {
+        &self.doc
     }
 
     /// Sets up the Azure view of `cloud` ("Use the Azure CLI"): writes `[azure.<cloud>]`, which

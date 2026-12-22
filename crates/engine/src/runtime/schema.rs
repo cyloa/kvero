@@ -17,7 +17,7 @@ use kvero_core::schema::{SchemaPath, SchemaRequest, TableInfo};
 use tokio::sync::mpsc;
 
 use super::core::Core;
-use super::protocol::{Estimate, Event};
+use super::protocol::{Command, Estimate, Event};
 use super::run::read_only_statement;
 use crate::driver::Quiet;
 use crate::session::{DriverSession, TxState};
@@ -52,6 +52,25 @@ pub(super) enum SchemaJob {
     /// The connection's profile changed: the jobs after this one work on a session opened
     /// with the new one ([`Core::set_config`]).
     Reset,
+    /// `job`, for a request of the MCP client `client` ([`Command::ForClient`]).
+    ForClient {
+        client: String,
+        job: Box<SchemaJob>,
+    },
+}
+
+impl SchemaJob {
+    /// The connection and the job of a command its schema session takes from the application,
+    /// for the user or for the MCP client alike; none for another command.
+    pub(super) fn of(cmd: Command) -> Option<(String, SchemaJob)> {
+        Some(match cmd {
+            Command::LoadSchema { connection, request } => (connection, SchemaJob::Load(request)),
+            Command::Check { job, connection, sql } => (connection, SchemaJob::Check { job, sql }),
+            Command::Estimate { job, connection, sql } => (connection, SchemaJob::Estimate { job, sql }),
+            Command::Describe { job, connection, filter, page } => (connection, SchemaJob::Describe { job, filter, page }),
+            _ => return None,
+        })
+    }
 }
 
 /// How long the tables `describe` listed are taken as they were.
@@ -71,6 +90,8 @@ struct Listing {
 /// once it is found gone, so the next job opens another.
 struct SchemaSession {
     connection: String,
+    /// The MCP client whose request the job under way is for: a connect it needs says so.
+    client: Option<String>,
     session: Option<DriverSession>,
 }
 
@@ -89,7 +110,7 @@ impl SchemaSession {
     async fn with<T>(&mut self, core: &Core, job: impl AsyncFnOnce(&mut DriverSession) -> Result<T, DbError>) -> Result<T, DbError> {
         if self.session.is_none() {
             let conn = core.connection(&self.connection)?;
-            let mut s = core.open_session(&conn, &mut |_| {}).await?;
+            let mut s = core.open_session_for(self.client.as_deref(), &conn, &mut |_| {}).await?;
             s.limit_waits().await;
             self.session = Some(s);
         }
@@ -127,7 +148,7 @@ impl Core {
     }
 
     async fn schema_task(self: Rc<Self>, connection: String, mut rx: mpsc::UnboundedReceiver<SchemaJob>) {
-        let mut session = SchemaSession { connection: connection.clone(), session: None };
+        let mut session = SchemaSession { connection: connection.clone(), client: None, session: None };
         // The tables `describe` last listed, so its pages and filters do not ask the server for
         // every schema again while the user's completion waits behind them.
         let mut listing: Option<Listing> = None;
@@ -135,7 +156,13 @@ impl Core {
             if session.drop_if_gone() {
                 listing = None;
             }
+            let (client, job) = match job {
+                SchemaJob::ForClient { client, job } => (Some(client), *job),
+                job => (None, job),
+            };
+            session.client = client;
             match job {
+                SchemaJob::ForClient { .. } => debug_assert!(false, "one client a job"),
                 SchemaJob::Load(request) => {
                     // The user loads the tree from its top again (F5): what was listed is old.
                     if matches!(request, SchemaRequest::Databases | SchemaRequest::Schemas { .. }) {

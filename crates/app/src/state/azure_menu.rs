@@ -393,12 +393,12 @@ impl AppState {
             }
         }
         let view_mcp = scope == AzScope::View && field == AzField::Mcp;
+        // `off` holds for every tenant, also one that comes later.
+        let list = opened.then_some(AzValue::List(tenants));
         let written = self.conns.edit(|f| -> Result<(), Vec<kvero_core::config::Problem>> {
             f.set_azure(cloud, &scope, field, value.clone())?;
             if view_mcp {
-                // `off` holds for every tenant, also one that comes later.
-                let list = opened.then(|| AzValue::List(tenants.clone()));
-                f.set_azure(cloud, &AzScope::View, AzField::McpTenants, list)?;
+                f.set_azure(cloud, &AzScope::View, AzField::McpTenants, list.clone())?;
             }
             Ok(())
         });
@@ -409,6 +409,10 @@ impl AppState {
                 return self.note(format!("connections.toml: {}", text.join("; ")), true, now);
             }
             Err(EditError::Unsaved(e)) => return self.note(e, true, now),
+        }
+        self.conns.agree_to_azure(cloud, &scope, field, value);
+        if view_mcp {
+            self.conns.agree_to_azure(cloud, &AzScope::View, AzField::McpTenants, list);
         }
         self.config_changed(host, now);
         let mut note = what.to_string();

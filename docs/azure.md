@@ -167,7 +167,8 @@ subscription out, and the profile signs in by the tenant.
 
 ## When something is missing
 
-- **`az` not found:** install the Azure CLI, or set `cli` under `[azure]` in `settings.toml`.
+- **`az` not found:** install the Azure CLI, or set `cli` under `[azure]` in `settings.toml`. Kvero
+  asks once before it runs the program named there.
 - **Not signed in:** run `az login` in a terminal, then Refresh.
 - **A tenant or subscription with a warning:** its listing failed, and the tooltip has the
   message. Where the tenant asks you to sign in again (multi-factor authentication, Conditional

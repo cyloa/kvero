@@ -88,7 +88,7 @@ impl AppState {
             return;
         }
         let job = self.mcp.job(Job::Estimate { call });
-        self.send(Command::Estimate { job, connection, sql });
+        self.send_for(call, Command::Estimate { job, connection, sql });
     }
 
     /// An estimate came for a waiting request: its open card shows it.
@@ -366,7 +366,7 @@ fn request_card(p: &Pending, on: On, estimate: Option<&Estimate>, place: (usize,
 
 /// Who asks, as the card's subtitle says it: the MCP client's name (already made fit to show)
 /// and the asking project, or the project alone where the client gave no name.
-fn asked_by(client: Option<&str>, project: &str) -> String {
+pub(super) fn asked_by(client: Option<&str>, project: &str) -> String {
     match client {
         Some(name) => format!("{name} via MCP · {project}"),
         None => format!("{project} via MCP"),

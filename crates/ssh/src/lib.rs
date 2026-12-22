@@ -20,6 +20,7 @@ mod session;
 mod system;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+mod text;
 mod trusted;
 
 pub use config::{HostConfig, SshConfig};

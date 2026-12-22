@@ -17,7 +17,7 @@
 //! connect fails, and says that the script ran. The next connect runs it again for the refusal,
 //! and the script lets it in.
 //!
-//! The tests of an MCP tab's connect and of "Run now" need no Docker and are not ignored.
+//! The tests of the MCP client's connects and of "Run now" need no Docker and are not ignored.
 
 #![cfg(unix)]
 
@@ -30,7 +30,8 @@ use common::{Harness, MY_PASSWORD, Other, PG_PASSWORD, PgTls, Rig, answers};
 use kvero_core::assist::check::Purpose;
 use kvero_core::config::{Connection, McpAccess, Script, SshAuth, SshProfile};
 use kvero_core::driver::{Blocked, DbError, Engine, Stage};
-use kvero_engine::{Command, Event, HistorySource, ScriptEvent, ScriptReason};
+use kvero_core::schema::SchemaRequest;
+use kvero_engine::{Answer, Command, Event, HistorySource, PromptKind, ScriptEvent, ScriptReason};
 use kvero_testkit::{MY_ROOT_PASSWORD, docker};
 
 /// The Docker endpoint of this test, for its scripts, which do not see the user's Docker
@@ -217,6 +218,33 @@ fn an_mcp_tab_runs_a_script_only_once_the_user_let_it() {
     let e = mcp_select(&mut h);
     assert_eq!(e.stage, Stage::Tcp, "{e:?}");
     assert_eq!((asked(&h), lines(&log)), (1, vec!["first".to_string(), "retry".to_string()]));
+}
+
+/// The schema session that a request of the MCP client opens asks whether the script may run, as
+/// any connect does, and the question names the client; the next one, for the user, does not.
+#[test]
+fn a_schema_session_opened_for_an_mcp_client_asks_in_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Connection::new(Engine::Postgres);
+    (c.id, c.name, c.host, c.port, c.user) = ("pg".into(), "PG".into(), Some("127.0.0.1".into()), Some(1), Some("app".into()));
+    (c.before, c.mcp) = (Some("fw".into()), McpAccess::Schema);
+    let mut o = common::options(dir.path(), vec![c], Vec::new());
+    o.scripts = vec![Script { name: "fw".into(), run: vec!["true".into()], ..Script::default() }];
+    let mut h = Harness::start(o, Box::new(|_| Answer::Cancel));
+
+    let check = Command::Check { job: 1, connection: "pg".into(), sql: "SELECT 1".into() };
+    h.send(Command::ForClient { client: "claude-code".into(), command: Box::new(check) });
+    let Event::ClientPrompt { client, prompt, kind } = h.wait_for(Duration::from_secs(30), |e| matches!(e, Event::ClientPrompt { .. })) else { unreachable!() };
+    assert_eq!(client, "claude-code");
+    assert!(matches!(kind, PromptKind::RunScript { .. }), "{kind:?}");
+    h.send(Command::Answer { prompt, answer: Answer::Cancel });
+    let e = h.wait_for(Duration::from_secs(30), |e| matches!(e, Event::Checked { job: 1, .. }));
+    assert!(matches!(&e, Event::Checked { result: Err(e), .. } if e.stage == Stage::Script), "{e:?}");
+    assert!(h.asked.is_empty(), "{:?}", h.asked);
+
+    h.send(Command::LoadSchema { connection: "pg".into(), request: SchemaRequest::Databases });
+    h.wait_for(Duration::from_secs(30), |e| matches!(e, Event::Schema { result: Err(_), .. }));
+    assert_eq!(h.asked, ["run script fw for PG"], "the user's own load asks in nobody's name");
 }
 
 /// "Run now" (PLAN-CONNECT-SCRIPT section 3) runs one of the scripts a connect of the connection

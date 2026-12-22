@@ -8,6 +8,7 @@
 //! grid's rows never pass through here: of a run only its events' counts are read.
 
 mod card;
+mod opening;
 mod requests;
 
 pub use card::{ARM_DELAY, CardCmd, RequestCard};

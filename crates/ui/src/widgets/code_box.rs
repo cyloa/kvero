@@ -73,13 +73,15 @@ pub struct CodeBox {
     wrapped: Option<Wrapped>,
     /// The box as of the last draw, for the wheel.
     rect: Rect,
+    /// What a touchpad scrolled that does not make a whole row yet, in pixels.
+    part_row: f64,
 }
 
 impl Default for CodeBox {
     fn default() -> Self {
         let mut view = ScrollView::new(false, false);
         view.set_glide(false);
-        CodeBox { view, rows: 0, most: CODE_LINES, wrapped: None, rect: Rect::default() }
+        CodeBox { view, rows: 0, most: CODE_LINES, wrapped: None, rect: Rect::default(), part_row: 0.0 }
     }
 }
 
@@ -182,9 +184,30 @@ impl CodeBox {
         self.rect
     }
 
+    /// Whether it has rows that do not show, as of the last draw.
+    pub fn scrolls(&self) -> bool {
+        self.rows > self.most
+    }
+
     /// The wheel at (x, y): whether the code scrolled.
     pub fn wheel(&mut self, (x, y): (f64, f64), dy: f32, now: Instant) -> bool {
         self.rect.contains(x, y) && self.view.wheel(0.0, dy, false, 1, now)
+    }
+
+    /// A touchpad at (x, y), in pixels: scrolls a row for each row's height. Whether the box takes
+    /// it, which it does until its code ends that way.
+    pub fn wheel_pixels(&mut self, ui: &Ui, (x, y): (f64, f64), dy: f64) -> bool {
+        let (at, last) = (self.view.offset().1, self.view.max().1);
+        if !self.rect.contains(x, y) || if dy < 0.0 { at >= last } else { at <= 0 } {
+            self.part_row = 0.0;
+            return false;
+        }
+        let lh = f64::from(Self::line_h(ui));
+        self.part_row += dy;
+        let rows = (self.part_row / lh).trunc();
+        self.part_row -= rows * lh;
+        self.view.wheel_pixels(0.0, rows);
+        true
     }
 
     /// Up or Down (`down`): a row further; whether it moved.

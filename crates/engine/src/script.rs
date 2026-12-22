@@ -37,7 +37,7 @@ use kvero_platform::process::ProcessGroup;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 
-use crate::prompt::{Answer, PromptKind};
+use crate::prompt::{Answer, PromptHub, PromptKind};
 use crate::runtime::{Event, EventTx};
 use crate::session::{ConnectCtx, ConnectFor};
 
@@ -229,7 +229,8 @@ pub(crate) struct ScriptRuns {
     /// and the like.
     env: Vec<(String, OsString)>,
     next: AtomicU64,
-    /// The record of the scripts the user let run; `None` keeps none.
+    /// The record of the scripts the user let run, and of the Azure CLI the settings name
+    /// ([`CliTrust`]); `None` keeps none.
     trust: Option<PathBuf>,
     /// The questions whether a script may run that wait for their answer, so that connects that
     /// need the same answer at once (the tabs of a restored session) share one.
@@ -237,7 +238,7 @@ pub(crate) struct ScriptRuns {
 }
 
 /// What a question whether a script may run is about: for whom (`None`: a connection not saved
-/// yet), the script, and its `run` list's hash.
+/// yet), the script, and its `run` list's hash. For the Azure CLI, as the record has it.
 type Question = (Option<Whose>, String, String);
 
 #[derive(Default)]
@@ -281,7 +282,7 @@ impl ScriptRuns {
 
     /// The answer to `question`: that of the one going on, else of a new one, `ask`. A connect
     /// that asked and gave up (a cancelled tab) leaves the question to one that still waits.
-    async fn answer(&self, question: Question, ask: impl Future<Output = bool>) -> bool {
+    pub(crate) async fn answer(&self, question: Question, ask: impl Future<Output = bool>) -> bool {
         let mut ask = Some(ask);
         loop {
             // The question going on, or a new one of this connect's.
@@ -502,6 +503,80 @@ async fn allowed(ctx: &ConnectCtx, conn: &Connection, need: &Need) -> Result<(),
     } else {
         Err(DbError::new(Stage::Script, format!("script {name}: not allowed to run")))
     }
+}
+
+/// Whether the Azure CLI that `settings.toml` names (`[azure] cli`) may run. The file may come
+/// with a synced folder, as `connections.toml` may, so a change of it must not start a program
+/// silently either: the user is asked before the program runs for the first time and once the
+/// setting names another, and "Run" goes into the scripts' record ([`trust`]).
+#[derive(Clone)]
+pub(crate) struct CliTrust {
+    runs: Arc<ScriptRuns>,
+    prompts: Arc<PromptHub>,
+    asks: bool,
+}
+
+/// What [`CliTrust::word`] finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Word {
+    Run,
+    DontRun,
+    /// The user has not said yet, and may not be asked here.
+    NotAsked,
+}
+
+impl CliTrust {
+    /// `asks`: whether the user may be asked ([`ConnectFor::asks_scripts`]).
+    pub(crate) fn new(runs: Arc<ScriptRuns>, prompts: Arc<PromptHub>, asks: bool) -> CliTrust {
+        CliTrust { runs, prompts, asks }
+    }
+
+    /// The user's word on `program`, the setting's with `~` expanded: the one kept, else the
+    /// answer to a question, which those who need it at once share.
+    pub(crate) async fn word(&self, program: &str) -> Word {
+        let (whose, digest) = (azure_cli_setting(), trust::digest(&[program.to_string()]));
+        let record = self.runs.trust.clone();
+        if let Some(path) = record.clone() {
+            let (whose, digest) = (whose.clone(), digest.clone());
+            if tokio::task::spawn_blocking(move || trust::trusted(&path, &whose, AZ, &digest)).await.unwrap_or(false) {
+                return Word::Run;
+            }
+        }
+        if !self.asks {
+            return Word::NotAsked;
+        }
+        let kind = PromptKind::RunAzureCli { program: program.to_string() };
+        let ask = async {
+            if !matches!(self.prompts.ask(kind).await, Answer::Allow { .. }) {
+                return false;
+            }
+            if let Some(path) = record {
+                let (whose, digest) = (whose.clone(), digest.clone());
+                let noted = tokio::task::spawn_blocking(move || trust::note(&path, &whose, AZ, &digest)).await;
+                if let Ok(Err(e)) = noted {
+                    log::warn!("the record of trusted scripts could not be written: {e}");
+                }
+            }
+            true
+        };
+        if self.runs.answer((Some(whose.clone()), AZ.to_string(), digest.clone()), ask).await { Word::Run } else { Word::DontRun }
+    }
+}
+
+/// What the record and the questions call the Azure CLI, where a script has its name, and the
+/// setting that names it.
+const AZ: &str = "az";
+
+fn azure_cli_setting() -> Whose {
+    Whose::Setting("azure.cli".to_string())
+}
+
+/// Lets the Azure CLI of the setting `cli` run, as the user's "Run" would, in `record`: for the
+/// fake one of a test that is not about the question.
+#[cfg(any(test, feature = "testing"))]
+pub fn allow_azure_cli(record: &std::path::Path, cli: &str) {
+    let program = kvero_platform::paths::expand_tilde(cli.trim()).to_string_lossy().into_owned();
+    trust::note(record, &azure_cli_setting(), AZ, &trust::digest(&[program])).expect("the record can be written");
 }
 
 /// Tells that a run ended without an end of its own ([`ScriptEvent::Stopped`]): nobody waited

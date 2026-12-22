@@ -130,7 +130,19 @@ pub fn tx_state(e: &Event, tab: TabId, state: kvero_engine::TxState) -> bool {
 }
 
 impl Harness {
-    pub fn start(mut opts: EngineOptions, answer: Answerer) -> Harness {
+    /// Starts an engine that may run the Azure CLI of its settings, the test's fake one, as if
+    /// the user had let it before.
+    pub fn start(opts: EngineOptions, answer: Answerer) -> Harness {
+        if let (Some(cli), Some(record)) = (&opts.settings.azure_cli, &opts.trusted_scripts)
+            && Path::new(cli).exists()
+        {
+            kvero_engine::testing::allow_azure_cli(record, cli);
+        }
+        Harness::start_asking(opts, answer)
+    }
+
+    /// [`Harness::start`] where the user has not let the Azure CLI of the settings run yet.
+    pub fn start_asking(mut opts: EngineOptions, answer: Answerer) -> Harness {
         let scratch = opts.scratch_dir.clone();
         // Settings given whole keep the user's own `az` out all the same.
         if opts.settings.azure_cli.is_none() {
@@ -175,6 +187,8 @@ impl Harness {
                         PromptKind::LegacyTls { connection, .. } => format!("legacy tls {}", connection.as_deref().unwrap_or("(none)")),
                         PromptKind::EntraToken { connection, again, .. } => format!("entra token {} again={again}", connection.as_deref().unwrap_or("(none)")),
                         PromptKind::RunScript { name, script, .. } => format!("run script {script} for {name}"),
+                        PromptKind::RunAzureCli { program } => format!("run azure cli {program}"),
+                        PromptKind::HandOver { name, auth, place, .. } => format!("{} login of {name} at {}", auth.key(), place.target.address()),
                     });
                     let a = (self.answer)(&kind);
                     self.send(Command::Answer { prompt, answer: a });
@@ -733,11 +747,12 @@ pub fn hold_core(h: &mut Harness, tab: TabId) {
 }
 
 /// Answers host keys with "trust once", database passwords and pasted Entra ID tokens with
-/// `password`, and lets every script before connecting run.
+/// `password`, lets every script before connecting and the Azure CLI of the settings run, and
+/// every login go where it goes.
 pub fn answers(password: &'static str) -> Answerer {
     Box::new(move |k| match k {
         PromptKind::HostKey(_) => Answer::HostKey(HostKeyDecision::AcceptOnce),
-        PromptKind::RunScript { .. } => Answer::Allow { remember: false },
+        PromptKind::RunScript { .. } | PromptKind::RunAzureCli { .. } | PromptKind::HandOver { .. } => Answer::Allow { remember: false },
         PromptKind::DatabasePassword { .. } | PromptKind::EntraToken { .. } => {
             Answer::Secret { secret: kvero_core::secrets::Secret::new(password), remember: false }
         }

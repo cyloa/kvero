@@ -7,7 +7,8 @@
 //!   or through the profile's SSH hosts). The connection test proves the target with a
 //!   `print 1`. The token goes only to the query API's own hosts, or to this computer for the
 //!   tests' fake server: an `endpoint` that names another host is refused before the token is
-//!   asked for ([`kvero_core::config::endpoint_problem`]).
+//!   asked for ([`kvero_core::config::endpoint_problem`]), and so is this computer's behind an
+//!   SSH host, whose own it is there.
 //! - **A run is one request**: the block, and the time range the run was given
 //!   ([`Driver::set_timespan`]), with the server-side timeout and the wish for the
 //!   render and the statistics. The token goes with every request and is renewed before it runs
@@ -174,7 +175,7 @@ enum UsageCache {
 pub(crate) async fn connect(ctx: &ConnectCtx, conn: &Connection, progress: &mut (dyn FnMut(Stage) + Send)) -> Result<AzureLogsSession, DbError> {
     // A target by a GUID, and an endpoint the token may go to: a connection that reached the
     // engine without the profile's check does not get a token either.
-    kvero_core::config::connect_check(conn)?;
+    ctx.check(conn)?;
     let target = conn.azure_target().expect("the check names a target");
     let want = TokenFor::of(conn, Resource::azure_monitor(target.kind(), conn.cloud));
     let token = ctx.entra.token(&want, ctx.purpose.fresh_token()).await?;

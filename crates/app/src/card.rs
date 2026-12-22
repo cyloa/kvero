@@ -18,7 +18,14 @@
 //!
 //! All of the code can be read before answering: it is a [`CodeBox`], where a line longer than
 //! the box wraps (its continuation marked), never cut, and code of more rows than show scrolls
-//! with the wheel or the Up and Down keys, with the rows that show counted under it.
+//! with the wheel or the Up and Down keys, with the rows that show counted under it. The asker's
+//! note is the asker's text, so it takes [`NOTE_LINES`] rows at most and scrolls the same way,
+//! after the code: however long it is, it pushes neither the code nor the switches away.
+//!
+//! In a window too short for all of it the code shows fewer rows, and past that what is under
+//! the strip scrolls ([`Card::settle`]): the code, the reason field and the switches show first,
+//! the note goes under them. The field or switch the keyboard goes to scrolls into view, and a
+//! key sets no switch that does not show (the form's rule, [`Form::set_view`]).
 //!
 //! Esc closes the card and answers nothing. Tab and Shift+Tab go through the field, the switches
 //! and the buttons; Space toggles a switch, Enter or Space presses a button, Ctrl+Enter the
@@ -36,6 +43,7 @@ use kvero_ui::widgets::code_box::{CodeBox, CodeLine};
 use kvero_ui::widgets::dialog::wrap;
 use kvero_ui::widgets::form::{Form, FormAction};
 use kvero_ui::widgets::frame::{self, Frame, fit_width};
+use kvero_ui::widgets::scroll::ScrollView;
 use kvero_ui::widgets::{ButtonKind, Host, Input, Overlay, Reply, Ui, chip, chip_width};
 use kvero_ui::window::{Key, MouseButton, NamedKey};
 
@@ -55,6 +63,9 @@ const FACT_GAP: f32 = 12.0;
 const DETAIL_GAP: f32 = 6.0;
 const NOTE_INDENT: f32 = 14.0;
 const NOTE_BAR: f32 = 3.0;
+
+/// Rows of the asker's note at most, before it scrolls.
+const NOTE_LINES: usize = 3;
 
 /// A line of facts above the code: a label and its value, the value as a pill in a colour.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,6 +210,35 @@ fn title_row(mut c: Option<&mut Canvas>, ui: &mut Ui, (x, y, w): (i32, i32, i32)
     ly - y
 }
 
+/// The rows of the asker's note that show, where they are, and how many it has.
+struct NoteBox {
+    /// This view counts rows, as the code box's does.
+    view: ScrollView,
+    rows: usize,
+    rect: Rect,
+}
+
+impl Default for NoteBox {
+    fn default() -> Self {
+        NoteBox { view: still(false), rows: 0, rect: Rect::default() }
+    }
+}
+
+/// A view down content that jumps rather than glides, as the panels do not animate.
+fn still(bar: bool) -> ScrollView {
+    let mut v = ScrollView::new(bar, false);
+    v.set_glide(false);
+    v
+}
+
+/// Where parts of the card's content lie, from the content's top as last laid out: the code's
+/// top, and the bottom of the last switch (or of the code, on a card without fields).
+#[derive(Clone, Copy, Default)]
+struct Spans {
+    code: i32,
+    decide: i32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardAction<B> {
     /// The button standing for this value was pressed, and it acts now (it does not wait, or
@@ -248,7 +288,17 @@ pub struct Card<B> {
     /// Where the pointer is, for the wheel over the code.
     pointer: (f64, f64),
     code_box: CodeBox,
+    note_box: NoteBox,
     frame: Frame,
+    /// What is between the strip and the footer, scrolled when the window is too short for it.
+    scroll: ScrollView,
+    /// The content's top in the window as of the last draw, and where its parts lie in it.
+    origin: i32,
+    spans: Spans,
+    /// It is too tall for the window even with the least code: the note goes under the switches.
+    short: bool,
+    /// The user scrolled the content or moved the keyboard in it: it stays where that left it.
+    moved: bool,
     prev_rect: Rect,
     next_rect: Rect,
 }
@@ -279,7 +329,13 @@ impl<B: Copy> Card<B> {
             hint: None,
             pointer: (-1.0, -1.0),
             code_box: CodeBox::default(),
+            note_box: NoteBox::default(),
             frame: Frame::default(),
+            scroll: still(true),
+            origin: 0,
+            spans: Spans::default(),
+            short: false,
+            moved: false,
             prev_rect: Rect::default(),
             next_rect: Rect::default(),
         }
@@ -372,13 +428,72 @@ impl<B: Copy> Card<B> {
         self.form.set_focused(host, focused);
     }
 
-    /// Lays out what is under the title from (x, y), `w` wide, drawing it when there is a
-    /// canvas: the facts, the verdict or the code's label, the warnings, the code, the note, the
-    /// field and the switches, the hint. The height it takes; measuring and drawing are this one walk.
+    /// The title's row with the place of this request among those waiting at its right, laid out
+    /// from (x, y), `w` wide, and drawn when there is a canvas; the height it takes.
+    fn lay_title(&mut self, mut c: Option<&mut Canvas>, ui: &mut Ui, (x, y): (i32, i32), w: i32) -> i32 {
+        let t = ui.theme;
+        let position = self.position.filter(|(_, n)| *n > 1);
+        if let Some((k, n)) = position
+            && let Some(c) = c.as_deref_mut()
+        {
+            let label = format!("{} of {n}", k + 1);
+            let lw = ui.text.measure(&label, Face::Small).ceil() as i32;
+            let b = ui.px(PAGER_BUTTON);
+            let row = Rect::new(x, y, w, ui.line_h(Face::Title));
+            let by = row.y + (row.h - b) / 2;
+            self.next_rect = Rect::new(row.right() - b, by, b, b);
+            let lx = self.next_rect.x - ui.px(LABEL_GAP) - lw;
+            ui.text.draw(c, (lx, ui.text_y(row, Face::Small)), &label, Face::Small, t.fg_muted, lw + 1);
+            self.prev_rect = Rect::new(lx - ui.px(LABEL_GAP) - b, by, b, b);
+            for (r, dir, on) in [(self.prev_rect, Dir::Left, k > 0), (self.next_rect, Dir::Right, k + 1 < n)] {
+                let color = if on { t.fg } else { t.fg_faint };
+                icons::draw_sized(c, ui, Icon::Chevron(dir), r, PAGER_CHEVRON, color);
+            }
+        }
+        let right = if position.is_some() { ui.px(PAGER_W) } else { 0 };
+        title_row(c, ui, (x, y, w), (self.title.as_str(), self.tag.as_deref(), self.subtitle.as_str()), right)
+    }
+
+    /// Lays out the asker's note `n` from (x, y), `w` wide, drawing it when there is a canvas:
+    /// its label, the rows that show, and which they are when there are more. The height it takes.
+    fn lay_note(&mut self, c: Option<&mut Canvas>, ui: &mut Ui, (x, y): (i32, i32), w: i32, n: &str) -> i32 {
+        let t = ui.theme;
+        let small = ui.line_h(Face::Small);
+        let lh = ui.line_h(Face::Sans) + ui.px(LINE_GAP);
+        let text_w = w - ui.px(NOTE_INDENT);
+        let lines = wrap(ui.text, n, Face::Sans, text_w);
+        let shown = lines.len().clamp(1, NOTE_LINES);
+        let more = lines.len() > shown;
+        let top = small + ui.px(LABEL_GAP);
+        let rows_h = shown as i32 * lh - ui.px(LINE_GAP);
+        if let Some(c) = c {
+            self.note_box.rows = lines.len();
+            self.note_box.rect = Rect::new(x, y + top, w, rows_h);
+            let in_rows = Rect::new(0, 0, 0, shown as i32);
+            self.note_box.view.layout(in_rows, in_rows, (0, lines.len() as i64), ui.scale);
+            let first = self.note_box.view.offset().1 as usize;
+            ui.text.draw(c, (x, y), &self.note_label, Face::Small, t.fg_muted, w);
+            c.fill(Rect::new(x, y + top, ui.px(NOTE_BAR).max(1), rows_h), t.accent);
+            for (k, l) in lines.iter().skip(first).take(shown).enumerate() {
+                ui.text.draw(c, (x + ui.px(NOTE_INDENT), y + top + k as i32 * lh), l, Face::Sans, t.fg, text_w);
+            }
+            if more {
+                let count = format!("lines {}–{} of {} · ↑ ↓ or the wheel shows the rest", first + 1, first + shown, lines.len());
+                ui.text.draw(c, (x, y + top + rows_h + ui.px(LABEL_GAP)), &count, Face::Small, t.fg_muted, w);
+            }
+        }
+        top + rows_h + if more { ui.px(LABEL_GAP) + small } else { 0 }
+    }
+
+    /// Lays out what is under the strip from (x, y), `w` wide, drawing it when there is a
+    /// canvas: the title, the facts, the verdict or the code's label, the warnings, the code, the
+    /// note, the field and the switches, the hint. The height it takes; measuring and drawing are
+    /// this one walk.
     fn lay(&mut self, mut c: Option<&mut Canvas>, ui: &mut Ui, (x, y0): (i32, i32), w: i32) -> i32 {
         let t = ui.theme;
         let small = ui.line_h(Face::Small);
-        let mut y = y0;
+        let mut y = y0 + ui.px(TITLE_TOP);
+        y += self.lay_title(c.as_deref_mut(), ui, (x, y), w) + ui.px(BLOCK_GAP);
 
         // Facts.
         if !self.facts.is_empty() {
@@ -425,38 +540,31 @@ impl<B: Copy> Card<B> {
             y += small;
         }
         y += ui.px(GAP);
+        self.spans.code = y - y0;
         y += match c.as_deref_mut() {
             Some(c) => self.code_box.draw(c, ui, (x, y, w), &self.code),
             None => self.code_box.height(ui, w, &self.code),
         };
 
-        // The asker's note.
-        if let Some(n) = &self.note {
+        // The asker's note, before the field and the switches where there is room for both.
+        let note = self.note.take();
+        if let Some(n) = note.as_deref().filter(|_| !self.short) {
             y += ui.px(BLOCK_GAP);
-            let lines = wrap(ui.text, n, Face::Sans, w - ui.px(NOTE_INDENT));
-            let lh = ui.line_h(Face::Sans) + ui.px(LINE_GAP);
-            if let Some(c) = c.as_deref_mut() {
-                ui.text.draw(c, (x, y), &self.note_label, Face::Small, t.fg_muted, w);
-                c.fill(Rect::new(x, y + small + ui.px(LABEL_GAP), ui.px(NOTE_BAR).max(1), lines.len() as i32 * lh - ui.px(LINE_GAP)), t.accent);
-            }
-            y += small + ui.px(LABEL_GAP);
-            for l in &lines {
-                if let Some(c) = c.as_deref_mut() {
-                    ui.text.draw(c, (x + ui.px(NOTE_INDENT), y), l, Face::Sans, t.fg, w - ui.px(NOTE_INDENT));
-                }
-                y += lh;
-            }
-            y -= ui.px(LINE_GAP);
+            y += self.lay_note(c.as_deref_mut(), ui, (x, y), w, n);
         }
-
-        // The field and the switches.
         if self.form.has_fields() {
-            y += ui.px(BLOCK_GAP);
+            y += ui.px(if self.short { GAP } else { BLOCK_GAP });
             y += match c.as_deref_mut() {
                 Some(c) => self.form.draw_fields(c, ui, Rect::new(x, y, w, 0)),
                 None => self.form.fields_height(ui, w),
             };
         }
+        self.spans.decide = y - y0;
+        if let Some(n) = note.as_deref().filter(|_| self.short) {
+            y += ui.px(BLOCK_GAP);
+            y += self.lay_note(c.as_deref_mut(), ui, (x, y), w, n);
+        }
+        self.note = note;
 
         // What the switches mean, or why a button is missing.
         if let Some(hint) = &self.hint {
@@ -472,63 +580,65 @@ impl<B: Copy> Card<B> {
         y - y0
     }
 
+    /// Fits what is under the strip, `w` wide, into `room`; the height it takes, which is more
+    /// than `room` when it has to scroll. The code gives way first, down to its least rows. When
+    /// that is not enough the note goes under the switches, and the code gets the rows that leave
+    /// it, the reason field and the switches in view together.
+    fn settle(&mut self, ui: &mut Ui, w: i32, room: i32) -> i32 {
+        self.short = false;
+        let all = self.fit_code(ui, w, room);
+        if all <= room {
+            return all;
+        }
+        self.short = true;
+        self.fit_code(ui, w, room)
+    }
+
+    /// Gives the code the rows that leave the rest in `room`: all of the rest, or on a short card
+    /// what is down to the switches. The height all of it takes.
+    fn fit_code(&mut self, ui: &mut Ui, w: i32, room: i32) -> i32 {
+        self.code_box.fit(ui, w, &self.code, i32::MAX);
+        let all = self.lay(None, ui, (0, 0), w) + ui.px(GROUP_GAP);
+        let over = if self.short { self.spans.decide } else { all } - room;
+        if over <= 0 {
+            return all;
+        }
+        let code_h = self.code_box.height(ui, w, &self.code);
+        self.code_box.fit(ui, w, &self.code, code_h - over);
+        self.lay(None, ui, (0, 0), w) + ui.px(GROUP_GAP)
+    }
+
     pub fn draw(&mut self, c: &mut Canvas, ui: &mut Ui, window: Rect) {
-        let t = ui.theme;
         let pad = frame::pad(ui);
         let w = fit_width(ui, window, ui.px(PANEL_WIDE));
         let text_w = w - 2 * pad;
         let strip_h = if self.env.is_some() { strip_height(ui) } else { 0 };
-        let position_w = if self.position.is_some_and(|(_, n)| n > 1) { ui.px(PAGER_W) } else { 0 };
-        let title = (self.title.as_str(), self.tag.as_deref(), self.subtitle.as_str());
-        let head_h = strip_h + ui.px(TITLE_TOP) + title_row(None, ui, (0, 0, text_w), title, position_w) + ui.px(BLOCK_GAP);
-        // In a window too short for all of it the code gives way: it scrolls, the rest does not.
-        self.code_box.fit(ui, text_w, &self.code, i32::MAX);
-        let mut body_h = self.lay(None, ui, (0, 0), text_w);
-        let over = head_h + body_h + ui.px(GROUP_GAP) - Frame::content_room(ui, window);
-        if over > 0 {
-            let code_h = self.code_box.height(ui, text_w, &self.code);
-            self.code_box.fit(ui, text_w, &self.code, code_h - over);
-            body_h = self.lay(None, ui, (0, 0), text_w);
-        }
-        let f = Frame::place(ui, window, w, head_h + body_h + ui.px(GROUP_GAP));
+        let body_h = self.settle(ui, text_w, Frame::content_room(ui, window) - strip_h);
+        let f = Frame::place(ui, window, w, strip_h + body_h);
         self.frame = f;
         let p = f.panel;
+        let view = f.content(p.y + strip_h);
+        self.scroll.layout(view, view, (0, i64::from(body_h)), ui.scale);
+        if !self.moved {
+            // As it opens: from the title down to the last switch, and where that is too much
+            // from the code on.
+            self.scroll.jump_y(i64::from((self.spans.decide - view.h).clamp(0, self.spans.code)));
+        }
+        self.origin = view.y - self.scroll.offset().1 as i32;
         let was = c.narrow_clip(window);
         f.draw(c, ui, window, false);
         let inner = c.narrow_clip(p.inset(1, 1));
         if let Some(s) = &self.env {
             draw_strip(c, ui, p, s);
         }
-        let x = f.x;
-        let mut y = p.y + strip_h + ui.px(TITLE_TOP);
-
-        // Where this request is among those waiting.
         self.prev_rect = Rect::default();
         self.next_rect = Rect::default();
-        if let Some((k, n)) = self.position.filter(|(_, n)| *n > 1) {
-            let label = format!("{} of {n}", k + 1);
-            let lw = ui.text.measure(&label, Face::Small).ceil() as i32;
-            let b = ui.px(PAGER_BUTTON);
-            let row = Rect::new(x, y, text_w, ui.line_h(Face::Title));
-            let by = row.y + (row.h - b) / 2;
-            self.next_rect = Rect::new(row.right() - b, by, b, b);
-            let lx = self.next_rect.x - ui.px(LABEL_GAP) - lw;
-            ui.text.draw(c, (lx, ui.text_y(row, Face::Small)), &label, Face::Small, t.fg_muted, lw + 1);
-            self.prev_rect = Rect::new(lx - ui.px(LABEL_GAP) - b, by, b, b);
-            for (r, dir, on) in [(self.prev_rect, Dir::Left, k > 0), (self.next_rect, Dir::Right, k + 1 < n)] {
-                let color = if on { t.fg } else { t.fg_faint };
-                icons::draw_sized(c, ui, Icon::Chevron(dir), r, PAGER_CHEVRON, color);
-            }
-        }
-        let title = (self.title.as_str(), self.tag.as_deref(), self.subtitle.as_str());
-        y += title_row(Some(c), ui, (x, y, text_w), title, position_w);
-        y += ui.px(BLOCK_GAP);
-        let body = c.narrow_clip(f.content(y));
-        // A field the footer covers takes no press: in a window too short for the body, the
-        // reason field and the grant switches lie under the buttons, and a click meant for Edit
-        // or Reject must not turn on a grant nobody saw.
-        self.form.set_view(Some(f.content(y)));
-        self.lay(Some(c), ui, (x, y), text_w);
+        let body = c.narrow_clip(view);
+        // A field the footer or the strip covers takes no press and no key: a click meant for
+        // Edit or Reject must not turn on a grant nobody saw.
+        self.form.set_view(Some(view));
+        self.lay(Some(c), ui, (f.x, self.origin), text_w);
+        self.scroll.draw_bars(c, ui.theme);
         c.set_clip(body);
 
         // The footer: the keys at the left, the buttons at the right; the form dims those that
@@ -539,30 +649,89 @@ impl<B: Copy> Card<B> {
             self.form.set_button_fill(i, s.colors.env, s.colors.on);
         }
         let buttons_x = f.footer.right() - self.form.right_buttons_width(ui);
-        f.draw_keys(c, ui, x, buttons_x, &self.keys);
+        f.draw_keys(c, ui, f.x, buttons_x, &self.keys);
         self.form.draw_buttons(c, ui, f.footer, |_| true);
         c.set_clip(inner);
         c.set_clip(was);
     }
 
+    /// Scrolls the content so that `(top, bottom)`, a part of the window as last drawn, shows.
+    fn show(&mut self, (top, bottom): (i32, i32), now: Instant) {
+        let at = |y: i32| i64::from(y - self.origin);
+        self.scroll.reveal(None, Some((at(top), at(bottom))), false, now);
+        self.moved = true;
+    }
+
+    /// Up or Down (`down`), which the form left: a row further in the code, then in the note,
+    /// then in the content when it scrolls; what moved shows. Whether anything moved.
+    fn step(&mut self, down: bool, ui: &Ui) -> bool {
+        let rect = if self.code_box.step(down, ui.now) {
+            self.code_box.rect()
+        } else if self.note_box.view.go_y(self.note_box.view.goal().1 + if down { 1 } else { -1 }, false, ui.now) {
+            self.note_box.rect
+        } else {
+            let line = i64::from(ui.line_h(Face::Sans));
+            self.moved = true;
+            return self.scroll.go_y(self.scroll.goal().1 + if down { line } else { -line }, false, ui.now);
+        };
+        self.show((rect.y, rect.bottom()), ui.now);
+        true
+    }
+
+    /// The wheel, `y` lines: over code or a note with rows that do not show it scrolls those,
+    /// elsewhere the content. Whether anything moved.
+    fn wheel(&mut self, y: f32, ui: &Ui) -> bool {
+        let (px, py) = self.pointer;
+        let shows = self.scroll.view().contains(px, py);
+        if shows && self.code_box.rect().contains(px, py) && self.code_box.scrolls() {
+            return self.code_box.wheel(self.pointer, y, ui.now);
+        }
+        if shows && self.note_box.rect.contains(px, py) && self.note_box.rows > NOTE_LINES {
+            return self.note_box.view.wheel(0.0, y, false, 1, ui.now);
+        }
+        self.moved = true;
+        self.scroll.wheel(0.0, y, false, ui.line_h(Face::Sans), ui.now)
+    }
+
     pub fn handle(&mut self, ui: &mut Ui, host: &mut dyn Host, input: &Input) -> Reply<CardAction<B>> {
         let now = ui.now;
+        let view = self.scroll.view();
+        let mut mine = false;
         match input {
             Input::Press { button, .. } if *button != MouseButton::Left => return Reply::Handled,
             // A click outside does nothing: the card is closed with Esc.
             Input::Press { x, y, .. } if !self.frame.panel.contains(*x, *y) => return Reply::Handled,
-            Input::Press { x, y, .. } if self.prev_rect.contains(*x, *y) => return Reply::Action(CardAction::Previous),
-            Input::Press { x, y, .. } if self.next_rect.contains(*x, *y) => return Reply::Action(CardAction::Next),
-            Input::PointerMove { x, y } => self.pointer = (*x, *y),
-            Input::WheelLines { y, .. } if self.code_box.rect().contains(self.pointer.0, self.pointer.1) => {
-                return Reply::changed(self.code_box.wheel(self.pointer, *y, now));
+            Input::Press { x, y, .. } if self.scroll.press(*x, *y, (0, i64::from(view.h)), now) => {
+                self.moved = true;
+                return Reply::Redraw;
+            }
+            Input::Press { x, y, .. } if view.contains(*x, *y) && self.prev_rect.contains(*x, *y) => return Reply::Action(CardAction::Previous),
+            Input::Press { x, y, .. } if view.contains(*x, *y) && self.next_rect.contains(*x, *y) => return Reply::Action(CardAction::Next),
+            Input::PointerMove { x, y } => {
+                self.pointer = (*x, *y);
+                mine = self.scroll.drag(*x, *y);
+            }
+            Input::Release { .. } if self.scroll.release() => return Reply::Redraw,
+            Input::PointerLeft => mine = self.scroll.leave(),
+            Input::WheelLines { y, .. } => return Reply::changed(self.wheel(*y, ui)),
+            Input::WheelPixels { y, .. } => {
+                self.moved = true;
+                return Reply::changed(self.scroll.wheel_pixels(0.0, *y));
             }
             _ => {}
         }
         // The form arms: a button that waits, and the run key, press nothing before the card is
         // armed, and a click on a button leaves the focus where it was (on the reason field, or
         // on the safe button).
-        match self.form.handle(ui, host, input) {
+        let reply = self.form.handle(ui, host, input);
+        // What has the keyboard shows, whichever key it was.
+        if matches!(input, Input::Key(_) | Input::Ime(_))
+            && !matches!(reply, Reply::Ignored)
+            && let Some(span) = self.form.focus_span()
+        {
+            self.show(span, now);
+        }
+        match reply {
             Reply::Action(FormAction::Pressed(value)) => Reply::Action(CardAction::Pressed(value)),
             Reply::Action(FormAction::Changed(i)) => match self.toggles.iter().position(|&f| f == i) {
                 Some(k) => Reply::Action(CardAction::Toggled(k)),
@@ -572,13 +741,14 @@ impl<B: Copy> Card<B> {
             // What the field and the form left: the code's rows and the requests'.
             Reply::Ignored => match input {
                 Input::Key(k) => match &k.key {
-                    Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => Reply::changed(self.code_box.step(k.key == Key::Named(NamedKey::ArrowDown), now)),
+                    Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => Reply::changed(self.step(k.key == Key::Named(NamedKey::ArrowDown), ui)),
                     Key::Named(NamedKey::PageUp) => Reply::Action(CardAction::Previous),
                     Key::Named(NamedKey::PageDown) => Reply::Action(CardAction::Next),
                     _ => Reply::Handled,
                 },
-                _ => Reply::Handled,
+                _ => Reply::changed(mine),
             },
+            Reply::Handled if mine => Reply::Redraw,
             r => r.forget(),
         }
     }
@@ -586,6 +756,25 @@ impl<B: Copy> Card<B> {
     /// The first row of the code that shows and how many rows it makes, for tests.
     pub fn code_rows(&self) -> (usize, usize) {
         self.code_box.rows()
+    }
+
+    /// The first row of the note that shows and how many rows it makes, for tests.
+    pub fn note_rows(&self) -> (usize, usize) {
+        (self.note_box.view.offset().1 as usize, self.note_box.rows)
+    }
+
+    /// Whether the code's box, the reason field and every switch show whole, as of the last
+    /// draw, for tests.
+    pub fn decision_shows(&self) -> bool {
+        let v = self.scroll.view();
+        self.code_box.rect().y >= v.y && self.origin + self.spans.decide <= v.bottom()
+    }
+
+    /// Whether what has the keyboard shows whole as of the last draw, for tests. A button of the
+    /// footer always does.
+    pub fn focus_shows(&self) -> bool {
+        let v = self.scroll.view();
+        self.form.focus_span().is_none_or(|(top, bottom)| top >= v.y && bottom <= v.bottom())
     }
 
     /// Button `i`'s place as of the last draw, for tests.

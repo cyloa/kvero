@@ -78,9 +78,13 @@ pub struct EngineOptions {
     /// Variables set for every script on top of the app's environment; a test's own `HOME`
     /// and folders, so that no script it runs sees the user's.
     pub script_env: Vec<(String, std::ffi::OsString)>,
-    /// The record of the scripts the user let run (`trusted-scripts` in the state folder);
-    /// `None` keeps none, and asks about every script every time.
+    /// The record of the scripts the user let run, and of the Azure CLI the settings name
+    /// (`trusted-scripts` in the state folder); `None` keeps none, and asks every time.
     pub trusted_scripts: Option<PathBuf>,
+    /// The record of the servers the kept passwords and logins were given for
+    /// (`credential-targets` in the state folder, [`kvero_core::targets`]); `None` keeps it for
+    /// this run of the engine only.
+    pub credential_targets: Option<PathBuf>,
     /// Where the Azure CLI keeps its configuration and sign-in for each cloud other than
     /// global Azure, a folder per cloud (`azure-cli` in the state folder), so that a sign-in to
     /// Azure in China and the user's own to global Azure hold side by side. The state folder is
@@ -106,6 +110,11 @@ pub struct EngineOptions {
     /// checked against: a test's fake server. Only a test sets it, and no file can.
     #[cfg(feature = "testing")]
     pub azure_base: Option<(String, Option<String>)>,
+    /// Lets the endpoint of an Azure Monitor Logs profile with `ssh` be `localhost`, which is
+    /// refused otherwise as the SSH host's own: a test's fake server behind the test's SSH
+    /// server. Only a test sets it, and no file can.
+    #[cfg(feature = "testing")]
+    pub endpoint_behind_ssh: bool,
 }
 
 impl EngineOptions {
@@ -118,6 +127,7 @@ impl EngineOptions {
             scripts: Vec::new(),
             script_env: Vec::new(),
             trusted_scripts: Some(kvero_platform::paths::state_dir().join("trusted-scripts")),
+            credential_targets: Some(kvero_platform::paths::state_dir().join("credential-targets")),
             azure_cli_dir: kvero_platform::paths::state_dir().join("azure-cli"),
             settings: Settings::default(),
             secrets: Arc::new(Secrets::new()),
@@ -131,12 +141,15 @@ impl EngineOptions {
             wake,
             #[cfg(feature = "testing")]
             azure_base: None,
+            #[cfg(feature = "testing")]
+            endpoint_behind_ssh: false,
         }
     }
 
     /// Everything in `dir`, for a test: secrets in memory only, the SSH environment of
     /// [`SshEnv::isolated`] (no agent, no `ssh_config`, `known_hosts` in `dir`), the history in
-    /// `dir/state/history.db`, the trusted scripts in `dir/state/trusted-scripts`, the Azure
+    /// `dir/state/history.db`, the trusted scripts in `dir/state/trusted-scripts`, the servers
+    /// the kept passwords are for in `dir/state/credential-targets`, the Azure
     /// CLI's folders for other clouds in `dir/state/azure-cli` and Local in `dir/run`; default settings, no connections, no
     /// proxy whatever `HTTPS_PROXY` says, and a wake that does nothing. A test changes what it
     /// needs from here, so none of them starts from the system's paths, keyring or proxy.
@@ -153,6 +166,7 @@ impl EngineOptions {
             scripts: Vec::new(),
             script_env: script_env(dir),
             trusted_scripts: Some(dir.join("state").join("trusted-scripts")),
+            credential_targets: Some(dir.join("state").join("credential-targets")),
             azure_cli_dir: dir.join("state").join("azure-cli"),
             settings: Settings { azure_cli: Some(no_azure_cli(dir)), ..Settings::default() },
             secrets: Arc::new(Secrets::session_only("tests")),
@@ -166,6 +180,8 @@ impl EngineOptions {
             wake: Arc::new(|| {}),
             #[cfg(feature = "testing")]
             azure_base: None,
+            #[cfg(feature = "testing")]
+            endpoint_behind_ssh: false,
         }
     }
 }

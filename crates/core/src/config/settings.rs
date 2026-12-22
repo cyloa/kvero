@@ -31,7 +31,7 @@ pub struct Settings {
     /// 0 never cancels.
     pub paused_timeout_minutes: u64,
     /// Lets the process dump core and be read through `/proc/<pid>/mem`, for crash debugging.
-    /// Off, the window's process holds result rows no other process of the user can read.
+    /// Off, the window and `--exec` hold result rows no other process of the user can read.
     pub crash_dumps: bool,
     /// The Azure CLI that Entra ID logins run (`[azure] cli`); `None` looks for `az` on `PATH`.
     /// An app started from the desktop often has another `PATH` than the user's shell.

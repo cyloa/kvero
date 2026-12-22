@@ -39,6 +39,10 @@ use crate::sql::{TokenKind, ident_text, tokenize};
 /// (`docs/dev/plans/PLAN-APPINSIGHTS.md`, section 9). The gate's own ([`crate::kql::MAX_LEN`]).
 pub const MAX_KQL: usize = crate::kql::MAX_LEN;
 
+/// The longest note, in characters, a request may carry: it says what the SQL is for, beside
+/// the SQL the user has to read ([`refusal::NOTE_TOO_LONG`]).
+pub const NOTE_CHARS: usize = 1000;
+
 /// A name: from the server's catalog or result metadata, a profile's name, or the client's own SQL.
 /// The constructors are the paths a name may take; error texts and messages have none.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -537,7 +541,8 @@ pub mod refusal {
     pub const QUEUE_FULL: &str = "too many requests are waiting for the user; wait for the earlier ones";
     pub const NOT_RUNNABLE: &str = "this connection cannot run MCP requests (Local is the app's own scratch database)";
     pub const NO_HELLO: &str = "the bridge did not introduce itself";
-    pub const CONTROL_CHARACTERS: &str = "the SQL holds control or invisible characters (a carriage return without a \
+    pub const NOTE_TOO_LONG: &str = "the note is longer than 1000 characters: say shortly what the SQL is for";
+    pub const CONTROL_CHARACTERS: &str = "the SQL or its note holds control or invisible characters (a carriage return without a \
         line feed, bidi overrides, zero-width characters, or others) that a server, the app and the user could read \
         differently; send it as plain text with plain line breaks";
     pub const SHOW: &str = "SHOW does not run over MCP: describe has the schema, and SHOW's own column names carry \

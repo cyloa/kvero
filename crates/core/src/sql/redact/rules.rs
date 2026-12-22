@@ -1,8 +1,10 @@
-//! What counts as a secret in a statement: the password keywords and the literal after them,
+//! What counts as a secret in a statement: the password keywords and the value after them,
 //! the procedures and functions that take a password or a key, connection strings with a
-//! password in them, and where a prepared statement's parameter goes.
+//! password in them, the commands of `xp_cmdshell`, and where a prepared statement's parameter
+//! goes.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use super::super::code::Code;
 use super::super::decode::{ident_text, string_text};
@@ -10,13 +12,38 @@ use super::super::lexer::{Token, TokenKind};
 use crate::sql::Dialect;
 
 /// The words after which a secret follows in any statement.
-const TRIGGERS: &[&str] = &["PASSWD", "IDENTIFIED", "SECRET", "KEY_SOURCE", "IDENTITY_VALUE"];
+const TRIGGERS: &[&str] = &["PASSWD", "PWD", "IDENTIFIED", "SECRET", "KEY_SOURCE", "IDENTITY_VALUE"];
+
+/// The names, besides those that end in `PASSWORD`, that hold a secret when they are quoted:
+/// the other words of [`TRIGGERS`] are keywords, which a quoted name never is.
+const QUOTED_TRIGGERS: &[&str] = &["PASSWD", "PWD", "SECRET"];
+
+/// What `CREATE` and `ALTER` make that has a password or a key: in such a statement a bare word
+/// after a password keyword is the password itself, typed without its quotes.
+const WITH_PASSWORD: &[&str] =
+    &["APPLICATION", "ASYMMETRIC", "CERTIFICATE", "CREDENTIAL", "DATABASE", "GROUP", "LOGIN", "MASTER", "ROLE", "SERVER", "SERVICE", "SYMMETRIC", "USER"];
+
+/// The words after `PASSWORD` that set how passwords are used and hold none (MySQL's `PASSWORD
+/// EXPIRE`).
+const PASSWORD_POLICY: &[&str] = &["EXPIRE", "HISTORY", "REQUIRE", "REUSE"];
+
+/// The words after a password keyword that are never a password without its quotes: what stands
+/// for a value the server makes or has, and what goes on with a clause or a sentence.
+const NO_PASSWORD: &[&str] = &["AND", "DEFAULT", "FROM", "IN", "IS", "OF", "ON", "OR", "OUTPUT", "RANDOM", "TO"];
+
+/// The keys whose value is a secret in a connection string or in a URL (a SAS URL's signature),
+/// in lower case; a longer key may end in one (`sslpassword`), but for `sig`.
+const KEYS: &[&str] = &["password", "passwd", "pwd", "accountkey", "accesskey", "sig"];
 
 /// SQLCipher's words after which its key follows, in `PRAGMA key` or `ATTACH … KEY` only.
 const KEY_TRIGGERS: &[&str] = &["KEY", "REKEY", "HEXKEY", "TEXTKEY", "HEXREKEY", "TEXTREKEY"];
 
 /// SQL Server's procedures that take a password by position, besides those named for one.
-const PASSWORD_PROCEDURES: &[&str] = &["sp_addapprole", "sp_addlinkedsrvlogin", "sp_addlogin", "sp_change_users_login", "sp_setapprole"];
+const PASSWORD_PROCEDURES: &[&str] =
+    &["sp_addapprole", "sp_addlinkedsrvlogin", "sp_addlogin", "sp_change_users_login", "sp_setapprole", "sp_xp_cmdshell_proxy_account"];
+
+/// SQL Server's procedure that runs a command line.
+const SHELL: &str = "xp_cmdshell";
 
 /// The beginnings of the names of functions that take a key or a passphrase.
 const SECRET_FUNCTION_PREFIXES: &[&str] = &["PGP_SYM_", "PGP_PUB_DECRYPT", "AES_", "DES_", "ASYMMETRIC_"];
@@ -32,12 +59,12 @@ const MYSQL_SECRET_FUNCTIONS: &[&str] = &["ENCODE", "DECODE"];
 
 /// What every text that the masking finds a secret in holds, lower-cased: a part of each name
 /// above, of the names that hold `PASSWORD` or `PASSPHRASE`, of connection strings and of
-/// `OPENROWSET`. A literal without any of them holds no SQL with a secret in it, so it is not
-/// read as SQL: most literals are data, and reading each one again would slow the masking of a
-/// long script.
+/// `OPENROWSET`. A literal or a comment without any of them holds no SQL with a secret in it, so
+/// it is not read as SQL: most literals are data, and reading each one again would slow the
+/// masking of a long script.
 const HINTS: &[&str] = &[
     "pass", "pwd", "identified", "secret", "key", "identity_value", "crypt", "sign", "hmac", "aes_", "des_", "asymmetric_", "pgp_", "encode", "decode", "sp_",
-    "://", "openrowset",
+    "://", "openrowset", "cmdshell", "sig=", "sig ",
 ];
 
 /// Whether `text` may hold SQL that hands something to a secret function, a password procedure
@@ -49,7 +76,7 @@ pub(super) fn may_hold_secret(text: &str) -> bool {
 
 /// Where the secret after a password keyword is.
 pub(super) enum Found {
-    /// This token (index into the statement).
+    /// This token (index into the statement), and those written against it (`p@ss!word`).
     At(usize),
     /// A variable that holds the secret (`@rmtpassword = @pw`), at this index.
     Variable(usize),
@@ -62,19 +89,101 @@ pub(super) enum Found {
 }
 
 /// The words after which a secret follows. `keyed`: the statement is SQLCipher's `PRAGMA key`
-/// or an `ATTACH … KEY`. SQL Server's procedure parameters (`@rmtpassword = '…'`, `@passwd`) are
-/// variables that name a password; `KEY_SOURCE` and `IDENTITY_VALUE` of a symmetric key are the
-/// phrases its key is derived from.
+/// or an `ATTACH … KEY`. SQL Server's procedure parameters (`@rmtpassword = '…'`, `@passwd`,
+/// `@pwd`) are variables that name a password; `KEY_SOURCE` and `IDENTITY_VALUE` of a symmetric
+/// key are the phrases its key is derived from. A quoted name is one as well: a column
+/// (`[password] = '…'`) or an option (`OPTIONS (SET "password" '…')`).
 pub(super) fn is_trigger(src: &str, t: &Token, keyed: bool) -> bool {
-    if t.kind == TokenKind::Variable {
-        return t.text(src).to_ascii_lowercase().contains("passw");
+    match t.kind {
+        TokenKind::Variable => {
+            let v = t.text(src).to_ascii_lowercase();
+            v.contains("passw") || v.contains("pwd")
+        }
+        // `PASSWORD`, `OLD_PASSWORD`, `SOURCE_PASSWORD`, `MEDIAPASSWORD`.
+        TokenKind::Word => {
+            let w = t.text(src).to_ascii_uppercase();
+            TRIGGERS.contains(&w.as_str()) || (keyed && KEY_TRIGGERS.contains(&w.as_str())) || w.ends_with("PASSWORD")
+        }
+        TokenKind::QuotedIdent => {
+            let w = ident_text(src, t).to_ascii_uppercase();
+            QUOTED_TRIGGERS.contains(&w.as_str()) || w.ends_with("PASSWORD")
+        }
+        _ => false,
     }
-    if t.kind != TokenKind::Word {
-        return false;
+}
+
+/// Whether token `i` of `c`, a word, makes the words after it values where a value is expected
+/// (`true`), as a password typed without its quotes is one in `ALTER LOGIN sa WITH PASSWORD =
+/// hunter2`, or names of columns again (`false`), as in `UPDATE t SET password = hash`; None
+/// where it changes nothing. T-SQL's `EXEC` takes a bare word as a string.
+pub(super) fn bare_values(dialect: Dialect, c: Code, i: usize) -> Option<bool> {
+    if c.word(i, &["CREATE", "ALTER"]) {
+        let object = if c.word(i + 1, &["OR"]) { i + 3 } else { i + 1 };
+        return Some(c.word(object, WITH_PASSWORD));
     }
-    let w = t.text(src).to_ascii_uppercase();
-    // `PASSWORD`, `OLD_PASSWORD`, `SOURCE_PASSWORD`, `MEDIAPASSWORD`.
-    TRIGGERS.contains(&w.as_str()) || (keyed && KEY_TRIGGERS.contains(&w.as_str())) || w.ends_with("PASSWORD")
+    if i == 0 && (c.word(i, &["CHANGE", "GRANT", "START"]) || (c.word(i, &["SET"]) && c.word(i + 1, &["PASSWORD"]))) {
+        return Some(true);
+    }
+    let mssql = dialect == Dialect::Mssql;
+    if mssql && c.word(i, &["BACKUP", "OPEN", "RESTORE"]) && c.word(i + 1, &["CERTIFICATE", "DATABASE", "LOG", "MASTER", "SERVICE", "SYMMETRIC"]) {
+        return Some(true);
+    }
+    if mssql && c.word(i, &["EXEC", "EXECUTE"]) {
+        return Some(true);
+    }
+    // The privileges of a `GRANT` are such words too, and what follows them is no column's.
+    let ends = c.word(i, &["DECLARE", "DELETE", "INSERT", "MERGE", "SELECT", "UPDATE"]) && !c.word(0, &["GRANT"]);
+    (ends || (mssql && c.word(i, &["SET"]))).then_some(false)
+}
+
+/// Whether the quoted name at token `i` of `c`, which names a password, is a column that a value
+/// is compared with or worked into (`[password] IN ('…')`).
+pub(super) fn is_operand(c: Code, i: usize) -> bool {
+    c.kind(i + 1) == Some(TokenKind::Operator) || c.word(i + 1, &["BETWEEN", "GLOB", "ILIKE", "IN", "LIKE", "NOT"])
+}
+
+/// Whether the statement `c` writes rows, whose values may stand far from the names of their
+/// columns (`INSERT INTO t (name, [password]) VALUES (…)`).
+pub(super) fn writes_rows(c: Code) -> bool {
+    (0..c.toks.len()).any(|i| match c.toks[i].kind {
+        TokenKind::Word => {
+            c.word(i, &["INSERT", "MERGE"])
+                || (c.word(i, &["REPLACE"]) && c.kind(i + 1) != Some(TokenKind::OpenParen))
+                || (c.word(i, &["UPDATE"]) && !(i > 0 && c.word(i - 1, &["FOR", "KEY", "ON"])))
+        }
+        _ => false,
+    })
+}
+
+/// Whether `t` names SQL Server's `xp_cmdshell`, quoted or not.
+pub(super) fn is_shell(src: &str, t: &Token) -> bool {
+    matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent) && t.text(src).trim_matches(['[', ']', '"']).eq_ignore_ascii_case(SHELL)
+}
+
+/// The passwords that the command line `text` for [`SHELL`] holds: what follows `-P` or `/P`
+/// (`bcp`, `sqlcmd`), or `-p` (`mysql`, `psexec`), written against it or after a blank; empty
+/// where the text ends there. `net use` and `net user` take one without a name for it, so of
+/// those it is each word that follows. None for a command without one.
+pub(super) fn shell_passwords(text: &str) -> Vec<&str> {
+    let blank = |c: char| c.is_whitespace() || matches!(c, '\'' | '"');
+    let mut out = Vec::new();
+    let mut before = ' ';
+    for (i, c) in text.char_indices() {
+        let rest = &text[i + c.len_utf8()..];
+        if blank(before) && ((c == '-' && rest.starts_with(['P', 'p'])) || (c == '/' && rest.starts_with('P'))) {
+            let value = rest[1..].trim_start_matches(blank);
+            out.push(&value[..value.find(blank).unwrap_or(value.len())]);
+        }
+        before = c;
+    }
+    if let Some(net) = ["net use", "net1 use"].iter().filter_map(|n| find_ignoring_case(text, n).map(|at| at + n.len())).min() {
+        out.extend(text[net..].split_whitespace());
+    }
+    out
+}
+
+fn find_ignoring_case(text: &str, part: &str) -> Option<usize> {
+    text.as_bytes().windows(part.len()).position(|w| w.eq_ignore_ascii_case(part.as_bytes()))
 }
 
 /// SQL Server's procedures that take a password by position (`sp_password NULL, 'new', 'sa'`),
@@ -116,26 +225,78 @@ pub(super) fn is_secret_function(dialect: Dialect, src: &str, t: &Token) -> bool
         || (dialect == Dialect::Mysql && MYSQL_SECRET_FUNCTIONS.contains(&w.as_str()))
 }
 
-/// A connection string with a password in it (`dblink_connect('… password=…')`, an
-/// `OPENROWSET` provider string with `Pwd=…`, a URL such as `postgresql://user:pw@host/db`).
-pub(super) fn holds_password(text: &str) -> bool {
-    let t = text.to_ascii_lowercase();
-    ["password=", "password =", "pwd=", "pwd =", "passwd="].iter().any(|p| t.contains(p)) || url_has_password(&t)
+/// Where the secrets are in the text of a connection string or a URL (`dblink_connect('…
+/// password=…')`, an `OPENROWSET` provider string with `Pwd=…`, `https://…?sig=…`): the value after
+/// each of [`KEYS`] and its `=`, up to a `;`, a `&`, a quote or a line break, and the password of
+/// `postgresql://user:pw@host/db`. A value may be empty. They are in the order of the text, and
+/// none overlap.
+pub(super) fn written_secrets(text: &str) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut from = 0;
+    while let Some(eq) = text[from..].find('=').map(|n| from + n) {
+        from = eq + 1;
+        let before = text[..eq].trim_end_matches([' ', '\t']).as_bytes();
+        let is = |key: &&&str| before.len() >= key.len() && before[before.len() - key.len()..].eq_ignore_ascii_case(key.as_bytes());
+        let Some(key) = KEYS.iter().find(is) else { continue };
+        if *key == "sig" && before.len() > 3 && before[before.len() - 4].is_ascii_alphanumeric() {
+            continue;
+        }
+        let rest = text[from..].trim_start_matches([' ', '\t']);
+        let start = text.len() - rest.len();
+        let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'));
+        let end = match quote {
+            Some(q) => rest[1..].find(q).map_or(rest.len(), |n| n + 2),
+            None => rest.find([';', '&', '\'', '"', '\n', '\r']).unwrap_or(rest.len()),
+        };
+        out.push(start..start + end);
+        from = start + end;
+    }
+    let values = out.len();
+    out.extend(text.match_indices("://").filter_map(|(i, _)| url_password(text, i + 3)));
+    if out.len() > values {
+        out.sort_by_key(|r| (r.start, r.end));
+        out.dedup_by(|r, last| {
+            let overlaps = r.start < last.end;
+            if overlaps {
+                last.end = last.end.max(r.end);
+            }
+            overlaps
+        });
+    }
+    out
 }
 
-/// Whether a `scheme://user:password@host` appears in `text`.
-fn url_has_password(text: &str) -> bool {
-    text.match_indices("://").any(|(i, _)| {
-        let rest = &text[i + 3..];
-        let authority = &rest[..rest.find(['/', '?', '#', '\'', '"', ' ', '\t', '\n']).unwrap_or(rest.len())];
-        authority.rsplit_once('@').is_some_and(|(userinfo, _)| userinfo.contains(':'))
-    })
+/// Where the password is in the `user:password@host` that starts at `at` of `text`.
+fn url_password(text: &str, at: usize) -> Option<Range<usize>> {
+    let rest = &text[at..];
+    let authority = &rest[..rest.find(['/', '?', '#', '\'', '"', ' ', '\t', '\n']).unwrap_or(rest.len())];
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    let (user, _) = userinfo.split_once(':')?;
+    Some(at + user.len() + 1..at + userinfo.len())
 }
 
 /// Looks for the secret after the trigger at `i` (an index into the statement's tokens `toks`).
 /// In a `PRAGMA` the value may also be a name (`PRAGMA key = "x'2DD2…'"`, `PRAGMA key = word`),
-/// as SQLite reads it.
-pub(super) fn find_secret(src: &str, toks: &[Token], i: usize, pragma: bool) -> Found {
+/// as SQLite reads it, and so it may be where `bare` says that words are values
+/// ([`bare_values`]).
+pub(super) fn find_secret(src: &str, toks: &[Token], i: usize, pragma: bool, bare: bool) -> Found {
+    let c = Code::new(src, toks);
+    let trigger = &toks[i];
+    // MySQL's clauses about the password before this one.
+    if i > 1 && c.word(i - 2, &["DISCARD", "RETAIN"]) && c.word(i - 1, &["CURRENT", "OLD"]) {
+        return Found::Nothing;
+    }
+    // `PASSWORD hunter2`, `KEY "hunter2"`: the keyword takes its value without a `=`, unless the
+    // word before it says that it is the end of a clause or a name.
+    let named = i > 1 && c.word(i - 1, WITH_PASSWORD) && c.word(i - 2, &["CREATE", "ALTER"]);
+    let not_after = named || (i > 0 && c.word(i - 1, &["RANDOM"]));
+    let takes = trigger.kind != TokenKind::Variable && {
+        let w = ident_text(src, trigger).to_ascii_uppercase();
+        w == "PASSWORD" || KEY_TRIGGERS.contains(&w.as_str())
+    };
+    let mut value = bare && takes && !not_after;
+    // After `AS` a hash follows (`IDENTIFIED WITH plugin AS 0x…`).
+    let mut hash = false;
     let mut j = i + 1;
     let mut after_eq = false;
     let mut after_paren = false;
@@ -148,26 +309,54 @@ pub(super) fn find_secret(src: &str, toks: &[Token], i: usize, pragma: bool) -> 
         match t.kind {
             TokenKind::String => return Found::At(j),
             // `PASSWORD = 0x0200… HASHED` (SQL Server): a password hash.
-            TokenKind::Number if after_eq => return Found::At(j),
+            TokenKind::Number if after_eq || value || hash => return Found::At(j),
             TokenKind::Variable if parameter(src, toks, j).is_some() => return Found::Parameter(j),
             TokenKind::Variable if after_eq => return Found::Variable(j),
             TokenKind::OpenParen => {
                 after_paren = true;
+                value = false;
                 j += 1
             }
             TokenKind::Operator if t.is_op(src, "=") => {
                 after_eq = true;
+                value = bare;
                 j += 1;
             }
             TokenKind::Word if t.is_word(src, &["NULL"]) => return Found::Nothing,
-            TokenKind::Word if t.is_word(src, &["BY", "AS", "PASSWORD", "ENCRYPTED", "UNENCRYPTED"]) => j += 1,
+            TokenKind::Word if value && !after_eq && t.is_word(src, PASSWORD_POLICY) => return Found::Nothing,
+            // A column's other name (`SELECT [password] AS 'Password'`).
+            TokenKind::Word if trigger.kind == TokenKind::QuotedIdent && t.is_word(src, &["AS"]) => return Found::Unknown,
+            TokenKind::Word if t.is_word(src, &["BY", "AS", "PASSWORD", "ENCRYPTED", "UNENCRYPTED", "VALUES"]) => {
+                hash = t.is_word(src, &["AS", "BY"]);
+                value = bare && !t.is_word(src, &["AS"]);
+                j += 1;
+            }
             // `IDENTIFIED WITH plugin BY '…'`: the plugin's name may be a string itself.
-            TokenKind::Word if t.is_word(src, &["WITH"]) => j += 2,
-            // `SET PASSWORD FOR user@host = '…'`: the user comes first.
-            TokenKind::Word if t.is_word(src, &["FOR"]) => match (j + 1..toks.len()).find(|&n| toks[n].is_op(src, "=")) {
+            TokenKind::Word if t.is_word(src, &["WITH"]) => {
+                value = false;
+                j += 2;
+            }
+            // `SET PASSWORD FOR user@host = '…'`: the user comes first, a few tokens at most.
+            TokenKind::Word if t.is_word(src, &["FOR"]) => match (j + 1..toks.len().min(j + 9)).find(|&n| toks[n].is_op(src, "=")) {
                 Some(n) => j = n,
                 None => return Found::Unknown,
             },
+            // A call (`PASSWORD = f('…')`) is none.
+            TokenKind::Word if value && c.kind(j + 1) != Some(TokenKind::OpenParen) && !t.is_word(src, NO_PASSWORD) => {
+                return Found::At(j);
+            }
+            TokenKind::QuotedIdent if value => return Found::At(j),
+            // `password = "hunter2"`: SQL Server and SQLite may read double quotes as a string's.
+            // Beside a name in the same quotes, or with a `.` after it, it is a column.
+            TokenKind::QuotedIdent
+                if after_eq && t.text(src).starts_with('"') && !trigger.text(src).starts_with('"') && c.kind(j + 1) != Some(TokenKind::Dot) =>
+            {
+                return Found::At(j);
+            }
+            // `PASSWORD %L`: where `format` puts a value.
+            TokenKind::Operator if t.is_op(src, "%") && c.word(j + 1, &["I", "L", "S"]) => return Found::Unknown,
+            // `IDENTIFIED BY !hunter2`: the first of the characters of a password without quotes.
+            TokenKind::Operator if value && toks.get(j + 1).is_some_and(|n| n.start == t.end) => return Found::At(j),
             _ => return Found::Unknown,
         }
     }
@@ -244,9 +433,13 @@ mod tests {
     /// name would not be read as SQL otherwise.
     #[test]
     fn every_name_holds_a_hint() {
-        let lists = [TRIGGERS, KEY_TRIGGERS, PASSWORD_PROCEDURES, SECRET_FUNCTION_PREFIXES, SECRET_FUNCTIONS, MYSQL_SECRET_FUNCTIONS];
-        for name in lists.iter().flat_map(|l| l.iter()).chain(&["PASSWORD", "PASSPHRASE", "password=", "pwd=", "OPENROWSET", "postgres://"]) {
+        let lists =
+            [TRIGGERS, QUOTED_TRIGGERS, KEY_TRIGGERS, PASSWORD_PROCEDURES, SECRET_FUNCTION_PREFIXES, SECRET_FUNCTIONS, MYSQL_SECRET_FUNCTIONS, &[SHELL]];
+        for name in lists.iter().flat_map(|l| l.iter()).chain(&["PASSWORD", "PASSPHRASE", "OPENROWSET", "postgres://"]) {
             assert!(may_hold_secret(name), "{name}");
+        }
+        for key in KEYS {
+            assert!(may_hold_secret(&format!("{key}=x")) && may_hold_secret(&format!("{key} = x")), "{key}");
         }
         assert!(!may_hold_secret("SELECT 'keep' FROM t"));
     }

@@ -427,7 +427,7 @@ pub enum Command {
     /// Stops export `export`: the opening of its session, its query and its writer. Its
     /// temporary file goes, and the target stays as it was.
     CancelExport { export: ExportId },
-    /// Answers an [`Event::Prompt`]. A password or passphrase the question keeps takes its place
+    /// Answers an [`Event::Prompt`] or [`Event::ClientPrompt`]. A password or passphrase the question keeps takes its place
     /// among the changes of the kept secrets now, as a [`Command::Secret`] sent here would: a
     /// rename or delete sent after the answer comes after it, also when an SSH secret is kept
     /// only once its login worked.
@@ -461,6 +461,12 @@ pub enum Command {
     Check { job: u64, connection: String, sql: String },
     /// Loads a page of `describe` on the connection's schema session: [`Event::Described`].
     Describe { job: u64, connection: String, filter: Option<String>, page: u32 },
+    /// `command`, sent for a request of the MCP client `client` (its name as the UI shows it):
+    /// one of those a connection's schema session takes ([`Command::LoadSchema`],
+    /// [`Command::Check`], [`Command::Estimate`], [`Command::Describe`]); another is left out.
+    /// When the session has to connect for it, its questions come as [`Event::ClientPrompt`],
+    /// so the user sees that they did not ask for the connect themselves.
+    ForClient { client: String, command: Box<Command> },
     /// Records SQL of the client's the user rejected, so the history shows what was asked.
     /// `engine` is the connection's, which the SQL was checked in: the connection may be gone
     /// by the time the user answers.
@@ -542,6 +548,13 @@ pub enum Event {
     },
     /// A question for the user; answer with [`Command::Answer`].
     Prompt {
+        prompt: u64,
+        kind: PromptKind,
+    },
+    /// An [`Event::Prompt`] of a connect that a request of the MCP client `client` opened
+    /// ([`Command::ForClient`]).
+    ClientPrompt {
+        client: String,
         prompt: u64,
         kind: PromptKind,
     },

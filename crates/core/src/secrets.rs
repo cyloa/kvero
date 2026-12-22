@@ -12,6 +12,10 @@
 //! keyring's own errors are reported by kind, without their details. [`Secret`] is the project's
 //! one secret type, from `kvero-platform`; the SSH layer takes the same one.
 //!
+//! A password goes only where it was given for: this session's copy has its target with it, and a
+//! record in the state folder has those of the keyring's ([`crate::targets`]). A login asks with
+//! the target it goes to ([`Secrets::lookup`]).
+//!
 //! The keyring calls block (on D-Bus, and the desktop may ask to unlock the keyring), so the
 //! engine calls them off the UI thread, and they run without the lock that [`Secrets::status`]
 //! and the session memory share. Nothing is contacted until the first lookup.
@@ -21,6 +25,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use keyring_core::{CredentialStore, Error as KeyringError};
+
+use crate::config::{Connection, SshProfile};
+use crate::targets::{Credential, Follow, Moved, Record, Target};
 
 // A password or passphrase, wiped when dropped: the one type the SSH layer takes too.
 pub use kvero_platform::secret::Secret;
@@ -107,20 +114,22 @@ impl std::error::Error for SecretError {}
 /// passphrase answered with "Remember" during a login. Each has two parts. What it does to this
 /// session's copies holds at once ([`SecretOp::hold`]), so those follow the changes in the order
 /// they were asked, together with the copies a login keeps or forgets on its own. The keyring may
-/// wait on the desktop's unlock prompt, so its part ([`SecretOp::apply`]) is made off the
-/// window's thread, by one owner one after the other in the same order: a rename that ran before
+/// wait on the desktop's unlock prompt, so its part ([`SecretOp::apply`]), with what the record
+/// says about it, is made off the window's thread, by one owner one after the other in the same order: a rename that ran before
 /// the one it follows would read a name that does not hold the secret yet, and the secret would
 /// end up under a name no profile has.
 #[derive(Clone, Debug)]
 pub enum SecretOp {
-    /// Keeps `secret` for the session and in the keyring.
-    Remember { key: SecretKey, secret: Secret },
+    /// Keeps `secret`, given for `target`, for the session and in the keyring.
+    Remember { key: SecretKey, secret: Secret, target: Option<Target> },
     /// Moves a secret to its owner's new name ([`Secrets::rename`]).
     Rename { from: SecretKey, to: SecretKey },
     /// Forgets a secret that no longer fits its owner.
     Delete(SecretKey),
     /// Forgets every secret of an owner that is gone.
     ForgetOwner(String),
+    /// Kept credentials go elsewhere since the user changed the profile in Kvero's own form.
+    Follow(Vec<Follow>),
 }
 
 impl SecretOp {
@@ -130,23 +139,45 @@ impl SecretOp {
     /// is found under its new name, a deleted one no more.
     pub fn hold(&self, secrets: &Secrets) {
         match self {
-            SecretOp::Remember { key, secret } => {
-                secrets.lock().memory.insert(key.clone(), secret.clone());
-            }
+            SecretOp::Remember { key, secret, target } => secrets.hold(key, secret.clone(), target.clone()),
             SecretOp::Rename { from, to } => secrets.move_session(from, to),
             SecretOp::Delete(key) => secrets.forget_session(key),
             SecretOp::ForgetOwner(owner) => secrets.lock().memory.retain(|k, _| k.owner != *owner),
+            SecretOp::Follow(changes) => {
+                secrets.follow_session(changes);
+                // The record too, at once: a tab on the changed profile connects right after, and
+                // reads there what the keyring's copy is for. A record that cannot be written
+                // is said when the change's other part is made.
+                let _ = secrets.record().follow(changes);
+            }
         }
     }
 
     /// The change's part in the keyring, after [`SecretOp::hold`] made the session's. What
     /// failed says which secret, never the secret itself.
     pub fn apply(self, secrets: &Secrets) -> Result<(), SecretError> {
+        // The record says what the keyring's copy was given for, so it changes after that did:
+        // stopped between the two, it still names the old target, and the user is asked.
+        let record = secrets.record();
+        let noted = |r: std::io::Result<()>| r.map_err(|e| SecretError(format!("the record of the server it is for could not be written: {e}")));
         let (what, result) = match self {
-            SecretOp::Remember { key, secret } => (format!("the {} was kept for this session only", what(&key)), secrets.save(&key, secret).map(|_| ())),
-            SecretOp::Rename { from, to } => (format!("the {} did not follow it to {}", what(&from), to.owner), secrets.move_saved(&from, &to)),
-            SecretOp::Delete(key) => (format!("the {} was not forgotten", what(&key)), secrets.unsave(&key)),
-            SecretOp::ForgetOwner(owner) => (format!("the secrets of {owner} were not forgotten"), secrets.unsave_owner(&owner)),
+            SecretOp::Remember { key, secret, target } => (
+                format!("the {} was kept for this session only", what(&key)),
+                secrets.save(&key, secret).and_then(|saved| if saved { noted(record.note(&Credential::Secret(key), target)) } else { Ok(()) }),
+            ),
+            SecretOp::Rename { from, to } => (
+                format!("the {} did not follow it to {}", what(&from), to.owner),
+                secrets.move_saved(&from, &to).and_then(|()| noted(record.rename(&from, &to))),
+            ),
+            SecretOp::Delete(key) => {
+                (format!("the {} was not forgotten", what(&key)), secrets.unsave(&key).and_then(|()| noted(record.note(&Credential::Secret(key), None))))
+            }
+            SecretOp::ForgetOwner(owner) => {
+                (format!("the secrets of {owner} were not forgotten"), secrets.unsave_owner(&owner).and_then(|()| noted(record.forget_owner(&owner))))
+            }
+            // Again behind the changes asked before it: a password remembered just before is
+            // recorded only now.
+            SecretOp::Follow(changes) => ("a kept login will be asked about again".to_string(), noted(record.follow(&changes))),
         };
         result.map_err(|e| SecretError(format!("{what} ({e})")))
     }
@@ -169,7 +200,7 @@ impl SecretOp {
     pub fn is_ssh(&self) -> bool {
         match self {
             SecretOp::Remember { key, .. } | SecretOp::Rename { from: key, .. } | SecretOp::Delete(key) => key.kind != SecretKind::DatabasePassword,
-            SecretOp::ForgetOwner(_) => false,
+            SecretOp::ForgetOwner(_) | SecretOp::Follow(_) => false,
         }
     }
 }
@@ -252,12 +283,32 @@ fn windows_store() -> keyring_core::Result<Arc<windows_native_keyring_store::Sto
 struct State {
     status: KeyringStatus,
     store: Option<Arc<CredentialStore>>,
-    memory: HashMap<SecretKey, Secret>,
+    memory: HashMap<SecretKey, Held>,
+}
+
+/// This session's copy of a secret, and the target it was given for. `None` is what the record
+/// says at each lookup: a copy put here without a target ([`Secrets::set`]).
+struct Held {
+    secret: Secret,
+    target: Option<Target>,
+}
+
+/// What a login that goes to a target finds kept for it ([`Secrets::lookup`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// Nothing is kept.
+    Nothing,
+    /// The secret, given for that target.
+    Fits(Secret),
+    /// One is kept, for another target: it is not to be used.
+    Moved(Moved),
 }
 
 /// The secrets of this session: the keyring where there is one, memory always.
 pub struct Secrets {
     state: Mutex<State>,
+    /// For which target each credential of the keyring was given.
+    record: Mutex<Arc<Record>>,
     /// Never touch the keyring (tests, or a user who turned it off).
     keyring_allowed: bool,
 }
@@ -278,12 +329,20 @@ impl Default for Secrets {
 impl Secrets {
     /// Uses the system keyring, contacted on first use.
     pub fn new() -> Secrets {
-        Secrets { state: Mutex::new(State { status: KeyringStatus::Unknown, store: None, memory: HashMap::new() }), keyring_allowed: true }
+        Secrets {
+            state: Mutex::new(State { status: KeyringStatus::Unknown, store: None, memory: HashMap::new() }),
+            record: Mutex::default(),
+            keyring_allowed: true,
+        }
     }
 
     /// Keeps secrets in memory only, for `reason`.
     pub fn session_only(reason: impl Into<String>) -> Secrets {
-        Secrets { state: Mutex::new(State { status: KeyringStatus::SessionOnly(reason.into()), store: None, memory: HashMap::new() }), keyring_allowed: false }
+        Secrets {
+            state: Mutex::new(State { status: KeyringStatus::SessionOnly(reason.into()), store: None, memory: HashMap::new() }),
+            record: Mutex::default(),
+            keyring_allowed: false,
+        }
     }
 
     /// A keyring in memory, for tests (core's `testing` feature): it says it is
@@ -293,7 +352,11 @@ impl Secrets {
     #[cfg(any(test, feature = "testing"))]
     pub fn memory_keyring() -> Secrets {
         let store: Arc<CredentialStore> = keyring_core::mock::Store::new().expect("an in-memory keyring");
-        Secrets { state: Mutex::new(State { status: KeyringStatus::Available, store: Some(store), memory: HashMap::new() }), keyring_allowed: true }
+        Secrets {
+            state: Mutex::new(State { status: KeyringStatus::Available, store: Some(store), memory: HashMap::new() }),
+            record: Mutex::default(),
+            keyring_allowed: true,
+        }
     }
 
     /// As [`Secrets::memory_keyring`], but every call to the keyring takes `delay` first, as a
@@ -302,7 +365,11 @@ impl Secrets {
     #[cfg(any(test, feature = "testing"))]
     pub fn slow_keyring(delay: std::time::Duration) -> Secrets {
         let store: Arc<CredentialStore> = Arc::new(Slow { inner: keyring_core::mock::Store::new().expect("an in-memory keyring"), delay });
-        Secrets { state: Mutex::new(State { status: KeyringStatus::Available, store: Some(store), memory: HashMap::new() }), keyring_allowed: true }
+        Secrets {
+            state: Mutex::new(State { status: KeyringStatus::Available, store: Some(store), memory: HashMap::new() }),
+            record: Mutex::default(),
+            keyring_allowed: true,
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -351,11 +418,63 @@ impl Secrets {
         }
     }
 
-    /// The secret for `key`: from this session's memory, else from the keyring. `None` means
-    /// ask the user.
+    /// Keeps the record of the targets at `path` from now on ([`Record::at`]), and takes those
+    /// of `connections` and `ssh` for it when there is none yet ([`Secrets::first_targets`]).
+    pub fn record_at(&self, path: Option<std::path::PathBuf>, connections: &[Connection], ssh: &[SshProfile]) -> std::io::Result<()> {
+        *self.record.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(Record::at(path));
+        self.first_targets(connections, ssh)
+    }
+
+    /// Takes the targets `connections` and `ssh` name as those of the kept credentials, at the
+    /// first start with a record ([`Record::seed`]).
+    pub fn first_targets(&self, connections: &[Connection], ssh: &[SshProfile]) -> std::io::Result<()> {
+        self.record().seed(connections, ssh)
+    }
+
+    /// For which target each credential of the keyring was given, and each login that needs no
+    /// secret of Kvero's.
+    pub fn record(&self) -> Arc<Record> {
+        self.record.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The secret for `key`, for a login that goes to `now`: this session's, else the keyring's.
+    /// One that was given for another target is not handed out. The passphrase of a key file is
+    /// wherever the login goes: it opens the file on this machine and is sent nowhere.
+    pub fn lookup(&self, key: &SecretKey, now: &Target) -> Lookup {
+        if key.kind == SecretKind::KeyPassphrase {
+            return self.find(key, &None).map_or(Lookup::Nothing, |(secret, _)| Lookup::Fits(secret));
+        }
+        // Read before the keyring is: when another Kvero changes both meanwhile, a password is
+        // taken for the target it was given for before, never an old one for the new target.
+        let recorded = self.record().get(&Credential::Secret(key.clone()));
+        let Some((secret, mut target)) = self.find(key, &recorded) else { return Lookup::Nothing };
+        if target.is_none() {
+            target = recorded;
+        } else if !target.as_ref().is_some_and(|t| t.fits(now)) && recorded.as_ref().is_some_and(|t| t.fits(now)) {
+            // This session's copy is for elsewhere, the keyring's for here: the user answered
+            // another Kvero (`--exec`), or came back from a target answered without "Remember".
+            self.forget_session(key);
+            return self.find(key, &recorded).map_or(Lookup::Nothing, |(secret, _)| Lookup::Fits(secret));
+        }
+        match target {
+            Some(t) if t.fits(now) => Lookup::Fits(secret),
+            from => Lookup::Moved(Moved { from }),
+        }
+    }
+
+    /// The secret for `key`, whatever target it was given for: for tests that look at what is
+    /// kept. A login asks [`Secrets::lookup`].
+    #[cfg(any(test, feature = "testing"))]
     pub fn get(&self, key: &SecretKey) -> Option<Secret> {
-        if let Some(v) = self.lock().memory.get(key) {
-            return Some(v.clone());
+        self.find(key, &None).map(|(secret, _)| secret)
+    }
+
+    /// The secret for `key` with its target: from this session's memory, else from the keyring,
+    /// whose copy `recorded` is the target of.
+    fn find(&self, key: &SecretKey, recorded: &Option<Target>) -> Option<(Secret, Option<Target>)> {
+        let both = |h: &Held| (h.secret.clone(), h.target.clone());
+        if let Some(h) = self.lock().memory.get(key) {
+            return Some(both(h));
         }
         let store = self.store()?;
         // The keyring's answer becomes a `Secret` at once, so that it is wiped also when it loses
@@ -364,19 +483,24 @@ impl Secrets {
         let mut s = self.lock();
         match found {
             // A secret the user gave while the keyring was being asked is newer: it wins.
-            Ok(p) => Some(s.memory.entry(key.clone()).or_insert(p).clone()),
+            Ok(p) => Some(both(s.memory.entry(key.clone()).or_insert(Held { secret: p, target: recorded.clone() }))),
             Err(e) => {
                 Self::degrade(&mut s, &e);
-                s.memory.get(key).cloned()
+                s.memory.get(key).map(both)
             }
         }
     }
 
+    /// Keeps `secret`, given for `target`, for this session.
+    pub fn hold(&self, key: &SecretKey, secret: Secret, target: Option<Target>) {
+        self.lock().memory.insert(key.clone(), Held { secret, target });
+    }
+
     /// Keeps `secret` for this session, and in the keyring too when `remember` is set and there
-    /// is one. Returns whether it went into the keyring.
+    /// is one, for the target the record has for `key`. Returns whether it went into the keyring.
     pub fn set(&self, key: &SecretKey, secret: Secret, remember: bool) -> Result<bool, SecretError> {
         let for_keyring = remember.then(|| secret.clone());
-        self.lock().memory.insert(key.clone(), secret);
+        self.hold(key, secret, None);
         match for_keyring {
             Some(secret) => self.save(key, secret),
             None => Ok(false),
@@ -459,6 +583,21 @@ impl Secrets {
             Some(secret) => s.memory.insert(to.clone(), secret),
             None => s.memory.remove(to),
         };
+    }
+
+    /// The session's part of [`SecretOp::Follow`]: this session's copies are for the targets the
+    /// user changed their profiles to.
+    fn follow_session(&self, changes: &[Follow]) {
+        let mut s = self.lock();
+        for Follow { credential, from, to } in changes {
+            if let Credential::Secret(key) = credential
+                && let Some(from) = from
+                && let Some(held) = s.memory.get_mut(key)
+                && held.target.as_ref().is_some_and(|t| t.fits(from))
+            {
+                held.target = Some(to.clone());
+            }
+        }
     }
 
     /// The keyring's part of [`Secrets::rename`].
@@ -610,6 +749,7 @@ mod tests {
         let held: Arc<CredentialStore> = Arc::new(Held { inner: keyring_core::mock::Store::new().unwrap(), gate: Mutex::new(gate) });
         let secrets = Arc::new(Secrets {
             state: Mutex::new(State { status: KeyringStatus::Available, store: Some(held), memory: HashMap::new() }),
+            record: Mutex::default(),
             keyring_allowed: true,
         });
         let key = SecretKey::database("k3f9q2");
@@ -642,6 +782,7 @@ mod tests {
         let store: Arc<CredentialStore> = keyring_core::mock::Store::new().unwrap();
         let secrets = Secrets {
             state: Mutex::new(State { status: KeyringStatus::Available, store: Some(store.clone()), memory: HashMap::new() }),
+            record: Mutex::default(),
             keyring_allowed: true,
         };
         (secrets, store)
@@ -701,14 +842,14 @@ mod tests {
         secrets.set(&from, Secret::new("kept"), true).unwrap();
         let rename = SecretOp::Rename { from: from.clone(), to: to.clone() };
         rename.hold(&secrets);
-        assert!(secrets.lock().memory.get(&to).is_some_and(|s| s.expose() == "kept"), "under the new name at once");
+        assert!(secrets.lock().memory.get(&to).is_some_and(|h| h.secret.expose() == "kept"), "under the new name at once");
         assert!(!secrets.lock().memory.contains_key(&from));
         assert_eq!(in_keyring(&store, &from).as_deref(), Some("kept"), "the keyring not yet");
         rename.apply(&secrets).unwrap();
         assert_eq!(in_keyring(&store, &to).as_deref(), Some("kept"));
         assert_eq!(in_keyring(&store, &from), None);
 
-        let remember = SecretOp::Remember { key: from.clone(), secret: Secret::new("older") };
+        let remember = SecretOp::Remember { key: from.clone(), secret: Secret::new("older"), target: None };
         remember.hold(&secrets);
         secrets.set(&from, Secret::new("newer"), false).unwrap();
         remember.apply(&secrets).unwrap();
@@ -744,7 +885,67 @@ mod tests {
         assert_eq!(SecretOp::Delete(a.clone()).follow(&phrase), Some(phrase.clone()));
         assert_eq!(SecretOp::ForgetOwner("ssh/a".into()).follow(&phrase), None);
         assert_eq!(SecretOp::ForgetOwner("ssh/b".into()).follow(&phrase), Some(phrase.clone()));
-        assert_eq!(SecretOp::Remember { key: a.clone(), secret: Secret::new("newer") }.follow(&a), None, "a newer one");
+        assert_eq!(SecretOp::Remember { key: a.clone(), secret: Secret::new("newer"), target: None }.follow(&a), None, "a newer one");
+    }
+
+    /// A password goes only where it was given for, also across the two copies: one answered for
+    /// another place without "Remember" is this session's alone, and the keyring's old one does
+    /// not go there once that is gone.
+    #[test]
+    fn a_secret_is_handed_out_for_its_target_only() {
+        let (secrets, store) = over_mock_keyring();
+        let key = SecretKey::database("k3f9q2");
+        let at = |host: &str| Target { host: host.into(), ..Target::default() };
+        let remember = |s: &str, host: &str| {
+            let op = SecretOp::Remember { key: key.clone(), secret: Secret::new(s), target: Some(at(host)) };
+            op.hold(&secrets);
+            op.apply(&secrets).unwrap();
+        };
+        let fits = |host: &str| match secrets.lookup(&key, &at(host)) {
+            Lookup::Fits(s) => Some(s.expose().to_string()),
+            _ => None,
+        };
+        let moved = |host: &str, from: Option<&str>| secrets.lookup(&key, &at(host)) == Lookup::Moved(Moved { from: from.map(at) });
+        assert_eq!(secrets.lookup(&key, &at("old")), Lookup::Nothing);
+        remember("first", "old");
+        for _restarted in [false, true] {
+            assert!(fits("old").as_deref() == Some("first"));
+            assert!(moved("new", Some("old")));
+            secrets.lock().memory.clear();
+        }
+
+        secrets.hold(&key, Secret::new("session's"), Some(at("new")));
+        assert!(fits("new").as_deref() == Some("session's"));
+        assert!(fits("old").as_deref() == Some("first"), "back at the old place: the keyring's");
+        secrets.hold(&key, Secret::new("session's"), Some(at("new")));
+        secrets.forget_session(&key);
+        assert!(moved("new", Some("old")), "the keyring's own is still for the old place");
+
+        // A form's change takes both copies along, and a Remember still waiting for the keyring.
+        let follow = SecretOp::Follow(vec![Follow { credential: Credential::Secret(key.clone()), from: Some(at("old")), to: at("new") }]);
+        let waiting = SecretOp::Remember { key: key.clone(), secret: Secret::new("second"), target: Some(at("old")) };
+        waiting.hold(&secrets);
+        follow.hold(&secrets);
+        assert!(fits("new").as_deref() == Some("second"));
+        waiting.apply(&secrets).unwrap();
+        follow.apply(&secrets).unwrap();
+        secrets.lock().memory.clear();
+        assert!(fits("new").as_deref() == Some("second"));
+        assert!(moved("old", Some("new")));
+
+        // A keyring that takes no new password keeps the old one, and what that is for.
+        let entry = store.build(&key.service(), key.kind.key(), None).unwrap();
+        let cred: &keyring_core::mock::Cred = entry.as_any().downcast_ref().unwrap();
+        cred.set_error(KeyringError::Invalid("test".into(), "refused".into()));
+        let third = SecretOp::Remember { key: key.clone(), secret: Secret::new("third"), target: Some(at("third")) };
+        third.hold(&secrets);
+        assert!(third.apply(&secrets).is_err());
+        assert!(fits("third").as_deref() == Some("third"), "this session's");
+        secrets.lock().memory.clear();
+        assert!(moved("third", Some("new")));
+
+        SecretOp::Delete(key.clone()).apply(&secrets).unwrap();
+        assert_eq!(secrets.record().get(&Credential::Secret(key)), None);
     }
 
     /// Talks to the real Secret Service of the desktop session. It runs only when asked for twice:

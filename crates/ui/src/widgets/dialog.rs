@@ -4,27 +4,35 @@
 //! ([`FormDialog::message`](super::form_dialog::FormDialog::message)).
 //!
 //! A message can hold more than prose ([`Block`]): a fingerprint or a command, each on a line
-//! of its own in the monospace face, never broken inside, with a Copy button beside it; the
-//! hosts a connection goes through; a listing of SQL. The panel grows wider for code up to a
-//! limit; past that a block is cut in the middle on screen, and Copy still copies all of it.
+//! of its own in the monospace face, with a Copy button beside it; the hosts a connection goes
+//! through; a listing of SQL; someone else's words. The panel grows wider for code up to a limit.
+//! Past that a command wraps in a [`CodeBox`], which scrolls when it is long, so that whoever says
+//! yes to it or runs it can read all of it; a fingerprint is cut in the middle on screen, and Copy
+//! copies it whole.
 //! The Copy buttons are Tab stops before the buttons that answer, and Ctrl+C copies the first
 //! code block.
 
+use std::time::Instant;
+
 use super::buttons::{ButtonLook, close_button, draw_button, label_width};
+use super::code_box::{CodeBox, code_lines};
 use super::{ButtonKind, Host, Ui, chip};
 use crate::canvas::{Canvas, Rect};
 use crate::icons::{self, Icon};
 use crate::metrics::{
-    BLOCK_GAP, CODE_PAD_X, CODE_PAD_Y, CONTROL, CONTROL_RADIUS, DIALOG_HEADER, GAP, ICON_SIZE, LABEL_GAP, LINE_GAP, PANE_PAD, PANEL_MAX_WIDTH, PANEL_PAD,
-    TEXT_INSET, TITLE_GAP,
+    BLOCK_GAP, CODE_PAD_X, CODE_PAD_Y, CONTROL, CONTROL_RADIUS, DIALOG_HEADER, EDITOR_LINE, GAP, ICON_SIZE, LABEL_GAP, LINE_GAP, PANE_PAD, PANEL_MAX_WIDTH,
+    PANEL_PAD, TEXT_INSET, TITLE_GAP,
 };
 use crate::text::{self, Face, Text};
 use crate::theme::Swatch;
 use crate::window::Key;
 
-/// Logical sizes: how much taller than its line a code block's band is, and a hop's chip.
-const CODE_BAND_PAD: f32 = 12.0;
+/// Logical size: a hop's chip.
 const HOP_H: f32 = 24.0;
+
+/// The most lines of a [`Block::Quote`] that show. With them, the way over the box, a field and
+/// the buttons fit a window of the size it opens with.
+const QUOTE_LINES: usize = 16;
 
 /// What a Copy button says: before a copy, after it, and when there was no clipboard.
 const COPY_LABELS: [&str; 3] = ["Copy", "Copied", "Failed"];
@@ -34,8 +42,9 @@ const COPY_LABELS: [&str; 3] = ["Copy", "Copied", "Failed"];
 pub enum Block {
     /// Prose, wrapped to the panel's width.
     Text(String),
-    /// Something to type exactly (a command): one line in the monospace face, with a Copy
-    /// button.
+    /// A command, to type exactly or to let run: all of it in the monospace face, wrapped, and
+    /// scrolled when it is long, with a Copy button. Characters that do not show are the
+    /// caller's to spell out.
     Code(String),
     /// A key's fingerprint to compare, in a box: a label over it ("Presented now"), a chip after
     /// the label ("changed"), the fingerprint in groups of four characters, and a Copy button
@@ -45,6 +54,10 @@ pub enum Block {
     Hops(Vec<Hop>),
     /// SQL to read before answering, not to copy: monospace lines on the field colour.
     Listing(String),
+    /// Words that are not the app's (what a server says), in a box with a label over them that
+    /// says whose they are, wrapped. Past [`QUOTE_LINES`] lines the rest is left out, and a line
+    /// under them says so: however long they are, what is around the box stays in view.
+    Quote { label: String, text: String },
 }
 
 /// A host on the way to the database, as [`Block::Hops`] shows it.
@@ -85,6 +98,10 @@ pub fn in_groups(fingerprint: &str) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct Body {
     pub blocks: Vec<Block>,
+    /// The box of each [`Block::Code`], by the block's index; the other blocks' stay unused.
+    boxes: Vec<CodeBox>,
+    /// Where the pointer is, for the wheel over a code box.
+    pointer: (f64, f64),
     /// Each code block's Copy button as of the last draw, with the block's index.
     copy_rects: Vec<(Rect, usize)>,
     hover: Option<usize>,
@@ -119,7 +136,7 @@ impl Body {
     /// the hops.
     pub fn block_text(&self, i: usize) -> Option<&str> {
         match self.blocks.get(i)? {
-            Block::Text(s) | Block::Code(s) | Block::Listing(s) | Block::Fingerprint { text: s, .. } => Some(s),
+            Block::Text(s) | Block::Code(s) | Block::Listing(s) | Block::Fingerprint { text: s, .. } | Block::Quote { text: s, .. } => Some(s),
             Block::Hops(_) => None,
         }
     }
@@ -127,7 +144,7 @@ impl Body {
     fn text_of(b: &Block) -> String {
         match b {
             Block::Text(s) | Block::Code(s) | Block::Listing(s) => s.clone(),
-            Block::Fingerprint { label, text, .. } => format!("{label}: {text}"),
+            Block::Fingerprint { label, text, .. } | Block::Quote { label, text } => format!("{label}: {text}"),
             Block::Hops(hops) => hops.iter().map(|h| h.host.as_str()).collect::<Vec<_>>().join(" → "),
         }
     }
@@ -156,13 +173,14 @@ impl Body {
     /// The text width the code blocks would like, each whole on its line with its button.
     pub fn wanted_width(&self, ui: &mut Ui) -> i32 {
         let copy = Self::copy_width(ui);
+        let widest = |ui: &mut Ui, s: &str| s.lines().map(|l| ui.text.measure(l, Face::Mono).ceil() as i32).max().unwrap_or(0) + 2 * ui.px(CODE_PAD_X);
         self.blocks
             .iter()
             .filter_map(|b| match b {
-                Block::Code(s) => Some(ui.text.measure(s, Face::Mono).ceil() as i32 + 2 * ui.px(TEXT_INSET) + ui.px(GAP) + copy),
+                Block::Code(s) => Some(widest(ui, s) + ui.px(GAP) + copy),
                 Block::Fingerprint { text, .. } => Some(ui.text.measure(&in_groups(text), Face::Mono).ceil() as i32 + 2 * ui.px(PANE_PAD) + ui.px(GAP) + copy),
-                Block::Listing(s) => s.lines().map(|l| ui.text.measure(l, Face::Mono).ceil() as i32 + 2 * ui.px(CODE_PAD_X)).max(),
-                Block::Text(_) | Block::Hops(_) => None,
+                Block::Listing(s) => Some(widest(ui, s)),
+                Block::Text(_) | Block::Hops(_) | Block::Quote { .. } => None,
             })
             .max()
             .unwrap_or(0)
@@ -186,6 +204,7 @@ impl Body {
         if c.is_some() {
             self.copy_rects.clear();
         }
+        self.boxes.resize_with(self.blocks.len(), CodeBox::default);
         for (i, b) in self.blocks.iter().enumerate() {
             if i > 0 {
                 y += ui.px(BLOCK_GAP);
@@ -210,18 +229,20 @@ impl Body {
                     y -= ui.px(LINE_GAP);
                 }
                 Block::Code(s) => {
-                    let code_h = ui.line_h(Face::Mono) + ui.px(CODE_BAND_PAD);
-                    if let Some(c) = c.as_deref_mut() {
-                        let band = Rect::new(x, y, (w - copy_w - ui.px(GAP)).max(0), code_h);
-                        c.round_rect(band, CONTROL_RADIUS * ui.scale, t.field);
-                        let room = band.w - 2 * ui.px(TEXT_INSET);
-                        let shown = ui.text.fit_middle(s, Face::Mono, room).into_owned();
-                        ui.text.draw(c, (band.x + ui.px(TEXT_INSET), ui.text_y(band, Face::Mono)), &shown, Face::Mono, t.fg, room + 1);
-                        let br = Rect::new(band.right() + ui.px(GAP), y + (code_h - bh) / 2, copy_w, bh);
-                        draw_button(c, ui, br, label, look);
-                        self.copy_rects.push((br, i));
-                    }
-                    y += code_h;
+                    let lines = code_lines(s, &[], |_| Vec::new());
+                    let box_w = (w - copy_w - ui.px(GAP)).max(0);
+                    y += match c.as_deref_mut() {
+                        Some(c) => {
+                            let h = self.boxes[i].draw(c, ui, (x, y, box_w), &lines);
+                            // Beside the first row, however many there are.
+                            let row_h = EDITOR_LINE.height(ui) + 2 * ui.px(CODE_PAD_Y);
+                            let br = Rect::new(x + box_w + ui.px(GAP), y + (row_h - bh) / 2, copy_w, bh);
+                            draw_button(c, ui, br, label, look);
+                            self.copy_rects.push((br, i));
+                            h
+                        }
+                        None => self.boxes[i].height(ui, box_w, &lines),
+                    };
                 }
                 Block::Fingerprint { label: what, chip: mark, text } => {
                     let pad = ui.px(PANE_PAD);
@@ -271,6 +292,33 @@ impl Body {
                     }
                     y += box_h;
                 }
+                Block::Quote { label: whose, text } => {
+                    let pad = ui.px(PANE_PAD);
+                    let small = ui.line_h(Face::Small);
+                    let room = (w - 2 * pad).max(1);
+                    let pitch = lh + ui.px(LINE_GAP);
+                    let lines = wrap(ui.text, text, Face::Sans, room);
+                    let shown = lines.len().min(QUOTE_LINES);
+                    let cut = lines.len() > shown;
+                    let text_h = shown as i32 * pitch - ui.px(LINE_GAP) + if cut { ui.px(LABEL_GAP) + small } else { 0 };
+                    let box_h = 2 * pad + small + ui.px(LABEL_GAP) + text_h;
+                    if let Some(c) = c.as_deref_mut() {
+                        c.round_rect(Rect::new(x, y, w, box_h), CONTROL_RADIUS * ui.scale, t.field);
+                        let lx = x + pad;
+                        let mut ly = y + pad;
+                        ui.text.draw(c, (lx, ly), whose, Face::Small, t.fg_muted, room);
+                        ly += small + ui.px(LABEL_GAP);
+                        for l in &lines[..shown] {
+                            ui.text.draw(c, (lx, ly), l, Face::Sans, t.fg, room);
+                            ly += pitch;
+                        }
+                        if cut {
+                            let rest = format!("The text goes on: only its first {QUOTE_LINES} lines are shown.");
+                            ui.text.draw(c, (lx, ly - ui.px(LINE_GAP) + ui.px(LABEL_GAP)), &rest, Face::Small, t.fg_muted, room);
+                        }
+                    }
+                    y += box_h;
+                }
             }
         }
         y - y0
@@ -293,8 +341,30 @@ impl Body {
         }
     }
 
+    /// Up or Down (`down`): the first command that has rows further that way goes one on.
+    /// Whether one did.
+    pub fn step(&mut self, down: bool, now: Instant) -> bool {
+        self.boxes.iter_mut().any(|b| b.step(down, now))
+    }
+
+    /// The wheel, in lines: whether the command under the pointer scrolled.
+    pub fn wheel(&mut self, dy: f32, now: Instant) -> bool {
+        self.boxes.iter_mut().any(|b| b.wheel(self.pointer, dy, now))
+    }
+
+    /// A touchpad, in pixels: as [`Body::wheel`].
+    pub fn wheel_pixels(&mut self, ui: &Ui, dy: f64) -> bool {
+        self.boxes.iter_mut().any(|b| b.wheel_pixels(ui, self.pointer, dy))
+    }
+
+    /// The first row of block `i`, a command, that shows and how many it makes, for tests.
+    pub fn code_rows(&self, i: usize) -> Option<(usize, usize)> {
+        matches!(self.blocks.get(i)?, Block::Code(_)).then(|| self.boxes.get(i).map(CodeBox::rows))?
+    }
+
     /// The pointer moved; whether a Copy button's hover changed.
     pub fn pointer_move(&mut self, x: f64, y: f64) -> bool {
+        self.pointer = (x, y);
         let h = self.copy_rects.iter().find(|(r, _)| r.contains(x, y)).map(|(_, i)| *i);
         std::mem::replace(&mut self.hover, h) != h
     }
@@ -491,6 +561,24 @@ mod tests {
                 assert!(need <= w - ui.px(2.0 * TEXT_INSET), "{label:?} at {scale}x: {need} px in a button {w} wide");
             }
         }
+    }
+
+    /// The box of someone else's words is as tall as its text, up to a number of lines; past
+    /// them it stays that tall, whatever comes, with the line that says so.
+    #[test]
+    fn a_quote_is_only_so_tall() {
+        let theme = Theme::default();
+        let Some(mut text) = Text::for_test(14.0) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: false };
+        let mut height = |n: usize| {
+            let text = vec!["one more line"; n].join("\n");
+            Body::new(vec![Block::Quote { label: "The server says".into(), text }]).lay(None, &mut ui, (0, 0), 400)
+        };
+        let line = height(3) - height(2);
+        assert_eq!(height(QUOTE_LINES) - height(1), (QUOTE_LINES as i32 - 1) * line);
+        let most = height(QUOTE_LINES + 1);
+        assert!(most > height(QUOTE_LINES) && most < height(QUOTE_LINES) + 2 * line);
+        assert_eq!(height(500), most);
     }
 
     /// Long words are cut, lines fit, line breaks stay.

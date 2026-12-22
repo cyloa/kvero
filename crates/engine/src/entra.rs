@@ -31,11 +31,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kvero_core::config::{AzureTargetKind, Cloud, Connection, DbAuth, valid_guid, valid_tenant};
 use kvero_core::driver::{DbError, Stage};
 use kvero_core::secrets::Secret;
+use kvero_core::targets::{Moved, Place, Target};
 use serde_json::Value;
 use zeroize::Zeroize;
 
 use crate::prompt::{Answer, PromptKind};
-use crate::session::ConnectCtx;
+use crate::script::{CliTrust, Word};
+use crate::session::{ConnectCtx, given_elsewhere};
 
 /// What a token is asked for: the service it is for (`az account get-access-token --resource`),
 /// and the Azure cloud `az` has to be set to for that.
@@ -218,11 +220,14 @@ fn token_error(message: impl Into<String>) -> DbError {
 }
 
 /// The Azure CLI that Entra logins run: the path the settings give, else `az` on `PATH`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct AzCli {
     program: PathBuf,
-    /// Whether the path came from the settings, which the message for a missing `az` names.
+    /// Whether the path came from the settings, which the message for a missing `az` names. Such
+    /// a program runs only once the user let it ([`AzCli::allowed`]).
     configured: bool,
+    /// The user's word on it.
+    trust: CliTrust,
     /// How long it may take: [`AZ_TIMEOUT`], shorter in tests.
     timeout: Duration,
     /// Where the folders of the clouds other than global Azure are
@@ -230,16 +235,42 @@ pub(crate) struct AzCli {
     clouds: PathBuf,
 }
 
+/// That the Azure CLI may run ([`AzCli::allowed`]): each of its runs takes one.
+#[derive(Clone, Copy)]
+pub(crate) struct Allowed(());
+
 impl AzCli {
-    /// The CLI of the setting `[azure] cli` (`~` allowed); empty or `None` looks on `PATH`. The
-    /// clouds other than global Azure get their folders in `clouds`.
-    pub(crate) fn new(setting: Option<&str>, clouds: PathBuf) -> AzCli {
+    /// The CLI of the setting `[azure] cli` (`~` allowed), which runs once the user let it by
+    /// `trust`; empty or `None` looks on `PATH`. The clouds other than global Azure get their
+    /// folders in `clouds`.
+    pub(crate) fn new(setting: Option<&str>, clouds: PathBuf, trust: CliTrust) -> AzCli {
         let (program, configured) = match setting.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => (kvero_platform::paths::expand_tilde(p), true),
             // On Windows `az` is a batch file, which a bare name does not find.
             None => (kvero_platform::process::script_command("az"), false),
         };
-        AzCli { program, configured, timeout: AZ_TIMEOUT, clouds }
+        AzCli { program, configured, trust, timeout: AZ_TIMEOUT, clouds }
+    }
+
+    /// Whether `az` may run: the one on `PATH` always, the one the settings name once the user
+    /// let it, which this may ask ([`CliTrust`]). One that is not there is told as missing, not
+    /// asked about.
+    pub(crate) async fn allowed(&self) -> Result<Allowed, DbError> {
+        if !self.configured {
+            return Ok(Allowed(()));
+        }
+        if self.program.is_absolute() && matches!(self.program.try_exists(), Ok(false)) {
+            return Err(self.not_started(&std::io::ErrorKind::NotFound.into()));
+        }
+        match self.trust.word(&self.program.to_string_lossy()).await {
+            Word::Run => Ok(Allowed(())),
+            Word::DontRun => {
+                Err(token_error(format!("the Azure CLI at {} (the setting [azure] cli in settings.toml) was not allowed to run", self.program.display())))
+            }
+            Word::NotAsked => Err(token_error(
+                "the Azure CLI that settings.toml names ([azure] cli) has not been allowed to run yet: open the connection in Kvero once to allow it",
+            )),
+        }
     }
 
     /// The folder `az` keeps its configuration and sign-in in for `resource`'s cloud, when that
@@ -268,14 +299,14 @@ impl AzCli {
     /// `az`'s default subscription).
     #[cfg(test)]
     pub(crate) async fn token(&self, resource: Resource, tenant: Option<&str>) -> Result<Token, DbError> {
-        self.token_for(resource, tenant, None).await
+        self.token_for(self.allowed().await?, resource, tenant, None).await
     }
 
     /// A fresh token for `resource` from `az`, asked by `subscription` when given, which brings
     /// the account `az` keeps for it and its tenant; else by `tenant`, which `az` answers for
     /// the account of its default subscription; else for the tenant of that subscription. `az`
     /// takes one of `--subscription` and `--tenant`, never both.
-    pub(crate) async fn token_for(&self, resource: Resource, tenant: Option<&str>, subscription: Option<&str>) -> Result<Token, DbError> {
+    async fn token_for(&self, allowed: Allowed, resource: Resource, tenant: Option<&str>, subscription: Option<&str>) -> Result<Token, DbError> {
         if let Some(s) = subscription
             && !valid_guid(s)
         {
@@ -295,7 +326,7 @@ impl AzCli {
             (None, None) => {}
         }
         let shown = format!("az account get-access-token --resource {}", resource.url);
-        let stdout = self.run(&args, resource, tenant, &shown).await?;
+        let stdout = self.run(allowed, &args, resource, tenant, &shown).await?;
         answer(&stdout)
     }
 
@@ -303,14 +334,14 @@ impl AzCli {
     /// which reads `az`'s own profile file and needs no network. Signed out, it prints `[]`.
     pub(crate) async fn accounts(&self, cloud: Cloud) -> Result<kvero_core::config::azure::AzAccounts, DbError> {
         let resource = Resource::resource_manager(cloud);
-        let stdout = self.run(&["account", "list", "--output", "json"], resource, None, "az account list").await?;
+        let stdout = self.run(self.allowed().await?, &["account", "list", "--output", "json"], resource, None, "az account list").await?;
         crate::azure_view::read_accounts(&stdout, cloud)
     }
 
     /// Runs `az` with `args` for `resource`'s cloud: a fixed argument list, no terminal, the
     /// time limit, the process group ended on a cancel; its stdout on success, else the error
     /// its stderr picks. `shown` is the command a message tells the user to run in a terminal.
-    async fn run(&self, args: &[&str], resource: Resource, tenant: Option<&str>, shown: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, DbError> {
+    async fn run(&self, _: Allowed, args: &[&str], resource: Resource, tenant: Option<&str>, shown: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, DbError> {
         let mut cmd = std::process::Command::new(&self.program);
         cmd.args(args);
         let dir = self.config_dir(resource);
@@ -548,16 +579,29 @@ pub(crate) struct Tokens {
     refused: Mutex<HashMap<String, u64>>,
     /// The key of those hashes, random for each start of the app.
     hasher: RandomState,
-    /// The tokens pasted for `entra-token` connections, by the connection's id; `None` where
-    /// the one pasted ran out or was refused, so the next question can say so.
-    pasted: Mutex<HashMap<String, Option<Token>>>,
+    /// The tokens pasted for `entra-token` connections, by the connection's id, with the server
+    /// each was pasted for; `None` where the one pasted ran out or was refused, so the next
+    /// question can say so.
+    pasted: Mutex<HashMap<String, (Option<Token>, Target)>>,
+}
+
+/// What is there of a token pasted for a connection ([`Tokens::pasted`]).
+#[derive(Default)]
+struct Pasted {
+    /// The token, when it is good and may go where the login goes.
+    token: Option<Token>,
+    /// One was pasted before that ran out or was refused.
+    again: bool,
+    /// One that is good was pasted for another server.
+    moved: Option<Moved>,
 }
 
 impl Entra {
     /// The token an Entra login to Azure SQL starts with (PLAN-ENTRA.md): for an `entra-cli`
     /// connection the Azure CLI's for the cloud of its host, kept unless `ctx` asks for a fresh
     /// one; for an `entra-token` connection the token a connection test was given, else the one
-    /// pasted for the connection while it is good, else one the user is asked to paste now,
+    /// pasted for the connection while it is good, at Azure SQL's own servers and the one it was
+    /// pasted for, else one the user is asked to paste now,
     /// which is kept for the connection ([`ConnectCtx::kept_id`]; a test that keeps nothing
     /// does not keep it).
     pub(crate) async fn login_token(ctx: &ConnectCtx, conn: &Connection) -> Result<Token, DbError> {
@@ -572,15 +616,20 @@ impl Entra {
                     return if trimmed.is_empty() { Err(token_error("no token was given")) } else { Ok(Token::new(Secret::new(trimmed), None, None)) };
                 }
                 let kept_id = ctx.kept_id(conn);
-                let (kept, had) = entra.tokens.pasted(kept_id);
-                if let Some(t) = kept {
+                let to = Target::entra(conn);
+                let Pasted { token, again, moved } = entra.tokens.pasted(kept_id, &to);
+                if let Some(t) = token {
                     return Ok(t);
                 }
-                let kind = PromptKind::EntraToken { connection: kept_id.map(str::to_string), name: conn.name.clone(), again: had };
+                let place = Place { target: to.clone(), moved };
+                if place.moved.is_some() && !ctx.purpose.asks_moved() {
+                    return Err(given_elsewhere(Stage::Token, &place, "pasted token"));
+                }
+                let kind = PromptKind::EntraToken { connection: kept_id.map(str::to_string), name: conn.name.clone(), again, place: Box::new(place) };
                 match ctx.prompts.ask(kind).await {
                     Answer::Secret { secret, .. } if !secret.expose().trim().is_empty() => {
                         let t = Token::new(Secret::new(secret.expose().trim()), None, None);
-                        entra.tokens.keep_pasted(kept_id, t.clone());
+                        entra.tokens.keep_pasted(kept_id, t.clone(), to);
                         Ok(t)
                     }
                     _ => Err(token_error("no token was given")),
@@ -716,12 +765,15 @@ impl Entra {
     /// running it after the other. A new token is checked against `want` ([`Entra::check`])
     /// before it is kept, and kept unless it is the refused one.
     async fn run_az(&self, want: &TokenFor, key: &str) -> Result<Token, DbError> {
+        // Before the run that callers share: an MCP tab's, which may not ask the user, must not
+        // answer for a tab's that may.
+        let allowed = self.cli.allowed().await?;
         let tokens = &self.tokens;
         let run_key = want.run_key();
         let run = tokens.running.lock().unwrap().entry(run_key.clone()).or_default().clone();
         let answer = run
             .get_or_init(|| async {
-                let answer = self.cli.token_for(want.resource, want.tenant.as_deref(), want.subscription.as_deref()).await;
+                let answer = self.cli.token_for(allowed, want.resource, want.tenant.as_deref(), want.subscription.as_deref()).await;
                 let answer = answer.and_then(|t| self.check(&t, want).map(|()| t));
                 if let Ok(t) = &answer
                     && !tokens.was_refused(key, &t.secret)
@@ -764,34 +816,35 @@ impl Tokens {
         self.kept.lock().unwrap().get(key).filter(|t| t.good_at(now()) && account.is_none_or(|a| t.is_for(a))).cloned()
     }
 
-    /// The token pasted for connection `id`, while it is good: until shortly before its expiry,
-    /// or for as long as the app runs when it does not say. One that ran out is dropped. The
-    /// second value says whether one was pasted before (good, run out, or refused). With no id
-    /// (a connection test that keeps nothing, or a connection without one) none is looked up.
-    fn pasted(&self, id: Option<&str>) -> (Option<Token>, bool) {
-        let Some(id) = id else { return (None, false) };
+    /// The token pasted for connection `id`, whose login goes to `to` now, while it is good:
+    /// until shortly before its expiry, or for as long as the app runs when it does not say. One
+    /// that ran out is dropped. One pasted for another server is handed out only where `to` is
+    /// one of Azure SQL's own. With no id (a connection test that keeps nothing, or a connection
+    /// without one) none is looked up.
+    fn pasted(&self, id: Option<&str>, to: &Target) -> Pasted {
         let mut pasted = self.pasted.lock().unwrap();
-        let Some(entry) = pasted.get_mut(id) else { return (None, false) };
-        if let Some(t) = entry
-            && t.expires.is_none_or(|e| e > now().saturating_add(PASTED_MARGIN_SECS))
-        {
-            return (Some(t.clone()), true);
+        let Some((entry, given)) = id.and_then(|id| pasted.get_mut(id)) else { return Pasted::default() };
+        match entry.as_ref().filter(|t| t.expires.is_none_or(|e| e > now().saturating_add(PASTED_MARGIN_SECS))) {
+            Some(t) if to.is_azure_sql() || given.fits(to) => Pasted { token: Some(t.clone()), ..Pasted::default() },
+            Some(_) => Pasted { moved: Some(Moved { from: Some(given.clone()) }), ..Pasted::default() },
+            None => {
+                *entry = None;
+                Pasted { again: true, ..Pasted::default() }
+            }
         }
-        *entry = None;
-        (None, true)
     }
 
-    /// Keeps `token`, pasted for connection `id`; with none (a connection test that keeps
-    /// nothing) it is not kept.
-    fn keep_pasted(&self, id: Option<&str>, token: Token) {
+    /// Keeps `token`, pasted for connection `id` and the server `to`; with none (a connection
+    /// test that keeps nothing) it is not kept.
+    fn keep_pasted(&self, id: Option<&str>, token: Token, to: Target) {
         if let Some(id) = id {
-            self.pasted.lock().unwrap().insert(id.to_string(), Some(token));
+            self.pasted.lock().unwrap().insert(id.to_string(), (Some(token), to));
         }
     }
 
     /// Forgets the token pasted for connection `id`: the server refused it.
     fn forget_pasted(&self, id: &str) {
-        if let Some(entry) = self.pasted.lock().unwrap().get_mut(id) {
+        if let Some((entry, _)) = self.pasted.lock().unwrap().get_mut(id) {
             *entry = None;
         }
     }

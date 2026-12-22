@@ -6,6 +6,7 @@ use std::time::Instant;
 use kvero_core::config::{ConnField, Connection, Problem, Script, SshProfile, jump_chain};
 use kvero_core::driver::{DbError, Engine as Kind, Stage};
 use kvero_core::secrets::{Secret, SecretKey, SecretOp};
+use kvero_core::targets::{Target, followed};
 use kvero_engine::{AzureResource, AzureResources, Command, LOCAL_CONNECTION_ID, SessionInfo, TabId};
 use kvero_ui::widgets::palette::{Palette, PaletteItem};
 use kvero_ui::widgets::{ButtonKind, Host};
@@ -208,7 +209,9 @@ impl AppState {
     }
 
     pub(super) fn edit_connection(&mut self, host: &mut dyn Host, id: &str, focus_name: bool) {
-        let Some(c) = self.conns.file.connection(id).cloned() else { return };
+        // As it is held to what the user agreed for MCP clients: saving the form writes what it
+        // shows.
+        let Some(c) = self.conns.profiles().iter().find(|c| c.id == id).cloned() else { return };
         let (aliases, _) = self.conns.ssh_aliases();
         let mut form = ConnForm::new(c, Some(id.to_string()), &self.conns.file, &aliases);
         if let Some(why) = self.mcp.refusal(id) {
@@ -225,11 +228,26 @@ impl AppState {
         if let Err(e) = self.prepare_config_write(host, now) {
             return self.note(e, true, now);
         }
-        let new_id = match self.conns.edit(|f| f.duplicate_connection(id)) {
+        // The copy is open to MCP clients as far as the original is.
+        let shown = self.conns.profiles().iter().find(|c| c.id == id).map(|c| (c.mcp, c.env));
+        let copied = self.conns.edit(|f| -> Result<String, Vec<Problem>> {
+            let new_id = f.duplicate_connection(id)?;
+            let copy = f.connection(&new_id).cloned();
+            if let (Some(copy), Some((mcp, env))) = (copy, shown)
+                && (copy.mcp, copy.env) != (mcp, env)
+            {
+                // Refused, the copy says what the original says, and is held back as it is.
+                let _ = f.update_connection(Connection { mcp, env, ..copy });
+            }
+            Ok(new_id)
+        });
+        let new_id = match copied {
             Ok(new_id) => new_id,
             Err(EditError::Refused(problems)) => return self.connection_refused(&problems, now),
             Err(EditError::Unsaved(e)) => return self.note(e, true, now),
         };
+        self.conns.agree_to_copy(&new_id, id);
+        self.follow_targets(None);
         self.config_changed(host, now);
         self.sidebar.select(&Row::Conn { id: new_id.clone(), grouped: self.conns.file.connection(&new_id).is_some_and(|c| c.group.is_some()) });
         // The copy opens with the cursor in its name: the usual change is the name and the
@@ -263,12 +281,28 @@ impl AppState {
         }
     }
 
+    /// The user changed the profiles in one of our forms: what is kept for their logins goes
+    /// where they do now, as the user said so ([`followed`]). Sent before the engine is told of
+    /// the profiles, so the tabs that connect again find it. A change of the file by itself does
+    /// not come here: its logins are asked about.
+    fn follow_targets(&self, renamed: Option<(&str, &str)>) {
+        let old = (self.seen.connections.as_slice(), self.seen.ssh.as_slice());
+        let changes = followed(old, (self.conns.file.connections(), self.conns.file.ssh_profiles()), renamed);
+        if !changes.is_empty() {
+            self.send(Command::Secret(SecretOp::Follow(changes)));
+        }
+    }
+
     /// Sets the MCP level of every connection in `group` (PLAN-MCP section 9).
     pub(super) fn set_group_mcp(&mut self, host: &mut dyn Host, group: &str, level: kvero_core::config::McpAccess, now: Instant) {
         if let Err(e) = self.prepare_config_write(host, now) {
             return self.note(e, true, now);
         }
-        let members: Vec<Connection> = self.conns.profiles().iter().filter(|c| c.group.as_deref() == Some(group) && c.mcp != level).cloned().collect();
+        // As the file has them, and those it opens further than the user agreed to yet.
+        let both = self.conns.profiles().iter().zip(self.conns.file.connections());
+        let changed = both.filter(|(held, c)| c.group.as_deref() == Some(group) && (c.mcp != level || held.mcp != level));
+        let members: Vec<Connection> = changed.map(|(_, c)| c.clone()).collect();
+        let ids: Vec<String> = members.iter().map(|c| c.id.clone()).collect();
         let opened = members.iter().any(|c| c.mcp == kvero_core::config::McpAccess::Off);
         let count = members.len();
         let set = self.conns.edit(|f| {
@@ -282,6 +316,7 @@ impl AppState {
             Err(EditError::Refused(problems)) => return self.note(problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "), true, now),
             Err(EditError::Unsaved(e)) => return self.note(e, true, now),
         }
+        self.conns.agree_to_level(&ids, level);
         self.config_changed(host, now);
         let mut what = format!("MCP: {} for {} connection{} of {group}", level.key(), count, if count == 1 { "" } else { "s" });
         if opened && level != kvero_core::config::McpAccess::Off {
@@ -509,10 +544,13 @@ impl AppState {
                 return;
             }
         };
+        self.conns.agree_to_profile(&id);
         // The typed password goes under the connection's id.
         if let Some(pw) = f.password() {
-            self.send(Command::Secret(SecretOp::Remember { key: SecretKey::database(&id), secret: Secret::new(pw) }));
+            let target = Some(Target::of(&c, self.conns.file.ssh_profiles()));
+            self.send(Command::Secret(SecretOp::Remember { key: SecretKey::database(&id), secret: Secret::new(pw), target }));
         }
+        self.follow_targets(None);
         self.pop_modal(host);
         let reconnect = self.config_changed(host, now);
         let grouped = c.group.is_some();
@@ -633,6 +671,7 @@ impl AppState {
         }
         if let Some(before) = before {
             self.follow_ssh_secrets(&before, &p);
+            self.follow_targets(Some((&before.name, &p.name)));
         }
         self.pop_modal(host);
         self.config_changed(host, now);

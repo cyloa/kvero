@@ -112,8 +112,8 @@ fn mysql() {
     );
     // DELIMITER and comments are the lexer's: only the password goes.
     assert_eq!(
-        r(Mysql, "DELIMITER //\n-- PASSWORD 'not a secret'\nCREATE USER u IDENTIFIED BY 'pw'//"),
-        "DELIMITER //\n-- PASSWORD 'not a secret'\nCREATE USER u IDENTIFIED BY '***'//"
+        r(Mysql, "DELIMITER //\n-- says 'not a secret'\nCREATE USER u IDENTIFIED BY 'pw'//"),
+        "DELIMITER //\n-- says 'not a secret'\nCREATE USER u IDENTIFIED BY '***'//"
     );
 }
 
@@ -476,8 +476,8 @@ fn unknown_forms_mask_every_literal_of_the_statement() {
 #[test]
 fn text_without_secrets_is_unchanged() {
     for (d, sql) in [
-        (Postgres, "SELECT 'password' AS label, $1 FROM t -- PASSWORD 'x'"),
-        (Mssql, "SELECT [password] FROM t /* IDENTIFIED BY 'x' */"),
+        (Postgres, "SELECT 'password' AS label, $1 FROM t -- the user's password"),
+        (Mssql, "SELECT [password] FROM t /* the 'x' of a name */"),
         (Mysql, "SELECT `password` FROM t"),
         (Sqlite, "SELECT \"password\" FROM t"),
     ] {
@@ -693,4 +693,246 @@ fn password_functions_and_settings_given_as_words() {
     assert_eq!(r(Mssql, "SELECT 1 --\rALTER LOGIN sa WITH PASSWORD = 'secret'"), "SELECT 1 --\rALTER LOGIN sa WITH PASSWORD = '***'");
     assert_eq!(r(Postgres, "SELECT U&\"\\0070gp_sym_decrypt\"(enc, 'my_secret')"), "SELECT U&\"\\0070gp_sym_decrypt\"(enc, '***')");
     assert_eq!(r(Mysql, "SELECT \"aes_decrypt\"(enc, 'my_secret')"), "SELECT \"aes_decrypt\"(enc, '***')");
+}
+
+/// `sql` of each case masked, and that an error that repeats the statement or any of its `gone`
+/// keeps none of them.
+fn check(cases: &[(Dialect, &str, &str, &[&str])]) {
+    for (d, sql, want, gone) in cases {
+        let red = redact(*d, sql);
+        assert_eq!(red.text, *want, "{d:?}: {sql}");
+        for secret in *gone {
+            assert!(sql.contains(secret), "{sql}: {secret}");
+            for error in [format!("cannot use {secret} here"), format!("syntax error at {sql}"), format!("near \"{secret}\"")] {
+                let masked = red.mask_error(&error);
+                assert!(!masked.contains(secret), "{d:?}: {sql}: {masked}");
+            }
+        }
+    }
+}
+
+/// `sql` of each stays as it is.
+fn unchanged(texts: &[(Dialect, &str)]) {
+    for (d, sql) in texts {
+        assert_eq!(r(*d, sql), *sql, "{d:?}");
+    }
+}
+
+/// A statement commented out holds its password as well as one that runs.
+#[test]
+fn secrets_in_comments() {
+    check(&[
+        (Mssql, "-- ALTER LOGIN sa WITH PASSWORD = 'hunter2'\nSELECT 'keep'", "-- ALTER LOGIN sa WITH PASSWORD = '***'\nSELECT 'keep'", &["hunter2"]),
+        (Mssql, "SELECT 1 /* ALTER LOGIN sa WITH PASSWORD = hunter2 */, 'keep'", "SELECT 1 /* ALTER LOGIN sa WITH PASSWORD = '***' */, 'keep'", &["hunter2"]),
+        (Mysql, "# CREATE USER u IDENTIFIED BY 'hunter2';\nSELECT 'keep';", "# CREATE USER u IDENTIFIED BY '***';\nSELECT 'keep';", &["hunter2"]),
+        // Line by line, the procedure on another line than its password.
+        (
+            Mssql,
+            "-- EXEC sp_addlogin\n--   'bob',\n--   'hunter2'\nSELECT 'keep' -- 'keep'",
+            "-- EXEC sp_addlogin\n--   '***',\n--   '***'\nSELECT 'keep' -- 'keep'",
+            &["hunter2"],
+        ),
+        // In prose, with apostrophes before it, and as a key with its value.
+        (Postgres, "-- Bob's password isn't 'hunter2' yet\nSELECT 'keep'", "-- Bob's password isn't '***' yet\nSELECT 'keep'", &["hunter2"]),
+        (Postgres, "-- 'tis the users' key: ALTER ROLE a PASSWORD 'hunter2'", "-- 'tis the users' key: ALTER ROLE a PASSWORD '***'", &["hunter2"]),
+        (Sqlite, "/* pwd=hunter2, password = \"hunter3\" */ SELECT 'keep'", "/* pwd='***', password = '***' */ SELECT 'keep'", &["hunter2", "hunter3"]),
+        (Postgres, "-- psql postgres://bob:hunter2@db/x\nSELECT 1", "-- psql postgres://bob:'***'@db/x\nSELECT 1", &["hunter2"]),
+        (Mssql, "-- https://a.blob.example/c?sv=1&sig=aB%2Fc3&se=2 \nSELECT 1", "-- https://a.blob.example/c?sv=1&sig='***'&se=2 \nSELECT 1", &["aB%2Fc3"]),
+        // What is masked stays in its comment, also where a literal goes on in the next one.
+        (Mssql, "/* PASSWORD = 'hun */ /* ter2' */ SELECT 1", "/* PASSWORD = '***'*/ /*'***'*/ SELECT 1", &["ter2"]),
+        (Mysql, "/*AES_DECRYPT(a, 1/255)*/ SELECT 1", "/*AES_DECRYPT(a, '***'/'***')*/ SELECT 1", &["255"]),
+        // Markers inside, a comment without an end, and SQL in a literal.
+        (Postgres, "---- ALTER ROLE a PASSWORD 'hunter2' -- old", "---- ALTER ROLE a PASSWORD '***' -- old", &["hunter2"]),
+        (Postgres, "SELECT 1 /* /* ALTER ROLE a PASSWORD 'hunter2'", "SELECT 1 /* /* ALTER ROLE a PASSWORD '***'", &["hunter2"]),
+        (
+            Postgres,
+            "/* DO $$ BEGIN CREATE ROLE a PASSWORD 'hunter2'; END $$ */ SELECT 1",
+            "/* DO $$ BEGIN CREATE ROLE a PASSWORD '***'; END $$ */ SELECT 1",
+            &["hunter2"],
+        ),
+        // Inside SQL in a literal, and beside MySQL's code in comments.
+        (Mssql, "EXEC('SELECT 1 -- SECRET = ''hunter2''')", "EXEC('SELECT 1 -- SECRET = ''***''')", &["hunter2"]),
+        (
+            Mysql,
+            "/*!80000 CREATE USER u IDENTIFIED BY 'hunter2' */ -- IDENTIFIED BY 'hunter3'",
+            "/*!80000 CREATE USER u IDENTIFIED BY '***' */ -- IDENTIFIED BY '***'",
+            &["hunter2", "hunter3"],
+        ),
+        // A variable that the code or the comment hands to a secret function.
+        (
+            Mssql,
+            "-- SET @pp = 'hunter2'\nSELECT DECRYPTBYPASSPHRASE(@pp, enc) FROM t",
+            "-- SET @pp = '***'\nSELECT DECRYPTBYPASSPHRASE(@pp, enc) FROM t",
+            &["hunter2"],
+        ),
+        (
+            Mssql,
+            "DECLARE @pp sysname = 'hunter2'\n-- SELECT DECRYPTBYPASSPHRASE(@pp, enc) FROM t",
+            "DECLARE @pp sysname = '***'\n-- SELECT DECRYPTBYPASSPHRASE(@pp, enc) FROM t",
+            &["hunter2"],
+        ),
+    ]);
+    unchanged(&[
+        (Mssql, "-- the user's 'keep' key\nSELECT 1 /* it's 'keep' */"),
+        (Mssql, "-- WHERE u.password = @p AND u.pwd = NULL\nSELECT 1"),
+        (Postgres, "-- how passwords are kept: see 'docs'\nSELECT 1"),
+        (Mysql, "/*!40101 SET NAMES 'utf8mb4' */; -- 'keep'"),
+        (Sqlite, "-- SELECT \"id\", \"password\" FROM \"users\" WHERE \"id\" = 'keep'"),
+    ]);
+}
+
+/// A password typed without its quotes, or in double quotes, where the statement takes one.
+#[test]
+fn passwords_without_single_quotes() {
+    check(&[
+        (Mssql, "ALTER LOGIN sa WITH PASSWORD = \"hunter2\"", "ALTER LOGIN sa WITH PASSWORD = ***", &["hunter2"]),
+        (
+            Mssql,
+            "ALTER LOGIN sa WITH PASSWORD = hunter2 OLD_PASSWORD = 0ther!x",
+            "ALTER LOGIN sa WITH PASSWORD = *** OLD_PASSWORD = ***",
+            &["hunter2", "0ther!x"],
+        ),
+        (Mssql, "CREATE LOGIN a WITH PASSWORD = p@ss!w0rd, CHECK_POLICY = OFF", "CREATE LOGIN a WITH PASSWORD = ***, CHECK_POLICY = OFF", &["p@ss!w0rd"]),
+        (Mssql, "ALTER LOGIN sa WITH PASSWORD = 'hun'ter2x'", "ALTER LOGIN sa WITH PASSWORD = '***'", &["ter2x"]),
+        (Mssql, "CREATE CREDENTIAL c WITH IDENTITY = 'me', SECRET = \"t0ken\"", "CREATE CREDENTIAL c WITH IDENTITY = 'me', SECRET = ***", &["t0ken"]),
+        (Mssql, "USE d\nOPEN MASTER KEY DECRYPTION BY PASSWORD = hunter2", "USE d\nOPEN MASTER KEY DECRYPTION BY PASSWORD = ***", &["hunter2"]),
+        (Mssql, "EXEC dbo.connect @user = bob, @password = hunter2", "EXEC dbo.connect @user = bob, @password = ***", &["hunter2"]),
+        (Mssql, "EXEC sp_addlogin bob, hunter2, NULL SELECT 'x'", "EXEC sp_addlogin ***, ***, NULL SELECT '***'", &["hunter2"]),
+        (Mssql, "EXEC master..sp_addlogin \"bob\", \"hunter2\"", "EXEC master..sp_addlogin ***, ***", &["hunter2"]),
+        (Mysql, "CREATE USER 'bob'@'%' IDENTIFIED BY hunter2", "CREATE USER 'bob'@'%' IDENTIFIED BY ***", &["hunter2"]),
+        (Mysql, "GRANT ALL ON d.* TO 'bob'@'%' IDENTIFIED BY hunter2", "GRANT ALL ON d.* TO 'bob'@'%' IDENTIFIED BY ***", &["hunter2"]),
+        (Mysql, "ALTER USER u IDENTIFIED BY n3w! REPLACE 0ld", "ALTER USER u IDENTIFIED BY *** REPLACE ***", &["n3w!", "0ld"]),
+        (Mysql, "SET PASSWORD FOR 'bob'@'%' = hunter2", "SET PASSWORD FOR 'bob'@'%' = ***", &["hunter2"]),
+        (Mysql, "CHANGE MASTER TO MASTER_HOST = 'h', MASTER_PASSWORD = hunter2", "CHANGE MASTER TO MASTER_HOST = 'h', MASTER_PASSWORD = ***", &["hunter2"]),
+        (
+            Mysql,
+            "ALTER USER u IDENTIFIED WITH caching_sha2_password AS 0x2441243030",
+            "ALTER USER u IDENTIFIED WITH caching_sha2_password AS ***",
+            &["0x2441243030"],
+        ),
+        (Postgres, "ALTER ROLE app LOGIN PASSWORD hunter2 VALID UNTIL 'never'", "ALTER ROLE app LOGIN PASSWORD *** VALID UNTIL 'never'", &["hunter2"]),
+        (Postgres, "CREATE USER \"app\" ENCRYPTED PASSWORD \"hunter2\"", "CREATE USER \"app\" ENCRYPTED PASSWORD ***", &["hunter2"]),
+        (Sqlite, "ATTACH 'f.db' AS f KEY hunter2", "ATTACH 'f.db' AS f KEY ***", &["hunter2"]),
+        // Double quotes that a server may read as a string's.
+        (Sqlite, "UPDATE u SET password = \"hunter2\" WHERE n = \"bob\"", "UPDATE u SET password = *** WHERE n = \"bob\"", &["hunter2"]),
+        (Mssql, "INSERT INTO u (name, password) VALUES (\"bob\", \"hunter2\")", "INSERT INTO u (name, password) VALUES (***, ***)", &["hunter2"]),
+        (Mssql, "SELECT * FROM OPENROWSET(\"P\", \"Server=s;Pwd = hunter2;\", \"q\")", "SELECT * FROM OPENROWSET(\"P\", ***, \"q\")", &["hunter2"]),
+    ]);
+    // What takes no password, or another word than one.
+    unchanged(&[
+        (Mysql, "ALTER USER 'bob'@'%' PASSWORD EXPIRE"),
+        (Mysql, "ALTER USER 'bob'@'%' PASSWORD EXPIRE INTERVAL 90 DAY PASSWORD HISTORY 5 PASSWORD REUSE INTERVAL 365 DAY"),
+        (Mysql, "ALTER USER 'bob'@'%' PASSWORD REQUIRE CURRENT OPTIONAL"),
+        (Mysql, "ALTER USER 'bob'@'%' DISCARD OLD PASSWORD"),
+        (Mysql, "SET PASSWORD TO RANDOM"),
+        (Postgres, "ALTER ROLE app PASSWORD NULL VALID UNTIL 'infinity'"),
+        (Postgres, "SELECT u.id, u.password, u.pwd FROM users u JOIN old o ON o.password = u.password WHERE u.id = 5"),
+        (Postgres, "SELECT u.id FROM users u WHERE u.password = \"o\".\"password\""),
+        (Postgres, "UPDATE users SET password = crypt_new, name = other WHERE password IS NULL"),
+        (Mssql, "UPDATE u SET password = o.hash, pwd = NULL FROM users u JOIN o ON o.id = u.id"),
+        (Mssql, "CREATE TABLE users (id int, password nvarchar(100) NOT NULL)"),
+        (Mssql, "CREATE USER password_admin FOR LOGIN password_admin"),
+        (Mssql, "SELECT * FROM sp_password_log WHERE id = 5"),
+        (Mssql, "DECLARE @pwd nvarchar(100) SELECT @pwd = password FROM users"),
+    ]);
+}
+
+/// A password's name in quotes: an option, or a column that a value is given to.
+#[test]
+fn passwords_beside_quoted_names() {
+    check(&[
+        (
+            Postgres,
+            "ALTER USER MAPPING FOR bob SERVER s OPTIONS (SET \"password\" 'hunter2')",
+            "ALTER USER MAPPING FOR bob SERVER s OPTIONS (SET \"password\" '***')",
+            &["hunter2"],
+        ),
+        (Mssql, "INSERT INTO t (name, [password]) VALUES ('bob', 'hunter2')", "INSERT INTO t (name, [password]) VALUES ('***', '***')", &["hunter2"]),
+        (Mysql, "INSERT INTO t (`name`, `password`) SELECT 'bob', 'hunter2'", "INSERT INTO t (`name`, `password`) SELECT '***', '***'", &["hunter2"]),
+        (Postgres, "UPDATE t SET \"password\" = 'hunter2' WHERE \"id\" = 5", "UPDATE t SET \"password\" = '***' WHERE \"id\" = 5", &["hunter2"]),
+        (Mssql, "UPDATE t SET [Password] = N'hunter2', [name] = 'keep'", "UPDATE t SET [Password] = '***', [name] = 'keep'", &["hunter2"]),
+        (Sqlite, "SELECT 1 FROM t WHERE \"pwd\" IN ('hunter2', 'hunter3')", "SELECT 1 FROM t WHERE \"pwd\" IN ('***', '***')", &["hunter2", "hunter3"]),
+    ]);
+    unchanged(&[
+        (Postgres, "SELECT \"id\", \"password\" FROM \"users\" WHERE \"email\" = 'a@example.com'"),
+        (Postgres, "SELECT \"u\".\"password\" FROM \"users\" \"u\" WHERE \"u\".\"password\" = \"u\".\"old\" FOR UPDATE"),
+        (Mssql, "SELECT [password] AS 'Kennwort', [n] FROM t WHERE [n] = 'keep'"),
+        (Mysql, "SELECT `password`, `key` FROM t WHERE `key` = 'keep'"),
+        (Postgres, "CREATE TABLE t (\"password\" text, \"n\" text DEFAULT 'keep' REFERENCES a ON UPDATE CASCADE)"),
+    ]);
+}
+
+/// The names and forms the masking did not know: a procedure, `@pwd`, a SAS URL's signature, a
+/// key with more than one blank before its value.
+#[test]
+fn more_names_of_a_password() {
+    check(&[
+        (Mssql, "EXEC sp_xp_cmdshell_proxy_account 'CORP\\svc', 'hunter2'", "EXEC sp_xp_cmdshell_proxy_account '***', '***'", &["hunter2"]),
+        (Mssql, "EXEC dbo.connect @user = 'u', @pwd = 'hunter2'", "EXEC dbo.connect @user = 'u', @pwd = '***'", &["hunter2"]),
+        (Mssql, "DECLARE @pwd nvarchar(50) = 'hunter2'", "DECLARE @pwd nvarchar(50) = '***'", &["hunter2"]),
+        (Mysql, "UPDATE u SET pwd = 'hunter2' WHERE n = 'keep'", "UPDATE u SET pwd = '***' WHERE n = 'keep'", &["hunter2"]),
+        (
+            Mssql,
+            "BULK INSERT t FROM 'https://a.blob.example/c/f.csv?sv=2024&sig=aB%2Fc3d%3D' WITH (FORMAT = 'CSV')",
+            "BULK INSERT t FROM '***' WITH (FORMAT = 'CSV')",
+            &["aB%2Fc3d%3D"],
+        ),
+        (Postgres, "SELECT dblink_connect('host=h password  =  hunter2'), 'keep'", "SELECT dblink_connect('***'), 'keep'", &["hunter2"]),
+        (
+            Mssql,
+            "CREATE EXTERNAL DATA SOURCE x WITH (LOCATION = 'l', CONNECTION_OPTIONS = 'AccountKey=aB3dE5==')",
+            "CREATE EXTERNAL DATA SOURCE x WITH (LOCATION = 'l', CONNECTION_OPTIONS = '***')",
+            &["aB3dE5=="],
+        ),
+    ]);
+    unchanged(&[(Postgres, "SELECT 'design=1', 'a password is needed', 'https://example.com/?design=x'")]);
+}
+
+/// The command lines `xp_cmdshell` runs.
+#[test]
+fn passwords_in_commands() {
+    check(&[
+        (Mssql, "EXEC xp_cmdshell 'bcp d.dbo.t out f -U sa -P hunter2 -c'", "EXEC xp_cmdshell '***'", &["hunter2"]),
+        (Mssql, "EXEC master.dbo.[xp_cmdshell] 'sqlcmd -S s -Phunter2', no_output", "EXEC master.dbo.[xp_cmdshell] '***', no_output", &["hunter2"]),
+        (
+            Mssql,
+            "DECLARE @c varchar(99) = 'bcp t out f -U sa -P \"hunter2\"', @n sysname = 'keep'\nEXEC xp_cmdshell @c",
+            "DECLARE @c varchar(99) = '***', @n sysname = 'keep'\nEXEC xp_cmdshell @c",
+            &["hunter2"],
+        ),
+        (
+            Mssql,
+            "DECLARE @p sysname = 'hunter2', @c varchar(99)\nSET @c = 'bcp t out f -packet 9 -P ' + @p + ' -c'\nEXEC xp_cmdshell @c",
+            "DECLARE @p sysname = '***', @c varchar(99)\nSET @c = '***' + @p + '***'\nEXEC xp_cmdshell @c",
+            &["hunter2"],
+        ),
+        (Mssql, "EXEC xp_cmdshell 'net use x: \\\\srv\\share hunter2 /user:u'", "EXEC xp_cmdshell '***'", &["hunter2"]),
+        (Mssql, "EXEC('EXEC xp_cmdshell ''bcp -P hunter2''')", "EXEC('EXEC xp_cmdshell ''***''')", &["hunter2"]),
+    ]);
+    unchanged(&[(Mssql, "EXEC xp_cmdshell 'dir c:\\temp-Parts /s'"), (Mssql, "SELECT 'a -P b'")]);
+}
+
+/// Text that only looks as if it held secrets, in comments and outside, is read in time with its
+/// length.
+#[test]
+fn odd_texts_cost_their_length() {
+    let n = 200_000;
+    for (what, sql) in [
+        ("comments", "-- pass 'x'\n;".repeat(n / 13)),
+        ("one run", "-- pass @v 'x\n".repeat(n / 14)),
+        ("markers", format!("/* pass {}", "/*--*/#'".repeat(n / 8))),
+        ("keys", format!("-- {}", "password=a://b:c@d ".repeat(n / 19))),
+        ("variables", (0..n / 40).map(|i| format!("SELECT PWDCOMPARE(@v{i}, h) -- @v{i} = 'x'\n")).collect()),
+        ("names", format!("SELECT {}", "[password],".repeat(n / 11))),
+        ("words", format!("SELECT {}", "password for ".repeat(n / 13))),
+        ("one word", format!("ALTER LOGIN a WITH {}", "password=a!".repeat(n / 11))),
+        ("one procedure", format!("EXEC {}", "sp_addlogin.".repeat(n / 12))),
+        ("commands", format!("EXEC xp_cmdshell '{}'", "-x net ".repeat(n / 7))),
+    ] {
+        for d in Dialect::ALL {
+            let started = std::time::Instant::now();
+            redact(d, &sql);
+            assert!(started.elapsed() < std::time::Duration::from_secs(4), "{d:?}: {what}: {:?}", started.elapsed());
+        }
+    }
 }

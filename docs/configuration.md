@@ -1,7 +1,8 @@
 # Configuration
 
 All configuration files are plain TOML and can be edited by hand. Kvero reloads `connections.toml`
-automatically when the window regains focus after the file changes.
+automatically when the window regains focus after the file changes. Only a change that would let an MCP
+client do more waits for your confirmation (see [`mcp.md`](mcp.md#when-connectionstoml-changes-outside-kvero)).
 
 Problems in `connections.toml`, `settings.toml` and `colors.toml` show in the window when Kvero
 starts or reads the file again: a notice names the file and the first problem, and **Messages**
@@ -55,8 +56,9 @@ user = "report"
 # subscription = "2222..."      # entra-cli: ask az by this subscription's ID, so by the account and
                                 # tenant az keeps for it ("Save as connection…" writes it)
 # tls = "prefer"                # off | prefer | require | verify (default: verify, or prefer behind SSH;
-                                # always verify for Entra ID logins)
-# tls_ca = "~/certs/acme-ca.pem"
+                                # always verify for Entra ID logins); only verify checks the
+                                # server's certificate, see "TLS modes and certificates"
+# tls_ca = "~/certs/acme-ca.pem"  # with verify: trust only the CA certificates in this file
 # tls_legacy = true             # SQL Server only: allow outdated TLS via OpenSSL (only in a
                                 # build with the legacy-tls feature; see install.md)
 # instance = "SALES"            # SQL Server only: named instance (host\SALES); without a port,
@@ -95,11 +97,52 @@ Passwords are never written to `connections.toml`:
 - **No keyring:** If no keyring service is available (or `KVERO_KEYRING=off` is set), Kvero prompts
   once per session and keeps secrets in memory.
 
-### TLS certificates
+### When a login goes to another server
 
-When `tls = "verify"`, Kvero validates server certificates against `tls_ca` (if set), `$SSL_CERT_FILE`
-(if set), and the system's trusted root certificates (system CA bundles on Linux; the Windows
-certificate store on Windows).
+`connections.toml` may come from a synced folder, so a change in it is not taken as your word on
+where a saved password may go. Kvero records what each one was given for: engine, host, port or
+instance, user, TLS mode and `tls_ca`, and the SSH hosts on the way. For an SSH password it is the
+profile's host, port and user, and its jump hosts.
+
+- When the file names something else, the saved password is not sent. The password question comes
+  instead and names the old and the new server. With **Remember** ticked, your answer replaces the
+  saved password; without it, it holds until Kvero closes.
+- A stricter TLS mode alone (such as `prefer` to `verify`) asks nothing.
+- What you change in Kvero's own forms is your word: the saved password goes along.
+- Key passphrases are not part of this, as they never leave your computer.
+- A Windows login (`auth = "windows"`) has no saved password, but signs you in to whatever server
+  is named. It follows the same rules: Kvero asks once before it goes to another server.
+- An Entra ID token has rules of its own (see
+  [Entra ID notes](#entra-id-notes-azure-sql)).
+
+The first start of a version with this check takes the servers in `connections.toml` at that time as
+the ones your saved passwords and Windows logins are for.
+
+### TLS modes and certificates
+
+| `tls` | Encrypted | Certificate checked |
+| --- | --- | --- |
+| `off` | no (SQL Server still encrypts the login message) | no |
+| `prefer` | when the server offers TLS, otherwise not | no |
+| `require` | always; without TLS the connection fails | no |
+| `verify` | always | yes: a trusted CA signed it, and it is for `host` |
+
+Only `verify` protects against someone in the network path. With `prefer` and `require`, whoever
+poses as the server can take the login and read or change the data, although the connection is
+encrypted. Behind an SSH host, the tunnel protects the way to that host, not the way from there to
+the database.
+
+With `verify`, the trusted CA certificates come from one place, the first of these that has any.
+They are not added together:
+
+1. `tls_ca`, if set. No other certificate is trusted then, and a file that cannot be read or holds
+   no CA certificate is an error.
+2. `$SSL_CERT_FILE`, if set.
+3. The system's: its CA bundle on Linux, the certificate store on Windows.
+4. Without any of these, a list built into Kvero (Mozilla's).
+
+So `$SSL_CERT_FILE` replaces the system's certificates. A file with only a private CA in it makes
+servers with a certificate from a public CA fail; for one server with a private CA, use `tls_ca`.
 
 ### Entra ID notes (Azure SQL)
 
@@ -107,6 +150,13 @@ Entra ID logins fetch a token before opening a network connection, so **Test** s
 token" stage first. If `az` is not signed in, Kvero prompts you to run `az login` (with `--tenant`
 if the connection specifies one). Tokens from `az` are cached in memory until shortly before they
 expire, so multiple connections in the same tenant only invoke `az` once.
+
+A token opens every Azure SQL database your account may open, so it goes without a question only to
+Azure SQL's own servers: hosts under `database.windows.net`, `database.usgovcloudapi.net`, and
+`database.chinacloudapi.cn`, checked against the certificates your computer trusts. For any other
+host, and for a connection with a `tls_ca` of its own, Kvero asks once per connection and host
+before it runs `az`. A pasted token (`auth = "entra-token"`) is asked for again when the connection
+names another host that is not Azure SQL's.
 
 Servers in Azure China (`*.database.chinacloudapi.cn`) and Azure Government
 (`*.database.usgovcloudapi.net`) are recognized by their hostname. See
@@ -183,7 +233,8 @@ env = "prod"
   `api.loganalytics.io`, `api.applicationinsights.io`; china: `api.loganalytics.azure.cn`,
   `api.applicationinsights.azure.cn`) or loopback addresses (`localhost`, `127.0.0.1`, `::1`, for
   local testing) are allowed, with any port and path. Other hosts, including the other cloud's API,
-  are rejected.
+  are rejected. So is a loopback address together with `ssh`: behind the SSH host it is that host's
+  own, and whatever listens there would get the token.
 - **HTTP proxy:** Connections without `ssh` honor `HTTPS_PROXY` (for `http://` proxies, including
   `user:password@`) and `NO_PROXY` (`*`, hostnames/subdomains, IP addresses, CIDR ranges like
   `10.0.0.0/8`, with optional `:port`), following `curl` rules. Both variables are read at startup.
@@ -344,12 +395,23 @@ paused_timeout_minutes = 10     # cancel paused results after N minutes (0 to 1,
 keepalive_seconds = 30          # keepalive interval in seconds (0 to 3,600; 0 disables keepalives)
 
 [debug]
-crash_dumps = false             # set true to allow core dumps (note: memory holds rows and passwords)
+crash_dumps = false             # set true to allow core dumps of the window and --exec (note: memory holds rows and passwords)
 
 [azure]
 cli = "~/.local/bin/az"         # path to Azure CLI for entra-cli logins and the Azure view (defaults to `az` on PATH)
 view = true                     # the Azure view in the activity bar; false hides it
 ```
+
+`cli` names a program that Kvero runs on this computer, so it needs your approval: Kvero shows the
+program and asks before it runs for the first time, and again when the setting names another one.
+Without the setting, `az` on `PATH` runs without a question. The approval is kept in
+`trusted-scripts` (see [File locations](#file-locations)), like those of
+[pre-connect scripts](scripts.md#trust-prompts-and-mcp). MCP tabs never ask: they fail until you
+have opened a connection that needs `az` in the window and approved it.
+
+To share profiles between machines, put only `connections.toml` in the synced folder (it can be a
+symbolic link there), not the whole config folder: `settings.toml` is for this machine, and anyone
+who can change it can name a program in it.
 
 `[azure]` here and the `[azure.<cloud>]` tables of `connections.toml` are not the same: this one
 holds how Kvero runs on this machine, those hold the Azure view's settings, which a synced
@@ -387,19 +449,25 @@ platforms.
 | Purpose | Linux | Windows |
 | --- | --- | --- |
 | Config (`connections.toml`, `settings.toml`, `colors.toml`) | `~/.config/kvero/` | `%APPDATA%\kvero\` |
-| State (`history.db`, `session`, `trusted-host-keys`, `trusted-scripts`) | `~/.local/state/kvero/` | `%LOCALAPPDATA%\kvero\state\` |
+| State (`history.db`, `session`, `trusted-host-keys`, `trusted-scripts`, `mcp-agreed.toml`, `credential-targets`) | `~/.local/state/kvero/` | `%LOCALAPPDATA%\kvero\state\` |
 | Cache | `~/.cache/kvero/` | `%LOCALAPPDATA%\kvero\cache\` |
 | Runtime (Local scratch DB, MCP control socket) | `$XDG_RUNTIME_DIR/kvero/` (fallback `~/.cache/kvero/run/`) | `%LOCALAPPDATA%\kvero\run\` |
 
 State files:
-- `history.db`: query history (retained for 180 days, up to 64 MB)
+- `history.db`: query history (retained for 180 days, up to 64 MB). Passwords, keys, and tokens in
+  a statement, its comments, and its error are replaced by `'***'`. Where Kvero cannot tell which
+  value is the password, it hides every string of the statement.
 - `session`: open tabs (SQL text, connection, cursor position, file path), last export settings, and
   the paths of the last 20 files opened or saved (the **Open** dialog lists the latest eight that
   are still there)
 - `trusted-host-keys`: hostnames, fingerprints, and trust dates for SSH host keys saved via Kvero
   (if missing or corrupted, only the dates are lost)
 - `trusted-scripts`: approved pre-connect scripts per connection or SSH profile (see
-  [`scripts.md`](scripts.md))
+  [`scripts.md`](scripts.md)), and the approved Azure CLI of [`settings.toml`](#settingstoml)
+- `mcp-agreed.toml`: how far you agreed to open each connection to MCP clients (see
+  [`mcp.md`](mcp.md#when-connectionstoml-changes-outside-kvero))
+- `credential-targets`: which server each saved password and login was given for (see
+  [When a login goes to another server](#when-a-login-goes-to-another-server)); it holds no password
 - `azure/global.json`: the Azure view's last listing, so its rows and connections are there at the
   next start (see [`azure.md`](azure.md))
 - Runtime files (including the **Local** scratch database) are removed on exit.

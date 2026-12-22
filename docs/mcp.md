@@ -21,10 +21,32 @@ open Kvero window (if the window is not running, tool calls return an error).
 Because an AI client with shell access could bypass Kvero and read database credentials directly
 (via CLI database tools, SSH, the Azure CLI, credential directories `~/.azure`, `~/.azd`,
 `~/.Azure`, and `.IdentityService`, the keyring, clipboard, or query history), those paths must be
-blocked in the client's own sandbox settings:
+blocked in the client's own sandbox settings. So must writing to Kvero's config folder:
+`connections.toml` holds the `mcp` level and the environment of each connection, and a client that can
+edit it could give itself more.
 
 - `kvero mcp --print-config` prints the Claude Code registration command along with recommended
-  sandbox settings to block those paths (it never modifies client config itself).
+  settings to block those paths (it never modifies client config itself). Kvero's config, state, and
+  runtime folders are closed to both reading and writing, in the permission rules and in the sandbox.
+  If the config folder, or a file in it, is a link (into a synced folder or a dotfiles repository),
+  its real location is closed too. For example:
+
+  ```json
+  {
+    "permissions": {
+      "deny": ["Read(//home/me/.config/kvero/**)", "Edit(//home/me/.config/kvero/**)"]
+    },
+    "sandbox": {
+      "filesystem": {
+        "denyRead": ["//home/me/.config/kvero"],
+        "denyWrite": ["//home/me/.config/kvero"]
+      }
+    }
+  }
+  ```
+
+  Print and merge the settings again after moving the folder, and once if you set Claude Code up with
+  a Kvero version that did not close the config folder yet.
 - `kvero mcp --check-sandbox` (run from inside the client's shell) checks each path and reports
   whether it is `blocked` or `reachable`.
 - `kvero --exec` also refuses to run when `CLAUDECODE` is set, preventing query output from landing
@@ -51,6 +73,38 @@ form (next to the environment selector) or from a group's context menu:
 | `schema` | `list_connections`, `describe` (tables, columns, keys, indexes, row estimates), `check_sql` (prepares a single statement without running it), `propose` (opens SQL in a background tab with the client's note at the top, marked unread until opened) |
 | `run` | Everything in `schema`, plus `explain` and `run` (both require user approval) |
 
+`describe` and `check_sql` need no approval, but they may have to connect first: they use the
+connection's schema session, as the schema tree does. Such a connect can ask you what any connect can:
+a password or passphrase, an unknown SSH host key, outdated TLS, or whether a
+[script](scripts.md#trust-prompts-and-mcp) may run. The dialog then starts with "Raised by a request
+of an MCP client, not by you", followed by the client's name and project as on the approval card.
+Cancel it if you did not expect it: the request then fails.
+
+### When `connections.toml` changes outside Kvero
+
+Any program that can write to `connections.toml` could raise a connection's `mcp` level, so Kvero does
+not take such a change over silently. When the file was changed outside Kvero and would now let an MCP
+client do more, Kvero opens one dialog that names each connection and what changes:
+
+- a higher `mcp` level, also one that comes from the Azure view's `[azure.global]` tables
+- `env = "prod"` replaced or removed on a connection that is open to MCP (every run on `prod` needs
+  your approval, and it never offers to allow further runs)
+- a new connection that has an `mcp` level
+
+Until you choose **Allow**, the stricter of the old and the new settings holds for all MCP requests,
+and such a connection keeps its `prod` marking in Kvero. **Keep as before** leaves the file as it is
+and is not asked again until the file changes what it opens. To allow a connection later, open its
+form, set **MCP** (and the environment), and save. What you set in Kvero's own forms and menus needs no
+confirmation, and a change that closes something applies at once.
+
+This also covers edits made while Kvero was closed: `mcp-agreed.toml` in the state folder records the
+levels you agreed to (connection IDs, levels, and `prod` markings; for the Azure view the IDs and
+hosts of its tables). The first start of a version that keeps this record takes over the file's settings
+as they are.
+
+Only the level and the environment are checked this way. A changed target or account of a connection
+is taken over without a question; it ends the grants you gave for that connection.
+
 ## Approval workflow
 
 When an MCP client requests `run` or `explain`, Kvero shows a badge in the status bar (and sends a
@@ -61,6 +115,11 @@ the approval card, which shows:
 - Syntax-highlighted SQL with numbered statements
 - The client's note, plus the query planner estimate for `run`
 
+The SQL comes first. Long SQL and a long note show a few rows each and say how many there are; `↑`,
+`↓` and the mouse wheel scroll through them. In a small window the card itself scrolls and opens on
+the SQL, the reason field and the switches. A note may have 1000 characters: a request with a longer
+one, or with invisible or reordering characters in its note, is refused.
+
 From the card you can:
 - **Run** the request as written
 - **Edit** it in the connection's MCP tab (pressing `Ctrl+Enter` submits the entire editor; a bar
@@ -70,7 +129,8 @@ From the card you can:
 The approval card never pops open automatically, and its buttons stay disabled for 1 second after
 appearing or regaining window focus to prevent accidental confirmation. Use `Tab` to move through
 the reason field, switches, and buttons, `PageUp`/`PageDown` to cycle through queued requests, and
-`Esc` to close the card while leaving the request pending.
+`Esc` to close the card while leaving the request pending. A switch that is scrolled out of view does
+not react to a key: the key brings it into view first.
 
 On `dev` and `staging` connections, the card offers an option to allow read-only runs for the
 remainder of the client session or for 15 minutes (rate-limited to 60 runs per minute). On `prod`
@@ -96,7 +156,11 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
   `SHOWPLAN` for `explain`).
 - MCP tabs never prompt to approve pre-connect scripts; if a connection or its SSH profile uses a
   `before` script that has not been approved yet, the MCP connect fails until you open and approve
-  it once in Kvero (see [`scripts.md`](scripts.md)).
+  it once in Kvero (see [`scripts.md`](scripts.md)). The same holds for an Azure CLI named in
+  `settings.toml` (see [`configuration.md`](configuration.md#settingstoml)).
+- Nor do they prompt when a login goes to another server than it was given for (see
+  [`configuration.md`](configuration.md#when-a-login-goes-to-another-server)): the MCP connect fails
+  until you open the connection once in Kvero.
 
 You see the full result rows in the grid, while the MCP client receives only:
 - Column names and types

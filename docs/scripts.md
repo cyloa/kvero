@@ -95,9 +95,20 @@ Because `connections.toml` is reloaded automatically and may live in a synced fo
 confirmation before running a script for a connection or SSH profile for the first time, and asks
 again if the script's `run` command or arguments change.
 
+The question shows the whole command: a long one wraps and scrolls (`↑` `↓` or the wheel). Characters
+that would not show in it or in a name (control characters, text direction overrides, zero-width and
+unusual spaces) are spelled out, such as `\u{202e}`. Read all of it before you choose **Run**.
+
 Approvals are stored per connection/profile in `trusted-scripts` (under Kvero's state directory; see
 [`configuration.md`](configuration.md#file-locations)). Only the command and argument list are
 hashed, not the target script file's contents, so editing your script does not re-trigger prompts.
+The Azure CLI that `settings.toml` can name is approved the same way (see
+[`configuration.md`](configuration.md#settingstoml)).
 
-MCP tabs never prompt interactively and refuse to run unapproved scripts. Open the connection once
-in Kvero to approve the script before using it via MCP.
+MCP tabs (the client's `run` and `explain`) never ask about a script and refuse to run an unapproved
+one. Open the connection once in Kvero to approve the script before using it via MCP.
+
+A client's `describe` and `check_sql` use the connection's schema session, as the schema tree and
+completion do. If that session is not open yet, the request connects it, and Kvero may ask you whether
+the script may run. The dialog then says first that a request of an MCP client raised the question,
+with the client's name. **Don't run** fails the request.

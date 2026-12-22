@@ -40,10 +40,9 @@ pub use picker::*;
 pub use pump::*;
 pub use script::*;
 
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use kvero::connections::Connections;
@@ -61,7 +60,7 @@ use kvero::tab::QueryTab;
 use kvero::viewer::CellViewer;
 use kvero_core::config::{ConnectionsFile, Settings};
 use kvero_core::secrets::Secrets;
-use kvero_engine::{Command, Engine, EngineOptions, Event, PinInfo};
+use kvero_engine::{Command, Delivery, Engine, EngineOptions, Event, PinInfo, Split};
 use kvero_ui::canvas::{Canvas, Rect};
 use kvero_ui::text::Text;
 use kvero_ui::theme::Theme;
@@ -109,6 +108,44 @@ impl EngineLink for Shared {
     }
 }
 
+/// Where a real engine's core thread stops after an event while a test holds it
+/// ([`Rig::hold_engine`]): the engine calls its wake on that thread.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    turned: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    shut: bool,
+    /// The core thread stands at the gate.
+    reached: bool,
+}
+
+impl Gate {
+    /// The engine's wake: goes by an open gate, waits at a shut one.
+    fn pass(&self) {
+        let mut s = self.state.lock().unwrap();
+        while s.shut {
+            s.reached = true;
+            self.turned.notify_all();
+            s = self.turned.wait(s).unwrap();
+        }
+        s.reached = false;
+    }
+}
+
+/// The engine stands still until this goes.
+pub struct EngineHold(Arc<Gate>);
+
+impl Drop for EngineHold {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().shut = false;
+        self.0.turned.notify_all();
+    }
+}
+
 /// Sets up what the engine holds before the app starts: given the rig's folder, the engine and
 /// its events.
 type Prepare = Box<dyn FnOnce(&Path, &Engine, &Receiver<Event>)>;
@@ -119,6 +156,7 @@ pub struct Rig {
     app: AppState,
     events: Option<Receiver<Event>>,
     engine: Option<Arc<Engine>>,
+    gate: Arc<Gate>,
     pub host: MemoryHost,
     /// The app's secrets: in memory, shared with the engine as in the binary.
     pub secrets: Arc<Secrets>,
@@ -139,54 +177,6 @@ pub struct Rig {
     pub buf: Vec<u32>,
     /// The rig's folder; shared with the app's next run on it.
     pub dir: Arc<tempfile::TempDir>,
-    /// Last, so the engine has stopped before a test that runs [`alone`] may start.
-    _share: Share,
-}
-
-/// Every rig holds this shared while it lives. A test whose timing the others would disturb
-/// takes it [`alone`]: it waits for the rigs under way to end, and no other starts meanwhile.
-static RIGS: RwLock<()> = RwLock::new(());
-
-thread_local! {
-    /// The shares this thread's test holds, its rigs' or its own [`alone`]: a second rig of the
-    /// same test takes none, so it never waits for a test queued behind its first.
-    static SHARES: Cell<u32> = const { Cell::new(0) };
-}
-
-/// A rig's share of the process: a hold on [`RIGS`] for the test's first rig.
-struct Share {
-    _held: Option<RwLockReadGuard<'static, ()>>,
-}
-
-impl Share {
-    fn take() -> Share {
-        let first = SHARES.with(|s| s.replace(s.get() + 1)) == 0;
-        Share { _held: first.then(|| RIGS.read().unwrap_or_else(|p| p.into_inner())) }
-    }
-}
-
-impl Drop for Share {
-    fn drop(&mut self) {
-        SHARES.with(|s| s.set(s.get() - 1));
-    }
-}
-
-/// The process for the calling test alone until the guard goes; take it before the rig.
-pub struct Alone {
-    _held: RwLockWriteGuard<'static, ()>,
-}
-
-/// Makes the calling test the only one with a rig until the guard is dropped (see [`RIGS`]).
-pub fn alone() -> Alone {
-    let g = RIGS.write().unwrap_or_else(|p| p.into_inner());
-    SHARES.with(|s| s.set(s.get() + 1));
-    Alone { _held: g }
-}
-
-impl Drop for Alone {
-    fn drop(&mut self) {
-        SHARES.with(|s| s.set(s.get() - 1));
-    }
 }
 
 /// How a [`Rig`] starts: its folder and config file, the settings, the theme and scale, the
@@ -295,6 +285,15 @@ impl Builder {
         let mut eo = EngineOptions::isolated(dir.path());
         eo.settings = self.settings.clone();
         eo.secrets = secrets.clone();
+        // A fake CLI of the test's own runs as if the user had let it before.
+        if let (Some(cli), Some(record)) = (&eo.settings.azure_cli, &eo.trusted_scripts)
+            && Path::new(cli).exists()
+        {
+            kvero_engine::testing::allow_azure_cli(record, cli);
+        }
+        let gate = Arc::new(Gate::default());
+        let at_gate = gate.clone();
+        eo.wake = Arc::new(move || at_gate.pass());
         let text = std::fs::read_to_string(connections_path(dir.path())).unwrap_or_default();
         if let Ok(file) = ConnectionsFile::parse(&text) {
             eo.connections = file.connections().to_vec();
@@ -306,7 +305,9 @@ impl Builder {
         }
         let engine = Arc::new(engine);
         let link = Box::new(Shared(engine.clone()));
-        Some(self.rig(dir, secrets, link, ui_text, Recorder::default(), Some((engine, events))))
+        let mut r = self.rig(dir, secrets, link, ui_text, Recorder::default(), Some((engine, events)));
+        r.gate = gate;
+        Some(r)
     }
 
     /// The app on a recorder instead of an engine: the test plays the engine's events, with
@@ -352,6 +353,7 @@ impl Builder {
             app,
             events,
             engine,
+            gate: Arc::default(),
             host: MemoryHost::default(),
             secrets,
             rec,
@@ -364,7 +366,6 @@ impl Builder {
             h: 0,
             buf: Vec::new(),
             dir,
-            _share: Share::take(),
         };
         r.size(self.window.0, self.window.1, self.scale);
         if let Some(project) = self.mcp {
@@ -414,6 +415,23 @@ impl Rig {
         let now = self.now();
         self.app.window_focus(&mut self.host, true, now);
         self.draw();
+    }
+
+    /// Stops the real engine until the hold goes: what the app sends meanwhile waits in order,
+    /// and the engine takes all of it before anything it does for the first of it. For a test
+    /// of two commands that must reach the engine together.
+    pub fn hold_engine(&self) -> EngineHold {
+        let engine = self.engine.as_ref().expect("a rig on a real engine");
+        self.gate.state.lock().unwrap().shut = true;
+        // A run for a tab there is none of is refused at once, which the app takes no notice of:
+        // an event, so the core thread comes to the gate.
+        let (delivery, split) = (Delivery::Grid, Split::Batches);
+        engine.send(Command::Run { tab: u64::MAX, run: u64::MAX, sql: String::new(), delivery, split, range: None, history: false });
+        let s = self.gate.state.lock().unwrap();
+        let (s, late) = self.gate.turned.wait_timeout_while(s, T, |s| !s.reached).unwrap();
+        assert!(!late.timed_out(), "the engine comes to the gate");
+        drop(s);
+        EngineHold(self.gate.clone())
     }
 
     // The clock ---------------------------------------------------------------------------------
@@ -968,6 +986,11 @@ pub fn history_path(dir: &Path) -> PathBuf {
     dir.join("state").join("history.db")
 }
 
+/// The record of what the user agreed an MCP client may do.
+pub fn agreed_path(dir: &Path) -> PathBuf {
+    dir.join("state").join("mcp-agreed.toml")
+}
+
 /// The app's options on the rig's folder: the config, the state and the history are all there,
 /// no `ssh_config` is read, and file prompts start there.
 fn options(dir: &Path, settings: Settings, theme: Theme, problems: Vec<FileProblems>, secrets: Arc<Secrets>) -> Options {
@@ -982,6 +1005,7 @@ fn options(dir: &Path, settings: Settings, theme: Theme, problems: Vec<FileProbl
         history: Some(history_path(dir)),
         session: Some(dir.join("state").join("session")),
         azure: Some(dir.join("state").join("azure")),
+        agreed: Some(agreed_path(dir)),
         base_dir: dir.to_path_buf(),
     }
 }

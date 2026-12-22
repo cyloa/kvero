@@ -563,6 +563,30 @@ fn a_values_table_takes_the_targets_form() {
     );
 }
 
+/// The type of PostgreSQL's cast is a name the server sent. The names its results give go in as
+/// they are; anything that is more than a name would be SQL of the server's in what the user
+/// runs, so the column takes its family's cast instead.
+#[test]
+fn a_values_table_casts_to_whole_type_names_only() {
+    let cast = |type_name: &str| {
+        let cols = vec![Column::new("c", type_name, ColumnKind::Text)];
+        let t = values_table(Dialect::of(sql::Dialect::Postgres), &cols, &[vec![Cell::Text("x")]]).unwrap();
+        t.strip_prefix("(VALUES\n  ('x'::").and_then(|t| t.strip_suffix(")\n) AS u (c)")).unwrap().to_string()
+    };
+    for name in [
+        "int4),(pg_sleep(9)", "int4)", "int4(", "int4()", "int4(1", "int4(1))", "int4(1)(2)", "int4(1,2,3)", "int4(,1)", "int4(1,)", "int4(a)", "f(g(1))",
+        "int4,1", "numeric(5,-1)", "int4 ", "int4;", "int4--", "int4(1\n,2)", "4int", "(4)", "", "Mood", "\"Mood\"", "app.mood", "größe", "oid 16400",
+    ] {
+        assert_eq!(cast(name), "text", "{name:?}");
+    }
+    for name in [
+        "int4", "_int4", "bpchar(4)", "varchar(20)", "_varchar", "numeric", "numeric(10,2)", "numeric(10, 2)", "time(3)", "timestamp(3)", "timestamptz(0)",
+        "bit(8)", "varbit(8)", "inet", "tstzrange", "int4multirange", "mood", "citext", "a_domain_2",
+    ] {
+        assert_eq!(cast(name), name);
+    }
+}
+
 #[test]
 fn a_values_table_writes_per_column_and_refuses_what_its_column_cannot_hold() {
     // An untyped column (a SQLite expression) by its first value: a number column stays numbers.

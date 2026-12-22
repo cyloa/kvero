@@ -582,7 +582,12 @@ pub fn last_refresh(rec: &Recorder) -> u64 {
         .expect("a refresh was sent")
 }
 
-/// The commands sent so far whose debug form starts with `kind`, in that form.
+/// The commands sent so far whose debug form starts with `kind`, in that form; one sent for an
+/// MCP client's request as the command it is, without the client.
 pub fn commands(rec: &Recorder, kind: &str) -> Vec<String> {
-    rec.0.lock().unwrap().iter().map(|c| format!("{c:?}")).filter(|c| c.starts_with(kind)).collect()
+    let shown = |c: &Command| match c {
+        Command::ForClient { command, .. } => format!("{command:?}"),
+        c => format!("{c:?}"),
+    };
+    rec.0.lock().unwrap().iter().map(shown).filter(|c| c.starts_with(kind)).collect()
 }
