@@ -223,7 +223,8 @@ A `DELETE` or `UPDATE` without a `WHERE` asks before it runs, on every connectio
 question names the table and says that every row of it goes or changes; where something else may
 limit the statement (a join, `USING`, `TOP`, `LIMIT`), it says only that there is no `WHERE`. In a
 batch, it gives the statement's number and marks its lines. A `WHERE` inside a subquery does not
-count, and a selection that leaves the `WHERE` out asks too.
+count, nor does one in a MySQL version comment (`/*!80000 WHERE … */`), which an older server skips.
+A selection that leaves the `WHERE` out asks too.
 
 On a connection with `env = "prod"`, everything but a plain read asks. The steps around a careful
 change do not, as they change nothing: `BEGIN` (`START TRANSACTION`, `BEGIN TRAN`), `SAVEPOINT`

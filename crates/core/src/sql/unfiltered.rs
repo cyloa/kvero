@@ -11,6 +11,10 @@
 //! rule, and the words in `FOR UPDATE`, `ON DELETE CASCADE`, `ON CONFLICT DO UPDATE`, a `MERGE` or
 //! T-SQL's `UPDATE STATISTICS`.
 //!
+//! A server runs the content of a MySQL version comment (`/*!80000 … */`, MariaDB's `/*M!… */`) or
+//! skips it, by its own version, which is not known here. So a statement with such comments is
+//! read both ways ([`other_readings`]), and one that any server would run without a `WHERE` counts.
+//!
 //! Known gap, as Protect's ([`super::protect`]): SQL the server is handed in a string (T-SQL's
 //! `EXEC ('…')`, a prepared statement) and what a routine it calls does are not seen.
 
@@ -50,7 +54,18 @@ pub(crate) fn unfiltered(script: &Script) -> Vec<Unfiltered> {
     while let Some(s) = open.pop() {
         let held = s.held();
         if held.is_empty() {
-            statement(script.dialect(), s.code(), &mut out);
+            let mut found = Vec::new();
+            statement(script.dialect(), s.code(), &mut found);
+            let readings = other_readings(&s);
+            for toks in &readings {
+                statement(script.dialect(), CodeBuf::new(script.src(), toks).code(), &mut found);
+            }
+            if !readings.is_empty() {
+                // One found in several readings is told once, and as every row where one says so.
+                found.sort_by_key(|u| (u.range.start, !u.every_row));
+                found.dedup_by_key(|u| u.range.start);
+            }
+            out.append(&mut found);
         } else {
             open.extend(held);
         }
@@ -62,6 +77,42 @@ pub(crate) fn unfiltered(script: &Script) -> Vec<Unfiltered> {
     }
     out.sort_by_key(|u| u.range.start);
     out
+}
+
+/// The tokens of a MySQL statement as the servers read it that skip the content of some of its
+/// version comments: of all of them, then of all but those that ask for the oldest server, and so
+/// on; [`Stmt::code`] has the content of all. MariaDB's own comments, which MySQL skips whatever
+/// they ask for, count as the newest. None for a statement without such comments, or without a
+/// `DELETE` or `UPDATE`.
+fn other_readings(s: &Stmt) -> Vec<Vec<Token>> {
+    /// More versions than a statement asks for, so that a made-up one is not read without end.
+    const MOST: usize = 8;
+    let src = s.script().src();
+    if s.script().dialect() != Dialect::Mysql || !s.tokens().iter().any(|t| t.is_word(src, &["DELETE", "UPDATE"])) {
+        return Vec::new();
+    }
+    // Each token of the code, with what the version comment it stands in asks for.
+    let mut inside = None;
+    let mut toks = Vec::new();
+    let mut asked = Vec::new();
+    for t in s.all_tokens() {
+        if t.kind == TokenKind::BlockComment {
+            let text = t.text(src);
+            let opens = text.strip_prefix("/*!").map(|v| (false, v)).or_else(|| text.strip_prefix("/*M!").map(|v| (true, v)));
+            if inside.is_some() && text == "*/" {
+                inside = None;
+            } else if let (None, Some((mariadb, version))) = (inside, opens) {
+                inside = Some((mariadb, version.parse().unwrap_or(0u64)));
+                asked.extend(inside);
+            }
+        } else if !t.kind.is_trivia() {
+            toks.push((inside, *t));
+        }
+    }
+    asked.sort_unstable();
+    asked.dedup();
+    asked.truncate(MOST);
+    asked.into_iter().map(|skipped| toks.iter().filter(|(c, _)| c.is_none_or(|c| c < skipped)).map(|(_, t)| *t).collect()).collect()
 }
 
 /// Whether a `SET ROWCOUNT` of anything but 0, which lifts the limit, is among `toks`.
@@ -346,6 +397,42 @@ mod tests {
             (Mysql, "/*!50000 DELETE FROM t */", &["DELETE t: every row"]),
             (Postgres, "DELETE FROM t WHERE x = 'open", &[]),
         ]);
+    }
+
+    /// MySQL and MariaDB skip the content of a version comment that asks for a newer server, so a
+    /// `WHERE` or a `LIMIT` in one may not count, and nor may one in a comment that asks for a
+    /// newer server than the comment the statement is in.
+    #[test]
+    fn a_where_that_a_server_may_skip() {
+        check(&[
+            (Mysql, "DELETE FROM t /*!99999 WHERE id = 1 */", &["DELETE t: every row"]),
+            (Mysql, "DELETE FROM t /*!99999 WHERE id = 1 */;", &["DELETE t: every row"]),
+            (Mysql, "DELETE FROM t /*M!110000 WHERE id = 1 */", &["DELETE t: every row"]),
+            (Mysql, "UPDATE t SET a = 1 /*!80000 WHERE id = 1 */ LIMIT 5", &["UPDATE t"]),
+            (Mysql, "DELETE FROM t /*!80000 LIMIT 5 */", &["DELETE t: every row"]),
+            (Mysql, "DELETE FROM t /*!80000 WHERE id = 1 /* the first */ AND n = 2 */", &["DELETE t: every row"]),
+            (Mysql, "DELETE FROM t /*!80000 WHERE id = 1", &["DELETE t: every row"]),
+            (Mysql, "/*!50000 DELETE FROM t */ /*!80000 WHERE id = 1 */", &["DELETE t: every row"]),
+            (Mysql, "/*!50000 DELETE FROM t */ /*M! WHERE id = 1 */", &["DELETE t: every row"]),
+            (Mysql, "SELECT 1; DELETE FROM t /*!80000 WHERE a = 1 */; DELETE FROM u /*!80000 USE INDEX (i) */ WHERE a = 1", &["DELETE t: every row"]),
+            // With a `WHERE` of its own in every reading.
+            (Mysql, "DELETE /*!40001 QUICK */ FROM t WHERE id = 1 /*!80000 AND n = 2 */", &[]),
+            (Mysql, "DELETE FROM t /*!80000 PARTITION (p) */ WHERE id = 1", &[]),
+            (Mysql, "/*!80000 DELETE FROM t WHERE id = 1 */", &[]),
+            (Mysql, "/*!80000 DELETE FROM t */ /*!50000 WHERE id = 1 */", &[]),
+            // What `mysqldump` writes: a trigger, whose body runs later, and settings.
+            (
+                Mysql,
+                "DELIMITER ;;\n/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER r AFTER INSERT ON t FOR EACH ROW BEGIN\n  \
+                 DELETE FROM u;\nEND */;;\nDELIMITER ;\n/*!40101 SET NAMES utf8mb4 */;",
+                &[],
+            ),
+        ]);
+        // As many versions as fit: read a few times, not once for each.
+        let sql = format!("DELETE FROM t {}", (10_000..60_000).map(|v| format!("/*!{v} , a */")).collect::<String>());
+        let started = std::time::Instant::now();
+        assert_eq!(found(Mysql, &sql), ["DELETE t: every row"]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     /// Behind a `WITH`: the statement it leads to, and in PostgreSQL the expressions that change
