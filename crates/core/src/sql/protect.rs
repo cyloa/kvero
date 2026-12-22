@@ -29,6 +29,12 @@ const WRITE_WORDS: &[&str] = &[
     "UPSERT",
 ];
 
+/// The same in T-SQL, which has no `CALL`, `COPY`, `LOCK` and `UPSERT` and takes them as names
+/// (`SELECT 1 AS copy`); for the ODBC escape `{call p}` see [`odbc_call`]. A `MERGE` is a join's
+/// hint too (`a INNER MERGE JOIN b`): where it is a statement is asked with all the others
+/// ([`tsql::holds_other_statement`]).
+const MSSQL_WRITE_WORDS: &[&str] = &["ALTER", "CREATE", "DELETE", "DROP", "EXEC", "EXECUTE", "GRANT", "INSERT", "INTO", "REVOKE", "TRUNCATE", "UPDATE"];
+
 /// MSSQL table hints that take or keep locks a plain read does not (`WITH (UPDLOCK, HOLDLOCK)`).
 const MSSQL_LOCK_HINTS: &[&str] = &["HOLDLOCK", "REPEATABLEREAD", "SERIALIZABLE", "TABLOCK", "TABLOCKX", "UPDLOCK", "XLOCK"];
 
@@ -446,13 +452,22 @@ fn body_is_read(dialect: Dialect, src: &str, toks: &[Token]) -> bool {
 /// No write word, no locking clause, no side-effect function anywhere in the statement, and in
 /// MSSQL no statement other than a query inside it and no locking hint.
 fn reads_only(dialect: Dialect, src: &str, toks: &[Token]) -> bool {
-    if toks.iter().any(|t| t.is_word(src, WRITE_WORDS)) {
+    let words = if dialect == Dialect::Mssql { MSSQL_WRITE_WORDS } else { WRITE_WORDS };
+    if toks.iter().any(|t| t.is_word(src, words)) {
         return false;
     }
-    if dialect == Dialect::Mssql && tsql::holds_other_statement(src, toks) {
+    if dialect == Dialect::Mssql && (tsql::holds_other_statement(src, toks) || odbc_call(src, toks)) {
         return false;
     }
     !sets_off_effects(dialect, src, toks)
+}
+
+/// Whether an ODBC escape in `toks` runs a procedure (`{call p}`, `{? = call p}`). SQL Server
+/// itself refuses it, but a driver may turn it into an `EXEC` before.
+fn odbc_call(src: &str, toks: &[Token]) -> bool {
+    let c = Code::new(src, toks);
+    let opens = |i: usize| i > 0 && c.op(i - 1, "{");
+    (0..toks.len()).any(|i| c.word(i, &["CALL"]) && (opens(i) || (i > 1 && c.op(i - 1, "=") && opens(i - 2))))
 }
 
 /// What a statement does to the server even when it is only planned: a function with side
@@ -469,7 +484,7 @@ fn sets_off_effects(dialect: Dialect, src: &str, toks: &[Token]) -> bool {
         if t.is_word(src, &["FOR"]) && c.word(i + 1, &["UPDATE", "SHARE", "NO", "KEY"]) {
             return true;
         }
-        if t.is_word(src, &["LOCK"]) && c.word(i + 1, &["IN"]) {
+        if t.is_word(src, &["LOCK"]) && c.word(i + 1, &["IN"]) && c.word(i + 2, &["SHARE"]) {
             return true;
         }
         // `NEXT VALUE FOR seq` (MSSQL, MariaDB) moves the sequence on.

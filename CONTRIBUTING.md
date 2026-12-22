@@ -9,6 +9,7 @@ cargo test -p kvero-engine --features legacy-tls --test mssql outdated_tls -- --
 cargo test -p kvero-engine --test mcp_servers -- --ignored      # the MCP tools per engine, needs Docker
 cargo test -p kvero-engine --test azure_logs -- --ignored       # Azure Monitor Logs through SSH, needs Docker
 cargo test -p kvero-engine --test upload_servers -- --ignored --test-threads=2  # uploads and the VALUES copy per server, needs Docker
+cargo test -p kvero-core --test tsql_ranges -- --ignored --test-threads=2  # how T-SQL is cut, against SQL Server, needs Docker
 cargo test -p kvero-core --test kql_kustainer -- --ignored      # KQL columns against Kustainer, needs Docker (3.5 GB image)
 cargo test -p kvero-core --test kql_kustainer_mcp -- --ignored  # what the MCP client's KQL checks refuse, against Kustainer
 cargo run --release -p kvero --example measure               # start-up time and memory, offscreen
@@ -17,10 +18,16 @@ cargo run --release -p kvero --example measure               # start-up time and
 The snapshots go to `$KVERO_SNAPSHOT_DIR` (default `$TMPDIR/kvero-app-snapshots`). Tests that
 need Docker start their own `kvero-test-…` containers and remove them. No test uses your own
 connections, keys, agent or keyring: each brings a SQLite file in a temporary folder or its own
-containers. `KVERO_TEST_MSSQL_IMAGE` runs them against another version of SQL Server
-(`mcr.microsoft.com/mssql/server:2017-latest`). `CLAUDE.md` holds the rules for working on the
-code. The design notes and plans that some comments cite (`PLAN.md`, `PLAN-APPINSIGHTS.md` and the
-like) are kept outside this repository.
+containers.
+
+`KVERO_TEST_MSSQL_IMAGE` names another image of SQL Server
+(`mcr.microsoft.com/mssql/server:2017-latest`) for the tests that start the shared test servers'
+SQL Server and for `tsql_ranges`, which use 2022 without it. The SQL Server with outdated TLS stays
+on 2022, and the other databases have no such variable. A change to how T-SQL is cut into
+statements needs `tsql_ranges` on 2017, 2019, 2022 and 2025: the versions differ in syntax.
+
+`CLAUDE.md` holds the rules for working on the code. The design notes and plans that some comments
+cite (`PLAN.md`, `PLAN-APPINSIGHTS.md` and the like) are kept outside this repository.
 
 ## Third-party licenses
 
