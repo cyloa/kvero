@@ -1,7 +1,8 @@
 # Configuration
 
 All configuration files are plain TOML and can be edited by hand. Kvero reloads `connections.toml`
-automatically when the window regains focus after the file changes.
+automatically when the window regains focus after the file changes. Only a change that would let an MCP
+client do more waits for your confirmation (see [`mcp.md`](mcp.md#when-connectionstoml-changes-outside-kvero)).
 
 Problems in `connections.toml`, `settings.toml` and `colors.toml` show in the window when Kvero
 starts or reads the file again: a notice names the file and the first problem, and **Messages**
@@ -387,7 +388,7 @@ platforms.
 | Purpose | Linux | Windows |
 | --- | --- | --- |
 | Config (`connections.toml`, `settings.toml`, `colors.toml`) | `~/.config/kvero/` | `%APPDATA%\kvero\` |
-| State (`history.db`, `session`, `trusted-host-keys`, `trusted-scripts`) | `~/.local/state/kvero/` | `%LOCALAPPDATA%\kvero\state\` |
+| State (`history.db`, `session`, `trusted-host-keys`, `trusted-scripts`, `mcp-agreed.toml`) | `~/.local/state/kvero/` | `%LOCALAPPDATA%\kvero\state\` |
 | Cache | `~/.cache/kvero/` | `%LOCALAPPDATA%\kvero\cache\` |
 | Runtime (Local scratch DB, MCP control socket) | `$XDG_RUNTIME_DIR/kvero/` (fallback `~/.cache/kvero/run/`) | `%LOCALAPPDATA%\kvero\run\` |
 
@@ -400,6 +401,8 @@ State files:
   (if missing or corrupted, only the dates are lost)
 - `trusted-scripts`: approved pre-connect scripts per connection or SSH profile (see
   [`scripts.md`](scripts.md))
+- `mcp-agreed.toml`: how far you agreed to open each connection to MCP clients (see
+  [`mcp.md`](mcp.md#when-connectionstoml-changes-outside-kvero))
 - `azure/global.json`: the Azure view's last listing, so its rows and connections are there at the
   next start (see [`azure.md`](azure.md))
 - Runtime files (including the **Local** scratch database) are removed on exit.

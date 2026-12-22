@@ -980,6 +980,11 @@ pub fn history_path(dir: &Path) -> PathBuf {
     dir.join("state").join("history.db")
 }
 
+/// The record of what the user agreed an MCP client may do.
+pub fn agreed_path(dir: &Path) -> PathBuf {
+    dir.join("state").join("mcp-agreed.toml")
+}
+
 /// The app's options on the rig's folder: the config, the state and the history are all there,
 /// no `ssh_config` is read, and file prompts start there.
 fn options(dir: &Path, settings: Settings, theme: Theme, problems: Vec<FileProblems>, secrets: Arc<Secrets>) -> Options {
@@ -994,6 +999,7 @@ fn options(dir: &Path, settings: Settings, theme: Theme, problems: Vec<FileProbl
         history: Some(history_path(dir)),
         session: Some(dir.join("state").join("session")),
         azure: Some(dir.join("state").join("azure")),
+        agreed: Some(agreed_path(dir)),
         base_dir: dir.to_path_buf(),
     }
 }

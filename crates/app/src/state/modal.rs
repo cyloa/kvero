@@ -52,6 +52,11 @@ pub enum Confirm {
         run: RunText,
     },
     DeleteConnection(String),
+    /// What `connections.toml`, changed outside Kvero, would let an MCP client do. `state`: the
+    /// file the question is about ([`crate::connections::Connections::opening_state`]).
+    OpenToMcp {
+        state: String,
+    },
     DropPin(String),
     /// Closing a tab whose text differs from its file. `given_up`: the user chose already to roll
     /// back the transaction it has open, so that is not asked again.
@@ -285,6 +290,7 @@ impl Modal {
         match self {
             Modal::Card(c) => c.card.arm(at),
             Modal::Safety { card, .. } => card.arm(at),
+            Modal::Confirm { dialog, what: Confirm::OpenToMcp { .. } } => dialog.form.arm(at),
             _ => {}
         }
     }
@@ -294,6 +300,7 @@ impl Modal {
         match self {
             Modal::Card(c) => c.card.arming_at(now),
             Modal::Safety { card, .. } => card.arming_at(now),
+            Modal::Confirm { dialog, .. } => dialog.form.arming_at(now),
             _ => None,
         }
     }
@@ -303,6 +310,7 @@ impl Modal {
         match self {
             Modal::Card(c) => c.card.armed_since_drawn(now),
             Modal::Safety { card, .. } => card.armed_since_drawn(now),
+            Modal::Confirm { dialog, .. } => dialog.form.armed_since_drawn(now),
             _ => false,
         }
     }
@@ -540,6 +548,9 @@ impl AppState {
             Modal::Pin(p) => p.handle(&mut ui, host, input).then(|_| Then::PinGo),
             Modal::Confirm { dialog, what } if saves(dialog, input) => Then::Confirmed(what.clone(), Choice::Save),
             Modal::Confirm { dialog, what } => match dialog.handle(&mut ui, host, input) {
+                // A question that arms may come up as the window gets the focus: the click that
+                // brought it to the front does not close it unread.
+                Reply::Action(FormAction::Cancel) if !dialog.form.armed(now) => Then::Redraw(false),
                 Reply::Action(FormAction::Pressed(Choice::Cancel) | FormAction::Cancel) => Then::NotConfirmed(what.clone()),
                 Reply::Action(FormAction::Pressed(c)) => {
                     // A question that asks for a value takes what its field holds.
@@ -644,6 +655,9 @@ impl AppState {
             Then::Confirmed(what, choice) => self.confirmed(host, what, choice, now),
             Then::NotConfirmed(what) => {
                 self.pop_modal(host);
+                if let Confirm::OpenToMcp { .. } = what {
+                    self.opening_declined(now);
+                }
                 // Not loading the rest: the sort or filter that waited is given up, its own
                 // result's only. A result gone stale gave up what waited as it went.
                 if let Confirm::LoadRest { tab, result } = what
@@ -723,6 +737,7 @@ impl AppState {
                 self.send_run(tab, run);
             }
             Confirm::DeleteConnection(id) => self.delete_connection(host, &id, now),
+            Confirm::OpenToMcp { .. } => self.opening_allowed(host, now),
             Confirm::DropPin(name) => self.send(Command::DropPin { name }),
             Confirm::CloseTab { tab, given_up } if choice == Choice::Save => self.save_and_close(host, tab, CloseAfter { given_up }, now),
             Confirm::CloseTab { tab, .. } => self.close_tab(host, tab),

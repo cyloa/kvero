@@ -73,6 +73,31 @@ form (next to the environment selector) or from a group's context menu:
 | `schema` | `list_connections`, `describe` (tables, columns, keys, indexes, row estimates), `check_sql` (prepares a single statement without running it), `propose` (opens SQL in a background tab with the client's note at the top, marked unread until opened) |
 | `run` | Everything in `schema`, plus `explain` and `run` (both require user approval) |
 
+### When `connections.toml` changes outside Kvero
+
+Any program that can write to `connections.toml` could raise a connection's `mcp` level, so Kvero does
+not take such a change over silently. When the file was changed outside Kvero and would now let an MCP
+client do more, Kvero opens one dialog that names each connection and what changes:
+
+- a higher `mcp` level, also one that comes from the Azure view's `[azure.global]` tables
+- `env = "prod"` replaced or removed on a connection that is open to MCP (every run on `prod` needs
+  your approval, and it never offers to allow further runs)
+- a new connection that has an `mcp` level
+
+Until you choose **Allow**, the stricter of the old and the new settings holds for all MCP requests,
+and such a connection keeps its `prod` marking in Kvero. **Keep as before** leaves the file as it is
+and is not asked again until the file changes what it opens. To allow a connection later, open its
+form, set **MCP** (and the environment), and save. What you set in Kvero's own forms and menus needs no
+confirmation, and a change that closes something applies at once.
+
+This also covers edits made while Kvero was closed: `mcp-agreed.toml` in the state folder records the
+levels you agreed to (connection IDs, levels, and `prod` markings; for the Azure view the IDs and
+hosts of its tables). The first start of a version that keeps this record takes over the file's settings
+as they are.
+
+Only the level and the environment are checked this way. A changed target or account of a connection
+is taken over without a question; it ends the grants you gave for that connection.
+
 ## Approval workflow
 
 When an MCP client requests `run` or `explain`, Kvero shows a badge in the status bar (and sends a

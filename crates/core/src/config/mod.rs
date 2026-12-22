@@ -15,9 +15,11 @@
 //! - `endpoint`: where an HTTPS API is ([`HttpsEndpoint`]), read the same for a profile's
 //!   `endpoint` and the engine's HTTPS client, and the hosts an endpoint may name.
 //! - `settings`: [`Settings`].
+//! - `agreed`: what the user agreed an MCP client may do ([`Agreed`]), beside what the file says.
 //! - `azure`: the Azure view's `[azure.<cloud>]` tables, the listing of what the Azure CLI is
 //!   signed in to, and the connections built from it.
 
+mod agreed;
 pub mod azure;
 mod connections;
 mod endpoint;
@@ -31,6 +33,7 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::DocumentMut;
 
+pub use agreed::{Agreed, Opening};
 pub use connections::{ConnectionsFile, connect_check};
 pub use endpoint::{Authority, AuthorityError, EndpointError, HttpsEndpoint, azure_monitor_hosts, endpoint_problem, resource_graph_base, valid_endpoint};
 pub use model::{

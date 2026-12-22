@@ -403,6 +403,12 @@ fn edit_profile(r: &mut Rig, id: &str, edit: impl Fn(&str) -> String) {
     r.window_focus_at(true, r.now());
 }
 
+/// Allows what an [`edit_profile`] opened to the client: a higher level, or no prod any more.
+fn allow_opening(r: &mut Rig) {
+    r.wait_armed();
+    r.confirm_with("Allow");
+}
+
 /// A grant is gone for good once its profile could have none, or was closed to runs: back on
 /// dev and open again, a run gets a card.
 #[test]
@@ -412,6 +418,7 @@ fn a_grant_does_not_come_back_with_the_profile() {
         grant_dev(&mut r);
         edit_profile(&mut r, "dev", |t| t.replacen(was, then, 1));
         edit_profile(&mut r, "dev", |t| t.replacen(then, was, 1));
+        allow_opening(&mut r);
         let c = r.request(Request::Run { connection: "Shop dev".into(), sql: "SELECT id FROM orders".into(), note: String::new(), timespan: None });
         r.settle(Duration::from_millis(300));
         assert!(r.answer_to(c).is_none() && r.mcp_queued().contains(&c), "{then}, and back");
@@ -489,6 +496,7 @@ fn a_session_opened_on_prod_gets_no_grants() {
     r.press("Run");
     assert_eq!(r.answer(c)["statements"][0]["result_sets"][0]["more_rows"], true);
     edit_profile(&mut r, "prod", |t| t.replacen("shop.sqlite\"", "./shop.sqlite\"", 1).replacen("env = \"prod\"", "env = \"dev\"", 1));
+    allow_opening(&mut r);
     let tab = r.tabs().iter().find(|t| t.is_mcp() && t.connection().id == "prod").expect("the MCP tab");
     assert!(tab.pending_profile().is_some() && tab.is_protected(), "the paused result keeps the session opened on prod");
 

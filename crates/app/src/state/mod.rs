@@ -135,6 +135,8 @@ pub struct Options {
     pub session: Option<PathBuf>,
     /// The folder the Azure view keeps its listing of each cloud in; None keeps none.
     pub azure: Option<PathBuf>,
+    /// The record of what the user agreed an MCP client may do; None keeps it for this session.
+    pub agreed: Option<PathBuf>,
     /// Where relative paths in the file prompt start until a file is opened or saved: the
     /// folder the app was started in.
     pub base_dir: PathBuf,
@@ -285,6 +287,9 @@ impl AppState {
     /// the most recently used connection (or the first, or Local), without connecting.
     pub fn new(opts: Options, text: Text, link: Box<dyn EngineLink>) -> AppState {
         let mut conns = Connections::load(opts.connections, opts.recent, opts.ssh_config);
+        if let Some(record) = opts.agreed {
+            conns.remember_agreed(record);
+        }
         // The listed connections from the cache, before the first `SetConfig` and the restore:
         // the engine answers an id it does not know with `OpenFailed`. Every one is built until
         // the restored tabs say which they use.
@@ -419,7 +424,8 @@ impl AppState {
             if focused {
                 s.modals.arm_cards(now);
             }
-            focused && s.check_config(host, now)
+            let read = focused && s.check_config(host, now);
+            s.ask_about_opening(host, now) || read
         })
     }
 
@@ -564,13 +570,16 @@ impl AppState {
                 s.note(format!("Could not copy: {e}"), true, now);
                 redraw = true;
             }
-            redraw
+            s.ask_about_opening(host, now) || redraw
         })
     }
 
     /// An event from the engine. Whether a new frame is wanted.
     pub fn engine_event(&mut self, host: &mut dyn Host, ev: Event, now: Instant) -> bool {
-        self.turn(host, |s, host| s.event(host, &ev, now))
+        self.turn(host, |s, host| {
+            let redraw = s.event(host, &ev, now);
+            s.ask_about_opening(host, now) || redraw
+        })
     }
 
     /// An event from the engine, each arm doing all of its work, the MCP hub's part included.

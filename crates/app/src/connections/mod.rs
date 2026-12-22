@@ -5,6 +5,7 @@
 //! "Test", the SSH profile form, and the list of Azure Monitor Logs targets its "Find…" opens.
 
 mod conn_form;
+mod held;
 mod prod_word;
 mod script_form;
 mod ssh_form;
@@ -16,7 +17,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 
 use kvero_core::config::azure::{self, AzAccounts, AzConn, Built, Listing, PartAnswer, Stamp};
-use kvero_core::config::{Cloud, Connection, ConnectionsFile, Problem, Reach, Severity};
+use kvero_core::config::{Agreed, Cloud, Connection, ConnectionsFile, Problem, Reach, Severity};
 use kvero_engine::{LOCAL_CONNECTION_ID, local_connection};
 use kvero_ssh::SshConfig;
 use kvero_ui::theme::Theme;
@@ -122,7 +123,8 @@ pub struct Connections {
     /// Where each cloud's listing is kept (`azure/<cloud>.json` of the state folder); None keeps
     /// none.
     azure_dir: Option<PathBuf>,
-    /// The profiles and the built connections, in that order: what the engine gets.
+    /// The profiles and the built connections, in that order: what the engine gets. Neither is
+    /// open to an MCP client further than the user agreed to (`held`).
     all: Vec<Connection>,
     /// Each id's place in `all`.
     index: HashMap<String, usize>,
@@ -130,6 +132,15 @@ pub struct Connections {
     /// its resource ([`AzConn::saved_as`]): its cloud's place in `azure` and its own there.
     listed: HashMap<String, (usize, usize)>,
     saved: HashMap<String, (usize, usize)>,
+    /// What the user agreed an MCP client may do; `None` until the file was read once.
+    agreed: Option<Agreed>,
+    /// Where that is kept; None keeps it for this session only.
+    record: Option<PathBuf>,
+    /// What the file opens beyond it, in the profiles and in the listed connections.
+    held: Vec<held::Held>,
+    held_listed: Vec<held::Held>,
+    /// The file as far as it opens something ([`Agreed::state_of`]).
+    state: String,
     /// A test's fake Azure Monitor Logs server and its CA, which the built connections of that
     /// engine reach instead of Azure. Only a test sets it ([`Connections::reach_azure_at`]); no
     /// file can.
@@ -155,6 +166,11 @@ impl Connections {
             index: HashMap::new(),
             listed: HashMap::new(),
             saved: HashMap::new(),
+            agreed: None,
+            record: None,
+            held: Vec::new(),
+            held_listed: Vec::new(),
+            state: String::new(),
             #[cfg(feature = "testing")]
             test_endpoint: None,
         };
@@ -176,6 +192,7 @@ impl Connections {
             Ok(f) => {
                 self.file = f;
                 self.load_error = None;
+                self.recall_agreed();
                 self.follow_file();
                 if self.file.needs_save() {
                     let _ = self.save();
@@ -234,8 +251,13 @@ impl Connections {
         let mut draft = self.file.clone();
         let out = change(&mut draft).map_err(EditError::Refused)?;
         self.write(&mut draft).map_err(EditError::Unsaved)?;
+        let answered = self.opening_answered();
         self.file = draft;
         self.follow_file();
+        // What the file still opens is what the user has declined, less what this set.
+        if answered {
+            self.decline_file();
+        }
         Ok(out)
     }
 
@@ -255,10 +277,10 @@ impl Connections {
         Ok(())
     }
 
-    /// The file's profiles: what the Connections view, the forms, a group's MCP menu and the
-    /// upload's targets take.
+    /// The file's profiles, held to what the user agreed an MCP client may do: what the
+    /// Connections view, the forms, a group's MCP menu and the upload's targets take.
     pub fn profiles(&self) -> &[Connection] {
-        self.file.connections()
+        &self.all[..self.file.connections().len()]
     }
 
     /// The profiles and the connections the Azure view built, Local not among them: what the
@@ -339,6 +361,7 @@ impl Connections {
     /// cache, one no longer set up goes with its connections. The built ones are not built
     /// again here: [`Connections::build_azure`] follows, when the tabs say which ids they use.
     fn follow_file(&mut self) {
+        self.follow_agreed();
         let clouds: Vec<Cloud> = self.file.azure_clouds().iter().map(|c| c.cloud).collect();
         self.azure.retain(|a| clouds.contains(&a.listing.cloud));
         for cloud in clouds {
@@ -371,6 +394,7 @@ impl Connections {
                 }
             }
         }
+        self.hold_listed(&reserved, used);
         self.merge();
     }
 
@@ -385,6 +409,7 @@ impl Connections {
     fn merge(&mut self) {
         self.all.clear();
         self.all.extend(self.file.connections().iter().cloned());
+        self.hold_profiles();
         for a in &self.azure {
             self.all.extend(a.built.conns.iter().filter(|c| c.built).map(|c| c.conn.clone()));
         }
