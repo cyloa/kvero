@@ -21,10 +21,32 @@ open Kvero window (if the window is not running, tool calls return an error).
 Because an AI client with shell access could bypass Kvero and read database credentials directly
 (via CLI database tools, SSH, the Azure CLI, credential directories `~/.azure`, `~/.azd`,
 `~/.Azure`, and `.IdentityService`, the keyring, clipboard, or query history), those paths must be
-blocked in the client's own sandbox settings:
+blocked in the client's own sandbox settings. So must writing to Kvero's config folder:
+`connections.toml` holds the `mcp` level and the environment of each connection, and a client that can
+edit it could give itself more.
 
 - `kvero mcp --print-config` prints the Claude Code registration command along with recommended
-  sandbox settings to block those paths (it never modifies client config itself).
+  settings to block those paths (it never modifies client config itself). Kvero's config, state, and
+  runtime folders are closed to both reading and writing, in the permission rules and in the sandbox.
+  If the config folder, or a file in it, is a link (into a synced folder or a dotfiles repository),
+  its real location is closed too. For example:
+
+  ```json
+  {
+    "permissions": {
+      "deny": ["Read(//home/me/.config/kvero/**)", "Edit(//home/me/.config/kvero/**)"]
+    },
+    "sandbox": {
+      "filesystem": {
+        "denyRead": ["//home/me/.config/kvero"],
+        "denyWrite": ["//home/me/.config/kvero"]
+      }
+    }
+  }
+  ```
+
+  Print and merge the settings again after moving the folder, and once if you set Claude Code up with
+  a Kvero version that did not close the config folder yet.
 - `kvero mcp --check-sandbox` (run from inside the client's shell) checks each path and reports
   whether it is `blocked` or `reachable`.
 - `kvero --exec` also refuses to run when `CLAUDECODE` is set, preventing query output from landing
