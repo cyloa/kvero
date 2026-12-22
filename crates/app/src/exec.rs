@@ -15,6 +15,7 @@
 //! the model's context.
 
 use std::io::{self, BufWriter, IsTerminal, Read, Write};
+use std::path::Path;
 use std::sync::Arc;
 
 use kvero_core::config::{Connection, ConnectionsFile, Settings};
@@ -72,7 +73,7 @@ fn print_error(t: &mut dyn Console, e: &DbError, sql: &str, c: Option<&Connectio
     say(t, &error_text(e, sql, c));
 }
 
-/// A message of the server's, after what it is unless it only tells.
+/// A message from the server, with "warning: " or "error: " before it when it is one.
 fn print_message(t: &mut dyn Console, message: &Message) {
     let prefix = match message.level {
         MessageLevel::Info => "",
@@ -188,6 +189,23 @@ fn ask(kind: &PromptKind, t: &mut dyn Console) -> Answer {
     }
 }
 
+/// The settings in the file at `path`, or the defaults when it cannot be read, which is said.
+/// From here on no core dump is written, unless `[debug] crash_dumps` allows it: the passwords
+/// read next and the rows are in this process's memory, as they are in the window's.
+fn load_settings(path: &Path, t: &mut dyn Console) -> Settings {
+    let settings = match Settings::load(path) {
+        Ok((settings, _)) => settings,
+        Err(e) => {
+            say(t, &format!("warning: {e}; using default settings"));
+            Settings::default()
+        }
+    };
+    if !settings.crash_dumps {
+        kvero_platform::process::set_non_dumpable();
+    }
+    settings
+}
+
 pub fn main(args: &[String]) -> i32 {
     // Claude Code sets CLAUDECODE in every command it runs. `--exec` prints rows, which would
     // land in the model's context: its way to the data is the MCP tools (PLAN-MCP section 8).
@@ -223,13 +241,7 @@ pub fn main(args: &[String]) -> i32 {
     for p in file.problems() {
         say(t, &format!("warning: {p}"));
     }
-    let settings = match Settings::load(&Settings::default_path()) {
-        Ok((settings, _)) => settings,
-        Err(e) => {
-            say(t, &format!("warning: {e}; using default settings"));
-            Settings::default()
-        }
-    };
+    let settings = load_settings(&Settings::default_path(), t);
     // The id first, then the name as written, then the one name that matches ignoring case. The
     // MCP side takes the name before the id (`AppState::mcp_connection`), since its client is
     // only ever shown names. Here the id is what the user is told to type when names collide,
@@ -396,6 +408,44 @@ mod tests {
         assert!(error.starts_with("error") && error.ends_with("cannot connect"), "{error}");
         assert_eq!(advice, "Nothing listens on that port: check the port, and that the server runs.");
         assert!(!error_text(&DbError::new(Stage::Query, "no such column"), "SELECT x", c).contains('\n'));
+    }
+
+    /// Once the settings are read, which is before any password is, a crash writes no core dump:
+    /// with a file that says nothing of it, one that cannot be read, and none at all. A file that
+    /// allows dumps leaves them on. Each in a child of its own, as the flag is the process's.
+    #[test]
+    fn a_crash_dumps_no_password_unless_allowed() {
+        const CASE: &str = "KVERO_TEST_EXEC_SETTINGS";
+        if let Some(path) = std::env::var_os(CASE) {
+            let mut t = Told(String::new());
+            let settings = load_settings(Path::new(&path), &mut t);
+            if !kvero_testkit::skip_under_wine("Wine's WerGetFlags is a stub that gives back none of what WerSetFlags set") {
+                assert_eq!(kvero_platform::process::is_dumpable(), Some(settings.crash_dumps));
+            }
+            print!("allowed: {}, said: {}", settings.crash_dumps, t.0);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text, allowed) in [
+            ("plain", Some("[ui]\n"), false),
+            ("allowed", Some("[debug]\ncrash_dumps = true\n"), true),
+            ("broken", Some("[debug"), false),
+            ("none", None, false),
+        ] {
+            let path = dir.path().join(name);
+            if let Some(text) = text {
+                std::fs::write(&path, text).unwrap();
+            }
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "exec::tests::a_crash_dumps_no_password_unless_allowed", "--nocapture"])
+                .env(CASE, &path)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{name}: {said}{}", String::from_utf8_lossy(&out.stderr));
+            assert!(said.contains(&format!("allowed: {allowed}")), "{name}: {said}");
+            assert_eq!(said.contains("using default settings"), name == "broken", "{name}: {said}");
+        }
     }
 
     /// Nothing a question says acts on the terminal, turns the text around or hides in it,

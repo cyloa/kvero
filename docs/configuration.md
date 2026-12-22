@@ -344,7 +344,7 @@ paused_timeout_minutes = 10     # cancel paused results after N minutes (0 to 1,
 keepalive_seconds = 30          # keepalive interval in seconds (0 to 3,600; 0 disables keepalives)
 
 [debug]
-crash_dumps = false             # set true to allow core dumps (note: memory holds rows and passwords)
+crash_dumps = false             # set true to allow core dumps of the window and --exec (note: memory holds rows and passwords)
 
 [azure]
 cli = "~/.local/bin/az"         # path to Azure CLI for entra-cli logins and the Azure view (defaults to `az` on PATH)
