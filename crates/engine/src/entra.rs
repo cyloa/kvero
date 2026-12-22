@@ -35,6 +35,7 @@ use serde_json::Value;
 use zeroize::Zeroize;
 
 use crate::prompt::{Answer, PromptKind};
+use crate::script::{CliTrust, Word};
 use crate::session::ConnectCtx;
 
 /// What a token is asked for: the service it is for (`az account get-access-token --resource`),
@@ -218,11 +219,14 @@ fn token_error(message: impl Into<String>) -> DbError {
 }
 
 /// The Azure CLI that Entra logins run: the path the settings give, else `az` on `PATH`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct AzCli {
     program: PathBuf,
-    /// Whether the path came from the settings, which the message for a missing `az` names.
+    /// Whether the path came from the settings, which the message for a missing `az` names. Such
+    /// a program runs only once the user let it ([`AzCli::allowed`]).
     configured: bool,
+    /// The user's word on it.
+    trust: CliTrust,
     /// How long it may take: [`AZ_TIMEOUT`], shorter in tests.
     timeout: Duration,
     /// Where the folders of the clouds other than global Azure are
@@ -230,16 +234,42 @@ pub(crate) struct AzCli {
     clouds: PathBuf,
 }
 
+/// That the Azure CLI may run ([`AzCli::allowed`]): each of its runs takes one.
+#[derive(Clone, Copy)]
+pub(crate) struct Allowed(());
+
 impl AzCli {
-    /// The CLI of the setting `[azure] cli` (`~` allowed); empty or `None` looks on `PATH`. The
-    /// clouds other than global Azure get their folders in `clouds`.
-    pub(crate) fn new(setting: Option<&str>, clouds: PathBuf) -> AzCli {
+    /// The CLI of the setting `[azure] cli` (`~` allowed), which runs once the user let it by
+    /// `trust`; empty or `None` looks on `PATH`. The clouds other than global Azure get their
+    /// folders in `clouds`.
+    pub(crate) fn new(setting: Option<&str>, clouds: PathBuf, trust: CliTrust) -> AzCli {
         let (program, configured) = match setting.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => (kvero_platform::paths::expand_tilde(p), true),
             // On Windows `az` is a batch file, which a bare name does not find.
             None => (kvero_platform::process::script_command("az"), false),
         };
-        AzCli { program, configured, timeout: AZ_TIMEOUT, clouds }
+        AzCli { program, configured, trust, timeout: AZ_TIMEOUT, clouds }
+    }
+
+    /// Whether `az` may run: the one on `PATH` always, the one the settings name once the user
+    /// let it, which this may ask ([`CliTrust`]). One that is not there is told as missing, not
+    /// asked about.
+    pub(crate) async fn allowed(&self) -> Result<Allowed, DbError> {
+        if !self.configured {
+            return Ok(Allowed(()));
+        }
+        if self.program.is_absolute() && matches!(self.program.try_exists(), Ok(false)) {
+            return Err(self.not_started(&std::io::ErrorKind::NotFound.into()));
+        }
+        match self.trust.word(&self.program.to_string_lossy()).await {
+            Word::Run => Ok(Allowed(())),
+            Word::DontRun => {
+                Err(token_error(format!("the Azure CLI at {} (the setting [azure] cli in settings.toml) was not allowed to run", self.program.display())))
+            }
+            Word::NotAsked => Err(token_error(
+                "the Azure CLI that settings.toml names ([azure] cli) has not been allowed to run yet: open the connection in Kvero once to allow it",
+            )),
+        }
     }
 
     /// The folder `az` keeps its configuration and sign-in in for `resource`'s cloud, when that
@@ -268,14 +298,14 @@ impl AzCli {
     /// `az`'s default subscription).
     #[cfg(test)]
     pub(crate) async fn token(&self, resource: Resource, tenant: Option<&str>) -> Result<Token, DbError> {
-        self.token_for(resource, tenant, None).await
+        self.token_for(self.allowed().await?, resource, tenant, None).await
     }
 
     /// A fresh token for `resource` from `az`, asked by `subscription` when given, which brings
     /// the account `az` keeps for it and its tenant; else by `tenant`, which `az` answers for
     /// the account of its default subscription; else for the tenant of that subscription. `az`
     /// takes one of `--subscription` and `--tenant`, never both.
-    pub(crate) async fn token_for(&self, resource: Resource, tenant: Option<&str>, subscription: Option<&str>) -> Result<Token, DbError> {
+    async fn token_for(&self, allowed: Allowed, resource: Resource, tenant: Option<&str>, subscription: Option<&str>) -> Result<Token, DbError> {
         if let Some(s) = subscription
             && !valid_guid(s)
         {
@@ -295,7 +325,7 @@ impl AzCli {
             (None, None) => {}
         }
         let shown = format!("az account get-access-token --resource {}", resource.url);
-        let stdout = self.run(&args, resource, tenant, &shown).await?;
+        let stdout = self.run(allowed, &args, resource, tenant, &shown).await?;
         answer(&stdout)
     }
 
@@ -303,14 +333,14 @@ impl AzCli {
     /// which reads `az`'s own profile file and needs no network. Signed out, it prints `[]`.
     pub(crate) async fn accounts(&self, cloud: Cloud) -> Result<kvero_core::config::azure::AzAccounts, DbError> {
         let resource = Resource::resource_manager(cloud);
-        let stdout = self.run(&["account", "list", "--output", "json"], resource, None, "az account list").await?;
+        let stdout = self.run(self.allowed().await?, &["account", "list", "--output", "json"], resource, None, "az account list").await?;
         crate::azure_view::read_accounts(&stdout, cloud)
     }
 
     /// Runs `az` with `args` for `resource`'s cloud: a fixed argument list, no terminal, the
     /// time limit, the process group ended on a cancel; its stdout on success, else the error
     /// its stderr picks. `shown` is the command a message tells the user to run in a terminal.
-    async fn run(&self, args: &[&str], resource: Resource, tenant: Option<&str>, shown: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, DbError> {
+    async fn run(&self, _: Allowed, args: &[&str], resource: Resource, tenant: Option<&str>, shown: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, DbError> {
         let mut cmd = std::process::Command::new(&self.program);
         cmd.args(args);
         let dir = self.config_dir(resource);
@@ -716,12 +746,15 @@ impl Entra {
     /// running it after the other. A new token is checked against `want` ([`Entra::check`])
     /// before it is kept, and kept unless it is the refused one.
     async fn run_az(&self, want: &TokenFor, key: &str) -> Result<Token, DbError> {
+        // Before the run that callers share: an MCP tab's, which may not ask the user, must not
+        // answer for a tab's that may.
+        let allowed = self.cli.allowed().await?;
         let tokens = &self.tokens;
         let run_key = want.run_key();
         let run = tokens.running.lock().unwrap().entry(run_key.clone()).or_default().clone();
         let answer = run
             .get_or_init(|| async {
-                let answer = self.cli.token_for(want.resource, want.tenant.as_deref(), want.subscription.as_deref()).await;
+                let answer = self.cli.token_for(allowed, want.resource, want.tenant.as_deref(), want.subscription.as_deref()).await;
                 let answer = answer.and_then(|t| self.check(&t, want).map(|()| t));
                 if let Ok(t) = &answer
                     && !tokens.was_refused(key, &t.secret)

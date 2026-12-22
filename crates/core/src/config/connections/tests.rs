@@ -904,7 +904,7 @@ auth = "entra-cli"
 tenant = "contoso.onmicrosoft.com"
 account = "ann@contoso.com"
 timespan = "query"
-endpoint = "https://127.0.0.1:8443/"
+endpoint = "https://api.loganalytics.io/"
 tls_ca = "~/ca.pem"
 ssh = "jump"
 
@@ -990,7 +990,7 @@ fn an_endpoint_names_only_azure_monitor_or_this_computer() {
         "https://127.7.8.9",
         "https://[::1]:8443",
     ] {
-        assert_eq!(endpoint_problem(good, Cloud::Global), None, "{good}");
+        assert_eq!(endpoint_problem(good, Cloud::Global, None), None, "{good}");
     }
     for bad in [
         "https://collector.example.net",
@@ -1002,7 +1002,8 @@ fn an_endpoint_names_only_azure_monitor_or_this_computer() {
         "https://[::ffff:127.0.0.1]",
         "https://0.0.0.0:8443",
     ] {
-        let why = endpoint_problem(bad, Cloud::Global).unwrap_or_else(|| panic!("{bad} passes: the token for https://api.loganalytics.io would be sent there"));
+        let why =
+            endpoint_problem(bad, Cloud::Global, None).unwrap_or_else(|| panic!("{bad} passes: the token for https://api.loganalytics.io would be sent there"));
         assert!(
             why.starts_with("the Azure CLI's token for Azure Monitor in Global Azure would be sent to ") && why.contains("api.loganalytics.azure.com"),
             "{bad}: {why}"
@@ -1010,7 +1011,7 @@ fn an_endpoint_names_only_azure_monitor_or_this_computer() {
     }
     for bad in ["https://localhost:port", "https://[::1]x", "https://[::1", "https://api.loganalytics.io:99999"] {
         assert_eq!(
-            endpoint_problem(bad, Cloud::Global).as_deref(),
+            endpoint_problem(bad, Cloud::Global, None).as_deref(),
             Some("not an https:// URL of a host (and a path), without a user, query or fragment"),
             "{bad}"
         );
@@ -1023,7 +1024,7 @@ fn an_endpoint_names_only_azure_monitor_or_this_computer() {
 #[test]
 fn an_endpoint_follows_the_profiles_cloud() {
     for good in ["https://api.loganalytics.azure.cn", "https://API.ApplicationInsights.azure.cn/v1", "https://localhost:8443", "https://[::1]:8443"] {
-        assert_eq!(endpoint_problem(good, Cloud::China), None, "{good}");
+        assert_eq!(endpoint_problem(good, Cloud::China, None), None, "{good}");
     }
     for bad in [
         "https://api.loganalytics.io",
@@ -1031,7 +1032,7 @@ fn an_endpoint_follows_the_profiles_cloud() {
         "https://api.loganalytics.azure.com",
         "https://api.loganalytics.azure.cn.example.net",
     ] {
-        let why = endpoint_problem(bad, Cloud::China).unwrap_or_else(|| panic!("{bad} passes in China"));
+        let why = endpoint_problem(bad, Cloud::China, None).unwrap_or_else(|| panic!("{bad} passes in China"));
         assert!(
             why.starts_with("the Azure CLI's token for Azure Monitor in Azure in China (21Vianet) would be sent to ")
                 && why.contains("only api.loganalytics.azure.cn, api.applicationinsights.azure.cn may be named"),
@@ -1039,16 +1040,59 @@ fn an_endpoint_follows_the_profiles_cloud() {
         );
     }
     assert!(
-        endpoint_problem("https://api.loganalytics.io", Cloud::China)
+        endpoint_problem("https://api.loganalytics.io", Cloud::China, None)
             .unwrap()
             .ends_with("; api.loganalytics.io is the API of Global Azure, which cloud = \"global\" chooses")
     );
     assert!(
-        endpoint_problem("https://api.applicationinsights.azure.cn", Cloud::Global)
+        endpoint_problem("https://api.applicationinsights.azure.cn", Cloud::Global, None)
             .unwrap()
             .ends_with("; api.applicationinsights.azure.cn is the API of Azure in China (21Vianet), which cloud = \"china\" chooses")
     );
-    assert!(!endpoint_problem("https://collector.example.net", Cloud::China).unwrap().contains("cloud ="), "no cloud reaches it");
+    assert!(!endpoint_problem("https://collector.example.net", Cloud::China, None).unwrap().contains("cloud ="), "no cloud reaches it");
+}
+
+/// Behind an SSH host `localhost` is that host's own, so the token must not go there: the
+/// reader leaves out a profile with `ssh` and an endpoint on this computer, the form does not
+/// save it, and a connect refuses it before a token is asked for. A query API's own host is
+/// reached through SSH as without.
+#[test]
+fn an_endpoint_on_this_computer_is_refused_behind_ssh() {
+    let guid = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+    let entry = |id: &str, endpoint: &str, ssh: &str| {
+        format!("[[connection]]\nid = \"{id}\"\nname = \"{id}\"\nengine = \"azure-logs\"\napp_id = \"{guid}\"\nendpoint = \"{endpoint}\"\n{ssh}\n")
+    };
+    let text = [
+        "[ssh.jump]\nhost = \"jump.example\"\n\n".to_string(),
+        entry("near", "https://localhost:8443", ""),
+        entry("name", "https://LOCALHOST:8443", "ssh = \"jump\""),
+        entry("v4", "https://127.7.8.9/azure", "ssh = \"jump\""),
+        entry("v6", "https://[::1]:8443", "ssh = \"jump\"\ncloud = \"china\""),
+        entry("api", "https://api.loganalytics.io", "ssh = \"jump\""),
+    ]
+    .concat();
+    let f = ConnectionsFile::parse(&text).unwrap();
+    assert_eq!(f.connections().iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["near", "api"]);
+    let why = |host: &str| {
+        format!(
+            "behind the SSH profile \"jump\", {host} is the SSH host's own, and what listens there would get the Azure CLI's token: \
+             leave the endpoint out, or connect without SSH"
+        )
+    };
+    let problems: Vec<String> = f.problems().iter().map(ToString::to_string).collect();
+    let of = |id: &str, host: &str| format!("connection \"{id}\", field \"endpoint\": {}", why(host));
+    assert_eq!(problems, [of("name", "localhost"), of("v4", "127.7.8.9"), of("v6", "::1")]);
+
+    let c = Connection { ssh: Some("jump".into()), ..f.connection("near").unwrap().clone() };
+    let refused: Vec<String> = f.validate_connection(&c).iter().map(ToString::to_string).collect();
+    assert_eq!(refused, [of("near", "localhost")], "the form says it at the field");
+    let mut edited = f.clone();
+    assert!(edited.update_connection(c.clone()).is_err(), "and does not save it");
+    let e = connect_check(&c).unwrap_err();
+    assert_eq!((e.stage, e.message), (Stage::Tcp, format!("the endpoint cannot be used: {}", why("localhost"))));
+    assert!(connect_check(f.connection("api").unwrap()).is_ok());
+    let elsewhere = endpoint_problem("https://collector.example.net", Cloud::Global, Some("jump")).unwrap();
+    assert!(!elsewhere.contains("this computer"), "not offered behind SSH: {elsewhere}");
 }
 
 /// `cloud` is read in Azure's words and the Azure CLI's, written only when it is not global
@@ -1175,9 +1219,9 @@ fn validate_connection_matches_read_connection_and_endpoint_syntax() {
     pg_zero_port.port = Some(0);
     assert!(f.add_connection(pg_zero_port).is_err());
     for bad in ["https://localhost:0", "https://localhost:+443", "https://[127.0.0.1]:8443", "https://[localhost]"] {
-        assert!(crate::config::endpoint_problem(bad, Cloud::Global).is_some(), "{bad}");
+        assert!(crate::config::endpoint_problem(bad, Cloud::Global, None).is_some(), "{bad}");
     }
-    assert!(crate::config::endpoint_problem("https://[::1]:8443", Cloud::Global).is_none());
+    assert!(crate::config::endpoint_problem("https://[::1]:8443", Cloud::Global, None).is_none());
 }
 
 const SCRIPT_EXAMPLE: &str = r#"[script.acme-firewall]

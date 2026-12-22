@@ -295,6 +295,12 @@ impl Builder {
         let mut eo = EngineOptions::isolated(dir.path());
         eo.settings = self.settings.clone();
         eo.secrets = secrets.clone();
+        // A fake CLI of the test's own runs as if the user had let it before.
+        if let (Some(cli), Some(record)) = (&eo.settings.azure_cli, &eo.trusted_scripts)
+            && Path::new(cli).exists()
+        {
+            kvero_engine::testing::allow_azure_cli(record, cli);
+        }
         let text = std::fs::read_to_string(connections_path(dir.path())).unwrap_or_default();
         if let Ok(file) = ConnectionsFile::parse(&text) {
             eo.connections = file.connections().to_vec();

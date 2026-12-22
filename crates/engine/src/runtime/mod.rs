@@ -78,8 +78,8 @@ pub struct EngineOptions {
     /// Variables set for every script on top of the app's environment; a test's own `HOME`
     /// and folders, so that no script it runs sees the user's.
     pub script_env: Vec<(String, std::ffi::OsString)>,
-    /// The record of the scripts the user let run (`trusted-scripts` in the state folder);
-    /// `None` keeps none, and asks about every script every time.
+    /// The record of the scripts the user let run, and of the Azure CLI the settings name
+    /// (`trusted-scripts` in the state folder); `None` keeps none, and asks every time.
     pub trusted_scripts: Option<PathBuf>,
     /// Where the Azure CLI keeps its configuration and sign-in for each cloud other than
     /// global Azure, a folder per cloud (`azure-cli` in the state folder), so that a sign-in to
@@ -106,6 +106,11 @@ pub struct EngineOptions {
     /// checked against: a test's fake server. Only a test sets it, and no file can.
     #[cfg(feature = "testing")]
     pub azure_base: Option<(String, Option<String>)>,
+    /// Lets the endpoint of an Azure Monitor Logs profile with `ssh` be `localhost`, which is
+    /// refused otherwise as the SSH host's own: a test's fake server behind the test's SSH
+    /// server. Only a test sets it, and no file can.
+    #[cfg(feature = "testing")]
+    pub endpoint_behind_ssh: bool,
 }
 
 impl EngineOptions {
@@ -131,6 +136,8 @@ impl EngineOptions {
             wake,
             #[cfg(feature = "testing")]
             azure_base: None,
+            #[cfg(feature = "testing")]
+            endpoint_behind_ssh: false,
         }
     }
 
@@ -166,6 +173,8 @@ impl EngineOptions {
             wake: Arc::new(|| {}),
             #[cfg(feature = "testing")]
             azure_base: None,
+            #[cfg(feature = "testing")]
+            endpoint_behind_ssh: false,
         }
     }
 }

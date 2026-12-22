@@ -124,9 +124,24 @@ pub(crate) struct ConnectCtx {
     /// What keeps the engine's requests to Azure Resource Graph within the account's quota,
     /// shared by "Find…" and the Azure view.
     pub graph: Arc<crate::azure_logs::graph::Limiter>,
+    /// An Azure Monitor Logs endpoint behind an SSH host may be `localhost`
+    /// ([`EngineOptions::endpoint_behind_ssh`](crate::EngineOptions::endpoint_behind_ssh)).
+    #[cfg(feature = "testing")]
+    pub endpoint_behind_ssh: bool,
 }
 
 impl ConnectCtx {
+    /// Whether a connect of `conn` may start at all ([`kvero_core::config::connect_check`]).
+    pub fn check(&self, conn: &Connection) -> Result<(), DbError> {
+        // A test's fake query API is behind the test's own SSH server: its endpoint is checked
+        // as that of a profile without `ssh`.
+        #[cfg(feature = "testing")]
+        if self.endpoint_behind_ssh && conn.engine == Engine::AzureLogs {
+            return kvero_core::config::connect_check(&Connection { ssh: None, ..conn.clone() });
+        }
+        kvero_core::config::connect_check(conn)
+    }
+
     /// The connection id what the connect is given or asked for (a password, a pasted token, a
     /// TLS choice) is kept under, and looked up by: none for a connection test with a typed
     /// password, which is the test's alone, nor for a connection without an id.
@@ -143,7 +158,7 @@ pub(crate) enum ConnectFor {
     #[default]
     Tab,
     /// An MCP tab's session: a script the user has not let run yet is refused, not asked about
-    /// (PLAN-CONNECT-SCRIPT section 7).
+    /// (PLAN-CONNECT-SCRIPT section 7), and so is the Azure CLI the settings name.
     Mcp,
     /// The connection form's test ([`Command::Test`](crate::Command::Test)). `saved` is the id
     /// the form's connection is saved under, which a script's trust is recorded for (`None` for
@@ -178,8 +193,8 @@ impl ConnectFor {
         self.is_test()
     }
 
-    /// Whether a script the user has not let run yet is asked about: not for an MCP tab, which
-    /// refuses it.
+    /// Whether a script the user has not let run yet is asked about, and the Azure CLI the
+    /// settings name: not for an MCP tab, which refuses them.
     pub fn asks_scripts(&self) -> bool {
         !matches!(self, ConnectFor::Mcp)
     }
@@ -406,7 +421,7 @@ impl DriverSession {
 /// connection, TLS, the login. A connect that fails where an allow list stops it runs the
 /// scripts concerned again and tries once more ([`crate::script::retry`]).
 pub(crate) async fn connect(ctx: &ConnectCtx, conn: &Connection, progress: &mut (dyn FnMut(Stage) + Send)) -> Result<DriverSession, DbError> {
-    kvero_core::config::connect_check(conn)?;
+    ctx.check(conn)?;
     let noted = crate::script::before(ctx, conn, progress).await?;
     let e = match open(ctx, conn, progress).await {
         Ok(s) => return Ok(s),

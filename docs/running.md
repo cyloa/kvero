@@ -32,8 +32,9 @@ Exit codes:
 `DELETE` or `UPDATE` without a `WHERE`, as the window does.
 
 Interactive prompts (passwords, SSH passphrases, pasted Entra ID tokens, unknown SSH host keys,
-legacy TLS confirmation, and unapproved pre-connect scripts) are asked on the terminal. Without a
-terminal, prompts are declined and the run fails. Press `Ctrl+C` to cancel a prompt.
+legacy TLS confirmation, unapproved pre-connect scripts, and an unapproved Azure CLI named in
+`settings.toml`) are asked on the terminal. Without a terminal, prompts are declined and the run
+fails. Press `Ctrl+C` to cancel a prompt.
 
 When an SSH server asks questions of its own (keyboard-interactive login), Kvero first says which
 server asks, and every line from it starts with `(user@host)`. A question without that is Kvero's.
@@ -59,7 +60,7 @@ the output, or run `start /wait /b kvero --exec ...` in `cmd` if you need the pr
 | `KVERO_KEYRING=off` | Disable system keyring access in both GUI and `--exec` modes |
 | `KVERO_GLOBAL_KNOWN_HOSTS` | `PATH`-style list of system `known_hosts` files (empty disables them; see [`ssh.md`](ssh.md)) |
 | `HTTPS_PROXY`, `NO_PROXY` | HTTP proxy settings for direct Azure Monitor Logs connections (read at startup) |
-| `SSL_CERT_FILE` | Additional PEM CA bundle checked when verifying database TLS certificates |
+| `SSL_CERT_FILE` | PEM file of the CA certificates to trust instead of the system's when a server's TLS certificate is checked; a connection's `tls_ca` replaces both (see [`configuration.md`](configuration.md#tls-modes-and-certificates)) |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR` | Override default config, state, cache, and runtime directories on both Linux and Windows (must be absolute paths) |
 
 For installation steps and Linux runtime dependencies, see [`install.md`](install.md).

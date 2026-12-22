@@ -363,6 +363,8 @@ fn asking(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> (ConnectCtx
             }
         }
     });
+    let script_runs = Arc::new(ScriptRuns::new(None, crate::runtime::script_env(dir), Some(dir.join("state").join("trusted-scripts"))));
+    let trust = CliTrust::new(script_runs.clone(), prompts.clone(), true);
     let ctx = ConnectCtx {
         ssh: SshManager::new(SshEnv::isolated(dir), SshOptions::default(), prompter),
         ssh_profiles: ssh,
@@ -373,13 +375,15 @@ fn asking(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> (ConnectCtx
         memory_budget: 1 << 20,
         entra: crate::entra::Entra {
             tokens: Arc::default(),
-            cli: crate::entra::AzCli::new(Some(&crate::runtime::no_azure_cli(dir)), dir.join("state").join("azure-cli")),
+            cli: crate::entra::AzCli::new(Some(&crate::runtime::no_azure_cli(dir)), dir.join("state").join("azure-cli"), trust),
         },
         proxy: Arc::new(crate::http::ProxyEnv::none()),
         scripts,
-        script_runs: Arc::new(ScriptRuns::new(None, crate::runtime::script_env(dir), Some(dir.join("state").join("trusted-scripts")))),
+        script_runs,
         script_scopes: Arc::default(),
         graph: Arc::default(),
+        #[cfg(feature = "testing")]
+        endpoint_behind_ssh: false,
     };
     (ctx, asked)
 }
@@ -846,4 +850,127 @@ async fn a_built_connection_is_let_run_where_its_script_was_set() {
     let profile = connection(Some("fw"), None);
     before(&ctx, &profile, &mut |_| {}).await.unwrap();
     assert_eq!(asked.questions().len(), 2);
+}
+
+/// A fake `az` at `path` that writes a line into the file `runs` beside it each time it runs, and
+/// answers with a token good for an hour.
+#[cfg(unix)]
+fn fake_az(path: &Path) -> String {
+    let body = "#!/bin/sh\necho run >> \"$(dirname \"$0\")/runs\"\necho '{\"accessToken\": \"t\", \"expires_on\": 99999999999}'\n";
+    std::fs::write(path, body).unwrap();
+    kvero_platform::process::make_executable(path).unwrap();
+    path.display().to_string()
+}
+
+/// `ctx` with `cli` as the setting `[azure] cli`, for what it connects for now.
+#[cfg(unix)]
+fn set_azure_cli(ctx: &mut ConnectCtx, dir: &Path, cli: Option<&str>) {
+    let trust = CliTrust::new(ctx.script_runs.clone(), ctx.prompts.clone(), ctx.purpose.asks_scripts());
+    ctx.entra.cli = crate::entra::AzCli::new(cli, dir.join("clouds"), trust);
+}
+
+/// A fresh token from the context's `az`. Asked again while the fake could not be started for
+/// "Text file busy": a child another test forked while it was written holds it for a moment.
+#[cfg(unix)]
+async fn fresh_token(ctx: &ConnectCtx) -> Result<(), DbError> {
+    let mut conn = Connection::new(Engine::Mssql);
+    conn.auth = kvero_core::config::DbAuth::EntraCli;
+    let want = crate::entra::TokenFor::of(&conn, crate::entra::Resource::SQL);
+    loop {
+        match ctx.entra.token(&want, true).await {
+            Err(e) if e.message.contains("Text file busy") => tokio::time::sleep(Duration::from_millis(20)).await,
+            r => return r.map(|_| ()),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn programs_asked(asked: &Asked) -> Vec<String> {
+    let program = |k: &PromptKind| match k {
+        PromptKind::RunAzureCli { program } => program.clone(),
+        k => panic!("{k:?}"),
+    };
+    asked.questions().iter().map(program).collect()
+}
+
+/// The program `[azure] cli` names runs once the user let it: asked the first time, also when
+/// several need it at once, kept, and asked again once the setting names another. The `az` on
+/// `PATH`, without the setting, is never asked about.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn the_azure_cli_of_the_settings_runs_once_the_user_lets_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, asked) = asking(dir.path(), Vec::new(), Vec::new());
+    let (az, other) = (fake_az(&dir.path().join("az")), fake_az(&dir.path().join("az-other")));
+    set_azure_cli(&mut ctx, dir.path(), Some(&az));
+    let (a, b) = tokio::join!(fresh_token(&ctx), ctx.entra.cli.accounts(kvero_core::config::Cloud::Global));
+    a.unwrap();
+    // The fake's answer is no list of subscriptions; that it ran is what counts.
+    assert!(b.unwrap_err().message.contains("list of subscriptions"));
+    assert_eq!(programs_asked(&asked), std::slice::from_ref(&az), "one question for both");
+    fresh_token(&ctx).await.unwrap();
+    assert_eq!(asked.questions().len(), 1, "kept: not asked again");
+    assert_eq!(lines(&dir.path().join("runs")).len(), 3);
+    let record = std::fs::read_to_string(dir.path().join("state").join("trusted-scripts")).unwrap();
+    assert_eq!(record, format!("setting azure.cli az {}\n", trust::digest(std::slice::from_ref(&az))));
+
+    set_azure_cli(&mut ctx, dir.path(), Some(&other));
+    fresh_token(&ctx).await.unwrap();
+    assert_eq!(programs_asked(&asked), [az.clone(), other], "another program: asked again");
+    set_azure_cli(&mut ctx, dir.path(), Some(&az));
+    fresh_token(&ctx).await.unwrap();
+    assert_eq!(asked.questions().len(), 3, "the first one took the other's place");
+
+    set_azure_cli(&mut ctx, dir.path(), None);
+    assert!(ctx.entra.cli.allowed().await.is_ok());
+    assert_eq!(asked.questions().len(), 3, "az on PATH is not asked about");
+}
+
+/// "Don't run" keeps the program from running, keeps nothing, and is asked again the next time.
+/// A program that is not there is told as missing, not asked about.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn an_azure_cli_the_user_does_not_let_run_gives_no_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, asked) = asking(dir.path(), Vec::new(), Vec::new());
+    let az = fake_az(&dir.path().join("az"));
+    set_azure_cli(&mut ctx, dir.path(), Some(&az));
+    asked.refuse.store(true, Ordering::Relaxed);
+    let e = fresh_token(&ctx).await.unwrap_err();
+    assert_eq!((e.stage, e.message), (Stage::Token, format!("the Azure CLI at {az} (the setting [azure] cli in settings.toml) was not allowed to run")));
+    assert!(lines(&dir.path().join("runs")).is_empty(), "it did not run");
+    assert!(!dir.path().join("state").join("trusted-scripts").exists(), "nothing kept");
+    asked.refuse.store(false, Ordering::Relaxed);
+    fresh_token(&ctx).await.unwrap();
+    assert_eq!(asked.questions().len(), 2, "asked again");
+
+    set_azure_cli(&mut ctx, dir.path(), Some(&dir.path().join("gone").display().to_string()));
+    let e = fresh_token(&ctx).await.unwrap_err();
+    assert!(e.message.starts_with("the Azure CLI was not found at "), "{}", e.message);
+    assert_eq!(asked.questions().len(), 2);
+}
+
+/// An MCP tab's connect asks nothing: the program the user has not let run is refused, and runs
+/// once the user let it for a tab. Its refusal is its own: a tab that needs the token at the
+/// same time asks the user and gets it.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn an_mcp_tab_does_not_ask_about_the_azure_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, asked) = asking(dir.path(), Vec::new(), Vec::new());
+    let az = fake_az(&dir.path().join("az"));
+    set_azure_cli(&mut ctx, dir.path(), Some(&az));
+    let mut mcp = ctx.clone();
+    mcp.purpose = ConnectFor::Mcp;
+    set_azure_cli(&mut mcp, dir.path(), Some(&az));
+    let refused = "the Azure CLI that settings.toml names ([azure] cli) has not been allowed to run yet: open the connection in Kvero once to allow it";
+    assert_eq!(fresh_token(&mcp).await.unwrap_err().message, refused);
+    assert!(asked.questions().is_empty() && lines(&dir.path().join("runs")).is_empty());
+
+    let (client, tab) = tokio::join!(fresh_token(&mcp), fresh_token(&ctx));
+    assert_eq!(client.unwrap_err().message, refused);
+    tab.unwrap();
+    assert_eq!(asked.questions().len(), 1);
+    fresh_token(&mcp).await.unwrap();
+    assert_eq!(asked.questions().len(), 1);
 }

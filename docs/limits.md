@@ -15,8 +15,10 @@
     no delegated credentials (no "double hop" to linked servers).
   - With `tls = "off"` and no SSH host, SQL Server encrypts only the login message itself, so the
     Windows login's later answer (the NTLM response) crosses the network unencrypted, where it
-    could be captured for an offline attack or a relay. Use another `tls` mode or an SSH host
-    with `auth = "windows"`.
+    could be captured for an offline attack or a relay. Use `tls = "verify"` with
+    `auth = "windows"`. `prefer` and `require` encrypt that response but do not check the server's
+    certificate, so someone in the network path who poses as the server still gets it. An SSH host
+    protects only the way to that host.
   - Entra ID auth uses the Azure CLI (`az`) or a pasted token only. Interactive browser login,
     device code flow, and built-in service principal auth are not supported (a service principal
     already signed into `az` works).

@@ -88,6 +88,32 @@ fn the_question_hides_nothing_of_the_command() {
     assert_eq!(r.modal::<PromptDialog>().focused_button(), Some("Don't run"));
 }
 
+/// The program `[azure] cli` in settings.toml names is asked about as a script is: the question
+/// shows it and where it is named, Enter does not run it, and "Run" allows it.
+#[test]
+fn the_azure_cli_of_the_settings_runs_only_when_the_user_says_so() {
+    let Some(mut r) = Rig::builder().scripted() else { return };
+    let rec = r.rec.clone();
+    let kind = PromptKind::RunAzureCli { program: "/home/me/.local/bin/az".into() };
+
+    r.event(Event::Prompt { prompt: 1, kind: kind.clone() });
+    let d = r.modal::<PromptDialog>();
+    assert_eq!(d.title(), "Run this program as the Azure CLI?");
+    let body = d.body_text();
+    assert!(body.contains("settings.toml ([azure] cli) names this program as the Azure CLI") && body.contains("/home/me/.local/bin/az"), "{body}");
+    assert!(body.contains("Kvero asks again when the setting names another program."), "{body}");
+    assert_eq!(d.focused_button(), Some("Don't run"));
+    r.key(NamedKey::Enter, NONE);
+    assert!(r.no_modal());
+
+    r.event(Event::Prompt { prompt: 2, kind });
+    r.tab_to::<PromptDialog>("Run");
+    r.key(NamedKey::Enter, NONE);
+    assert!(r.no_modal());
+    let said = |prompt, answer| format!("{:?}", Command::Answer { prompt, answer });
+    assert_eq!(answers(&rec), [said(1, Answer::Cancel), said(2, Answer::Allow { remember: false })]);
+}
+
 /// The script run ended as the engine tells it.
 fn ended(script: &str, reason: ScriptReason, took_ms: u64, result: Result<(), String>, output: &str) -> Event {
     Event::Script(ScriptEvent::Ended { script: script.into(), reason, took: Duration::from_millis(took_ms), result, output: ScriptOutput::new(output.into()) })

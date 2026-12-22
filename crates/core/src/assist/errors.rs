@@ -56,7 +56,7 @@ fn stage_message(stage: Stage) -> Option<&'static str> {
         Stage::Script => {
             "the connection failed: the script that runs before connecting failed or is not allowed yet; the user has to open the connection in Kvero"
         }
-        Stage::Token => "the connection failed: no Entra ID sign-in token could be got; the user has to look at the connection's login",
+        Stage::Token => "the connection failed: no Entra ID sign-in token could be got; the user has to open the connection in Kvero and look at its login",
         Stage::Dns => "the connection failed: the host name could not be resolved",
         Stage::SshTcp => "the connection failed: the SSH host could not be reached",
         Stage::HostKey => "the connection failed: the SSH host key is unknown or has changed; the user has to look at it",

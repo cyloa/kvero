@@ -85,6 +85,9 @@ pub(super) struct Core {
     /// A test's Resource Manager ([`EngineOptions::azure_base`]).
     #[cfg(feature = "testing")]
     azure_base: Option<(String, Option<String>)>,
+    /// A test's fake query API behind its SSH server ([`EngineOptions::endpoint_behind_ssh`]).
+    #[cfg(feature = "testing")]
+    endpoint_behind_ssh: bool,
     pub(super) tabs: RefCell<HashMap<super::TabId, Rc<Tab>>>,
     /// The schema session's task of each connection that has one, by the connection's id.
     pub(super) schema: RefCell<HashMap<String, mpsc::UnboundedSender<SchemaJob>>>,
@@ -145,6 +148,8 @@ impl Core {
             lists: RefCell::default(),
             #[cfg(feature = "testing")]
             azure_base: opts.azure_base,
+            #[cfg(feature = "testing")]
+            endpoint_behind_ssh: opts.endpoint_behind_ssh,
             tabs: RefCell::new(HashMap::new()),
             schema: RefCell::new(HashMap::new()),
             local,
@@ -160,23 +165,30 @@ impl Core {
     }
 
     fn ctx(&self) -> ConnectCtx {
+        self.ctx_for(ConnectFor::Tab)
+    }
+
+    fn ctx_for(&self, purpose: ConnectFor) -> ConnectCtx {
+        let trust = crate::script::CliTrust::new(self.script_runs.clone(), self.prompts.clone(), purpose.asks_scripts());
         ConnectCtx {
             ssh: self.ssh.clone(),
             ssh_profiles: self.ssh_profiles.borrow().clone(),
             secrets: self.secrets.clone(),
             prompts: self.prompts.clone(),
-            purpose: ConnectFor::Tab,
+            purpose,
             paused_timeout: self.paused_timeout.or(self.settings.borrow().paused_timeout()),
             memory_budget: self.settings.borrow().memory_budget_bytes(),
             entra: crate::entra::Entra {
                 tokens: self.entra.clone(),
-                cli: crate::entra::AzCli::new(self.settings.borrow().azure_cli.as_deref(), self.azure_cli_dir.clone()),
+                cli: crate::entra::AzCli::new(self.settings.borrow().azure_cli.as_deref(), self.azure_cli_dir.clone(), trust),
             },
             proxy: self.proxy.clone(),
             scripts: self.scripts.borrow().clone(),
             script_runs: self.script_runs.clone(),
             script_scopes: self.script_scopes.borrow().clone(),
             graph: self.graph.clone(),
+            #[cfg(feature = "testing")]
+            endpoint_behind_ssh: self.endpoint_behind_ssh,
         }
     }
 
@@ -207,7 +219,7 @@ impl Core {
         if is_local(&conn.id) {
             return Err(DbError::new(Stage::Driver, refusal::NOT_RUNNABLE));
         }
-        let ctx = ConnectCtx { purpose: ConnectFor::Mcp, ..self.ctx() };
+        let ctx = self.ctx_for(ConnectFor::Mcp);
         session::connect_read_only(&ctx, conn, &mut |_| {}).await
     }
 

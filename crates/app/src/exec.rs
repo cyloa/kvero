@@ -186,6 +186,16 @@ fn ask(kind: &PromptKind, t: &mut dyn Console) -> Answer {
                 _ => Answer::Cancel,
             }
         }
+        PromptKind::RunAzureCli { program } => {
+            say(t, "settings.toml ([azure] cli) names this program as the Azure CLI, to run on this computer:");
+            for line in command_lines(program).split('\n') {
+                say(t, &format!("  {line}"));
+            }
+            match t.read("Run it? [y/N]: ", true) {
+                Ok(a) if a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes") => Answer::Allow { remember: false },
+                _ => Answer::Cancel,
+            }
+        }
     }
 }
 
@@ -485,6 +495,7 @@ mod tests {
             script(true, false),
             script(false, true),
             script(false, false),
+            PromptKind::RunAzureCli { program: name() },
         ] {
             let what = format!("{kind:?}");
             let (said, _) = asked(kind);

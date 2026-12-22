@@ -155,32 +155,44 @@ pub fn azure_monitor_hosts(cloud: Cloud) -> &'static [&'static str] {
     }
 }
 
-/// Whether `url` can be the `endpoint` of a profile in `cloud` ([`endpoint_problem`]).
+/// Whether `url` can be the `endpoint` of a profile in `cloud` that connects directly
+/// ([`endpoint_problem`]).
 pub fn valid_endpoint(url: &str, cloud: Cloud) -> bool {
-    endpoint_problem(url, cloud).is_none()
+    endpoint_problem(url, cloud, None).is_none()
 }
 
-/// What is wrong with `url` as the `endpoint` of a profile in `cloud`, `None` when nothing is.
+/// What is wrong with `url` as the `endpoint` of a profile in `cloud` that connects through the
+/// SSH profile `ssh`, if any; `None` when nothing is.
 /// It is an [`HttpsEndpoint`] whose host is one of `cloud`'s [`azure_monitor_hosts`] or this
 /// computer (`localhost`, `127.0.0.0/8`, `::1`, for the tests' fake server), with a port and a
 /// path of its own if it likes. So all it can do is name where the query API is, never send the
-/// token anywhere else. Another cloud's API is refused too, as its token is another; the message
-/// names the `cloud` that would reach it.
-pub fn endpoint_problem(url: &str, cloud: Cloud) -> Option<String> {
+/// token anywhere else. Behind an SSH host `localhost` is that host's own, where any of its users
+/// can listen, so a profile with `ssh` names a query API only. Another cloud's API is refused too,
+/// as its token is another; the message names the `cloud` that would reach it.
+pub fn endpoint_problem(url: &str, cloud: Cloud, ssh: Option<&str>) -> Option<String> {
     let Ok(endpoint) = HttpsEndpoint::parse(url) else {
         return Some("not an https:// URL of a host (and a path), without a user, query or fragment".to_string());
     };
     let host = endpoint.host.as_str();
-    if this_computer(host) || azure_monitor_hosts(cloud).contains(&host) {
+    if azure_monitor_hosts(cloud).contains(&host) {
         return None;
+    }
+    if this_computer(host) {
+        return ssh.map(|profile| {
+            format!(
+                "behind the SSH profile \"{profile}\", {host} is the SSH host's own, and what listens there would get the Azure CLI's token: \
+                 leave the endpoint out, or connect without SSH"
+            )
+        });
     }
     let other = Cloud::ALL.into_iter().find(|&c| c != cloud && azure_monitor_hosts(c).contains(&host));
     let hint = match other {
         Some(c) => format!("; {host} is the API of {}, which cloud = \"{}\" chooses", c.label(), c.key()),
         None => String::new(),
     };
+    let near = if ssh.is_none() { ", or this computer (localhost, 127.0.0.1, ::1) for tests" } else { "" };
     Some(format!(
-        "the Azure CLI's token for Azure Monitor in {} would be sent to {host}: only {} may be named, or this computer (localhost, 127.0.0.1, ::1) for tests{hint}",
+        "the Azure CLI's token for Azure Monitor in {} would be sent to {host}: only {} may be named{near}{hint}",
         cloud.label(),
         azure_monitor_hosts(cloud).join(", ")
     ))
@@ -200,8 +212,9 @@ fn this_computer(host: &str) -> bool {
 /// so nothing a profile can write sends it anywhere else. Behind an SSH host `localhost` is that
 /// host's own, not this computer, so a profile with `ssh` always goes to Resource Manager
 /// (through the SSH host). An endpoint that names a host of the query API leaves them at
-/// Resource Manager too, and one that names any other host is refused before a token is asked
-/// for ([`endpoint_problem`]), and gets Resource Manager here as well.
+/// Resource Manager too, and one that names any other host, or this computer behind an SSH host,
+/// is refused before a token is asked for ([`endpoint_problem`]), and gets Resource Manager here
+/// as well.
 pub fn resource_graph_base(conn: &Connection) -> String {
     let direct = conn.ssh.is_none();
     let local = conn.endpoint.as_deref().filter(|e| direct && HttpsEndpoint::parse(e).is_ok_and(|e| this_computer(&e.host)));
@@ -330,10 +343,10 @@ mod tests {
     #[test]
     fn the_check_and_the_client_agree_at_the_edges() {
         for url in ["https://localhost:0", "https://localhost:+443", "https://local host:8443", "https://localhost/a\u{0}b"] {
-            assert!(HttpsEndpoint::parse(url).is_err() && endpoint_problem(url, Cloud::Global).is_some(), "{url}");
+            assert!(HttpsEndpoint::parse(url).is_err() && endpoint_problem(url, Cloud::Global, None).is_some(), "{url}");
         }
         for url in [" https://localhost:8443 ", "https://localhost:8443\n", "HTTPS://127.0.0.1:8443/azure"] {
-            assert!(HttpsEndpoint::parse(url).is_ok() && endpoint_problem(url, Cloud::Global).is_none(), "{url}");
+            assert!(HttpsEndpoint::parse(url).is_ok() && endpoint_problem(url, Cloud::Global, None).is_none(), "{url}");
         }
     }
 }

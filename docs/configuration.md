@@ -55,8 +55,9 @@ user = "report"
 # subscription = "2222..."      # entra-cli: ask az by this subscription's ID, so by the account and
                                 # tenant az keeps for it ("Save as connection…" writes it)
 # tls = "prefer"                # off | prefer | require | verify (default: verify, or prefer behind SSH;
-                                # always verify for Entra ID logins)
-# tls_ca = "~/certs/acme-ca.pem"
+                                # always verify for Entra ID logins); only verify checks the
+                                # server's certificate, see "TLS modes and certificates"
+# tls_ca = "~/certs/acme-ca.pem"  # with verify: trust only the CA certificates in this file
 # tls_legacy = true             # SQL Server only: allow outdated TLS via OpenSSL (only in a
                                 # build with the legacy-tls feature; see install.md)
 # instance = "SALES"            # SQL Server only: named instance (host\SALES); without a port,
@@ -95,11 +96,31 @@ Passwords are never written to `connections.toml`:
 - **No keyring:** If no keyring service is available (or `KVERO_KEYRING=off` is set), Kvero prompts
   once per session and keeps secrets in memory.
 
-### TLS certificates
+### TLS modes and certificates
 
-When `tls = "verify"`, Kvero validates server certificates against `tls_ca` (if set), `$SSL_CERT_FILE`
-(if set), and the system's trusted root certificates (system CA bundles on Linux; the Windows
-certificate store on Windows).
+| `tls` | Encrypted | Certificate checked |
+| --- | --- | --- |
+| `off` | no (SQL Server still encrypts the login message) | no |
+| `prefer` | when the server offers TLS, otherwise not | no |
+| `require` | always; without TLS the connection fails | no |
+| `verify` | always | yes: a trusted CA signed it, and it is for `host` |
+
+Only `verify` protects against someone in the network path. With `prefer` and `require`, whoever
+poses as the server can take the login and read or change the data, although the connection is
+encrypted. Behind an SSH host, the tunnel protects the way to that host, not the way from there to
+the database.
+
+With `verify`, the trusted CA certificates come from one place, the first of these that has any.
+They are not added together:
+
+1. `tls_ca`, if set. No other certificate is trusted then, and a file that cannot be read or holds
+   no CA certificate is an error.
+2. `$SSL_CERT_FILE`, if set.
+3. The system's: its CA bundle on Linux, the certificate store on Windows.
+4. Without any of these, a list built into Kvero (Mozilla's).
+
+So `$SSL_CERT_FILE` replaces the system's certificates. A file with only a private CA in it makes
+servers with a certificate from a public CA fail; for one server with a private CA, use `tls_ca`.
 
 ### Entra ID notes (Azure SQL)
 
@@ -183,7 +204,8 @@ env = "prod"
   `api.loganalytics.io`, `api.applicationinsights.io`; china: `api.loganalytics.azure.cn`,
   `api.applicationinsights.azure.cn`) or loopback addresses (`localhost`, `127.0.0.1`, `::1`, for
   local testing) are allowed, with any port and path. Other hosts, including the other cloud's API,
-  are rejected.
+  are rejected. So is a loopback address together with `ssh`: behind the SSH host it is that host's
+  own, and whatever listens there would get the token.
 - **HTTP proxy:** Connections without `ssh` honor `HTTPS_PROXY` (for `http://` proxies, including
   `user:password@`) and `NO_PROXY` (`*`, hostnames/subdomains, IP addresses, CIDR ranges like
   `10.0.0.0/8`, with optional `:port`), following `curl` rules. Both variables are read at startup.
@@ -351,6 +373,17 @@ cli = "~/.local/bin/az"         # path to Azure CLI for entra-cli logins and the
 view = true                     # the Azure view in the activity bar; false hides it
 ```
 
+`cli` names a program that Kvero runs on this computer, so it needs your approval: Kvero shows the
+program and asks before it runs for the first time, and again when the setting names another one.
+Without the setting, `az` on `PATH` runs without a question. The approval is kept in
+`trusted-scripts` (see [File locations](#file-locations)), like those of
+[pre-connect scripts](scripts.md#trust-prompts-and-mcp). MCP tabs never ask: they fail until you
+have opened a connection that needs `az` in the window and approved it.
+
+To share profiles between machines, put only `connections.toml` in the synced folder (it can be a
+symbolic link there), not the whole config folder: `settings.toml` is for this machine, and anyone
+who can change it can name a program in it.
+
 `[azure]` here and the `[azure.<cloud>]` tables of `connections.toml` are not the same: this one
 holds how Kvero runs on this machine, those hold the Azure view's settings, which a synced
 `connections.toml` takes along.
@@ -399,7 +432,7 @@ State files:
 - `trusted-host-keys`: hostnames, fingerprints, and trust dates for SSH host keys saved via Kvero
   (if missing or corrupted, only the dates are lost)
 - `trusted-scripts`: approved pre-connect scripts per connection or SSH profile (see
-  [`scripts.md`](scripts.md))
+  [`scripts.md`](scripts.md)), and the approved Azure CLI of [`settings.toml`](#settingstoml)
 - `azure/global.json`: the Azure view's last listing, so its rows and connections are there at the
   next start (see [`azure.md`](azure.md))
 - Runtime files (including the **Local** scratch database) are removed on exit.

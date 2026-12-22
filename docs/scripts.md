@@ -102,6 +102,8 @@ unusual spaces) are spelled out, such as `\u{202e}`. Read all of it before you c
 Approvals are stored per connection/profile in `trusted-scripts` (under Kvero's state directory; see
 [`configuration.md`](configuration.md#file-locations)). Only the command and argument list are
 hashed, not the target script file's contents, so editing your script does not re-trigger prompts.
+The Azure CLI that `settings.toml` can name is approved the same way (see
+[`configuration.md`](configuration.md#settingstoml)).
 
 MCP tabs never prompt interactively and refuse to run unapproved scripts. Open the connection once
 in Kvero to approve the script before using it via MCP.

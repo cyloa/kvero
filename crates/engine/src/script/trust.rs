@@ -2,10 +2,12 @@
 //! 7). `connections.toml` is read again when it changes, and it may live in a synced folder: a
 //! change that makes Kvero run a program on the next connect must not happen silently. So the
 //! user is asked before a script runs for a connection or an SSH profile it has not run for, and
-//! again whenever its `run` list changes; "Run" is recorded here.
+//! again whenever its `run` list changes; "Run" is recorded here. So is the user's word on the
+//! Azure CLI that `settings.toml` names, which may come with a synced folder too.
 //!
 //! One line per answer: `connection` or `ssh`, the connection's id or the profile's name, the
-//! script's name, and the SHA-256 of its `run` list, apart by spaces. In a name, spaces, control
+//! script's name, and the SHA-256 of its `run` list, apart by spaces; for the Azure CLI
+//! `setting`, the setting's name, `az`, and the hash of the program as a list of one. In a name, spaces, control
 //! characters and `%` are written as `%XX`. The hash takes each argument with its length before
 //! it, so `["a b"]` and `["a", "b"]` differ. The program's content is not hashed: the user edits
 //! their script, and asking after every edit would teach them to click "Run". The record holds
@@ -43,6 +45,8 @@ pub(crate) enum Whose {
     /// Where the Azure view set the script for the databases under it (PLAN-AZURE-VIEW
     /// section 7): `azure:<cloud>:<server's host>` or `azure:<cloud>:<subscription>`.
     Scope(String),
+    /// A setting of `settings.toml` that names a program, by its section and key: `azure.cli`.
+    Setting(String),
 }
 
 impl Whose {
@@ -51,12 +55,13 @@ impl Whose {
             Whose::Connection(_) => "connection",
             Whose::Ssh(_) => "ssh",
             Whose::Scope(_) => "azure",
+            Whose::Setting(_) => "setting",
         }
     }
 
     fn name(&self) -> &str {
         match self {
-            Whose::Connection(n) | Whose::Ssh(n) | Whose::Scope(n) => n,
+            Whose::Connection(n) | Whose::Ssh(n) | Whose::Scope(n) | Whose::Setting(n) => n,
         }
     }
 }
@@ -84,6 +89,7 @@ impl Entry {
             "connection" => Whose::Connection(name),
             "ssh" => Whose::Ssh(name),
             "azure" => Whose::Scope(name),
+            "setting" => Whose::Setting(name),
             _ => return None,
         };
         Some(Entry { whose, script, digest })

@@ -83,6 +83,14 @@ pub enum PromptKind {
         command: String,
         kept: bool,
     },
+    /// May the program that the setting `[azure] cli` names run as the Azure CLI? Asked before
+    /// it runs for the first time, and again once the setting names another. Answer with
+    /// [`Answer::Allow`] to run it, which the engine records; anything else does not, and what
+    /// needed a token or the subscriptions fails.
+    RunAzureCli {
+        /// The program, its `~` expanded.
+        program: String,
+    },
 }
 
 /// The user's answer to a [`PromptKind`].
@@ -94,8 +102,9 @@ pub enum Answer {
         remember: bool,
     },
     Secrets(Vec<Secret>),
-    /// Go on as [`PromptKind::LegacyTls`] or [`PromptKind::RunScript`] asks; `remember` asks the
-    /// UI to save outdated TLS in the profile (the engine records a script's answer itself).
+    /// Go on as [`PromptKind::LegacyTls`], [`PromptKind::RunScript`] or
+    /// [`PromptKind::RunAzureCli`] asks; `remember` asks the UI to save outdated TLS in the
+    /// profile (the engine records a program's answer itself).
     Allow {
         remember: bool,
     },
