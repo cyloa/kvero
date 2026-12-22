@@ -10,6 +10,8 @@
 use std::borrow::Cow;
 use std::time::{Duration, SystemTime};
 
+use kvero_core::query::invisible;
+
 /// `host:port`, an IPv6 address in brackets (`[fd00::7]:5432`), so the port cannot be read as
 /// part of it.
 pub fn host_port(host: &str, port: u16) -> String {
@@ -20,6 +22,27 @@ pub fn host_port(host: &str, port: u16) -> String {
 /// brackets, so that its colons are not read as the port's.
 pub fn bracketed(host: &str) -> Cow<'_, str> {
     if host.contains(':') && !host.starts_with('[') { format!("[{host}]").into() } else { host.into() }
+}
+
+/// Text of someone else's (a server's) as it is safe to show: every character is either seen or
+/// named. Line breaks stay, a tab and the other spaces are a plain space, and what does not show
+/// as what it is (control characters, marks that turn the direction of the text around them,
+/// invisible ones) is written out as `<U+202E>` and does nothing.
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.replace("\r\n", "\n").chars() {
+        let separator = matches!(c, '\u{2028}' | '\u{2029}');
+        if c == '\n' {
+            out.push(c);
+        } else if c == '\t' || (c.is_whitespace() && !c.is_control() && !separator) {
+            out.push(' ');
+        } else if c.is_control() || separator || invisible(c) {
+            out.push_str(&format!("<U+{:04X}>", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// `1204` as `1,204`.
@@ -110,6 +133,19 @@ pub fn query_stats(s: &kvero_core::driver::QueryStats) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a server sends shows as it is in any script, and what would not show, or would
+    /// change how the rest shows, is named instead.
+    #[test]
+    fn hidden_characters_are_written_out() {
+        for plain in ["Password: ", "Prüfcode für 日本 שלום", "one\ntwo", "a <b> & 1-3"] {
+            assert_eq!(visible(plain), plain);
+        }
+        assert_eq!(visible("a\r\nb\tc\u{a0}d\u{3000}e"), "a\nb c d e");
+        assert_eq!(visible("user\u{202e}resu"), "user<U+202E>resu");
+        assert_eq!(visible("\u{1b}[2J\r\0\u{85}\u{7f}"), "<U+001B>[2J<U+000D><U+0000><U+0085><U+007F>");
+        assert_eq!(visible("a\u{200b}b\u{2028}c\u{2066}d\u{feff}\u{e0041}"), "a<U+200B>b<U+2028>c<U+2066>d<U+FEFF><U+E0041>");
+    }
 
     /// An IPv6 address is bracketed before its port, once.
     #[test]

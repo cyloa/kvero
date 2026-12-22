@@ -29,7 +29,9 @@ Kvero supports:
 - **Key files:** Type the key's path in the SSH profile form, or choose it with **Browse…**, which
   starts in `~/.ssh`. Passphrase is prompted once and optionally saved to the keyring.
 - **Passwords:** Optionally saved to the keyring.
-- **Keyboard-interactive prompts:** Multi-round prompts (such as 2FA codes) open in a dialog.
+- **Keyboard-interactive prompts:** Multi-round prompts (such as 2FA codes) open in a dialog. It
+  says which login asks, and marks the server's text and questions as the server's. Control and
+  invisible characters in them are written out (`<U+202E>`), and text past 16 lines is left out.
 
 Every interactive prompt (host key, password, or passphrase) displays the full connection chain
 (local machine, jump hosts, SSH host, and database) with the prompting host highlighted.

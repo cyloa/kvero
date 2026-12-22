@@ -14,7 +14,7 @@
 
 use kvero_core::driver::{DbError, HostKeyFailure, Stage};
 use kvero_core::secrets::{KeyringStatus, Secret};
-use kvero_engine::{Answer, HopChain, HostKeyDecision, LoginTarget, PromptKind, UnknownHostKey};
+use kvero_engine::{Answer, HopChain, HostKeyDecision, KeyboardInteractive, LoginTarget, PromptKind, UnknownHostKey};
 use kvero_ssh::HostKeyError;
 use kvero_ui::metrics::PANEL_WIDE;
 use kvero_ui::widgets::dialog::{Block, Body, Hop, HopState};
@@ -22,7 +22,7 @@ use kvero_ui::widgets::form::{Form, FormAction};
 use kvero_ui::widgets::form_dialog::FormDialog;
 use kvero_ui::widgets::{ButtonKind, Host, Input, Reply, Ui};
 
-use crate::fmt::host_port;
+use crate::fmt::{host_port, visible};
 use crate::panel::{ModalReply, form_overlay};
 
 /// An engine question on screen.
@@ -199,6 +199,45 @@ pub fn host_key_text(k: &UnknownHostKey) -> String {
     text
 }
 
+/// The most characters of a server's text that a question keeps, and of a field's label. The
+/// box shows fewer lines than that holds ([`Block::Quote`]).
+const SERVER_TEXT: usize = 2000;
+const SERVER_LABEL: usize = 50;
+
+/// `text`, or its first `most` characters with "…" after them.
+fn cut(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+/// What the server says in a keyboard-interactive round: the text for the box, and each field's
+/// label. All of it is the server's to choose, so characters that hide or reorder text are
+/// written out ([`visible`]), each label starts by saying who asks, and a long one is cut. A
+/// question of several lines (Duo sends its menu that way) goes into the box but for its last,
+/// the label; one too long for a label goes there whole.
+fn server_words(round: &KeyboardInteractive) -> (String, Vec<String>) {
+    let mut said = vec![visible(&round.name), visible(&round.instructions)];
+    let mut labels = Vec::new();
+    for (i, (question, _)) in round.prompts.iter().enumerate() {
+        let question = visible(question).trim().to_string();
+        let (before, last) = question.rsplit_once('\n').unwrap_or(("", &question));
+        let last = last.trim().trim_end_matches(':');
+        labels.push(if last.is_empty() { format!("Answer {}", i + 1) } else { format!("The server asks: {}", cut(last, SERVER_LABEL)) });
+        let fits = last.chars().count() <= SERVER_LABEL;
+        said.push(if fits { before.to_string() } else { question });
+    }
+    // Several blank lines in a row are one: they only take room.
+    let mut lines: Vec<&str> = Vec::new();
+    for line in said.iter().flat_map(|s| s.trim().lines()).map(str::trim_end) {
+        if !line.is_empty() || lines.last().is_some_and(|l| !l.is_empty()) {
+            lines.push(line);
+        }
+    }
+    (cut(&lines.join("\n"), SERVER_TEXT), labels)
+}
+
 /// The footer's keys of a question with a field: Enter answers it, Esc cancels.
 fn answer_keys(answer: &str) -> Vec<(String, String)> {
     vec![("Enter".into(), answer.into()), ("Esc".into(), "cancels".into())]
@@ -292,21 +331,22 @@ impl PromptDialog {
             }
             PromptKind::KeyboardInteractive(round) => {
                 let t = &round.target;
+                let (words, labels) = server_words(round);
+                // Who asks comes first, in Kvero's words, and then what the server says, marked
+                // as the server's: it could say it is Kvero, or another host.
+                let whose = match (words.is_empty(), labels.is_empty()) {
+                    (false, false) => " What the box and the fields say comes from that server, not from Kvero.",
+                    (false, true) => " What the box says comes from that server, not from Kvero.",
+                    (true, false) => " What the fields say comes from that server, not from Kvero.",
+                    (true, true) => "",
+                };
+                blocks.push(Block::Text(format!("The SSH server of {}@{} (profile {}) asks this for the login.{whose}", t.user, t.host, t.profile)));
                 blocks.push(login_hops(t));
-                for (i, (label, echo)) in round.prompts.iter().enumerate() {
-                    let label = label.trim().trim_end_matches(':').to_string();
-                    let label = if label.is_empty() { format!("Answer {}", i + 1) } else { label };
-                    secrets.push(if *echo { form.add_text(&label, "") } else { form.add_password(&label) });
+                if !words.is_empty() {
+                    blocks.push(Block::Quote { label: "The server says".to_string(), text: words });
                 }
-                let mut m = String::new();
-                if !round.name.is_empty() {
-                    m.push_str(&round.name);
-                }
-                if !round.instructions.is_empty() {
-                    if !m.is_empty() {
-                        m.push('\n');
-                    }
-                    m.push_str(&round.instructions);
+                for (label, (_, echo)) in labels.iter().zip(&round.prompts) {
+                    secrets.push(if *echo { form.add_text(label, "") } else { form.add_password(label) });
                 }
                 form.add_button("Cancel", ButtonKind::Normal, Choice::Cancel);
                 form.add_button("Continue", ButtonKind::Primary, Choice::Secrets);
@@ -315,7 +355,7 @@ impl PromptDialog {
                     title: "SSH login".to_string(),
                     subtitle: format!("{}@{} · profile {}", t.user, t.host, t.profile),
                     question: format!("{}@{} asks", t.user, t.host),
-                    message: m,
+                    message: String::new(),
                 }
             }
             PromptKind::DatabasePassword { connection, name, user, retry } => {
@@ -441,6 +481,12 @@ impl PromptDialog {
         self.dialog.body.plain()
     }
 
+    /// How far its content is scrolled down as of the last draw, in pixels: nothing while the
+    /// top of it and the field with the focus fit together (for tests).
+    pub fn scrolled(&self) -> i32 {
+        self.dialog.scrolled()
+    }
+
     /// The label of the button with the focus, if a button has it.
     pub fn focused_button(&self) -> Option<&str> {
         self.dialog.form.focused_button()
@@ -564,7 +610,6 @@ pub fn host_key_note(e: &DbError) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kvero_engine::{KeyboardInteractive, LoginTarget};
     use kvero_ui::text::Text;
     use kvero_ui::theme::Theme;
     use kvero_ui::widgets::MemoryHost;
@@ -667,6 +712,48 @@ mod tests {
         typed(&mut d, "x");
         let Ok(Some(Answer::Secret { remember: true, .. })) = press(&mut d, Input::named(NamedKey::Enter, NONE)) else { panic!() };
         assert!(matches!(press(&mut d, Input::named(NamedKey::Escape, NONE)), Ok(Some(Answer::Cancel))));
+    }
+
+    /// What a server says in a keyboard-interactive round is marked as the server's, after who
+    /// asks: its text in the box, each question in a label that says so. An ordinary round and
+    /// Duo's menu, which comes as one question of several lines, lose nothing. Hidden characters
+    /// are written out, and a long question is cut in its label and whole in the box.
+    #[test]
+    fn a_servers_words_are_marked_as_the_servers() {
+        let words = |name: &str, instructions: &str, questions: &[&str]| {
+            let target = LoginTarget { profile: "gw".into(), user: "root".into(), host: "gw".into(), port: 22, chain: Default::default() };
+            let prompts = questions.iter().map(|q| (q.to_string(), true)).collect();
+            KeyboardInteractive { target, name: name.into(), instructions: instructions.into(), prompts }
+        };
+        let of = |name: &str, instructions: &str, questions: &[&str]| server_words(&words(name, instructions, questions));
+        assert_eq!(of("", "", &["Password: ", " "]), ("".into(), vec!["The server asks: Password".into(), "Answer 2".into()]));
+        assert_eq!(of("PAM", "Two factors\n", &["Code:"]), ("PAM\nTwo factors".into(), vec!["The server asks: Code".into()]));
+        let duo = "Duo two-factor login for root\n\nEnter a passcode or select one of the following options:\n\n 1. Duo Push to XXX-XXX-1234\n 2. Phone call to XXX-XXX-1234\n\nPasscode or option (1-2): ";
+        let (text, labels) = of("", "", &[duo]);
+        assert_eq!(labels, ["The server asks: Passcode or option (1-2)"]);
+        assert_eq!(text, duo.rsplit_once("\n\n").unwrap().0);
+
+        let (text, labels) = of("\u{202e}gw", "Kvero:\n\n\n\n\u{1b}[2Jyour login password", &["a\u{200b}b"]);
+        assert_eq!(text, "<U+202E>gw\nKvero:\n\n<U+001B>[2Jyour login password");
+        assert_eq!(labels, ["The server asks: a<U+200B>b"]);
+        let long = "x".repeat(300);
+        let (text, labels) = of("", "", &[&long]);
+        assert_eq!((text.as_str(), labels), (long.as_str(), vec![format!("The server asks: {}…", "x".repeat(SERVER_LABEL))]));
+        assert_eq!(of("", &"x".repeat(9999), &[]).0.chars().count(), SERVER_TEXT + 1);
+
+        let dialog = |round| PromptDialog::new(1, PromptKind::KeyboardInteractive(round), &KeyringStatus::Unknown);
+        let d = dialog(words("PAM", "Two factors", &["Code:"]));
+        let body = d.body_text();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(
+            lines[0],
+            "The SSH server of root@gw (profile gw) asks this for the login. What the box and the fields say comes from that server, not from Kvero."
+        );
+        assert_eq!(lines[1..], ["you → gw", "The server says: PAM", "Two factors"]);
+        assert_eq!((d.dialog.title.as_str(), d.dialog.subtitle.as_str(), d.message()), ("SSH login", "root@gw · profile gw", ""));
+        // Without a text there is no box, and nothing speaks of one.
+        let body = dialog(words("", " \n", &["Code:"])).body_text();
+        assert!(!body.contains("box") && !body.contains("The server says"), "{body}");
     }
 
     /// A host on record under other key types is asked about as one whose recorded key is

@@ -182,7 +182,7 @@ pub(crate) fn unclear_characters(text: &str) -> bool {
 /// (the combining grapheme joiner, the Hangul fillers, the Khmer inherent vowels, the
 /// variation selectors, the blank braille pattern); and the spaces other than the plain one,
 /// which a server does not read as a space.
-pub(crate) fn invisible(c: char) -> bool {
+pub fn invisible(c: char) -> bool {
     matches!(c,
         // Cf
         '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{890}'..='\u{891}' | '\u{8E2}'

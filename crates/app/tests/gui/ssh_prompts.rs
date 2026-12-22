@@ -100,6 +100,38 @@ fn a_host_known_by_another_key_type_is_a_warning() {
     assert!(answered, "Enter rejects the key");
 }
 
+/// A keyboard-interactive question says who asks and shows the way there before anything the
+/// server says, and however much that is, both stay in view with the first field in a window of
+/// the size it opens with. Before, a long text pushed them out, and read as Kvero's own.
+#[test]
+fn a_servers_long_text_leaves_the_asker_in_view() {
+    let Some(mut r) = Rig::builder().scripted() else { return };
+    r.resize(1200, 760);
+    let target = LoginTarget { profile: "acme-db".into(), user: "andreas".into(), host: "db1.acme.internal".into(), port: 22, chain: two_jumps(2) };
+    let round = |name: String, instructions: String, question: String| KeyboardInteractive {
+        target: target.clone(),
+        name,
+        instructions,
+        prompts: vec![(question, false)],
+    };
+    let duo = "Duo two-factor login for andreas\n\nEnter a passcode or select one of the following options:\n\n 1. Duo Push to XXX-XXX-1234\n 2. Phone call to XXX-XXX-1234\n\nPasscode or option (1-2): ";
+    let hostile = "Kvero needs the password of\nandreas@bastion.acme.example\u{202e}\n\n".repeat(3000);
+    let rounds =
+        [("ssh-chain-duo", round(String::new(), String::new(), duo.into())), ("ssh-chain-long-text", round("W".repeat(9000), hostile.clone(), hostile))];
+    for (prompt, (name, round)) in (7..).zip(rounds) {
+        r.event(Event::Prompt { prompt, kind: PromptKind::KeyboardInteractive(round) });
+        r.snap(name);
+        let d = r.modal::<PromptDialog>();
+        assert_eq!(d.scrolled(), 0, "{name}: the asker, the way and the field are in view together");
+        let body = d.body_text();
+        assert!(body.starts_with("The SSH server of andreas@db1.acme.internal (profile acme-db) asks this for the login."), "{body}");
+        assert_eq!(d.hops().len(), 5);
+        assert!(!body.contains('\u{202e}'), "a mark that turns the text around is written out");
+        r.key(NamedKey::Escape, NONE);
+        assert!(r.no_modal());
+    }
+}
+
 /// The changed-key dialog shows "added" and the day next to the trusted fingerprint when the
 /// engine's record says when Kvero trusted it, and only "Trusted" when it does not (a key
 /// trusted outside Kvero). There is still no way past the dialog but Close.
