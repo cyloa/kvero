@@ -152,6 +152,67 @@ fn append_creates_and_continues_the_file() {
     assert!(fs::read_to_string(&path).unwrap().ends_with(&format!("alias {ED_A}\n")));
 }
 
+/// A name that known_hosts would read as more than one host, as a pattern, or as no host at
+/// all is not written, with the character that is wrong in the error, and the file stays as it
+/// was: a key saved for `*` or `db,bank.example` would be trusted for other hosts.
+#[test]
+fn a_name_that_covers_other_hosts_is_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("known_hosts");
+    let before = format!("other {ED_B}\n");
+    fs::write(&path, &before).unwrap();
+    for (name, says) in [
+        ("db,bank.example", "\",\" parts two names"),
+        ("[db,bank.example]:2222", "\",\" parts two names"),
+        ("*", "\"*\" stands for any characters"),
+        ("*.example", "\"*\" stands for any characters"),
+        ("db?", "\"?\" stands for any characters"),
+        ("!db", "starts with \"!\""),
+        ("|1|c2FsdA==|aGFzaA==", "starts with \"|\""),
+        ("#db", "starts with \"#\""),
+        ("@cert-authority", "starts with \"@\""),
+        ("db bank", "a space"),
+        ("db\tbank", "a space"),
+        ("db\n* ssh-ed25519", "a line break"),
+        ("db\u{2028}bank", "a line break"),
+        ("db\u{1b}[2J", "control character"),
+        ("", "it is empty"),
+    ] {
+        let e = append(&path, name, &key(ED_A)).unwrap_err().to_string();
+        assert!(e.starts_with("the host name ") && e.contains(says), "{name:?}: {e}");
+        assert!(!e.contains(['\n', '\u{1b}']), "the name is shown, not acted on: {e:?}");
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+}
+
+/// Every name in use today is written, found again under itself, and under no other name:
+/// addresses with a zone, `[host]:port`, names of any script, and an alias with a sign that
+/// means something only in front.
+#[test]
+fn a_name_of_one_host_is_written_and_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = [
+        host_label("db.example", 22),
+        host_label("DB_1.example", 2222),
+        host_label("10.0.0.5", 22),
+        host_label("fe80::1%eth0", 22),
+        host_label("fe80::1%eth0", 2222),
+        host_label("b\u{fc}cher.example", 22),
+        host_label("xn--bcher-kva.example", 22),
+        lookup_name("db", 2222, Some("[db.example]:2200")),
+        lookup_name("db", 22, Some("prod@lab#1")),
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let path = dir.path().join(i.to_string());
+        append(&path, name, &key(ED_A)).unwrap();
+        let kh = KnownHosts::load(&path).unwrap();
+        for other in &names {
+            let known = kh.check(other, &key(ED_A)) == HostKeyStatus::Known;
+            assert_eq!(known, other == name, "saved for {name}, asked for {other}");
+        }
+    }
+}
+
 /// L5: several files read as one, user files first: a key is known from any of them, a
 /// changed or revoked one is reported with the file that says so, and a missing file is
 /// empty. A user file that cannot be read is an error; a global one is passed over, as
@@ -180,6 +241,29 @@ fn several_files_are_read_as_one() {
     assert_eq!(kh.check(&host_label("a", 22), &key(ED_A)), HostKeyStatus::Known);
     let e = KnownHosts::load_files(&HostKeyFiles { user: vec![folder.clone(), user2], global: Vec::new() }).unwrap_err();
     assert_eq!(e.0, folder);
+}
+
+/// A comment in Latin-1 costs no file, the machine's or the user's: what the other lines trust
+/// and revoke holds, under their own line numbers. Before, the machine's file was dropped
+/// without a word, its `@revoked` lines with it, and the user's refused every host. A user's
+/// file in UTF-16 (PowerShell's `>` writes one) is still an error, as nothing in it counts.
+#[test]
+fn a_file_that_is_not_utf8_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (user, global) = (dir.path().join("user"), dir.path().join("global"));
+    let latin1 = |line: String| [b"# J\xf6rgs Rechner\n", line.as_bytes(), b" j\xf6rg@laptop\n"].concat();
+    fs::write(&user, latin1(format!("a {ED_A}"))).unwrap();
+    fs::write(&global, latin1(format!("@revoked * {ED_B}"))).unwrap();
+    let files = HostKeyFiles { user: vec![user.clone()], global: vec![global.clone()] };
+    let kh = KnownHosts::load_files(&files).unwrap();
+    assert_eq!(kh.check("a", &key(ED_A)), HostKeyStatus::Known);
+    assert_eq!(kh.check("a", &key(ED_B)), HostKeyStatus::Revoked { file: global, line: 2 });
+
+    let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain(format!("a {ED_A}\r\n").bytes().flat_map(|b| [b, 0])).collect();
+    fs::write(&user, utf16).unwrap();
+    let (path, e) = KnownHosts::load_files(&files).unwrap_err();
+    assert_eq!(path, user);
+    assert!(e.to_string().contains("UTF-16"), "{e}");
 }
 
 #[test]

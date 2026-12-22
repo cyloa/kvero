@@ -5,9 +5,10 @@
 //!
 //! A message can hold more than prose ([`Block`]): a fingerprint or a command, each on a line
 //! of its own in the monospace face, with a Copy button beside it; the hosts a connection goes
-//! through; a listing of SQL. The panel grows wider for code up to a limit. Past that a command
-//! wraps in a [`CodeBox`], which scrolls when it is long, so that whoever says yes to it or runs
-//! it can read all of it; a fingerprint is cut in the middle on screen, and Copy copies it whole.
+//! through; a listing of SQL; someone else's words. The panel grows wider for code up to a limit.
+//! Past that a command wraps in a [`CodeBox`], which scrolls when it is long, so that whoever says
+//! yes to it or runs it can read all of it; a fingerprint is cut in the middle on screen, and Copy
+//! copies it whole.
 //! The Copy buttons are Tab stops before the buttons that answer, and Ctrl+C copies the first
 //! code block.
 
@@ -29,6 +30,10 @@ use crate::window::Key;
 /// Logical size: a hop's chip.
 const HOP_H: f32 = 24.0;
 
+/// The most lines of a [`Block::Quote`] that show. With them, the way over the box, a field and
+/// the buttons fit a window of the size it opens with.
+const QUOTE_LINES: usize = 16;
+
 /// What a Copy button says: before a copy, after it, and when there was no clipboard.
 const COPY_LABELS: [&str; 3] = ["Copy", "Copied", "Failed"];
 
@@ -49,6 +54,10 @@ pub enum Block {
     Hops(Vec<Hop>),
     /// SQL to read before answering, not to copy: monospace lines on the field colour.
     Listing(String),
+    /// Words that are not the app's (what a server says), in a box with a label over them that
+    /// says whose they are, wrapped. Past [`QUOTE_LINES`] lines the rest is left out, and a line
+    /// under them says so: however long they are, what is around the box stays in view.
+    Quote { label: String, text: String },
 }
 
 /// A host on the way to the database, as [`Block::Hops`] shows it.
@@ -127,7 +136,7 @@ impl Body {
     /// the hops.
     pub fn block_text(&self, i: usize) -> Option<&str> {
         match self.blocks.get(i)? {
-            Block::Text(s) | Block::Code(s) | Block::Listing(s) | Block::Fingerprint { text: s, .. } => Some(s),
+            Block::Text(s) | Block::Code(s) | Block::Listing(s) | Block::Fingerprint { text: s, .. } | Block::Quote { text: s, .. } => Some(s),
             Block::Hops(_) => None,
         }
     }
@@ -135,7 +144,7 @@ impl Body {
     fn text_of(b: &Block) -> String {
         match b {
             Block::Text(s) | Block::Code(s) | Block::Listing(s) => s.clone(),
-            Block::Fingerprint { label, text, .. } => format!("{label}: {text}"),
+            Block::Fingerprint { label, text, .. } | Block::Quote { label, text } => format!("{label}: {text}"),
             Block::Hops(hops) => hops.iter().map(|h| h.host.as_str()).collect::<Vec<_>>().join(" → "),
         }
     }
@@ -171,7 +180,7 @@ impl Body {
                 Block::Code(s) => Some(widest(ui, s) + ui.px(GAP) + copy),
                 Block::Fingerprint { text, .. } => Some(ui.text.measure(&in_groups(text), Face::Mono).ceil() as i32 + 2 * ui.px(PANE_PAD) + ui.px(GAP) + copy),
                 Block::Listing(s) => Some(widest(ui, s)),
-                Block::Text(_) | Block::Hops(_) => None,
+                Block::Text(_) | Block::Hops(_) | Block::Quote { .. } => None,
             })
             .max()
             .unwrap_or(0)
@@ -279,6 +288,33 @@ impl Body {
                         for l in &lines {
                             ui.text.draw(c, (x + ui.px(CODE_PAD_X), ly), l, Face::Mono, t.fg, room);
                             ly += pitch;
+                        }
+                    }
+                    y += box_h;
+                }
+                Block::Quote { label: whose, text } => {
+                    let pad = ui.px(PANE_PAD);
+                    let small = ui.line_h(Face::Small);
+                    let room = (w - 2 * pad).max(1);
+                    let pitch = lh + ui.px(LINE_GAP);
+                    let lines = wrap(ui.text, text, Face::Sans, room);
+                    let shown = lines.len().min(QUOTE_LINES);
+                    let cut = lines.len() > shown;
+                    let text_h = shown as i32 * pitch - ui.px(LINE_GAP) + if cut { ui.px(LABEL_GAP) + small } else { 0 };
+                    let box_h = 2 * pad + small + ui.px(LABEL_GAP) + text_h;
+                    if let Some(c) = c.as_deref_mut() {
+                        c.round_rect(Rect::new(x, y, w, box_h), CONTROL_RADIUS * ui.scale, t.field);
+                        let lx = x + pad;
+                        let mut ly = y + pad;
+                        ui.text.draw(c, (lx, ly), whose, Face::Small, t.fg_muted, room);
+                        ly += small + ui.px(LABEL_GAP);
+                        for l in &lines[..shown] {
+                            ui.text.draw(c, (lx, ly), l, Face::Sans, t.fg, room);
+                            ly += pitch;
+                        }
+                        if cut {
+                            let rest = format!("The text goes on: only its first {QUOTE_LINES} lines are shown.");
+                            ui.text.draw(c, (lx, ly - ui.px(LINE_GAP) + ui.px(LABEL_GAP)), &rest, Face::Small, t.fg_muted, room);
                         }
                     }
                     y += box_h;
@@ -525,6 +561,24 @@ mod tests {
                 assert!(need <= w - ui.px(2.0 * TEXT_INSET), "{label:?} at {scale}x: {need} px in a button {w} wide");
             }
         }
+    }
+
+    /// The box of someone else's words is as tall as its text, up to a number of lines; past
+    /// them it stays that tall, whatever comes, with the line that says so.
+    #[test]
+    fn a_quote_is_only_so_tall() {
+        let theme = Theme::default();
+        let Some(mut text) = Text::for_test(14.0) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: false };
+        let mut height = |n: usize| {
+            let text = vec!["one more line"; n].join("\n");
+            Body::new(vec![Block::Quote { label: "The server says".into(), text }]).lay(None, &mut ui, (0, 0), 400)
+        };
+        let line = height(3) - height(2);
+        assert_eq!(height(QUOTE_LINES) - height(1), (QUOTE_LINES as i32 - 1) * line);
+        let most = height(QUOTE_LINES + 1);
+        assert!(most > height(QUOTE_LINES) && most < height(QUOTE_LINES) + 2 * line);
+        assert_eq!(height(500), most);
     }
 
     /// Long words are cut, lines fit, line breaks stay.

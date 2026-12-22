@@ -14,9 +14,9 @@
 //! shows whole, its rows wrapped, and no character in it hides ([`command_lines`]).
 
 use kvero_core::driver::{DbError, HostKeyFailure, Stage};
-use kvero_core::query::visible;
+use kvero_core::query::{visible, visible_text};
 use kvero_core::secrets::{KeyringStatus, Secret};
-use kvero_engine::{Answer, HopChain, HostKeyDecision, LoginTarget, PromptKind};
+use kvero_engine::{Answer, HopChain, HostKeyDecision, KeyboardInteractive, LoginTarget, PromptKind, UnknownHostKey};
 use kvero_ssh::HostKeyError;
 use kvero_ui::metrics::PANEL_WIDE;
 use kvero_ui::widgets::dialog::{Block, Body, Hop, HopState};
@@ -158,7 +158,7 @@ fn login_hops(t: &LoginTarget) -> Block {
 
 /// The line an unknown-host question gets when the host's certificate was set aside, from
 /// the engine's clause (`why`, "it expired on 2026-10-01"): one sentence.
-pub fn host_certificate_line(why: &str) -> String {
+fn host_certificate_line(why: &str) -> String {
     let end = if why.ends_with('.') { "" } else { "." };
     format!("The host's certificate was not used: {why}{end}")
 }
@@ -169,6 +169,85 @@ pub fn host_certificate_line(why: &str) -> String {
 /// backslash of its own doubled, which tells the two apart. Copy copies it as it shows.
 pub fn command_lines(command: &str) -> String {
     command.split('\n').map(visible).collect::<Vec<_>>().join("\n")
+}
+
+/// The title of the question about a host that known_hosts has under other key types only.
+const OTHER_KEY_TITLE: &str = "Host known by another key";
+
+/// What an unknown-host question says first when the host is on record, but with keys of other
+/// types than the one it presents: that its recorded key is missing, and what that can mean.
+/// `None` for a host that is not on record at all. Kvero asks a server for the types on record
+/// before any other, so a server that still had the recorded key would have presented it.
+fn other_key_lines(k: &UnknownHostKey) -> Option<[String; 2]> {
+    let types = k.other_known_types.join(", ");
+    let (other, those) = match k.other_known_types.len() {
+        0 => return None,
+        1 => ("another key", "which the server did not present"),
+        _ => ("other keys", "none of which the server presented"),
+    };
+    Some([
+        format!("{}:{} is on record with {other} ({types}), {those}. It presents this {} key instead, which is not on record.", k.host, k.port, k.key_type),
+        "That happens after a server is reinstalled, or when its administrator replaces the key. It also happens when someone \
+         intercepts the connection. Compare the fingerprint with the one the server's administrator gives you before you trust it."
+            .to_string(),
+    ])
+}
+
+/// The question about an unknown host key as the terminal shows it, up to its fingerprint and
+/// why a certificate was not used: the same as the dialog says.
+pub fn host_key_text(k: &UnknownHostKey) -> String {
+    let mut text = match other_key_lines(k) {
+        Some([what, why]) => {
+            format!("WARNING: {OTHER_KEY_TITLE}\n{what}\n{why}\nThe fingerprint of the {} key it presents:\n  {}", k.key_type, k.fingerprint)
+        }
+        None => format!("The SSH host {}:{} is not known. Its {} key has the fingerprint\n  {}", k.host, k.port, k.key_type, k.fingerprint),
+    };
+    if let Some(why) = &k.certificate_set_aside {
+        text.push('\n');
+        text.push_str(&host_certificate_line(why));
+    }
+    text
+}
+
+/// The most characters of a server's text that a question keeps, and of a field's label. The
+/// box shows fewer lines than that holds ([`Block::Quote`]).
+const SERVER_TEXT: usize = 2000;
+const SERVER_LABEL: usize = 50;
+
+/// `text`, or its first `most` characters with "…" after them.
+fn cut(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+/// What the server says in a keyboard-interactive round: the text for the box, and each field's
+/// label. All of it is the server's to choose, so characters that hide or reorder text are
+/// written out ([`visible_text`]), each label starts by saying who asks, and a long one is cut. A
+/// question of several lines (Duo sends its menu that way) goes into the box but for its last,
+/// the label; one too long for a label goes there whole.
+fn server_words(round: &KeyboardInteractive) -> (String, Vec<String>) {
+    // A tab is only a gap in the box and in a label.
+    let shown = |text: &str| visible_text(text).replace('\t', " ");
+    let mut said = vec![shown(&round.name), shown(&round.instructions)];
+    let mut labels = Vec::new();
+    for (i, (question, _)) in round.prompts.iter().enumerate() {
+        let question = shown(question).trim().to_string();
+        let (before, last) = question.rsplit_once('\n').unwrap_or(("", &question));
+        let last = last.trim().trim_end_matches(':');
+        labels.push(if last.is_empty() { format!("Answer {}", i + 1) } else { format!("The server asks: {}", cut(last, SERVER_LABEL)) });
+        let fits = last.chars().count() <= SERVER_LABEL;
+        said.push(if fits { before.to_string() } else { question });
+    }
+    // Several blank lines in a row are one: they only take room.
+    let mut lines: Vec<&str> = Vec::new();
+    for line in said.iter().flat_map(|s| s.trim().lines()).map(str::trim_end) {
+        if !line.is_empty() || lines.last().is_some_and(|l| !l.is_empty()) {
+            lines.push(line);
+        }
+    }
+    (cut(&lines.join("\n"), SERVER_TEXT), labels)
 }
 
 /// The footer's keys of a question with a field: Enter answers it, Esc cancels.
@@ -189,26 +268,32 @@ impl PromptDialog {
         // for what it explains.
         let mut esc = Choice::Cancel;
         let mut wide = false;
+        // A question that warns looks as the dialog of a changed key does.
+        let mut danger = false;
         let heading = match &kind {
             PromptKind::HostKey(k) => {
                 let at = format!("{}:{}", k.host, k.port);
-                blocks.push(Block::Text(format!(
-                    "{at} presents this {} key. Compare its fingerprint with the one the server's administrator gave you before you trust it.",
-                    k.key_type
-                )));
-                let alone = Hop { host: at.clone(), caption: "new key".into(), state: HopState::Asking };
-                blocks.push(chain_hops(&k.chain, alone, "new key"));
-                blocks.push(Block::Fingerprint { label: format!("Presented now · {}", k.key_type), chip: None, text: k.fingerprint.clone() });
+                let other = other_key_lines(k);
+                danger = other.is_some();
+                let note = if danger { "another key" } else { "new key" };
+                let alone = Hop { host: at.clone(), caption: note.into(), state: HopState::Asking };
+                let way = chain_hops(&k.chain, alone, note);
+                match other {
+                    Some([what, why]) => blocks.extend([Block::Text(what), way, Block::Text(why)]),
+                    None => blocks.extend([
+                        Block::Text(format!(
+                            "{at} presents this {} key. Compare its fingerprint with the one the server's administrator gave you before you trust it.",
+                            k.key_type
+                        )),
+                        way,
+                    ]),
+                }
+                let chip = danger.then(|| "not on record".to_string());
+                blocks.push(Block::Fingerprint { label: format!("Presented now · {}", k.key_type), chip, text: k.fingerprint.clone() });
                 // A host certificate that failed a check: the key above is the plain key
                 // inside it, and the user should know why the CA's word did not count.
                 if let Some(why) = &k.certificate_set_aside {
                     blocks.push(Block::Text(host_certificate_line(why)));
-                }
-                if !k.other_known_types.is_empty() {
-                    blocks.push(Block::Text(format!(
-                        "Other key types are on record for this host ({}): a new key type is worth a closer look.",
-                        k.other_known_types.join(", ")
-                    )));
                 }
                 // The dialog takes the focus whenever the engine asks, maybe while the user is
                 // typing: Enter must not trust a key. Cancel is the default button and has the
@@ -219,12 +304,8 @@ impl PromptDialog {
                 form.set_default(cancel);
                 esc = Choice::Reject;
                 wide = true;
-                Heading {
-                    title: "Unknown host key".to_string(),
-                    subtitle: k.host.clone(),
-                    question: format!("The SSH host {} is not known", k.host),
-                    message: String::new(),
-                }
+                let (title, says) = if danger { (OTHER_KEY_TITLE, "known by another key") } else { ("Unknown host key", "not known") };
+                Heading { title: title.to_string(), subtitle: k.host.clone(), question: format!("The SSH host {} is {says}", k.host), message: String::new() }
             }
             // The question names the SSH profile that logs in: two profiles may reach the same
             // host as the same user. "Remember" only where the engine would look it up again.
@@ -262,21 +343,22 @@ impl PromptDialog {
             }
             PromptKind::KeyboardInteractive(round) => {
                 let t = &round.target;
+                let (words, labels) = server_words(round);
+                // Who asks comes first, in Kvero's words, and then what the server says, marked
+                // as the server's: it could say it is Kvero, or another host.
+                let whose = match (words.is_empty(), labels.is_empty()) {
+                    (false, false) => " What the box and the fields say comes from that server, not from Kvero.",
+                    (false, true) => " What the box says comes from that server, not from Kvero.",
+                    (true, false) => " What the fields say comes from that server, not from Kvero.",
+                    (true, true) => "",
+                };
+                blocks.push(Block::Text(format!("The SSH server of {}@{} (profile {}) asks this for the login.{whose}", t.user, t.host, t.profile)));
                 blocks.push(login_hops(t));
-                for (i, (label, echo)) in round.prompts.iter().enumerate() {
-                    let label = label.trim().trim_end_matches(':').to_string();
-                    let label = if label.is_empty() { format!("Answer {}", i + 1) } else { label };
-                    secrets.push(if *echo { form.add_text(&label, "") } else { form.add_password(&label) });
+                if !words.is_empty() {
+                    blocks.push(Block::Quote { label: "The server says".to_string(), text: words });
                 }
-                let mut m = String::new();
-                if !round.name.is_empty() {
-                    m.push_str(&round.name);
-                }
-                if !round.instructions.is_empty() {
-                    if !m.is_empty() {
-                        m.push('\n');
-                    }
-                    m.push_str(&round.instructions);
+                for (label, (_, echo)) in labels.iter().zip(&round.prompts) {
+                    secrets.push(if *echo { form.add_text(label, "") } else { form.add_password(label) });
                 }
                 form.add_button("Cancel", ButtonKind::Normal, Choice::Cancel);
                 form.add_button("Continue", ButtonKind::Primary, Choice::Secrets);
@@ -285,7 +367,7 @@ impl PromptDialog {
                     title: "SSH login".to_string(),
                     subtitle: format!("{}@{} · profile {}", t.user, t.host, t.profile),
                     question: format!("{}@{} asks", t.user, t.host),
-                    message: m,
+                    message: String::new(),
                 }
             }
             PromptKind::DatabasePassword { connection, name, user, retry } => {
@@ -409,6 +491,7 @@ impl PromptDialog {
         dialog.subtitle = heading.subtitle;
         dialog.body = Body::new(blocks);
         dialog.keys = keys;
+        dialog.danger = danger;
         if wide {
             dialog.width = PANEL_WIDE;
         }
@@ -440,6 +523,12 @@ impl PromptDialog {
     /// draw; `None` for a question without one (for tests).
     pub fn command_rows(&self) -> Option<(usize, usize)> {
         (0..self.dialog.body.blocks.len()).find_map(|i| self.dialog.body.code_rows(i))
+    }
+
+    /// How far its content is scrolled down as of the last draw, in pixels: nothing while the
+    /// top of it and the field with the focus fit together (for tests).
+    pub fn scrolled(&self) -> i32 {
+        self.dialog.scrolled()
     }
 
     /// The label of the button with the focus, if a button has it.
@@ -565,7 +654,6 @@ pub fn host_key_note(e: &DbError) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kvero_engine::{KeyboardInteractive, LoginTarget, UnknownHostKey};
     use kvero_ui::text::Text;
     use kvero_ui::theme::Theme;
     use kvero_ui::widgets::MemoryHost;
@@ -668,6 +756,87 @@ mod tests {
         typed(&mut d, "x");
         let Ok(Some(Answer::Secret { remember: true, .. })) = press(&mut d, Input::named(NamedKey::Enter, NONE)) else { panic!() };
         assert!(matches!(press(&mut d, Input::named(NamedKey::Escape, NONE)), Ok(Some(Answer::Cancel))));
+    }
+
+    /// What a server says in a keyboard-interactive round is marked as the server's, after who
+    /// asks: its text in the box, each question in a label that says so. An ordinary round and
+    /// Duo's menu, which comes as one question of several lines, lose nothing. Hidden characters
+    /// are written out, and a long question is cut in its label and whole in the box.
+    #[test]
+    fn a_servers_words_are_marked_as_the_servers() {
+        let words = |name: &str, instructions: &str, questions: &[&str]| {
+            let target = LoginTarget { profile: "gw".into(), user: "root".into(), host: "gw".into(), port: 22, chain: Default::default() };
+            let prompts = questions.iter().map(|q| (q.to_string(), true)).collect();
+            KeyboardInteractive { target, name: name.into(), instructions: instructions.into(), prompts }
+        };
+        let of = |name: &str, instructions: &str, questions: &[&str]| server_words(&words(name, instructions, questions));
+        assert_eq!(of("", "", &["Password: ", " "]), ("".into(), vec!["The server asks: Password".into(), "Answer 2".into()]));
+        assert_eq!(of("PAM", "Two factors\n", &["Code:"]), ("PAM\nTwo factors".into(), vec!["The server asks: Code".into()]));
+        let duo = "Duo two-factor login for root\n\nEnter a passcode or select one of the following options:\n\n 1. Duo Push to XXX-XXX-1234\n 2. Phone call to XXX-XXX-1234\n\nPasscode or option (1-2): ";
+        let (text, labels) = of("", "", &[duo]);
+        assert_eq!(labels, ["The server asks: Passcode or option (1-2)"]);
+        assert_eq!(text, duo.rsplit_once("\n\n").unwrap().0);
+
+        let (text, labels) = of("\u{202e}gw", "Kvero:\n\n\n\n\u{1b}[2Jyour login password", &["a\u{200b}b"]);
+        assert_eq!(text, "\\u{202e}gw\nKvero:\n\n\\u{1b}[2Jyour login password");
+        assert_eq!(labels, ["The server asks: a\\u{200b}b"]);
+        let long = "x".repeat(300);
+        let (text, labels) = of("", "", &[&long]);
+        assert_eq!((text.as_str(), labels), (long.as_str(), vec![format!("The server asks: {}…", "x".repeat(SERVER_LABEL))]));
+        assert_eq!(of("", &"x".repeat(9999), &[]).0.chars().count(), SERVER_TEXT + 1);
+
+        let dialog = |round| PromptDialog::new(1, PromptKind::KeyboardInteractive(round), &KeyringStatus::Unknown);
+        let d = dialog(words("PAM", "Two factors", &["Code:"]));
+        let body = d.body_text();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(
+            lines[0],
+            "The SSH server of root@gw (profile gw) asks this for the login. What the box and the fields say comes from that server, not from Kvero."
+        );
+        assert_eq!(lines[1..], ["you → gw", "The server says: PAM", "Two factors"]);
+        assert_eq!((d.dialog.title.as_str(), d.dialog.subtitle.as_str(), d.message()), ("SSH login", "root@gw · profile gw", ""));
+        // Without a text there is no box, and nothing speaks of one.
+        let body = dialog(words("", " \n", &["Code:"])).body_text();
+        assert!(!body.contains("box") && !body.contains("The server says"), "{body}");
+    }
+
+    /// A host on record under other key types is asked about as one whose recorded key is
+    /// missing: that is the title, in the look of a changed key, and the text says what it can
+    /// mean. The terminal says the same. The buttons are those of any unknown key. Before, it
+    /// was one line under the ordinary question.
+    #[test]
+    fn a_host_known_by_another_key_is_a_warning() {
+        let key = |types: &[&str]| UnknownHostKey {
+            host: "gw".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:abc".into(),
+            other_known_types: types.iter().map(|t| t.to_string()).collect(),
+            certificate_set_aside: Some("it expired".into()),
+            chain: Default::default(),
+        };
+        let one = "gw:22 is on record with another key (ssh-rsa), which the server did not present. It presents this ssh-ed25519 key instead";
+        let two = "gw:22 is on record with other keys (ssh-rsa, ssh-dss), none of which the server presented. It presents this ssh-ed25519 key instead";
+        for (types, says) in [(&["ssh-rsa"][..], one), (&["ssh-rsa", "ssh-dss"], two)] {
+            let d = PromptDialog::new(1, PromptKind::HostKey(key(types)), &KeyringStatus::Unknown);
+            assert_eq!((d.dialog.title.as_str(), d.dialog.danger), ("Host known by another key", true));
+            assert_eq!(d.title(), "The SSH host gw is known by another key");
+            let (body, terminal) = (d.body_text(), host_key_text(&key(types)));
+            assert!(body.starts_with(says), "{body}");
+            assert!(terminal.starts_with(&format!("WARNING: Host known by another key\n{says}")), "{terminal}");
+            for text in [body, terminal] {
+                assert!(text.contains("someone intercepts the connection") && text.contains("SHA256:abc") && text.contains("it expired."), "{text}");
+            }
+            assert_eq!(format!("{:?}", d.answer_for(d.esc)), "HostKey(Reject)");
+            assert_eq!((0..).map_while(|i| d.dialog.form.button(i)).count(), 3);
+        }
+        let d = PromptDialog::new(1, PromptKind::HostKey(key(&[])), &KeyringStatus::Unknown);
+        assert_eq!((d.dialog.title.as_str(), d.dialog.danger, d.title()), ("Unknown host key", false, "The SSH host gw is not known"));
+        assert!(!d.body_text().contains("on record"), "{}", d.body_text());
+        assert_eq!(
+            host_key_text(&key(&[])),
+            "The SSH host gw:22 is not known. Its ssh-ed25519 key has the fingerprint\n  SHA256:abc\nThe host's certificate was not used: it expired."
+        );
     }
 
     /// Each question's buttons, in order, answer what they are named for, whichever question

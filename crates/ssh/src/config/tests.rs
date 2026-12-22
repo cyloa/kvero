@@ -136,13 +136,13 @@ fn known_hosts_files() {
     let db = cfg.resolve("db");
     assert_eq!(db.user_known_hosts_files.as_deref(), Some(&["/k/one".to_owned(), "/k/two %h".into(), "/k/one".into()][..]));
     assert_eq!(db.user_known_hosts_paths(&t).unwrap(), Some(vec![PathBuf::from("/k/one"), PathBuf::from("/k/two db.example")]));
-    assert_eq!(db.global_known_hosts_paths(env()), Some(vec![PathBuf::from("/g/%h")]));
+    assert_eq!(db.global_known_hosts_paths(env()).unwrap(), Some(vec![PathBuf::from("/g/%h")]));
     let off = cfg.resolve("off");
     assert_eq!(off.user_known_hosts_paths(&t).unwrap(), Some(Vec::new()));
-    assert_eq!(off.global_known_hosts_paths(env()), Some(Vec::new()));
+    assert_eq!(off.global_known_hosts_paths(env()).unwrap(), Some(Vec::new()));
     let other = cfg.resolve("other");
     assert_eq!(other.user_known_hosts_paths(&t).unwrap(), Some(vec![PathBuf::from("/k/later")]));
-    assert_eq!(other.global_known_hosts_paths(env()), None);
+    assert_eq!(other.global_known_hosts_paths(env()).unwrap(), None);
     assert_eq!(SshConfig::default().resolve("x").user_known_hosts_paths(&t).unwrap(), None);
 }
 
@@ -280,7 +280,7 @@ fn environment_variables_are_expanded_where_ssh_expands_them() {
     let t = tokens(&env, "db.example", "me");
     assert_eq!(h.identity_paths(&t).unwrap(), [PathBuf::from("/vault/db.example_me"), PathBuf::from("$KEYS/plain"), PathBuf::from("/k/100%h ${KEYS}")]);
     assert_eq!(h.user_known_hosts_paths(&t).unwrap(), Some(vec![PathBuf::from("/vault/kh-db.example")]));
-    assert_eq!(h.global_known_hosts_paths(&env), Some(vec![PathBuf::from("${KEYS}/global")]));
+    assert_eq!(h.global_known_hosts_paths(&env).unwrap(), Some(vec![PathBuf::from("${KEYS}/global")]));
     assert_eq!(h.revoked_host_keys_path(&t).unwrap(), Some(PathBuf::from("/vault/revoked-db.example")));
     let tilde = SshConfig::parse("Host db\n IdentityFile ~/${KEYS}\n", Path::new("/")).resolve("db");
     let p = tilde.identity_paths(&t).unwrap().remove(0);
@@ -572,4 +572,132 @@ fn include_under_match_is_followed() {
     fs::write(d.join("config"), "Match exec \"check\"\n  Include plain.conf\n").unwrap();
     let cfg = SshConfig::load(&d.join("config"), env()).unwrap();
     assert_eq!(resolve_as(&cfg, "db", None), HostConfig::default());
+}
+
+/// The hop of `host` with the configuration in the file at `config`, or why there is none.
+fn hop_of(config: &Path, host: &str) -> Result<crate::profile::Hop, String> {
+    let cfg = SshConfig::load(config, env()).unwrap();
+    crate::profile::resolve(&cfg, env(), &crate::SshProfile::new("x", host, crate::SshAuth::Agent)).map_err(|e| {
+        assert_eq!(e.stage(), crate::Stage::Config, "{e}");
+        e.to_string()
+    })
+}
+
+/// A comment in Latin-1 costs neither the file it is in nor the rest of the configuration, in
+/// the main file and in an included one: the `RevokedHostKeys` further down holds, as it does
+/// in OpenSSH. Before, the included file was left out without a word, and the main one refused
+/// every connection.
+#[test]
+fn a_file_that_is_not_utf8_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, extra) = (dir.path().join("config"), dir.path().join("extra.conf"));
+    fs::write(&extra, b"# J\xf6rgs Liste\nRevokedHostKeys /r/revoked\n").unwrap();
+    let include = format!("\nInclude \"{}\"\n", extra.display());
+    fs::write(&config, [b"# f\xfcr alle", include.as_bytes(), b"Host db\n  Port 2200 # B\xfcro\n"].concat()).unwrap();
+    let hop = hop_of(&config, "db").unwrap();
+    assert_eq!((hop.port, hop.revoked_host_keys), (2200, Some(PathBuf::from("/r/revoked"))));
+}
+
+/// A file a wildcard finds is read whatever its name: one that is not UTF-8 was looked for
+/// under another name before, and left out.
+#[cfg(unix)]
+#[test]
+fn an_include_finds_a_file_whose_name_is_not_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    // SAFETY: on Unix an OsStr's encoded bytes are the raw bytes, and any bytes are valid.
+    let name = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(b"r\xe9voc.conf") };
+    if let Err(e) = fs::write(dir.path().join(name), "RevokedHostKeys /r/revoked\n") {
+        eprintln!("no file with such a name can be made here: {e}");
+        return;
+    }
+    let config = dir.path().join("config");
+    fs::write(&config, "Include *.conf\n").unwrap();
+    assert_eq!(hop_of(&config, "db").unwrap().revoked_host_keys, Some(PathBuf::from("/r/revoked")));
+}
+
+/// An `Include` of a file that is there but cannot be read refuses every connection, naming the
+/// file, the line that includes it and why, also under a `Host` for another host: OpenSSH ends
+/// there too. What is not there, and a folder, are passed over, as OpenSSH does. Before, all of
+/// them were.
+#[test]
+fn an_include_that_cannot_be_read_is_not_passed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config = d.join("config");
+    fs::create_dir(d.join("folder")).unwrap();
+    fs::write(d.join("fine.conf"), "Port 2200\n").unwrap();
+    let at = |file: &str| format!("\"{}\"", d.join(file).display());
+    let passed_over = ["missing.conf", "missing/x.conf", "fine.conf/x", "missing/*.conf", "fold*", "fine.conf"].map(at);
+    fs::write(&config, format!("Include {}\n", passed_over.join(" "))).unwrap();
+    assert_eq!(hop_of(&config, "db").unwrap().port, 2200);
+
+    // What PowerShell's `>` writes. OpenSSH ends on the first line, which it does not know.
+    let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain("RevokedHostKeys /r\r\n".bytes().flat_map(|b| [b, 0])).collect();
+    fs::write(d.join("wide.conf"), utf16).unwrap();
+    let (fine, wide) = (at("fine.conf"), at("wide.conf"));
+    for include in [format!("Include {fine} {wide}\n"), format!("# two\nHost other\n  Include {wide}\n")] {
+        fs::write(&config, &include).unwrap();
+        let why = hop_of(&config, "db").err().unwrap();
+        let line = include.lines().count();
+        assert!(why.contains(&format!("Include on line {line} of {} names {}, ", config.display(), d.join("wide.conf").display())), "{why}");
+        assert!(why.contains("it is in UTF-16"), "{why}");
+    }
+    // The aliases of the connection form still show.
+    assert_eq!(SshConfig::load(&config, env()).unwrap().aliases(), ["other"]);
+
+    // A name that is not UTF-8, in a file that is not either, names no file that could be found.
+    fs::write(&config, b"Include r\xe9voc.conf\n").unwrap();
+    assert!(hop_of(&config, "db").err().unwrap().contains("its name is not in UTF-8"));
+}
+
+/// The same for what the user may not read: a file, which ends OpenSSH too, and a folder whose
+/// files a wildcard asks for or that is on the way to one, which OpenSSH passes over without a
+/// word. A folder that a wildcard only came across is no reason to refuse. Skipped where
+/// everything can be read (as root).
+#[cfg(unix)]
+#[test]
+fn an_include_the_user_may_not_read_is_not_passed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config = d.join("config");
+    let allow = |path: &str, mode: &str| assert!(std::process::Command::new("chmod").arg(mode).arg(d.join(path)).status().unwrap().success());
+    fs::create_dir(d.join("closed")).unwrap();
+    fs::write(d.join("closed/x.conf"), "RevokedHostKeys /r\n").unwrap();
+    fs::write(d.join("closed.conf"), "RevokedHostKeys /r\n").unwrap();
+    allow("closed", "000");
+    allow("closed.conf", "000");
+    if fs::read(d.join("closed.conf")).is_ok() {
+        eprintln!("everything can be read here");
+        allow("closed", "700");
+        return;
+    }
+    let mut results = Vec::new();
+    for include in ["closed.conf", "*.conf", "closed/x.conf", "closed/*.conf", "clos*/x.conf", "clos*/*.conf"] {
+        fs::write(&config, format!("Include \"{}\"\nPort 2200\n", d.join(include).display())).unwrap();
+        results.push((include, hop_of(&config, "db").map(|h| h.port)));
+    }
+    // So that the folder can be removed.
+    allow("closed", "700");
+    for (include, ours) in results {
+        if include.starts_with("clos*") {
+            assert_eq!(ours, Ok(2200), "{include}");
+        } else {
+            let why = ours.unwrap_err();
+            assert!(why.contains("cannot be read") && why.contains("denied") && why.contains("closed"), "{include}: {why}");
+        }
+    }
+}
+
+/// A known_hosts file whose path is not UTF-8 is an error: under the name it reads as there is
+/// no file, which would pass for one that revokes nothing.
+#[test]
+fn a_known_hosts_path_that_is_not_utf8_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    for option in ["UserKnownHostsFile", "GlobalKnownHostsFile", "RevokedHostKeys"] {
+        let line = [option.as_bytes(), b" /k/h\xf4tes\n"].concat();
+        fs::write(&config, line).unwrap();
+        let why = hop_of(&config, "db").err().unwrap();
+        assert!(why.contains(&format!("ssh_config's {option} /k/h")) && why.contains("not in UTF-8"), "{why}");
+    }
 }

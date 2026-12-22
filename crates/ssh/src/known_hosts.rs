@@ -27,7 +27,7 @@ use sha1::Sha1;
 use kvero_platform::paths;
 use kvero_platform::time::utc_date;
 
-use crate::{keys, pattern};
+use crate::{keys, pattern, text};
 
 /// What the known_hosts file says about a host and the key it presented.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,11 +208,12 @@ impl KnownHosts {
     /// Reads all of `files` as one, the user files first, so that a lookup checks every one of
     /// them, as `ssh` does. A missing file has no entries. A user file that cannot be read is
     /// an error, with its path: the user is told rather than asked about a key the file may
-    /// hold. A global file that cannot be read is passed over, as `ssh` does.
+    /// hold. A global file that cannot be read is passed over, as `ssh` does. A byte that is not
+    /// UTF-8 costs no file ([`text::read`]): the other lines count, the revoked keys among them.
     pub fn load_files(files: &HostKeyFiles) -> Result<Self, (PathBuf, io::Error)> {
         let mut out = KnownHosts::default();
         for (path, user) in files.user.iter().map(|p| (p, true)).chain(files.global.iter().map(|p| (p, false))) {
-            let text = match fs::read_to_string(path) {
+            let text = match text::read(path) {
                 Ok(t) => t,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) if user => return Err((path.clone(), e)),
@@ -442,9 +443,35 @@ impl Entry {
     }
 }
 
+/// Whether a known_hosts line can hold `name`, a host name or a [`lookup_name`], as that one
+/// host. The first field of a line is more than a name: `,` parts several, `*` and `?` stand for
+/// any characters, white space ends the field, and a `!`, `|`, `#` or `@` in front makes it a
+/// negation, a hash, a comment or a marker. A key saved under such a name would be trusted for
+/// other hosts too, or for none. The error says what is wrong with the name, after "the host
+/// name".
+///
+/// Those four signs mean nothing further into a name, and brackets, colons, `%` and letters of
+/// any script never do, so `[host]:port`, `fe80::1%eth0` and `bücher.example` are names as ever.
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
+    let bad = |why: String| Err(format!("{name:?} cannot be used: {why}"));
+    match name.chars().next() {
+        None => return bad("it is empty".to_owned()),
+        Some(c @ ('!' | '|' | '#' | '@')) => return bad(format!("known_hosts does not read a name that starts with \"{c}\" as the name of a host")),
+        Some(_) => {}
+    }
+    match name.chars().find(|c| matches!(c, ',' | '*' | '?') || c.is_whitespace() || c.is_control()) {
+        None => Ok(()),
+        Some(',') => bad("\",\" parts two names in known_hosts, so a key saved for it would be trusted for other hosts too".to_owned()),
+        Some(c @ ('*' | '?')) => bad(format!("\"{c}\" stands for any characters in known_hosts, so a key saved for it would be trusted for other hosts too")),
+        Some(_) => bad("it holds a space, a line break or another control character, which no host name has".to_owned()),
+    }
+}
+
 /// The line [`append`] writes for `name`, a [`lookup_name`], and the plain key of `key`; an
-/// error for a key that cannot be encoded, rather than a line that holds no key.
+/// error for a key that cannot be encoded, rather than a line that holds no key, and for a name
+/// that would make it a line about other hosts ([`check_name`]).
 pub fn entry_line(name: &str, key: &PublicKey) -> io::Result<String> {
+    check_name(name).map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, format!("the host name {why}")))?;
     let plain = keys::plain(key.key_data());
     let blob = keys::blob(plain).ok_or_else(|| io::Error::other("the key cannot be encoded"))?;
     Ok(format!("{name} {} {}", plain.algorithm().as_str(), BASE64.encode(&blob)))

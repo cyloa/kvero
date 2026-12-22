@@ -21,7 +21,11 @@ fn jump_chain_for_the_system_ssh() {
 fn shell_syntax_in_names_is_refused() {
     assert!(check_plain("db.example", false).is_ok());
     assert!(check_plain("me@corp", true).is_ok());
-    for bad in ["a;b", "$(id)", "a b", "`x`", "-oProxyCommand=x", "a|b", ""] {
+    // The second line is what known_hosts reads as other hosts (`known_hosts::check_name`).
+    for bad in [
+        "a;b", "$(id)", "a b", "`x`", "-oProxyCommand=x", "a|b", "", //
+        "a,b", "*", "a?", "!a", "#a", "@a", "a\nb",
+    ] {
         assert!(check_plain(bad, false).is_err(), "{bad}");
     }
     assert!(check_plain("me@corp", false).is_err());
