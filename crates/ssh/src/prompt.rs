@@ -74,6 +74,10 @@ pub struct HopChain {
     ///
     /// [`SshManager::connect`]: crate::SshManager::connect
     pub to: Option<Destination>,
+    /// What the caller noted on the profile that asks ([`SshProfile::note`]).
+    ///
+    /// [`SshProfile::note`]: crate::SshProfile::note
+    pub note: Option<String>,
 }
 
 impl HopChain {

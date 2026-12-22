@@ -12,16 +12,22 @@
 //! the keyring), except for a connection test's, which has none: by the prompt bridge, as the
 //! answer arrives, so that it keeps its place among the changes of the kept secrets
 //! ([`crate::secret_queue`]).
+//!
+//! A stored password goes only to the server it was given for ([`kvero_core::targets`]). Where
+//! the connection goes elsewhere since, the login goes as if none was stored, and the question
+//! says where the stored one was given for; an MCP tab's connect, which asks nothing about that,
+//! is refused there.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use kvero_core::config::{Connection, Port};
 use kvero_core::driver::{DbError, Stage};
-use kvero_core::secrets::{Secret, SecretKey, Secrets};
+use kvero_core::secrets::{Lookup, Secret, SecretKey, SecretOp, Secrets};
+use kvero_core::targets::{Credential, Follow, Place, Target};
 
 use crate::prompt::{Answer, PromptHub, PromptKind};
-use crate::session::{ConnectCtx, lookup_secret};
+use crate::session::{ConnectCtx, given_elsewhere, lookup_secret};
 
 /// How long the login may take once the way to the server is open. The way itself is not timed
 /// here: an SSH login may wait for the user's answers.
@@ -29,6 +35,9 @@ pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often the user is asked for a password before the login gives up.
 const QUESTIONS: usize = 3;
+
+/// What a message calls the password stored for a connection.
+const STORED: &str = "saved password";
 
 /// How one attempt failed.
 pub(crate) enum Refusal {
@@ -117,20 +126,38 @@ impl Ask for PromptHub {
     }
 }
 
+/// What a login starts with.
+#[derive(Default)]
+struct First {
+    password: Option<Secret>,
+    /// The password is the one stored for the connection.
+    stored: bool,
+    /// Where the login goes, and that the stored password was given for another place.
+    place: Place,
+    /// The user is not asked for a password in place of a stored one given for another place
+    /// ([`ConnectFor::asks_moved`](crate::session::ConnectFor::asks_moved)).
+    refuses_moved: bool,
+}
+
 /// The database password `conn` logs in with first: the one a connection test was given, else
-/// the one stored for the connection. One whose login takes none (SQL Server's Windows login)
-/// does not look in the keyring.
-pub(crate) async fn first_password(ctx: &ConnectCtx, conn: &Connection) -> Option<Secret> {
-    if !conn.uses_password() {
-        return None;
+/// the one stored for the connection, if it was given for where the connection goes. One whose
+/// login takes none (SQL Server's Windows login) does not look in the keyring.
+async fn first_password(ctx: &ConnectCtx, conn: &Connection) -> First {
+    let target = Target::of(conn, &ctx.ssh_profiles);
+    let mut first = First { refuses_moved: !ctx.purpose.asks_moved(), ..First::default() };
+    if let Some(p) = ctx.purpose.password().filter(|_| conn.uses_password()) {
+        first.password = Some(p.clone());
+    } else if let Some(id) = ctx.kept_id(conn).filter(|_| conn.uses_password()) {
+        // What is kept for the saved connection goes with a test of the form opened from it.
+        let given = ctx.saved_target.clone().unwrap_or_else(|| target.clone());
+        match lookup_secret(&ctx.secrets, SecretKey::database(id), given).await {
+            Lookup::Fits(p) => (first.password, first.stored) = (Some(p), true),
+            Lookup::Moved(m) => first.place.moved = Some(m),
+            Lookup::Nothing => {}
+        }
     }
-    if let Some(p) = ctx.purpose.password() {
-        return Some(p.clone());
-    }
-    match ctx.kept_id(conn) {
-        Some(id) => lookup_secret(&ctx.secrets, SecretKey::database(id)).await,
-        None => None,
-    }
+    first.place.target = target;
+    first
 }
 
 /// Logs `user` in to `conn` through `login`, calling `progress` once with each stage that passed,
@@ -144,7 +171,16 @@ pub(crate) async fn log_in<L: Login>(
     progress: &mut (dyn FnMut(Stage) + Send),
 ) -> Result<(L::Client, Option<Secret>), DbError> {
     let first = first_password(ctx, conn).await;
-    attempts(&ctx.secrets, &*ctx.prompts, conn, ctx.kept_id(conn), user, first, login, progress).await
+    let (stored, target) = (first.stored && ctx.saved_target.is_none(), first.place.target.clone());
+    let done = attempts(&ctx.secrets, &*ctx.prompts, conn, ctx.kept_id(conn), user, first, login, progress).await?;
+    if let Some(id) = ctx.kept_id(conn).filter(|_| stored) {
+        // The stored password went over TLS stricter than it was given for: from now on it is
+        // for that, and a mode as weak as before is asked about.
+        let now = Follow { credential: Credential::Secret(SecretKey::database(id)), from: Some(target.clone()), to: target };
+        let secrets = ctx.secrets.clone();
+        let _ = tokio::task::spawn_blocking(move || SecretOp::Follow(vec![now]).hold(&secrets)).await;
+    }
+    Ok(done)
 }
 
 /// [`log_in`] with a token (an Entra ID login) where the password goes: the server never asks
@@ -156,10 +192,11 @@ pub(crate) async fn log_in_with_token<L: Login>(
     login: &mut L,
     progress: &mut (dyn FnMut(Stage) + Send),
 ) -> Result<L::Client, DbError> {
-    attempts(&ctx.secrets, &*ctx.prompts, conn, ctx.kept_id(conn), "", Some(token), login, progress).await.map(|(client, _)| client)
+    let first = First { password: Some(token), ..First::default() };
+    attempts(&ctx.secrets, &*ctx.prompts, conn, ctx.kept_id(conn), "", first, login, progress).await.map(|(client, _)| client)
 }
 
-/// [`log_in`] with the password to try first and where its questions go. What the user
+/// [`log_in`] with what it starts with and where its questions go. What the user
 /// answers is kept under connection id `kept`, and a refused password is forgotten there; with
 /// none, nothing is kept.
 #[allow(clippy::too_many_arguments)]
@@ -169,11 +206,12 @@ async fn attempts<L: Login, A: Ask>(
     conn: &Connection,
     kept: Option<&str>,
     user: &str,
-    mut password: Option<Secret>,
+    first: First,
     login: &mut L,
     progress: &mut (dyn FnMut(Stage) + Send),
 ) -> Result<(L::Client, Option<Secret>), DbError> {
     let key = kept.map(SecretKey::database);
+    let First { mut password, place, refuses_moved, .. } = first;
     let mut asked = 0;
     let mut renewed = false;
     // A retry goes through the stages again; each is reported once.
@@ -230,6 +268,9 @@ async fn attempts<L: Login, A: Ask>(
         if asked >= QUESTIONS {
             return Err(refused);
         }
+        if refuses_moved && place.moved.is_some() {
+            return Err(given_elsewhere(Stage::Login, &place, STORED));
+        }
         // "The password was not accepted" is what the question then says: only when one was
         // sent. A server refuses a login without one too (MySQL, SQL Server), and the user was
         // not wrong then.
@@ -239,7 +280,13 @@ async fn attempts<L: Login, A: Ask>(
         }
         // The question names the connection the answer is kept under (none for a connection
         // test with a typed password), and the prompt bridge keeps it as it arrives.
-        let kind = PromptKind::DatabasePassword { connection: kept.map(str::to_string), name: conn.name.clone(), user: user.to_string(), retry };
+        let kind = PromptKind::DatabasePassword {
+            connection: kept.map(str::to_string),
+            name: conn.name.clone(),
+            user: user.to_string(),
+            retry,
+            place: Box::new(place.clone()),
+        };
         match prompts.ask(kind).await {
             Answer::Secret { secret, .. } => {
                 password = Some(secret);
@@ -380,7 +427,8 @@ mod tests {
     ) -> (Result<(&'static str, Option<Secret>), DbError>, Vec<Stage>) {
         let mut stages = Vec::new();
         let kept = (!id.is_empty()).then_some(id);
-        let r = attempts(secrets, user, &conn(id), kept, "u", first.map(Secret::new), server, &mut |s| stages.push(s)).await;
+        let first = First { password: first.map(Secret::new), ..First::default() };
+        let r = attempts(secrets, user, &conn(id), kept, "u", first, server, &mut |s| stages.push(s)).await;
         (r, stages)
     }
 
@@ -426,7 +474,8 @@ mod tests {
         let secrets = Arc::new(Secrets::session_only("tests"));
         // No answers: a password question would be cancelled, and the test sees it asked.
         let user = User::new(&[]);
-        let r = attempts(&secrets, &user, &conn("c"), Some("c"), "", Some(Secret::new(first)), server, &mut |_| {}).await;
+        let first = First { password: Some(Secret::new(first)), ..First::default() };
+        let r = attempts(&secrets, &user, &conn("c"), Some("c"), "", first, server, &mut |_| {}).await;
         assert!(user.asked.borrow().is_empty(), "a token login never asks for a password");
         r.map(|(client, _)| client)
     }
@@ -594,7 +643,8 @@ mod tests {
         for (error, ending, want) in cases {
             let mut server = Failing { error: error.clone(), ending };
             let user = User::new(&[]);
-            let e = attempts(&secrets, &user, &conn("c"), Some("c"), "u", Some(Secret::new("pw")), &mut server, &mut |_| {}).await.unwrap_err();
+            let first = First { password: Some(Secret::new("pw")), ..First::default() };
+            let e = attempts(&secrets, &user, &conn("c"), Some("c"), "u", first, &mut server, &mut |_| {}).await.unwrap_err();
             let case = format!("{:?} {ending:?}: {}", error.stage, error.message);
             assert_eq!(e.stage, want, "{case}");
             assert_eq!((e.message, e.code), (error.message, error.code), "{case}");

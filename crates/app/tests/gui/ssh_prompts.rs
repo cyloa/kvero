@@ -17,6 +17,7 @@ fn two_jumps(asking: usize) -> HopChain {
         hops: vec![hop("acme-bastion", "bastion.acme.example", 2222), hop("acme-jump", "jump.acme.internal", 22), hop("acme-db", "db1.acme.internal", 22)],
         asking,
         to: Some(Destination::new("127.0.0.1", 5432, "ACME ERP prod")),
+        note: None,
     }
 }
 

@@ -631,13 +631,13 @@ pub fn staged_tls(t: &Target, plain: Option<&Target>) {
     assert_eq!((e.stage, e.obstacle), (Tcp, Some(Obstacle::Refused)), "{n}: {e:?}");
 
     // A wrong stored password is a login failure, and the password is asked again.
-    let mut h2 = engine(rig, Vec::new(), t.password(), |o| o.secrets = stored(&[("bad", "wrong")]));
+    let mut bad = t.ssh("bad").unwrap();
+    bad.name = "wrong password".into();
+    let mut h2 = engine(rig, vec![bad.clone()], t.password(), |o| o.secrets = stored(&[("bad", "wrong")]));
     h2.answer = Box::new(|k| match k {
         PromptKind::HostKey(_) => Answer::HostKey(HostKeyDecision::AcceptOnce),
         _ => Answer::Cancel,
     });
-    let mut bad = t.ssh("bad").unwrap();
-    bad.name = "wrong password".into();
     let (_, r) = test_steps(&mut h2, 12, bad.clone(), rig);
     let e = r.unwrap_err();
     assert_eq!(e.stage, Login, "{n}: {e:?}");

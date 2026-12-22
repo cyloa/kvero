@@ -95,6 +95,23 @@ Passwords are never written to `connections.toml`:
 - **No keyring:** If no keyring service is available (or `KVERO_KEYRING=off` is set), Kvero prompts
   once per session and keeps secrets in memory.
 
+### When a login goes to another server
+
+`connections.toml` may come from a synced folder, so a change in it is not taken as your word on
+where a saved password may go. Kvero records what each one was given for: engine, host, port or
+instance, user, TLS mode and `tls_ca`, and the SSH hosts on the way. For an SSH password it is the
+profile's host, port and user, and its jump hosts.
+
+- When the file names something else, the saved password is not sent. The password question comes
+  instead and names the old and the new server. With **Remember** ticked, your answer replaces the
+  saved password; without it, it holds until Kvero closes.
+- A stricter TLS mode alone (such as `prefer` to `verify`) asks nothing.
+- What you change in Kvero's own forms is your word: the saved password goes along.
+- Key passphrases are not part of this, as they never leave your computer.
+
+The first start of a version with this check takes the servers in `connections.toml` at that time as
+the ones your saved passwords are for.
+
 ### TLS certificates
 
 When `tls = "verify"`, Kvero validates server certificates against `tls_ca` (if set), `$SSL_CERT_FILE`
@@ -387,7 +404,7 @@ platforms.
 | Purpose | Linux | Windows |
 | --- | --- | --- |
 | Config (`connections.toml`, `settings.toml`, `colors.toml`) | `~/.config/kvero/` | `%APPDATA%\kvero\` |
-| State (`history.db`, `session`, `trusted-host-keys`, `trusted-scripts`) | `~/.local/state/kvero/` | `%LOCALAPPDATA%\kvero\state\` |
+| State (`history.db`, `session`, `trusted-host-keys`, `trusted-scripts`, `credential-targets`) | `~/.local/state/kvero/` | `%LOCALAPPDATA%\kvero\state\` |
 | Cache | `~/.cache/kvero/` | `%LOCALAPPDATA%\kvero\cache\` |
 | Runtime (Local scratch DB, MCP control socket) | `$XDG_RUNTIME_DIR/kvero/` (fallback `~/.cache/kvero/run/`) | `%LOCALAPPDATA%\kvero\run\` |
 
@@ -400,6 +417,8 @@ State files:
   (if missing or corrupted, only the dates are lost)
 - `trusted-scripts`: approved pre-connect scripts per connection or SSH profile (see
   [`scripts.md`](scripts.md))
+- `credential-targets`: which server each saved password was given for (see
+  [When a login goes to another server](#when-a-login-goes-to-another-server)); it holds no password
 - `azure/global.json`: the Azure view's last listing, so its rows and connections are there at the
   next start (see [`azure.md`](azure.md))
 - Runtime files (including the **Local** scratch database) are removed on exit.

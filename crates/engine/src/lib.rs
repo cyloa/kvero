@@ -49,7 +49,7 @@ pub use http::ProxyEnv;
 /// The SSH types that appear in [`PromptKind`] and [`Answer`].
 pub use kvero_ssh::{ChainHop, Destination, HopChain, HostKeyDecision, KeyboardInteractive, LoginTarget, SshEnv, UnknownHostKey};
 pub use local::{LOCAL_CONNECTION_ID, PinColumn, PinInfo, Pinned, Watched, local_connection};
-pub use prompt::{Answer, PromptKind};
+pub use prompt::{Answer, PromptKind, ssh_place};
 pub use runtime::{
     Command, Delivery, Engine, EngineOptions, Estimate, Event, ExportId, ExportSource, JobEnd, PinRequest, PinStage, RefreshId, Refusal, RunEvent, RunId,
     SessionId, Split, TabEvent, TabId, TabState, TargetColumn, TemporaryEvent, UploadEvent, UploadId, UploadPrepared, UploadSource, UploadSpec, UploadStage,

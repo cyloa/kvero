@@ -28,7 +28,9 @@ Kvero supports:
   `SSH_AUTH_SOCK=""` disables agent access.
 - **Key files:** Type the key's path in the SSH profile form, or choose it with **Browse…**, which
   starts in `~/.ssh`. Passphrase is prompted once and optionally saved to the keyring.
-- **Passwords:** Optionally saved to the keyring.
+- **Passwords:** Optionally saved to the keyring. A saved password is sent only to the host, port and
+  user it was given for, through the same jump hosts; once `connections.toml` names others, Kvero
+  asks (see [`configuration.md`](configuration.md#when-a-login-goes-to-another-server)).
 - **Keyboard-interactive prompts:** Multi-round prompts (such as 2FA codes) open in a dialog.
 
 Every interactive prompt (host key, password, or passphrase) displays the full connection chain

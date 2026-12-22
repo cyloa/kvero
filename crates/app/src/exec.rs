@@ -73,7 +73,12 @@ fn ask(kind: &PromptKind) -> Answer {
                 _ => Answer::HostKey(HostKeyDecision::Reject),
             }
         }
-        PromptKind::SshPassword { target: t, .. } => hidden(&format!("SSH password for {}@{} (profile {}): ", t.user, t.host, t.profile), false),
+        PromptKind::SshPassword { target: t, .. } => {
+            if let Some(moved) = kvero_engine::ssh_place(t).and_then(|p| p.moved_text("saved SSH password")) {
+                eprintln!("{moved}");
+            }
+            hidden(&format!("SSH password for {}@{} (profile {}): ", t.user, t.host, t.profile), false)
+        }
         PromptKind::KeyPassphrase { target, key, .. } => hidden(&format!("Passphrase for {} (profile {}): ", key.display(), target.profile), false),
         PromptKind::KeyboardInteractive(round) => {
             if !round.instructions.is_empty() {
@@ -89,11 +94,14 @@ fn ask(kind: &PromptKind) -> Answer {
             }
             Answer::Secrets(answers)
         }
-        PromptKind::DatabasePassword { name, user, retry, .. } => {
+        PromptKind::DatabasePassword { name, user, retry, place, .. } => {
             if *retry {
                 eprintln!("The password was not accepted.");
             }
-            hidden(&format!("Password for {user} on {name}: "), false)
+            if let Some(moved) = place.moved_text("saved password") {
+                eprintln!("{moved}");
+            }
+            hidden(&format!("Password for {user} on {name} ({}): ", place.target.address()), false)
         }
         PromptKind::EntraToken { name, again, .. } => {
             if *again {

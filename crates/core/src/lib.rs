@@ -18,6 +18,7 @@ pub mod schema;
 pub mod secrets;
 pub mod showplan;
 pub mod sql;
+pub mod targets;
 pub mod upload;
 pub mod value;
 pub mod words;

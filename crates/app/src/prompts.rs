@@ -219,6 +219,10 @@ impl PromptDialog {
             // The question names the SSH profile that logs in: two profiles may reach the same
             // host as the same user. "Remember" only where the engine would look it up again.
             PromptKind::SshPassword { target: t, can_remember: kept } => {
+                if let Some(moved) = kvero_engine::ssh_place(t).and_then(|p| p.moved_text("saved SSH password")) {
+                    blocks.push(Block::Text(moved));
+                    wide = true;
+                }
                 blocks.push(login_hops(t));
                 secrets.push(form.add_password(&format!("Password for {}@{}", t.user, t.host)));
                 if can_remember && *kept {
@@ -278,7 +282,11 @@ impl PromptDialog {
                     message: m,
                 }
             }
-            PromptKind::DatabasePassword { connection, name, user, retry } => {
+            PromptKind::DatabasePassword { connection, name, user, retry, place } => {
+                if let Some(moved) = place.moved_text("saved password") {
+                    blocks.push(Block::Text(moved));
+                    wide = true;
+                }
                 secrets.push(form.add_password(&format!("Password for {user}")));
                 // A connection test asks for a connection of no id: the engine keeps nothing of
                 // its answer, so there is nothing to remember.
@@ -298,7 +306,7 @@ impl PromptDialog {
                 keys = answer_keys("connects");
                 Heading {
                     title: "Database password".to_string(),
-                    subtitle: name.clone(),
+                    subtitle: format!("{name} · {}", place.target.address()),
                     question: format!("Password for {user} on {name}"),
                     message: m.trim().to_string(),
                 }
@@ -523,6 +531,8 @@ pub fn host_key_note(e: &DbError) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kvero_core::driver::Engine;
+    use kvero_core::targets::{Moved, Place, Target};
     use kvero_engine::{KeyboardInteractive, LoginTarget, UnknownHostKey};
     use kvero_ui::text::Text;
     use kvero_ui::theme::Theme;
@@ -619,13 +629,38 @@ mod tests {
 
         let mut d = PromptDialog::new(
             5,
-            PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "report".into(), retry: true },
+            PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "report".into(), retry: true, place: Box::default() },
             &KeyringStatus::Available,
         );
         assert!(d.dialog.message.contains("not accepted"));
         typed(&mut d, "x");
         let Ok(Some(Answer::Secret { remember: true, .. })) = press(&mut d, Input::named(NamedKey::Enter, NONE)) else { panic!() };
         assert!(matches!(press(&mut d, Input::named(NamedKey::Escape, NONE)), Ok(Some(Answer::Cancel))));
+    }
+
+    /// A password question names the server it goes to. One asked because the login goes to
+    /// another server than the kept password was given for says so first, naming both.
+    #[test]
+    fn a_password_question_says_where_the_login_goes() {
+        let at = |host: &str| Target { engine: Some(Engine::Postgres), host: host.into(), port: Some(5432), user: Some("report".into()), ..Target::default() };
+        let ask = |moved: Option<Moved>| {
+            let place = Box::new(Place { target: at("new.example"), moved });
+            PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "report".into(), retry: false, place }
+        };
+        let shown = |kind: PromptKind| {
+            let d = PromptDialog::new(1, kind, &KeyringStatus::Available);
+            (d.dialog.subtitle.clone(), d.dialog.body.block_text(0).map(str::to_string))
+        };
+        assert_eq!(shown(ask(None)), ("ERP · new.example:5432".to_string(), None));
+        let given = "The saved password was given for report@old.example:5432, and the login now goes to report@new.example:5432. It was not sent there.";
+        let moved = Moved { from: Some(at("old.example")) };
+        assert_eq!(shown(ask(Some(moved.clone()))), ("ERP · new.example:5432".to_string(), Some(given.to_string())));
+
+        let place = Place { target: at("new.example"), moved: Some(moved) };
+        let chain = kvero_engine::HopChain { note: Some(place.to_note()), ..Default::default() };
+        let target = LoginTarget { profile: "jump".into(), user: "report".into(), host: "new.example".into(), port: 5432, chain };
+        let (_, text) = shown(PromptKind::SshPassword { target, can_remember: true });
+        assert_eq!(text, Some(given.replace("saved password", "saved SSH password")));
     }
 
     /// Each question's buttons, in order, answer what they are named for, whichever question
@@ -729,8 +764,11 @@ mod tests {
             assert!(d.dialog.message.contains("not kept"), "{}", d.dialog.message);
             assert!(!d.dialog.message.contains("until Kvero quits"), "{}", d.dialog.message);
         }
-        let d =
-            PromptDialog::new(2, PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "report".into(), retry: false }, &none);
+        let d = PromptDialog::new(
+            2,
+            PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "report".into(), retry: false, place: Box::default() },
+            &none,
+        );
         assert!(d.dialog.message.contains("kept in memory until Kvero quits"), "{}", d.dialog.message);
     }
 
@@ -747,6 +785,7 @@ mod tests {
             name: "Shop".into(),
             user: "u".into(),
             retry: true,
+            place: Box::default(),
         };
         let mut d = PromptDialog::new(1, test(""), &KeyringStatus::Available);
         assert!(d.remember.is_none());
@@ -796,6 +835,7 @@ mod tests {
             hops: vec![hop("bastion", "bastion.example", 2222), hop("mid", "mid.internal", 22), hop("db-host", "db-host.internal", 22)],
             asking,
             to: Some(kvero_engine::Destination::new("10.0.0.7", 5432, "Shop")),
+            note: None,
         }
     }
 
@@ -871,7 +911,7 @@ mod tests {
         assert_eq!(shown(d.hops()), [("you", "this machine", HopState::Here), ("gw", "gw · asking", HopState::Asking)]);
         let d = PromptDialog::new(
             5,
-            PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "u".into(), retry: false },
+            PromptKind::DatabasePassword { connection: Some("c".into()), name: "ERP".into(), user: "u".into(), retry: false, place: Box::default() },
             &KeyringStatus::Available,
         );
         assert!(d.hops().is_empty());

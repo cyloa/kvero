@@ -97,6 +97,9 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
 - MCP tabs never prompt to approve pre-connect scripts; if a connection or its SSH profile uses a
   `before` script that has not been approved yet, the MCP connect fails until you open and approve
   it once in Kvero (see [`scripts.md`](scripts.md)).
+- Nor do they prompt when a login goes to another server than it was given for (see
+  [`configuration.md`](configuration.md#when-a-login-goes-to-another-server)): the MCP connect fails
+  until you open the connection once in Kvero.
 
 You see the full result rows in the grid, while the MCP client receives only:
 - Column names and types

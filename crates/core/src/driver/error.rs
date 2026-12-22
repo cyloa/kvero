@@ -266,6 +266,10 @@ pub enum Obstacle {
     UnknownName,
     /// The server's certificate was not accepted.
     Certificate(CertificateProblem),
+    /// The password or login kept for the connection was given for another server than it goes
+    /// to now, and only the user can say that it may go there: this connect asks nothing (an MCP
+    /// tab's).
+    GivenElsewhere,
 }
 
 /// Why a server's certificate was not accepted.

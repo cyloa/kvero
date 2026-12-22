@@ -96,11 +96,13 @@ fn hops(port: u16) -> Vec<ChainHop> {
     vec![hop("bastion", "127.0.0.1", port), hop("mid", "mid.test", 22), hop("target", "target.test", 22)]
 }
 
-/// A question as the test compares it: what it asks, of which profile, and its chain.
+/// A question as the test compares it: what it asks, of which profile, and its chain without
+/// the engine's own note.
 fn shown(kind: &PromptKind) -> (&'static str, String, HopChain) {
+    let chain = |c: &HopChain| HopChain { note: None, ..c.clone() };
     match kind {
-        PromptKind::HostKey(k) => ("host key", k.chain.asking_hop().map(|h| h.profile.clone()).unwrap_or_default(), k.chain.clone()),
-        PromptKind::SshPassword { target, .. } => ("password", target.profile.clone(), target.chain.clone()),
+        PromptKind::HostKey(k) => ("host key", k.chain.asking_hop().map(|h| h.profile.clone()).unwrap_or_default(), chain(&k.chain)),
+        PromptKind::SshPassword { target, .. } => ("password", target.profile.clone(), chain(&target.chain)),
         other => panic!("unexpected question {other:?}"),
     }
 }
@@ -116,7 +118,7 @@ fn every_question_two_jumps_deep_shows_the_whole_chain() {
     let (asked, result) = test_shop(dir.path(), srv.port, HostKeyDecision::AcceptOnce);
     assert!(matches!(&result, Err(e) if e.stage == Stage::Channel), "every login worked: {result:?}");
     let to = Some(Destination { host: "db.test".into(), port: 5432, name: "Shop".into() });
-    let chain = |asking| HopChain { hops: hops(srv.port), asking, to: to.clone() };
+    let chain = |asking| HopChain { hops: hops(srv.port), asking, to: to.clone(), note: None };
     let want = [
         ("host key", "bastion".to_string(), chain(0)),
         ("password", "bastion".to_string(), chain(0)),
