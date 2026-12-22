@@ -20,8 +20,12 @@
 //! - `kept`: what of a tab's text the history holds ([`Kept`]), which the close of an untitled
 //!   tab asks.
 //!
+//! Here too is what "a character that does not show" means (`invisible`), and how such a text is
+//! shown so that nothing in it hides or acts ([`visible`], [`visible_text`]).
+//!
 //! A SQL statement's chart hint, which reads its comments, is [`crate::result::chart::Render`]'s.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::driver::Engine;
@@ -197,6 +201,48 @@ pub(crate) fn invisible(c: char) -> bool {
         | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}')
 }
 
+/// `text` on one line, each character of it that would hide or do something instead of showing
+/// spelled out (`\n`, `\u{1b}`, `\u{202e}`): control characters, which a terminal obeys, the line
+/// and paragraph separators, and all that is `invisible`, the odd spaces among it. For a name
+/// or a program's arguments from a file, in a question the user answers by what it shows.
+///
+/// A backslash stays as it is: a reader who has to tell a spelled-out character from one typed
+/// that way needs the text's own backslashes doubled, as a script's command line has them.
+pub fn visible(text: &str) -> Cow<'_, str> {
+    spelled_out(text, |_, _| false)
+}
+
+/// [`visible`] for prose of several lines, such as a server's message: its line breaks and tabs
+/// stay, and so do the spaces of other widths, which French and Japanese are written with and
+/// which show as the gap they are.
+pub fn visible_text(text: &str) -> Cow<'_, str> {
+    spelled_out(text, |c, next| match c {
+        '\n' | '\t' => true,
+        '\r' => next == Some('\n'),
+        '\u{2028}' | '\u{2029}' => false,
+        c => c.is_whitespace() && !c.is_control(),
+    })
+}
+
+/// `text` with the characters that do not show spelled out, but for those `keep` leaves, which
+/// is asked with the character after each.
+fn spelled_out(text: &str, keep: impl Fn(char, Option<char>) -> bool) -> Cow<'_, str> {
+    let hides = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || invisible(c);
+    if !text.contains(hides) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if hides(c) && !keep(c, chars.peek().copied()) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +307,27 @@ mod tests {
         // A batch without the blank lines before its `GO`.
         let text = "SELECT a FROM t\n\n  \nGO\nSELECT a FROM t\n";
         assert_eq!(find_statement(ms, text, "SELECT a FROM t", Some(23..38)), Some(23..38));
+    }
+
+    /// What would act on a terminal, turn the text around or not show at all is spelled out, on
+    /// one line for a name. A message keeps its line breaks, tabs and wide or unbreakable
+    /// spaces, but no lone carriage return, which would write over the line before it.
+    #[test]
+    fn what_does_not_show_is_spelled_out() {
+        for (text, name, message) in [
+            ("ERP Zürich 東京 \\n", "ERP Zürich 東京 \\n", "ERP Zürich 東京 \\n"),
+            ("\x1b[2Ja\x07\x7f\0", "\\u{1b}[2Ja\\u{7}\\u{7f}\\u{0}", "\\u{1b}[2Ja\\u{7}\\u{7f}\\u{0}"),
+            ("a\u{9b}31m\u{85}b", "a\\u{9b}31m\\u{85}b", "a\\u{9b}31m\\u{85}b"),
+            ("vpn\u{202e}pu\u{2066}\u{200b}", "vpn\\u{202e}pu\\u{2066}\\u{200b}", "vpn\\u{202e}pu\\u{2066}\\u{200b}"),
+            ("a\n\tb\r\nc\rd", "a\\n\\tb\\r\\nc\\rd", "a\n\tb\r\nc\\rd"),
+            ("a\u{2028}b\u{2029}", "a\\u{2028}b\\u{2029}", "a\\u{2028}b\\u{2029}"),
+            ("«\u{a0}t\u{202f}»\u{3000}", "«\\u{a0}t\\u{202f}»\\u{3000}", "«\u{a0}t\u{202f}»\u{3000}"),
+        ] {
+            assert_eq!(visible(text), name, "{text:?}");
+            assert_eq!(visible_text(text), message, "{text:?}");
+            assert_eq!(visible(&visible(text)), name, "shown twice is shown once: {text:?}");
+        }
+        assert!(matches!(visible("a plain name"), Cow::Borrowed(_)));
     }
 
     /// A state of the other language lexes the line from the start of the engine's own.

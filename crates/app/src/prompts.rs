@@ -10,9 +10,11 @@
 //!
 //! A host key that changed or was revoked is not a question: the connection failed for good,
 //! and [`host_key_failure`] says so in a danger dialog with only Close. Fingerprints and
-//! commands sit on lines of their own in the monospace face, with a Copy button each.
+//! commands sit on lines of their own in the monospace face, with a Copy button each. A command
+//! shows whole, its rows wrapped, and no character in it hides ([`command_lines`]).
 
 use kvero_core::driver::{DbError, HostKeyFailure, Stage};
+use kvero_core::query::visible;
 use kvero_core::secrets::{KeyringStatus, Secret};
 use kvero_engine::{Answer, HopChain, HostKeyDecision, LoginTarget, PromptKind};
 use kvero_ssh::HostKeyError;
@@ -159,6 +161,14 @@ fn login_hops(t: &LoginTarget) -> Block {
 pub fn host_certificate_line(why: &str) -> String {
     let end = if why.ends_with('.') { "" } else { "." };
     format!("The host's certificate was not used: {why}{end}")
+}
+
+/// A command as a question shows it, in its dialog and on the terminal: its own line breaks
+/// kept, as a shell script given as an argument has them, and any other character that would not
+/// show spelled out, so that what the user says yes to is what runs. The command line has a
+/// backslash of its own doubled, which tells the two apart. Copy copies it as it shows.
+pub fn command_lines(command: &str) -> String {
+    command.split('\n').map(visible).collect::<Vec<_>>().join("\n")
 }
 
 /// The footer's keys of a question with a field: Enter answers it, Esc cancels.
@@ -342,7 +352,10 @@ impl PromptDialog {
             // PLAN-CONNECT-SCRIPT section 7: a program named in connections.toml, which may have
             // changed in a synced folder, never runs without the user's word.
             PromptKind::RunScript { name, profile, scope, script, command, kept } => {
-                let says = match (profile, scope) {
+                // The names come from the same file as the command.
+                let (name, script) = (visible(name), visible(script));
+                let (profile, scope) = (profile.as_deref().map(visible), scope.as_deref().map(visible));
+                let says = match (&profile, &scope) {
                     (Some(p), _) => format!("The SSH profile {p} runs the script {script} before connecting to {name}."),
                     // Set in the Azure view above the connection: the answer holds for the
                     // whole place it was set.
@@ -350,8 +363,8 @@ impl PromptDialog {
                     (None, None) => format!("{name} runs the script {script} before connecting."),
                 };
                 blocks.push(Block::Text(format!("{says} It runs on this computer, as you:")));
-                blocks.push(Block::Code(command.clone()));
-                blocks.push(Block::Text(match (*kept, scope) {
+                blocks.push(Block::Code(command_lines(command)));
+                blocks.push(Block::Text(match (*kept, &scope) {
                     (true, Some(s)) => format!("Your answer holds for {s}. Kvero asks again when the program or its arguments change."),
                     (true, None) => "Kvero asks again when the program or its arguments change.".to_string(),
                     (false, _) => "The connection is not saved yet, so Kvero asks again next time.".to_string(),
@@ -363,7 +376,7 @@ impl PromptDialog {
                 wide = true;
                 Heading {
                     title: "Script before connecting".to_string(),
-                    subtitle: name.clone(),
+                    subtitle: name.to_string(),
                     question: format!("Run {script} before connecting?"),
                     message: String::new(),
                 }
@@ -398,6 +411,12 @@ impl PromptDialog {
     /// The text of its body, one block a line (for tests).
     pub fn body_text(&self) -> String {
         self.dialog.body.plain()
+    }
+
+    /// The first row of its command that shows and how many the command makes, as of the last
+    /// draw; `None` for a question without one (for tests).
+    pub fn command_rows(&self) -> Option<(usize, usize)> {
+        (0..self.dialog.body.blocks.len()).find_map(|i| self.dialog.body.code_rows(i))
     }
 
     /// The label of the button with the focus, if a button has it.
@@ -465,7 +484,7 @@ pub fn host_key_failure(e: &DbError) -> Option<FormDialog<()>> {
                 "If the change is expected (ask the server's administrator), remove the old entry ({} line {line}) and connect again:",
                 known_hosts.display()
             )));
-            blocks.push(Block::Code(HostKeyError::remove_command(&host, &known_hosts)));
+            blocks.push(Block::Code(command_lines(&HostKeyError::remove_command(&host, &known_hosts))));
             ("Host key changed", host, blocks)
         }
         Some(HostKeyFailure::Revoked { host, fingerprint, known_hosts, line }) => (

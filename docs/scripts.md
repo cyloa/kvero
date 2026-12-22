@@ -95,6 +95,10 @@ Because `connections.toml` is reloaded automatically and may live in a synced fo
 confirmation before running a script for a connection or SSH profile for the first time, and asks
 again if the script's `run` command or arguments change.
 
+The question shows the whole command: a long one wraps and scrolls (`↑` `↓` or the wheel). Characters
+that would not show in it or in a name (control characters, text direction overrides, zero-width and
+unusual spaces) are spelled out, such as `\u{202e}`. Read all of it before you choose **Run**.
+
 Approvals are stored per connection/profile in `trusted-scripts` (under Kvero's state directory; see
 [`configuration.md`](configuration.md#file-locations)). Only the command and argument list are
 hashed, not the target script file's contents, so editing your script does not re-trigger prompts.
