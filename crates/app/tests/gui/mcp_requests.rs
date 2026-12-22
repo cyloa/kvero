@@ -228,10 +228,6 @@ fn grants_edits_and_paused_results() {
 /// answer and not the cancelled run's end.
 #[test]
 fn a_cancelled_run_that_waited_for_its_tab_never_runs() {
-    // The cancel must reach the engine while the tab still ends the result before the run.
-    // Under the load of the other tests the engine can take the run first, so this one runs
-    // alone.
-    let _alone = alone();
     let Some(mut r) = shop_rig() else { return };
     let run = |sql: &str| Request::Run { connection: "Shop dev".into(), sql: sql.into(), note: String::new(), timespan: None };
     let c = r.request(run("SELECT 1 AS one"));
@@ -245,12 +241,16 @@ fn a_cancelled_run_that_waited_for_its_tab_never_runs() {
     let many = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5000) SELECT x FROM c";
     let c = r.request(run(many));
     assert_eq!(r.answer(c)["statements"][0]["result_sets"][0]["more_rows"], true);
-    // The cancel follows at once, with no frame drawn between, while the tab is still busy.
+    // The cancel follows at once, with no frame drawn between, while the tab is still busy: the
+    // engine stands still until both are sent, or it could end the result and the run before
+    // this test gets to the cancel.
+    let held = r.hold_engine();
     let gone = r.next_call;
     r.next_call += 2;
     let request = |call, request| ControlEvent::Request { bridge: BRIDGE, call, request };
     r.control_undrawn(request(gone, run("SELECT 'cancelled-run' AS s")));
     r.control_undrawn(request(gone + 1, Request::Cancel { call: gone }));
+    drop(held);
     assert_eq!(r.answer(gone)["cancelled"], true);
     let next = r.request(run("SELECT 2 AS two"));
     let v = r.answer(next);
