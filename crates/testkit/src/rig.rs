@@ -25,6 +25,9 @@ pub const PG_PASSWORD: &str = "pg-secret";
 pub const PG_DB: &str = "app";
 
 pub const MSSQL_IMAGE: &str = "mcr.microsoft.com/mssql/server:2022-latest";
+/// Names the image of [`Other::Mssql`] in place of [`MSSQL_IMAGE`], to run a test against
+/// another version of SQL Server (`mcr.microsoft.com/mssql/server:2017-latest`).
+pub const MSSQL_IMAGE_VAR: &str = "KVERO_TEST_MSSQL_IMAGE";
 pub const MSSQL_PASSWORD: &str = "Kvero-test-1";
 
 pub const MY_USER: &str = "tester";
@@ -297,7 +300,7 @@ impl Rig {
 
     fn sqlcmd_ok(&self, s: &Server, sql: &str) -> bool {
         let server = format!("127.0.0.1,{}", s.port);
-        docker_ok(&["exec", &s.container, "/opt/mssql-tools18/bin/sqlcmd", "-C", "-S", &server, "-U", "sa", "-P", MSSQL_PASSWORD, "-b", "-Q", sql])
+        docker_ok(&["exec", &s.container, "sh", "-c", SQLCMD, "sqlcmd", "-C", "-S", &server, "-U", "sa", "-P", MSSQL_PASSWORD, "-b", "-Q", sql])
     }
 
     /// The server of kind `o`.
@@ -328,7 +331,10 @@ impl Rig {
         docker(&[
             "exec",
             &s.container,
-            "/opt/mssql-tools18/bin/sqlcmd",
+            "sh",
+            "-c",
+            SQLCMD,
+            "sqlcmd",
             "-C",
             "-S",
             &format!("127.0.0.1,{}", s.port),
@@ -363,6 +369,10 @@ impl Rig {
     }
 }
 
+/// Runs the image's own `sqlcmd` with the arguments after it: the image of 2017 has it in
+/// another folder than the later ones.
+const SQLCMD: &str = r#"for t in /opt/mssql-tools18 /opt/mssql-tools; do [ -x "$t/bin/sqlcmd" ] && exec "$t/bin/sqlcmd" "$@"; done; exit 127"#;
+
 /// Starts server `o` of the rig in the sshd's namespace `net`, the certificates mounted from
 /// `mount`.
 fn start_other(containers: &mut Containers, o: Other, name: &str, net: &str, mount: &str) {
@@ -371,8 +381,9 @@ fn start_other(containers: &mut Containers, o: Other, name: &str, net: &str, mou
             let pass = format!("MSSQL_SA_PASSWORD={MSSQL_PASSWORD}");
             let options = ["--network", net, "-v", mount, "-e", "ACCEPT_EULA=Y", "-e", &pass, "-e", "MSSQL_MEMORY_LIMIT_MB=2048", "--entrypoint", "sh"];
             let conf = if o == Other::Mssql { "mssql.conf" } else { "mssql-legacy.conf" };
-            let script = format!("cp /certs/{conf} /var/opt/mssql/mssql.conf && exec /opt/mssql/bin/sqlservr");
-            containers.run(name, &options, MSSQL_IMAGE, &["-c", &script]);
+            let script = format!("mkdir -p /var/opt/mssql && cp /certs/{conf} /var/opt/mssql/mssql.conf && exec /opt/mssql/bin/sqlservr");
+            let other_image = std::env::var(MSSQL_IMAGE_VAR).ok().filter(|_| o == Other::Mssql);
+            containers.run(name, &options, other_image.as_deref().unwrap_or(MSSQL_IMAGE), &["-c", &script]);
         }
         Other::Mysql | Other::Mariadb | Other::MysqlPlain | Other::MariadbPlain => {
             let (image, prefix) = if o.is_mariadb() { ("mariadb:11", "MARIADB") } else { ("mysql:8.4", "MYSQL") };

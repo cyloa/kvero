@@ -30,6 +30,16 @@ impl ControlLink for Answers {
 }
 
 impl Rig {
+    /// Puts the app on a control socket of its own at `path`, as the binary does, in place of the
+    /// recorder of [`Answers`]: the answers go to the bridges that connect there. What they send
+    /// is the test's to hand on ([`Rig::control`]). For `tests/mcp.rs`, which has bridges.
+    #[allow(dead_code)]
+    pub fn listen(&mut self, path: &std::path::Path) -> std::sync::mpsc::Receiver<ControlEvent> {
+        let (server, events) = kvero::control::ControlServer::start(path, || {}).expect("the control socket opens");
+        self.app.set_control(Box::new(server));
+        events
+    }
+
     /// Hands the app what came on the control socket, and draws.
     pub fn control(&mut self, ev: ControlEvent) {
         self.control_undrawn(ev);
@@ -120,6 +130,14 @@ impl Rig {
             .collect()
     }
 
+    /// Keeps the desktop notifications from here on: the names of the connections, in order.
+    pub fn notifications(&mut self) -> Arc<Mutex<Vec<String>>> {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let log = told.clone();
+        self.app.set_notifier(Box::new(move |name: &str| log.lock().unwrap().push(name.to_string())));
+        told
+    }
+
     /// How many requests wait for the user.
     pub fn mcp_waiting(&self) -> usize {
         self.app.mcp().waiting()
@@ -128,11 +146,6 @@ impl Rig {
     /// The call numbers of the requests waiting for the user, in order.
     pub fn mcp_queued(&self) -> Vec<u64> {
         self.app.mcp().queued().iter().map(|p| p.call.call).collect()
-    }
-
-    /// The call numbers of the requests whose estimate was asked for.
-    pub fn mcp_estimating(&self) -> Vec<u64> {
-        self.app.mcp().estimating().map(|c| c.call).collect()
     }
 
     /// Why MCP runs on connection `id` were refused for its login, while that holds.

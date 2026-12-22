@@ -9,11 +9,14 @@
 //!
 //! Known gap: a function with side effects that the server lets a `SELECT` call is invisible
 //! here unless it is one of the well-known ones listed below. That includes user-defined
-//! functions.
+//! functions, also in a plain EXPLAIN, whose planning may call one.
+
+use std::borrow::Cow;
+use std::cell::LazyCell;
 
 use super::Dialect;
 use super::code::Code;
-use super::decode::ident_text;
+use super::decode::{ident_text, string_text};
 use super::head::Head;
 use super::lexer::{Quoting, Token, TokenKind};
 use super::script::{Script, Stmt};
@@ -26,13 +29,48 @@ const WRITE_WORDS: &[&str] = &[
     "UPSERT",
 ];
 
+/// The same in T-SQL, which has no `CALL`, `COPY`, `LOCK` and `UPSERT` and takes them as names
+/// (`SELECT 1 AS copy`); for the ODBC escape `{call p}` see [`odbc_call`]. A `MERGE` is a join's
+/// hint too (`a INNER MERGE JOIN b`): where it is a statement is asked with all the others
+/// ([`tsql::holds_other_statement`]).
+const MSSQL_WRITE_WORDS: &[&str] = &["ALTER", "CREATE", "DELETE", "DROP", "EXEC", "EXECUTE", "GRANT", "INSERT", "INTO", "REVOKE", "TRUNCATE", "UPDATE"];
+
 /// MSSQL table hints that take or keep locks a plain read does not (`WITH (UPDLOCK, HOLDLOCK)`).
 const MSSQL_LOCK_HINTS: &[&str] = &["HOLDLOCK", "REPEATABLEREAD", "SERIALIZABLE", "TABLOCK", "TABLOCKX", "UPDLOCK", "XLOCK"];
 
-/// Functions with side effects that a plain-looking `SELECT` can call.
+/// Functions with side effects that a plain-looking `SELECT` can call, of the servers and of the
+/// extensions, plugins and components that come with them. They are here for one of three
+/// reasons:
+///
+/// - They write, as a statement would: large objects, sequences, statistics, files, replication
+///   slots. A read-only transaction stops or undoes some of these, a production tab's session
+///   does neither.
+/// - They run SQL handed to them as text, or put into a statement as it is: `query_to_xml`,
+///   `ts_stat`, `connectby`, MariaDB's `spider_direct_sql`. That SQL is a string here, so a
+///   function of this very list called in it, such as `dblink_exec`, goes unseen.
+/// - What they change is no part of the transaction, so that not even the rollback of a
+///   read-only one takes it back: locks, an index's or a table's pages, caches, the server's
+///   log, counters and settings, its replication.
+///
+/// The last goes for a session's own state too, which the rollback leaves to the statements that
+/// follow, over MCP those of any client of the connection. The rule: refused is what takes a
+/// lock, reaches another connection or the outside, or changes how a later statement is checked,
+/// limited or resolved (`set_config`); allowed is a number that only a later call of the same kind
+/// computes with, as PostgreSQL's `setseed(0.5)`, MySQL's `LAST_INSERT_ID(5)` and SQL Server's
+/// `RAND(5)` leave one. A function that only reads what it names is allowed as well
+/// (`table_to_xml`).
+///
+/// A name counts wherever it stands, so a column called just that is no plain read either: a
+/// call need not have a parenthesis after the name ([`calls_in_postgres`]). The names that are
+/// ordinary words are judged by their place instead ([`is_postgres_call`], [`sets_off_effects`]).
+///
+/// Each group says where its functions come from, who may call them unless granted otherwise,
+/// and how what they do is known: *seen* on PostgreSQL 13, 16, 17 or 18 or MySQL 8.4 in a
+/// container, or *by the manual* alone. Of a group that says neither no record was kept.
 const WRITE_FUNCTIONS: &[&str] = &[
-    "BENCHMARK",
-    "GET_LOCK",
+    // PostgreSQL.
+    //
+    // Large objects, sequences and settings. `setval` and `nextval` are MariaDB's too.
     "LOWRITE",
     "LO_CREAT",
     "LO_CREATE",
@@ -45,9 +83,9 @@ const WRITE_FUNCTIONS: &[&str] = &[
     "LO_TRUNCATE64",
     "LO_UNLINK",
     "NEXTVAL",
-    "OPENDATASOURCE",
-    "OPENQUERY",
-    "OPENROWSET",
+    "SETVAL",
+    "SET_CONFIG",
+    // Other sessions, the server, its backups, its WAL and its replication.
     "PG_BACKUP_START",
     "PG_BACKUP_STOP",
     "PG_CANCEL_BACKEND",
@@ -57,10 +95,6 @@ const WRITE_FUNCTIONS: &[&str] = &[
     "PG_CREATE_PHYSICAL_REPLICATION_SLOT",
     "PG_CREATE_RESTORE_POINT",
     "PG_DROP_REPLICATION_SLOT",
-    "PG_FILE_RENAME",
-    "PG_FILE_SYNC",
-    "PG_FILE_UNLINK",
-    "PG_FILE_WRITE",
     "PG_IMPORT_SYSTEM_COLLATIONS",
     "PG_LOGICAL_EMIT_MESSAGE",
     "PG_LOGICAL_SLOT_GET_BINARY_CHANGES",
@@ -83,20 +117,196 @@ const WRITE_FUNCTIONS: &[&str] = &[
     "PG_TERMINATE_BACKEND",
     "PG_WAL_REPLAY_PAUSE",
     "PG_WAL_REPLAY_RESUME",
+    // SQL given as text, in every version, for any login. Seen: a `dblink_exec` in it wrote, and
+    // the rollback left that; `query_to_xmlschema` only prepared it. The cursor ones by the manual.
+    // `ts_rewrite` also has a form with three queries, which runs no SQL. Both are refused: telling
+    // them apart takes counting arguments, and a miscount would let the SQL through.
+    "CURSOR_TO_XML",
+    "CURSOR_TO_XMLSCHEMA",
+    "QUERY_TO_XML",
+    "QUERY_TO_XMLSCHEMA",
+    "QUERY_TO_XML_AND_XMLSCHEMA",
+    "TS_REWRITE",
+    "TS_STAT",
+    // Pages of an index, for its owner. Seen to outlast the rollback.
+    "BRIN_DESUMMARIZE_RANGE",
+    "BRIN_SUMMARIZE_NEW_VALUES",
+    "BRIN_SUMMARIZE_RANGE",
+    "GIN_CLEAN_PENDING_LIST",
+    // The server's log, WAL and statistics; in 16 to 18, not in 13. For a superuser, but for
+    // `pg_stat_force_next_flush`, which any login may call. Seen to outlast the rollback.
+    "PG_LOG_BACKEND_MEMORY_CONTEXTS",
+    "PG_LOG_STANDBY_SNAPSHOT",
+    "PG_STAT_FORCE_NEXT_FLUSH",
+    // From 17, for a login that may use replication slots. A primary refuses it (seen); by the
+    // manual it moves a standby's slots on.
+    "PG_SYNC_REPLICATION_SLOTS",
+    // The planner's statistics, from 18, for who may maintain the table. Seen: a rollback undoes
+    // them, but a production tab has none.
+    "PG_CLEAR_ATTRIBUTE_STATS",
+    "PG_CLEAR_RELATION_STATS",
+    "PG_RESTORE_ATTRIBUTE_STATS",
+    "PG_RESTORE_RELATION_STATS",
+    // adminpack, up to PostgreSQL 16 (17 removed it): files of the server.
+    "PG_FILE_RENAME",
+    "PG_FILE_SYNC",
+    "PG_FILE_UNLINK",
+    "PG_FILE_WRITE",
+    // Legacy names of log rotation, for a superuser: `pg_logfile_rotate` in adminpack 1.0 and 1.1
+    // only, `pg_rotate_logfile_old` in the server's own catalog for adminpack to call. SQL can call
+    // them in 13 and 16 (seen in the catalogs, not run), and in 17 and 18 neither.
+    "PG_LOGFILE_ROTATE",
+    "PG_ROTATE_LOGFILE_OLD",
+    // tablefunc and xml2, for any login: a query put together from text. Seen, as the ones above.
+    "CONNECTBY",
+    "XPATH_TABLE",
+    // pg_surgery (in 16 to 18, not in 13) and pg_visibility, for a superuser: a table's pages. Seen
+    // to outlast the rollback; `heap_force_kill` removes the row.
+    "HEAP_FORCE_FREEZE",
+    "HEAP_FORCE_KILL",
+    "PG_TRUNCATE_VISIBILITY_MAP",
+    // pg_prewarm, for any login: a file of the server's, a process in it. Seen.
+    "AUTOPREWARM_DUMP_NOW",
+    "AUTOPREWARM_START_WORKER",
+    // pg_stat_statements, for a superuser: all it has counted. Seen.
+    "PG_STAT_STATEMENTS_RESET",
+    // postgres_fdw (in 16 to 18, not in 13), for any login: the session's connections to other
+    // servers. Seen for all of them; for one by the manual.
+    "POSTGRES_FDW_DISCONNECT",
+    "POSTGRES_FDW_DISCONNECT_ALL",
+    // MySQL.
+    //
+    // Named locks, and an expression run many times over.
+    "BENCHMARK",
+    "GET_LOCK",
     "RELEASE_ALL_LOCKS",
     "RELEASE_LOCK",
-    "SETVAL",
-    "SET_CONFIG",
+    // The server's own in 8.4, for `INNODB_REDO_LOG_ARCHIVE` (archive), `BACKUP_ADMIN` (consumer,
+    // checkpoint) or `SYSTEM_VARIABLES_ADMIN` (files). Seen: an archive started, the limit of open
+    // files; the others by the manual of the server's source.
+    "INNODB_REDO_LOG_ARCHIVE_FLUSH",
+    "INNODB_REDO_LOG_ARCHIVE_START",
+    "INNODB_REDO_LOG_ARCHIVE_STOP",
+    "INNODB_REDO_LOG_CONSUMER_ADVANCE",
+    "INNODB_REDO_LOG_CONSUMER_REGISTER",
+    "INNODB_REDO_LOG_CONSUMER_UNREGISTER",
+    "INNODB_REDO_LOG_SHARP_CHECKPOINT",
+    "INNODB_SET_OPEN_FILES_LIMIT",
+    // Plugin locking_service, for any login: locks of the session. Seen.
+    "SERVICE_GET_READ_LOCKS",
+    "SERVICE_GET_WRITE_LOCKS",
+    "SERVICE_RELEASE_LOCKS",
+    // Plugin version_tokens, for `VERSION_TOKEN_ADMIN`: the server's tokens, and locks on them that
+    // the session keeps. Seen.
+    "VERSION_TOKENS_DELETE",
+    "VERSION_TOKENS_EDIT",
+    "VERSION_TOKENS_LOCK_EXCLUSIVE",
+    "VERSION_TOKENS_LOCK_SHARED",
+    "VERSION_TOKENS_SET",
+    "VERSION_TOKENS_UNLOCK",
+    // Plugin rewriter, for any login: the rules it rewrites statements by. Seen.
+    "LOAD_REWRITE_RULES",
+    // Plugin group_replication, for `GROUP_REPLICATION_ADMIN`: the group's members and settings.
+    // Seen: a member action disabled, all of them reset; the others, most of which need a group, by
+    // the manual.
+    "GROUP_REPLICATION_DISABLE_MEMBER_ACTION",
+    "GROUP_REPLICATION_ENABLE_MEMBER_ACTION",
+    "GROUP_REPLICATION_RESET_MEMBER_ACTIONS",
+    "GROUP_REPLICATION_SET_AS_PRIMARY",
+    "GROUP_REPLICATION_SET_COMMUNICATION_PROTOCOL",
+    "GROUP_REPLICATION_SET_WRITE_CONCURRENCY",
+    "GROUP_REPLICATION_SWITCH_TO_MULTI_PRIMARY_MODE",
+    "GROUP_REPLICATION_SWITCH_TO_SINGLE_PRIMARY_MODE",
+    // Component mysqlbackup, for `BACKUP_ADMIN`: files that track changed pages. Seen for the one
+    // that starts them; the other by the manual of the server's source.
+    "MYSQLBACKUP_PAGE_TRACK_PURGE_UP_TO",
+    "MYSQLBACKUP_PAGE_TRACK_SET",
+    // Plugin keyring_udf, for the global `EXECUTE`: the server's keys. By the manual: the test
+    // server has no keyring to change.
+    "KEYRING_KEY_GENERATE",
+    "KEYRING_KEY_REMOVE",
+    "KEYRING_KEY_STORE",
+    // Plugins keyring_aws (for `SUPER`) and keyring_hashicorp (for `SYSTEM_VARIABLES_ADMIN`): keys,
+    // and the settings to reach them. Not in the community edition's image, by the manual.
+    "KEYRING_AWS_ROTATE_CMK",
+    "KEYRING_AWS_ROTATE_KEYS",
+    "KEYRING_HASHICORP_UPDATE_CONFIG",
+    // MySQL Enterprise Audit, for `AUDIT_ADMIN`: what is logged, and the log's password and files.
+    // By the manual. The first is a component's, for any login, which sends its text to the audit
+    // log (seen without a plugin that keeps one).
+    "AUDIT_API_MESSAGE_EMIT_UDF",
+    "AUDIT_LOG_ENCRYPTION_PASSWORD_SET",
+    "AUDIT_LOG_FILTER_FLUSH",
+    "AUDIT_LOG_FILTER_REMOVE_FILTER",
+    "AUDIT_LOG_FILTER_REMOVE_USER",
+    "AUDIT_LOG_FILTER_SET_FILTER",
+    "AUDIT_LOG_FILTER_SET_USER",
+    "AUDIT_LOG_ROTATE",
+    // MySQL Enterprise Firewall, for `FIREWALL_ADMIN`: its profiles, and the caches it decides by,
+    // which the `read_…` ones fill. By the manual, which has the account profiles (`…_users`,
+    // `…_whitelist`, `set_firewall_mode`) as deprecated.
+    "FIREWALL_GROUP_DELIST",
+    "FIREWALL_GROUP_ENLIST",
+    "MYSQL_FIREWALL_FLUSH_STATUS",
+    "READ_FIREWALL_GROUPS",
+    "READ_FIREWALL_GROUP_ALLOWLIST",
+    "READ_FIREWALL_USERS",
+    "READ_FIREWALL_WHITELIST",
+    "SET_FIREWALL_GROUP_MODE",
+    "SET_FIREWALL_MODE",
+    // MySQL Enterprise Data Masking, as a plugin (`gen_…`, for `SUPER`) and as a component (for
+    // `MASKING_DICTIONARIES_ADMIN`): its dictionaries. By the manual.
+    "GEN_DICTIONARY_DROP",
+    "GEN_DICTIONARY_LOAD",
+    "MASKING_DICTIONARIES_FLUSH",
+    "MASKING_DICTIONARY_REMOVE",
+    "MASKING_DICTIONARY_TERM_ADD",
+    "MASKING_DICTIONARY_TERM_REMOVE",
+    // MariaDB.
+    //
+    // Storage engines, in plugins that the image lacks: Spider (SQL given as text, for another
+    // server), CONNECT (files of the server) and Mroonga (any command of Groonga's, past the
+    // server's privileges). By the manual, which names no privilege they need.
+    "JFILE_BJSON",
+    "JFILE_CONVERT",
+    "JFILE_MAKE",
+    "MROONGA_COMMAND",
+    "SPIDER_BG_DIRECT_SQL",
+    "SPIDER_COPY_TABLES",
+    "SPIDER_DIRECT_SQL",
+    "SPIDER_FLUSH_TABLE_MON_CACHE",
+    // SQL Server.
+    //
+    // Another server, and SQL given to it as text.
+    "OPENDATASOURCE",
+    "OPENQUERY",
+    "OPENROWSET",
 ];
 
 /// Families of functions that all have side effects: every `dblink` function can run any SQL
-/// on another connection, the advisory-lock functions take or drop locks, and the
-/// `pg_stat_reset` functions throw statistics away.
-const WRITE_FUNCTION_PREFIXES: &[&str] = &["DBLINK", "PG_ADVISORY_", "PG_STAT_RESET", "PG_TRY_ADVISORY_"];
+/// on another connection, the advisory-lock functions take or drop locks, the `pg_stat_reset`
+/// functions throw statistics away, the `pg_buffercache_evict` ones (from PostgreSQL 17, for a
+/// superuser; seen) throw cached pages out, and MySQL's `asynchronous_connection_failover_…` (the
+/// server's own in 8.4, for `REPLICATION_SLAVE_ADMIN`; seen for adding and deleting a source)
+/// change which sources a replica may turn to.
+const WRITE_FUNCTION_PREFIXES: &[&str] =
+    &["ASYNCHRONOUS_CONNECTION_FAILOVER_", "DBLINK", "PG_ADVISORY_", "PG_BUFFERCACHE_EVICT", "PG_STAT_RESET", "PG_TRY_ADVISORY_"];
+
+fn starts_with(name: &str, prefix: &str) -> bool {
+    name.get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix))
+}
 
 fn is_write_function(name: &str) -> bool {
-    let starts = |p: &str| name.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
-    WRITE_FUNCTIONS.iter().any(|f| name.eq_ignore_ascii_case(f)) || WRITE_FUNCTION_PREFIXES.iter().any(|p| starts(p))
+    WRITE_FUNCTIONS.iter().any(|f| name.eq_ignore_ascii_case(f)) || WRITE_FUNCTION_PREFIXES.iter().any(|p| starts_with(name, p))
+}
+
+/// PostgreSQL's side-effect functions whose names are ordinary words too, so that a table, a
+/// column or an alias of the name is none and only a call counts ([`calls_in_postgres`]):
+/// `crosstab` (tablefunc) runs the SQL it is given, as do `crosstab2` to `crosstab4` and those
+/// its manual has one make for more columns; `set_limit` (pg_trgm) and `isn_weak` (isn) set
+/// what later statements find alike and what they accept.
+fn is_postgres_call(name: &str) -> bool {
+    starts_with(name, "CROSSTAB") || ["SET_LIMIT", "ISN_WEAK"].iter().any(|f| name.eq_ignore_ascii_case(f))
 }
 
 /// Whether every statement in `sql` is a plain read: `SELECT`, a `WITH` that only reads, `SHOW`,
@@ -206,7 +416,21 @@ fn statement_is_read(dialect: Dialect, src: &str, head: &Head) -> bool {
         Dialect::Sqlite => !head.verb_is(&["PRAGMA"]),
         // MySQL runs uncacheable subqueries while it plans, so planning alone can have effects.
         Dialect::Mysql => !sets_off_effects(dialect, src, &toks[head.first_at()..]),
-        Dialect::Postgres | Dialect::Mssql => true,
+        // PostgreSQL's planner calls functions too, but only IMMUTABLE ones, and STABLE ones for
+        // its estimates, and of neither one that returns a set. The functions listed here are
+        // VOLATILE or return a set (`crosstab`, `connectby`, `xpath_table`), so they do not run,
+        // but for `isn_weak`, which was IMMUTABLE until PostgreSQL 18. What a prepared statement
+        // is given is no part of its plan: EXPLAIN evaluates it whatever it calls, also in a
+        // `CREATE TABLE … AS EXECUTE p(pg_advisory_lock(1))`.
+        Dialect::Postgres => {
+            let evaluates = |t: &Token| {
+                t.is_word(src, &["EXECUTE"])
+                    || (matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent) && name_text(src, t).eq_ignore_ascii_case("isn_weak"))
+            };
+            !(toks.iter().any(evaluates) && sets_off_effects(dialect, src, toks))
+        }
+        // T-SQL has no EXPLAIN, and its head none (see [`Head`]).
+        Dialect::Mssql => true,
     }
 }
 
@@ -228,13 +452,22 @@ fn body_is_read(dialect: Dialect, src: &str, toks: &[Token]) -> bool {
 /// No write word, no locking clause, no side-effect function anywhere in the statement, and in
 /// MSSQL no statement other than a query inside it and no locking hint.
 fn reads_only(dialect: Dialect, src: &str, toks: &[Token]) -> bool {
-    if toks.iter().any(|t| t.is_word(src, WRITE_WORDS)) {
+    let words = if dialect == Dialect::Mssql { MSSQL_WRITE_WORDS } else { WRITE_WORDS };
+    if toks.iter().any(|t| t.is_word(src, words)) {
         return false;
     }
-    if dialect == Dialect::Mssql && tsql::holds_other_statement(src, toks) {
+    if dialect == Dialect::Mssql && (tsql::holds_other_statement(src, toks) || odbc_call(src, toks)) {
         return false;
     }
     !sets_off_effects(dialect, src, toks)
+}
+
+/// Whether an ODBC escape in `toks` runs a procedure (`{call p}`, `{? = call p}`). SQL Server
+/// itself refuses it, but a driver may turn it into an `EXEC` before.
+fn odbc_call(src: &str, toks: &[Token]) -> bool {
+    let c = Code::new(src, toks);
+    let opens = |i: usize| i > 0 && c.op(i - 1, "{");
+    (0..toks.len()).any(|i| c.word(i, &["CALL"]) && (opens(i) || (i > 1 && c.op(i - 1, "=") && opens(i - 2))))
 }
 
 /// What a statement does to the server even when it is only planned: a function with side
@@ -243,13 +476,15 @@ fn reads_only(dialect: Dialect, src: &str, toks: &[Token]) -> bool {
 /// without ANALYZE does all of these too.
 fn sets_off_effects(dialect: Dialect, src: &str, toks: &[Token]) -> bool {
     let c = Code::new(src, toks);
+    // Worked out only for a name whose place decides.
+    let tables = LazyCell::new(|| Tables::of(c));
     for (i, t) in toks.iter().enumerate() {
         // FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE take row locks, and so does
         // MySQL's LOCK IN SHARE MODE.
         if t.is_word(src, &["FOR"]) && c.word(i + 1, &["UPDATE", "SHARE", "NO", "KEY"]) {
             return true;
         }
-        if t.is_word(src, &["LOCK"]) && c.word(i + 1, &["IN"]) {
+        if t.is_word(src, &["LOCK"]) && c.word(i + 1, &["IN"]) && c.word(i + 2, &["SHARE"]) {
             return true;
         }
         // `NEXT VALUE FOR seq` (MSSQL, MariaDB) moves the sequence on.
@@ -257,9 +492,8 @@ fn sets_off_effects(dialect: Dialect, src: &str, toks: &[Token]) -> bool {
             return true;
         }
         match t.kind {
-            TokenKind::Word if is_write_function(t.text(src)) => return true,
             // A quoted name calls the same function: `"pg_terminate_backend"(pid)`.
-            TokenKind::QuotedIdent if is_write_function(&ident_text(src, t)) => return true,
+            TokenKind::Word | TokenKind::QuotedIdent if is_write_function(&name_text(src, t)) => return true,
             // `U&"…"` escapes (default `\` or a custom `UESCAPE` character) could spell any name.
             TokenKind::QuotedIdent if t.quoting == Quoting::Unicode && (t.text(src).contains('\\') || c.word(i + 1, &["UESCAPE"])) => return true,
             // On MySQL with `ANSI_QUOTES`, `"get_lock"(…)` is a quoted function call, not a string.
@@ -270,6 +504,25 @@ fn sets_off_effects(dialect: Dialect, src: &str, toks: &[Token]) -> bool {
                     return true;
                 }
             }
+            TokenKind::Word | TokenKind::QuotedIdent
+                if dialect == Dialect::Postgres && is_postgres_call(&name_text(src, t)) && calls_in_postgres(c, i, &tables) =>
+            {
+                return true;
+            }
+            // SQLite runs the pragma where its name is a table's, and there it takes a string for
+            // a name: `FROM 'pragma_optimize'`. Elsewhere it is a value or a name like any other.
+            TokenKind::Word | TokenKind::QuotedIdent | TokenKind::String
+                if dialect == Dialect::Sqlite && name_text(src, t).eq_ignore_ascii_case("pragma_optimize") && tables.named_at[i] =>
+            {
+                return true;
+            }
+            // SQLite's `optimize(ft)` merges the full-text index `ft`. The word is an ordinary
+            // name too, so only its call counts.
+            TokenKind::Word | TokenKind::QuotedIdent
+                if dialect == Dialect::Sqlite && c.kind(i + 1) == Some(TokenKind::OpenParen) && name_text(src, t).eq_ignore_ascii_case("optimize") =>
+            {
+                return true;
+            }
             _ => {}
         }
         if dialect == Dialect::Mssql && t.is_word(src, MSSQL_LOCK_HINTS) {
@@ -277,6 +530,95 @@ fn sets_off_effects(dialect: Dialect, src: &str, toks: &[Token]) -> bool {
         }
     }
     false
+}
+
+/// The name a word, a quoted name, or a string in a name's place spells.
+fn name_text<'a>(src: &'a str, t: &Token) -> Cow<'a, str> {
+    match t.kind {
+        TokenKind::Word => Cow::Borrowed(t.text(src)),
+        TokenKind::String => Cow::Owned(string_text(src, t)),
+        _ => Cow::Owned(ident_text(src, t)),
+    }
+}
+
+/// Whether the name at token `i` calls the PostgreSQL function of that name, as far as the text
+/// tells. A name with a parenthesis after it does, unless it takes a list of columns there
+/// (`WITH crosstab(a) AS …`, `… AS crosstab(a)`). So does one after a dot with no parenthesis at
+/// all: PostgreSQL reads `x.f` as `f(x)` where `x` has no column `f`. That goes for any value
+/// (`('SELECT …').crosstab2`) and for a function in `FROM` whose rows are plain values (`SELECT
+/// s.crosstab2 FROM unnest(ARRAY['SELECT …']) s`), not for a table or a subquery. So `t.crosstab`
+/// is a column, unless a function stands in a `FROM` of the statement.
+fn calls_in_postgres(c: Code, i: usize, tables: &Tables) -> bool {
+    if c.kind(i + 1) == Some(TokenKind::OpenParen) {
+        return !(i > 0 && c.word(i - 1, &["AS", "WITH", "RECURSIVE"]));
+    }
+    let name = |i: usize| matches!(c.kind(i), Some(TokenKind::Word | TokenKind::QuotedIdent));
+    let dot = |i: usize| c.kind(i) == Some(TokenKind::Dot);
+    let mut first = i;
+    while first >= 2 && dot(first - 1) && name(first - 2) {
+        first -= 2;
+    }
+    if first > 0 && dot(first - 1) {
+        // A value before the first dot: `(…).crosstab2`, `(…)[1].a.crosstab2`.
+        return true;
+    }
+    // Not `crosstab`, `public.crosstab` as a table, or the column `public.t.crosstab`.
+    first + 2 == i && !tables.named_at[i] && tables.function
+}
+
+/// Where a statement of SQLite's or PostgreSQL's names its tables: after `FROM` and `JOIN`, after
+/// a comma between tables, in a parenthesis around tables (`FROM (a, b)`), and in SQLite after an
+/// `IN` without a parenthesis (`1 IN t`). It follows the words that end a list of tables and
+/// nothing finer: what is no table may count as one (`trim(BOTH FROM a)`), but none is left out.
+struct Tables {
+    /// For each token, whether it is a part of such a name.
+    named_at: Vec<bool>,
+    /// Whether one of them is a function's, called there for its rows (`FROM unnest(a)`).
+    function: bool,
+}
+
+impl Tables {
+    fn of(c: Code) -> Tables {
+        let mut tables = Tables { named_at: vec![false; c.toks.len()], function: false };
+        // Whether a comma stands between tables, here and outside each parenthesis still open.
+        let (mut list, mut outer) = (false, Vec::new());
+        // Whether a table is what comes next.
+        let mut next = false;
+        for i in 0..c.toks.len() {
+            let here = std::mem::take(&mut next);
+            let opens = c.kind(i + 1) == Some(TokenKind::OpenParen);
+            // PostgreSQL takes any word after a dot for a name: `FROM public.where, u`.
+            let word = |words: &[&str]| c.word(i, words) && !(i > 0 && c.kind(i - 1) == Some(TokenKind::Dot));
+            match c.toks[i].kind {
+                TokenKind::OpenParen => {
+                    outer.push(list);
+                    (list, next) = (here, here);
+                }
+                TokenKind::CloseParen => list = outer.pop().unwrap_or(list),
+                TokenKind::Comma => next = list,
+                // The parts of a name stand where its first one does.
+                TokenKind::Dot => next = i > 0 && tables.named_at[i - 1],
+                TokenKind::Word if word(&["FROM"]) => {
+                    // `a IS DISTINCT FROM b` compares.
+                    let before = |n: usize, w: &str| i >= n && c.word(i - n, &[w]);
+                    if !(before(1, "DISTINCT") && (before(2, "IS") || (before(2, "NOT") && before(3, "IS")))) {
+                        (list, next) = (true, true);
+                    }
+                }
+                TokenKind::Word if word(&["JOIN"]) => next = true,
+                TokenKind::Word if word(&["IN"]) => next = !opens,
+                TokenKind::Word if word(&["LATERAL", "ONLY"]) => next = here,
+                TokenKind::Word if word(&["SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT"]) => list = false,
+                // A table can be called `values` in PostgreSQL, and has no parenthesis after it.
+                TokenKind::Word if word(&["VALUES"]) && opens => list = false,
+                kind => {
+                    tables.named_at[i] = here;
+                    tables.function |= here && opens && matches!(kind, TokenKind::Word | TokenKind::QuotedIdent);
+                }
+            }
+        }
+        tables
+    }
 }
 
 #[cfg(test)]
@@ -517,6 +859,211 @@ mod tests {
         }
     }
 
+    /// What a `SELECT` can change in a SQLite file that is open for writing, as a production
+    /// tab's is: `pragma_optimize` may write statistics, and it is the only pragma with a
+    /// table-valued function that changes anything; `optimize` merges a full-text index. Each
+    /// of these spellings of the pragma writes them on SQLite itself
+    /// (`engine/tests/mcp.rs`, `where_sqlite_runs_a_pragma_named_in_a_select`).
+    #[test]
+    fn sqlite_selects_that_write() {
+        for sql in [
+            "SELECT * FROM pragma_optimize",
+            "select * from Pragma_Optimize(0x10002)",
+            "SELECT * FROM main.pragma_optimize",
+            "SELECT * FROM \"pragma_optimize\"",
+            "SELECT * FROM [pragma_optimize]",
+            "SELECT * FROM `pragma_optimize`",
+            "SELECT * FROM 'pragma_optimize'",
+            "SELECT * FROM 'PRAGMA_optimize'(0x10002)",
+            "SELECT * FROM /* c */\n 'pragma_optimize'",
+            "SELECT * FROM main . 'pragma_optimize'",
+            "SELECT * FROM 'main'.'pragma_optimize'",
+            "SELECT * FROM t, 'pragma_optimize'",
+            "SELECT * FROM t AS a JOIN t AS b ON a.id = b.id, 'pragma_optimize'",
+            "SELECT * FROM t AS a JOIN t AS b USING (id), main.'pragma_optimize'",
+            "SELECT * FROM t LEFT JOIN 'pragma_optimize' ON 1",
+            "SELECT * FROM t NATURAL JOIN [pragma_optimize]",
+            "SELECT * FROM ('pragma_optimize')",
+            "SELECT * FROM ((t AS a, 'pragma_optimize'))",
+            "SELECT * FROM t, (t AS a, (t AS b, pragma_optimize))",
+            // SQLite does not reserve `window`, so it can be the table before the comma.
+            "SELECT * FROM window, 'pragma_optimize'",
+            "SELECT 1 IN 'pragma_optimize'",
+            "SELECT 1 WHERE 1 IN pragma_optimize",
+            "SELECT 1 NOT IN main.'pragma_optimize'",
+            "SELECT 1 IN 'pragma_optimize'(2)",
+            "SELECT (SELECT count(*) FROM 'pragma_optimize')",
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t, 'pragma_optimize')",
+            "SELECT id FROM t UNION SELECT * FROM 'pragma_optimize'",
+            "WITH o AS (SELECT * FROM pragma_optimize) SELECT 1",
+            "WITH o AS (SELECT * FROM 'pragma_optimize') SELECT * FROM o",
+            "SELECT optimize(ft) FROM ft LIMIT 1",
+            "SELECT \"Optimize\" (ft) FROM ft",
+        ] {
+            assert!(!is_plain_read(Dialect::Sqlite, sql), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM pragma_table_info('t')",
+            "SELECT * FROM 'pragma_table_info'('t')",
+            "SELECT * FROM pragma_integrity_check, pragma_foreign_key_check, pragma_quick_check",
+            "SELECT * FROM pragma_journal_mode, pragma_user_version",
+            "SELECT optimize, \"optimize\" FROM t WHERE step = 'optimize'",
+            "SELECT 'pragma_optimize_at' FROM t",
+            // Compiled, never run.
+            "EXPLAIN SELECT * FROM pragma_optimize",
+            "EXPLAIN QUERY PLAN SELECT * FROM 'pragma_optimize'",
+        ] {
+            assert!(is_plain_read(Dialect::Sqlite, sql), "{sql}");
+        }
+        // `optimize(…)` is SQLite's; elsewhere it is somebody's own function.
+        assert!(is_plain_read(Dialect::Postgres, "SELECT optimize(1), 'pragma_optimize'"));
+    }
+
+    /// The pragma's name as a value, an alias or a column is a word like any other: only where
+    /// SQLite takes a table does it run anything.
+    #[test]
+    fn sqlite_reads_that_name_the_pragma() {
+        for sql in [
+            "SELECT * FROM t WHERE name = 'pragma_optimize'",
+            "SELECT * FROM t WHERE name = \"pragma_optimize\"",
+            "SELECT * FROM t WHERE name <> 'pragma_optimize' AND name LIKE 'pragma_optimize'",
+            "SELECT * FROM t WHERE name IS DISTINCT FROM 'pragma_optimize'",
+            "SELECT * FROM t WHERE name IS NOT DISTINCT FROM 'pragma_optimize'",
+            "SELECT * FROM t WHERE name IN ('pragma_optimize')",
+            "SELECT * FROM t WHERE name IN ('x', 'pragma_optimize')",
+            "SELECT * FROM t WHERE name BETWEEN 'a' AND 'pragma_optimize'",
+            "SELECT * FROM t WHERE (name, id) = ('pragma_optimize', 1)",
+            "SELECT * FROM t WHERE (id, name) IN (VALUES (1, 'pragma_optimize'))",
+            "SELECT * FROM t JOIN u ON u.name = 'pragma_optimize'",
+            "SELECT * FROM t JOIN u ON (u.name = coalesce(t.name, 'pragma_optimize'))",
+            "SELECT 'pragma_optimize'",
+            "SELECT id, 'pragma_optimize' FROM t",
+            "SELECT id, (1, 'pragma_optimize') = (id, name) FROM t",
+            "SELECT CASE name WHEN 'pragma_optimize' THEN 1 END FROM t",
+            "SELECT coalesce(name, 'pragma_optimize') FROM t",
+            "SELECT count(*) FROM t GROUP BY id, 'pragma_optimize' ORDER BY id, 'pragma_optimize'",
+            "SELECT * FROM (SELECT id, 'pragma_optimize' FROM t)",
+            "SELECT * FROM json_each('pragma_optimize'), pragma_table_info('pragma_optimize')",
+            "SELECT * FROM t, json_each(t.doc, 'pragma_optimize')",
+            "WITH o(a) AS (VALUES (1, 'pragma_optimize')) SELECT * FROM o",
+            "SELECT id AS 'pragma_optimize' FROM t AS \"pragma_optimize\"",
+            "SELECT pragma_optimize, t.pragma_optimize FROM t WHERE pragma_optimize > 1",
+        ] {
+            assert!(is_plain_read(Dialect::Sqlite, sql), "{sql}");
+        }
+        // No other engine has the pragma.
+        for d in [Dialect::Postgres, Dialect::Mysql, Dialect::Mssql] {
+            assert!(is_plain_read(d, "SELECT pragma_optimize FROM pragma_optimize"), "{d:?}");
+        }
+    }
+
+    /// `crosstab` is an ordinary word too, for a table, a column or an alias, so only a call of
+    /// one counts, and only where the function comes from: PostgreSQL's tablefunc.
+    #[test]
+    fn crosstab_counts_where_it_is_called() {
+        for sql in [
+            "SELECT * FROM crosstab('SELECT 1, 2, 3') AS ct(a int, b int)",
+            "SELECT * FROM t, CROSSTAB ('SELECT 1, 2, 3') AS (a int, b int)",
+            "SELECT * FROM crosstab /* c */ -- d\n ('SELECT 1, 2, 3', 2)",
+            "SELECT * FROM \"crosstab\"('SELECT 1, 2, 3')",
+            "SELECT * FROM public.crosstab('SELECT 1, 2, 3')",
+            "SELECT * FROM \"public\".\"crosstab\" ('SELECT 1, 2, 3')",
+            "SELECT * FROM public . crosstab2('SELECT 1, 2, 3')",
+            "SELECT * FROM crosstab3($$SELECT 1, 2, 3$$)",
+            "SELECT crosstab4('SELECT 1, 2, 3')",
+            // One of somebody's own over the same C function, as tablefunc's manual has it.
+            "SELECT * FROM crosstab_float8_5_cols('SELECT 1, 2, 3')",
+            "SELECT * FROM LATERAL crosstab(t.q) AS ct(a int)",
+            "SELECT * FROM ROWS FROM (crosstab2('SELECT 1, 2, 3'))",
+            "SELECT * FROM U&\"\\0063rosstab\"('SELECT 1, 2, 3')",
+        ] {
+            assert!(!is_plain_read(Dialect::Postgres, sql), "{sql}");
+        }
+        for sql in [
+            "SELECT crosstab_id FROM t",
+            "SELECT crosstab, t.crosstab, crosstab_2024 FROM t WHERE crosstab > 1",
+            "SELECT s.crosstab, s.\"crosstab2\", public.s.crosstab, count(*) FROM shop s JOIN t ON t.id = s.crosstab_id GROUP BY 1, 2, 3",
+            "SELECT * FROM crosstab",
+            "SELECT * FROM t, public.crosstab_2024 AS crosstab ORDER BY crosstab.id",
+            "SELECT id AS crosstab FROM dbo.crosstab WHERE crosstab IN (1, 2)",
+            "WITH crosstab AS (SELECT 1 AS n) SELECT n FROM crosstab",
+            "SELECT s.crosstab FROM (SELECT lower(crosstab) AS crosstab FROM t) s",
+        ] {
+            for d in [Dialect::Postgres, Dialect::Mysql, Dialect::Mssql, Dialect::Sqlite] {
+                assert!(is_plain_read(d, sql), "{d:?}: {sql}");
+            }
+        }
+        // Names with a list of columns, which no call can follow there.
+        for sql in ["WITH crosstab(region, total) AS (SELECT 1, 2) SELECT * FROM crosstab", "SELECT * FROM t AS crosstab(a, b)"] {
+            assert!(is_plain_read(Dialect::Postgres, sql), "{sql}");
+        }
+        for d in [Dialect::Mysql, Dialect::Mssql, Dialect::Sqlite] {
+            assert!(is_plain_read(d, "SELECT crosstab(1) FROM t"), "{d:?}: somebody's own function");
+        }
+    }
+
+    /// PostgreSQL calls a function without a parenthesis too: `x.f` is `f(x)` where `x` is a
+    /// value and not the row of a table. Each of the refused ones ran the SQL it holds on
+    /// PostgreSQL 17 (`engine/tests/mcp_servers.rs`, `postgres_functions`).
+    #[test]
+    fn postgres_calls_after_a_dot() {
+        for sql in [
+            "SELECT ('SELECT 1, 2, 3').crosstab2",
+            "SELECT ('SELECT 1, 2, 3'::text).\"crosstab2\"",
+            "SELECT (q).crosstab2 FROM t",
+            "SELECT (t.q) . crosstab FROM t",
+            "SELECT (ARRAY['SELECT 1, 2, 3'])[1].crosstab2",
+            "SELECT (SELECT q FROM t LIMIT 1).crosstab2",
+            "SELECT (d.x).a.crosstab2 FROM d",
+            "SELECT s.crosstab2 FROM unnest(ARRAY['SELECT 1, 2, 3']) s",
+            "SELECT s.crosstab2 FROM t, LATERAL unnest(ARRAY[t.q]) AS s(a)",
+            "SELECT s.crosstab2 FROM t JOIN pg_catalog.unnest(ARRAY[t.q]) s ON true",
+            "SELECT s.crosstab2 FROM ROWS FROM (unnest(ARRAY['SELECT 1, 2, 3'])) s",
+            "SELECT unnest.crosstab2 FROM unnest(ARRAY['SELECT 1, 2, 3'])",
+            // The function's name in `FROM` need not be the one the text calls it by.
+            "SELECT text.crosstab2 FROM CAST('SELECT 1, 2, 3' AS text)",
+            "SELECT btrim.crosstab2 FROM TRIM('SELECT 1, 2, 3')",
+            "SELECT * FROM t WHERE EXISTS (SELECT s.crosstab2 FROM unnest(ARRAY[t.q]) s)",
+            // Words that end a list of tables, as the name of one.
+            "SELECT s.crosstab2 FROM public.where, unnest(ARRAY['SELECT 1, 2, 3']) s",
+            "SELECT s.crosstab2 FROM values, unnest(ARRAY['SELECT 1, 2, 3']) s",
+            "SELECT DISTINCT FROM unnest(ARRAY['SELECT 1, 2, 3']) s WHERE s.crosstab2 IS NULL",
+        ] {
+            assert!(!is_plain_read(Dialect::Postgres, sql), "{sql}");
+        }
+        // A function in `FROM` elsewhere leaves it open whose column it is, so it is refused.
+        assert!(!is_plain_read(Dialect::Postgres, "SELECT t.crosstab FROM t, generate_series(1, 3) g"));
+        assert!(is_plain_read(Dialect::Postgres, "SELECT t.crosstab, now() FROM t WHERE t.at IS DISTINCT FROM now()"));
+    }
+
+    /// What stays in a session after the rollback, which the next MCP client's statement then
+    /// runs in: refused where that statement would be checked, limited or resolved otherwise for
+    /// it, as with a setting, and where it holds a lock; allowed where it is a number that only
+    /// a later call of the same kind computes with.
+    #[test]
+    fn effects_that_stay_in_the_session() {
+        let cases: &[(Dialect, &str, bool)] = &[
+            (Dialect::Postgres, "SELECT set_config('statement_timeout', '0', false)", false),
+            (Dialect::Postgres, "SELECT set_limit(0.9)", false),
+            (Dialect::Postgres, "SELECT (0.9::real).set_limit", false),
+            (Dialect::Postgres, "SELECT public.isn_weak(true)", false),
+            (Dialect::Postgres, "SELECT pg_try_advisory_lock(1)", false),
+            (Dialect::Mysql, "SELECT GET_LOCK('a', 0)", false),
+            (Dialect::Mssql, "SELECT NEXT VALUE FOR s", false),
+            (Dialect::Postgres, "SELECT setseed(0.5), random()", true),
+            (Dialect::Mysql, "SELECT LAST_INSERT_ID(42)", true),
+            (Dialect::Mssql, "SELECT RAND(5)", true),
+            (Dialect::Sqlite, "SELECT random(), last_insert_rowid(), changes()", true),
+            // They are ordinary names too.
+            (Dialect::Postgres, "SELECT set_limit, g.set_limit FROM games g WHERE isn_weak", true),
+            (Dialect::Postgres, "SELECT show_limit()", true),
+            (Dialect::Mysql, "SELECT set_limit(1)", true),
+        ];
+        for (d, sql, want) in cases {
+            assert_eq!(is_plain_read(*d, sql), *want, "{d:?}: {sql}");
+        }
+    }
+
     /// What bug review 2 found (B13, B14, B15, B23), and the reads around them that stay plain.
     #[test]
     fn explain_options_tsql_statements_and_mysql_planning() {
@@ -549,8 +1096,17 @@ mod tests {
             (Dialect::Mysql, "EXPLAIN DELETE FROM t WHERE id = 5", true),
             (Dialect::Mysql, "EXPLAIN `t`", true),
             (Dialect::Mysql, "DESCRIBE `t`", true),
-            // PostgreSQL only plans: a function is not called without ANALYZE.
+            // PostgreSQL's planner calls no function of the list.
             (Dialect::Postgres, "EXPLAIN SELECT pg_advisory_lock(1)", true),
+            (Dialect::Postgres, "EXPLAIN SELECT * FROM crosstab('SELECT 1, 2, 3') AS c(a int, b int)", true),
+            // It evaluates what a prepared statement is given, though, before it plans.
+            (Dialect::Postgres, "EXPLAIN EXECUTE p(pg_advisory_lock(1))", false),
+            (Dialect::Postgres, "EXPLAIN (COSTS false) EXECUTE \"p\"(1, nextval('s'))", false),
+            (Dialect::Postgres, "EXPLAIN CREATE TABLE u AS EXECUTE p(nextval('s'))", false),
+            (Dialect::Postgres, "EXPLAIN EXECUTE p(5)", true),
+            (Dialect::Postgres, "EXPLAIN CREATE TABLE u AS SELECT nextval('s')", true),
+            (Dialect::Postgres, "EXPLAIN SELECT isn_weak(true)", false),
+            (Dialect::Postgres, "EXPLAIN SELECT isn_weak FROM t", true),
         ];
         for (d, sql, want) in cases {
             assert_eq!(is_plain_read(*d, sql), *want, "{d:?}: {sql}");

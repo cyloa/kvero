@@ -74,6 +74,18 @@ fn checked_why(label: &str, on: bool, why: &str, cmd: MenuCmd) -> Entry<MenuCmd>
     Entry::Item(MenuItem::new(label, "").checked(on).why(why), cmd)
 }
 
+/// What MCP level `level` lets a client do at `scope`. Listed SQL databases sign in with Entra ID,
+/// so `run` is open as `schema` on them ([`Connection::mcp_level`]).
+///
+/// [`Connection::mcp_level`]: kvero_core::config::Connection::mcp_level
+fn az_mcp_says(level: McpAccess, scope: &AzScope) -> String {
+    match (level, scope) {
+        (McpAccess::Run, AzScope::Server { .. } | AzScope::Database { .. }) => "as schema: SQL databases sign in with Entra ID".to_string(),
+        (McpAccess::Run, AzScope::View | AzScope::Tenant(_) | AzScope::Subscription(_)) => format!("{}; SQL databases as schema", mcp_says(level)),
+        _ => mcp_says(level).to_string(),
+    }
+}
+
 /// The table `scope` writes, as the file has it now.
 fn settings_at<'c>(cfg: &'c CloudConfig, scope: &AzScope) -> Option<&'c AzSettings> {
     match scope {
@@ -339,7 +351,7 @@ impl AppState {
                 let now = set.and_then(|s| s.mcp);
                 v.push(checked_why(inherit, now.is_none(), &inherits, cmd(None, format!("MCP for {name}: {unset}"))));
                 for a in McpAccess::ALL {
-                    v.push(checked_why(a.key(), now == Some(a), mcp_says(a), cmd(Some(AzValue::Mcp(a)), format!("MCP for {name}: {}", a.key()))));
+                    v.push(checked_why(a.key(), now == Some(a), &az_mcp_says(a, &scope), cmd(Some(AzValue::Mcp(a)), format!("MCP for {name}: {}", a.key()))));
                 }
             }
             AzChoice::Ssh => {

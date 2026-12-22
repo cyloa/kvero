@@ -534,8 +534,26 @@ pub mod refusal {
     pub const EMPTY: &str = "there is no SQL to run";
     pub const EXPLAIN_TAKES_THE_STATEMENT: &str = "explain takes the statement itself, without EXPLAIN";
     pub const GO_COUNT: &str = "GO with a count repeats the batch; it is not run over MCP";
-    pub const RIGHTS: &str = "the login of this SQL Server connection can write (INSERT, UPDATE, DELETE, EXECUTE or \
-        ALTER on the database), so run and explain are refused for it; a login that can only read is needed";
+    /// The login of a SQL Server connection holds a right that changes something.
+    pub const RIGHTS: &str = "the login of this SQL Server connection can write (it has a permission beyond reading, in a database \
+        it can open or on the server), so run and explain are refused for it; a login that can only read is needed";
+    /// Nothing says that such a login can write, and nothing that it cannot: as long as it stays
+    /// as it is, no check of it will tell.
+    pub const RIGHTS_UNKNOWN: &str = "it cannot be established that the login of this SQL Server connection only reads (it does not \
+        see all of its own rights, or may have some through a Windows or Microsoft Entra group), so run and explain are refused for \
+        it; a SQL login that can only read, and may see its rights, is needed";
+    /// The profile alone tells that the check of the login's rights cannot pass
+    /// ([`Connection::mcp_level`](crate::config::Connection::mcp_level)): refused before the user
+    /// is asked, and nothing connects.
+    pub const RIGHTS_ENTRA: &str = "this SQL Server connection signs in with Microsoft Entra ID, and what such a login may do \
+        through its groups cannot be established, so run and explain are refused for it; describe, check_sql and propose work, \
+        and run needs a SQL login that can only read";
+    /// The server did not tell this time, which says nothing of the login.
+    pub const RIGHTS_UNANSWERED: &str = "what the login of this SQL Server connection can do could not be established this time (the \
+        server did not answer the check in full, or a database is changing its state); nothing ran, and the request can be sent \
+        again; the user sees the reason in the app";
+    pub const RIGHTS_LATE: &str = "the check of what the login of this SQL Server connection can do took too long and was stopped; \
+        nothing ran, and the request can be sent again";
     pub const BAD_ARGUMENTS: &str = "the arguments of the call are not what the tool takes";
     pub const UNKNOWN_CALL: &str = "the app does not know this request";
     pub const QUEUE_FULL: &str = "too many requests are waiting for the user; wait for the earlier ones";
@@ -621,6 +639,10 @@ pub mod refusal {
         value that is no name, number, string or literal (kind=dynamic([1])), or a place where only a table goes (the \
         query's start, a union operand, join's right side) holds more than a name, a call or a (query); write it more \
         plainly";
+    /// A query in the parentheses of a word that is no operator known here ([`crate::kql::Refusal::Operator`]).
+    pub const KQL_OPERATOR: &str = "a query in parentheses follows an operator the check does not know, so what it \
+        reads cannot be checked: look for a typo in the operator's name, or use one the check reads (join, lookup, \
+        union)";
     pub const NO_PLANS: &str = "the engine has no plans: Azure Monitor Logs has no plan API; check_sql gives the columns of a query";
     pub const BAD_TIMESPAN: &str = "timespan takes an ISO 8601 duration (P1D, PT30M), two times start/end in UTC \
         (2026-12-01T00:00:00Z/2026-12-02T00:00:00Z), or query for the range the query sets itself";

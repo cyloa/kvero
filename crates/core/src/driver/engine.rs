@@ -134,9 +134,8 @@ impl Engine {
         self == Engine::AzureLogs
     }
 
-    /// Whether the server plans cheaply enough for the request card to show the plan's estimate
-    /// of the client's statements before the user decides on them (PLAN-MCP section 6):
-    /// PostgreSQL and MySQL.
+    /// Whether the server plans cheaply enough to ask it for the plan's estimate beside a run of
+    /// the client's that the user approved: PostgreSQL and MySQL.
     pub fn plans_cheaply(self) -> bool {
         matches!(self, Engine::Postgres | Engine::Mysql)
     }

@@ -31,9 +31,9 @@ const POSTGRES_RESERVED: &[&str] = &[
 ];
 
 /// The reserved keywords of T-SQL as Microsoft documents them. SQL Server has no table of its
-/// keywords; SQL Server 2022 refuses every one of these as a bare column name but `DISK`,
+/// keywords; SQL Server 2017 to 2025 refuse every one of these as a bare name but `DISK`,
 /// `DUMP`, `LOAD`, `PRECISION` and `SECURITYAUDIT`, which the list keeps for older servers.
-const MSSQL_RESERVED: &[&str] = &[
+pub(super) const MSSQL_RESERVED: &[&str] = &[
     "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "AUTHORIZATION", "BACKUP", "BEGIN", "BETWEEN", "BREAK", "BROWSE", "BULK", "BY", "CASCADE", "CASE",
     "CHECK", "CHECKPOINT", "CLOSE", "CLUSTERED", "COALESCE", "COLLATE", "COLUMN", "COMMIT", "COMPUTE", "CONSTRAINT", "CONTAINS", "CONTAINSTABLE", "CONTINUE",
     "CONVERT", "CREATE", "CROSS", "CURRENT", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "CURSOR", "DATABASE", "DBCC", "DEALLOCATE",

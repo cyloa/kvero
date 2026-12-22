@@ -6,6 +6,24 @@
 //! ([`Analysis`]), so the steps after it (the check of the tables it reads against the target)
 //! read the text as the gate did, and never read one the gate refused.
 //!
+//! A word after a `|` that this module does not know is an exception: it goes to the server, with
+//! what follows it read as values, so that every call in it is still checked. Whether it is an
+//! operator is the server's to say, and only the server tells the client the place of a typo
+//! (`| sumarize count()`). On Kustainer (2026-12-22, `kql_kustainer_mcp.rs`) nothing is lost by
+//! it. The server reads the whole text before it runs any of it, and refuses a word it does not
+//! know as a syntax error. Of the keywords in Microsoft's published grammar, the operators it
+//! takes that the lists here lack (`super::words`) either hold no query (`mvexpand`,
+//! `project-by-names`, `graph-where-nodes`, `graph-where-edges`, `assert-schema`,
+//! `__executeAndCache`) or are read or refused by name (`mvapply`, `__partitionby`).
+//!
+//! An operator the server learns later, or that Azure Monitor Logs has and Kustainer does not,
+//! could hold a query, so a query in the parentheses of such a word is refused
+//! ([`Refusal::Operator`]: `| newer (union *)`, `| jion (T | take 1) on a`). What this leaves
+//! open is such an operator that reads a table by its name or a wildcard alone (`| newer T`,
+//! `| newer (Log*)`), which cannot be told from a column: a saved function's name is refused
+//! wherever it stands (`assist::check::kql_tables`), but the wildcard would take views in. An
+//! operator like that has to be added to the walk (`super::sources`).
+//!
 //! The user's own runs are not held to it; the editor's check (`getschema`) refuses only what
 //! would run in full ([`super::getschema_query`]).
 
@@ -62,7 +80,8 @@ pub enum Refusal {
     /// A statement that starts with `.`: a management command. The query APIs refuse them as
     /// syntax errors (A1); this catches one before the server, should that change.
     Management,
-    /// `externaldata` (or `external_data`): it reads the URLs the query names.
+    /// `externaldata` (or `external_data`, or `inline_external_table`): it reads the URLs the
+    /// query names.
     ExternalData,
     /// A function that reads another resource: `workspace()`, `app()`, `resource()`, `adx()`,
     /// `arg()`, and Azure Data Explorer's `cluster()` and `database()`, also by a bracketed name
@@ -91,7 +110,8 @@ pub enum Refusal {
     /// More than one tabular statement (a batch): `getschema` would check the last, and the
     /// ones before it would run in full.
     Batch,
-    /// `fork` or `facet`, which give several tables: their branches would run in full.
+    /// `fork` or `facet` where an operator stands, which give several tables: their branches
+    /// would run in full. A name that reads so (`sum(fork)`, `join (fork) on a`) is none.
     ForkOrFacet,
     /// A place the walk cannot read as the server does, refused rather than guessed at: an
     /// operator's option whose value is no name, number, string or literal call
@@ -100,6 +120,10 @@ pub enum Refusal {
     /// `join`'s right side) that holds more than a name, a call or a parenthesized query, or
     /// text nested deeper than the walk follows.
     Unclear,
+    /// A word after a `|` that is no operator known here, with a query in its parentheses
+    /// (`| newer (union *)`): what an operator the server knows would read there, the check
+    /// cannot see.
+    Operator,
 }
 
 impl Refusal {
@@ -124,7 +148,8 @@ impl Refusal {
             | Refusal::Plugin
             | Refusal::Function
             | Refusal::Wildcard
-            | Refusal::Unclear => "the block is one the MCP client's check refuses",
+            | Refusal::Unclear
+            | Refusal::Operator => "the block is one the MCP client's check refuses",
         }
     }
 }

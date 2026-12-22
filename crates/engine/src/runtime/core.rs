@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kvero_core::assist::refusal;
-use kvero_core::config::azure::ScriptScope;
+use kvero_core::config::azure::{ScriptScope, fingerprint};
 use kvero_core::config::{self, Cloud, Connection, Settings};
 use kvero_core::driver::{DbError, Stage};
 use kvero_core::query_store::hash_text;
@@ -99,6 +99,9 @@ pub(super) struct Core {
     pub(super) watch: RefCell<Option<Rc<WatchJob>>>,
     /// How long one runs at most ([`EngineOptions::watch_for`]).
     pub(super) watch_for: Duration,
+    /// How long the check of a login's rights before an MCP run may take
+    /// ([`EngineOptions::rights_within`]).
+    pub(super) rights_within: Duration,
     /// The exports under way, by the application's number.
     pub(super) exports: Registry<ExportJob>,
     /// The uploads from their preparing to their end, by the application's number.
@@ -161,6 +164,7 @@ impl Core {
             pins: PinRegistry::default(),
             watch: RefCell::default(),
             watch_for: opts.watch_for.unwrap_or(super::query_watch::AT_MOST),
+            rights_within: opts.rights_within.unwrap_or(super::run::RIGHTS_WITHIN),
             exports: Registry::default(),
             uploads: Registry::default(),
             kept,
@@ -217,6 +221,12 @@ impl Core {
             return Ok(local_connection());
         }
         self.connections.borrow().iter().find(|c| c.id == id).cloned().ok_or_else(|| DbError::new(Stage::Driver, format!("no connection with id \"{id}\"")))
+    }
+
+    /// Whether connection `id` goes where `target` stands for ([`fingerprint`]), by the profiles as
+    /// they are now.
+    pub(super) fn goes_to(&self, id: &str, target: u64) -> bool {
+        self.connection(id).is_ok_and(|c| fingerprint(&c, &self.ssh_profiles.borrow()) == target)
     }
 
     pub(super) fn local(&self) -> Result<&Local, DbError> {

@@ -137,6 +137,11 @@ are often customer names.
 - A managed instance is one connection to MCP. A session there can read the instance's other
   databases, so its level is set on the instance. Its databases show the instance's level, and
   their MCP ▸ sets the instance's.
+- A listed SQL database is open for `schema` at most, also where `run` is set: Kvero signs in to it
+  with Microsoft Entra ID, and what such a login may do cannot be established (see
+  [`mcp.md`](mcp.md#execution-and-data-isolation)). Its tooltip and the MCP ▸ menu say so. For
+  `run`, save it as a profile with a SQL login that can only read. App Insights resources and Log
+  Analytics workspaces run as set.
 - Only what the last listing vouches for is open: not a greyed row, not a subscription whose
   listing failed or that `az` no longer lists, nothing while `az` is signed out, nothing hidden.
 - `list_connections` shows a listed resource by its name, made unique when two share one. A name

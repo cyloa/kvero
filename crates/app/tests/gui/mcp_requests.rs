@@ -8,6 +8,8 @@
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 
+use kvero::mcp_hub::GrantFor;
+use kvero_core::assist::refusal;
 use kvero_engine::{Delivery, Engine, History, HistoryLimits, HistorySource, Split};
 
 use super::*;
@@ -122,9 +124,7 @@ fn runs_wait_for_the_card_and_answer_shapes() {
     assert_eq!(r.mcp_waiting(), 1);
     assert!(r.answer_to(c).is_none(), "it waits for the user");
     assert!(r.status().iter().any(|s| s.contains("MCP request")));
-    assert!(r.mcp_estimating().is_empty(), "nothing is planned for a request nobody looked at");
     r.open_card();
-    assert_eq!(r.mcp_estimating().len(), 1, "the open card asks for its estimate");
     assert!(r.card().unwrap().card.toggle_labels().is_empty(), "no grants on prod");
     // Enter before the card is armed does nothing.
     r.press("Run");
@@ -260,28 +260,6 @@ fn a_cancelled_run_that_waited_for_its_tab_never_runs() {
     let h = history(r.dir.path());
     assert!(h.iter().all(|(sql, _)| !sql.contains("cancelled-run")), "it never ran: {h:?}");
     assert!(h.iter().any(|(sql, _)| sql == "SELECT 2 AS two"), "{h:?}");
-}
-
-/// A card left open shows the next request when the client takes back the one it showed. That
-/// was the client's doing, so nothing is planned for the new one until the user touches the card.
-#[test]
-fn a_card_the_client_brought_up_plans_nothing_by_itself() {
-    let Some(mut r) = shop_rig() else { return };
-    let run = |sql: &str| Request::Run { connection: "Shop prod".into(), sql: sql.into(), note: String::new(), timespan: None };
-    let planned = |r: &Rig, call: u64| r.mcp_estimating().contains(&call);
-    let first = r.request(run("SELECT 1"));
-    r.open_card();
-    assert!(planned(&r, first));
-    let second = r.request(run("SELECT 2"));
-    r.request(Request::Cancel { call: first });
-    assert_eq!(r.card().map(|c| c.call.call), Some(second), "the card moved on");
-    assert!(!planned(&r, second), "the client's cancel plans nothing");
-    let third = r.request(run("SELECT 3"));
-    r.request(Request::Cancel { call: second });
-    assert_eq!(r.card().map(|c| c.call.call), Some(third));
-    assert!(!planned(&r, third));
-    r.key(NamedKey::Tab, NONE);
-    assert!(planned(&r, third), "the user is at the card");
 }
 
 /// A request waiting on a connection that is closed to runs meanwhile is answered so, and does
@@ -481,6 +459,89 @@ fn a_waiting_profile_change_applies_the_mcp_keys_at_once() {
     assert!(set.get("rows").is_none_or(Value::is_null) && set.get("more_rows").is_none_or(Value::is_null), "no counts: {v}");
 }
 
+/// The profile hides schemas and turns counts off while a run that a grant covers is going and a
+/// `check_sql` is on its way: the grant holds, no card comes, and both answers go by the profile
+/// as it is now, the run's also for the statement that ended before the change.
+#[test]
+fn answers_on_their_way_follow_a_changed_profile() {
+    use kvero::mcp_hub::GrantFor;
+    use kvero_core::driver::{Column, ColumnKind};
+    let file = "[[connection]]\nid = \"dev\"\nname = \"Shop dev\"\nengine = \"postgres\"\nenv = \"dev\"\nhost = \"db\"\nmcp = \"run\"\n";
+    let Some(mut r) = Rig::builder().connections(file).mcp("/home/me/shop-backend").scripted() else { return };
+    let dev = r.conns().get("dev").unwrap();
+    assert!(r.grant(&dev, GrantFor::Session));
+    let money = |name: &str| vec![Column::new(name, "finance.money", ColumnKind::Other)];
+    let c = r.request(Request::Run { connection: "Shop dev".into(), sql: "SELECT 1 AS a; SELECT 2 AS b".into(), note: String::new(), timespan: None });
+    assert_eq!(r.mcp_waiting(), 0, "the grant covers it");
+    let run = r.start(r.mcp_tab("dev"));
+    run.statement(&mut r, 0, 0..13);
+    run.send(&mut r, RunEvent::Columns { set: 0, columns: money("a").into() });
+    run.rows(&mut r, 0, &[1, 1, 1]);
+    run.result(&mut r, 0, ResultState::Complete);
+    run.statement_done(&mut r, 0, Summary { result_sets: 1, rows: 3, ..Summary::default() });
+    let check = r.request(Request::CheckSql { connection: "Shop dev".into(), sql: "SELECT total FROM orders".into() });
+    let job = r.rec.0.lock().unwrap().iter().rev().find_map(|c| match c {
+        Command::ForClient { command, .. } => match **command {
+            Command::Check { job, .. } => Some(job),
+            _ => None,
+        },
+        _ => None,
+    });
+
+    edit_profile(&mut r, "dev", |t| format!("{t}mcp_schemas = [\"public\"]\nmcp_counts = false\n"));
+    assert!(r.answer_to(c).is_none() && r.answer_to(check).is_none(), "both are still on their way");
+    r.event(Event::Checked { job: job.expect("the check went to the engine"), result: Ok(money("total")) });
+    assert_eq!(r.answer_to(check).unwrap()["columns"][0], serde_json::json!({ "name": "total", "type": "money" }));
+
+    run.statement(&mut r, 1, 15..28);
+    run.send(&mut r, RunEvent::Columns { set: 1, columns: money("b").into() });
+    run.rows(&mut r, 1, &[2]);
+    run.pause(&mut r, 1);
+    let v = r.answer_to(c).expect("answered at the pause");
+    for (i, name) in ["a", "b"].into_iter().enumerate() {
+        let set = &v["statements"][i]["result_sets"][0];
+        assert_eq!(set["columns"][0], serde_json::json!({ "name": name, "type": "money" }), "{v}");
+        assert!(set.get("rows").is_none() && set.get("more_rows").is_none(), "{v}");
+    }
+    assert_eq!((r.mcp_waiting(), r.answers_to(c)), (0, 1), "no card, one answer");
+    assert!(!r.answer_lines().join("\n").contains("finance"));
+}
+
+/// Two runs approved one by one for the shop, the profile then pointed at an empty database
+/// before either ran: neither runs there, nor is answered from there. A request approved after
+/// it is, and finds no table.
+#[test]
+fn an_approved_run_never_reaches_another_database() {
+    let Some(mut r) = shop_rig() else { return };
+    std::fs::write(r.dir.path().join("empty.sqlite"), b"").unwrap();
+    let run = |r: &mut Rig, sql: &str| r.request(Request::Run { connection: "Shop dev".into(), sql: sql.into(), note: String::new(), timespan: None });
+    let first = run(&mut r, "SELECT name AS first_run FROM customers");
+    let second = run(&mut r, "SELECT name AS second_run FROM customers");
+    r.open_card();
+    // The engine stands still, or the runs could be over before the profile moves.
+    let held = r.hold_engine();
+    for _ in 0..2 {
+        r.wait_armed();
+        r.press("Run");
+    }
+    edit_profile(&mut r, "dev", |t| t.replacen("shop.sqlite\"", "empty.sqlite\"", 1));
+    drop(held);
+    for call in [first, second] {
+        assert_eq!(r.answer(call)["refused"], kvero::mcp_hub::PROFILE_CHANGED);
+    }
+    r.settle(Duration::from_millis(300));
+    let h = history(r.dir.path());
+    assert!(h.iter().all(|(sql, _)| !sql.contains("first_run") && !sql.contains("second_run")), "neither ran: {h:?}");
+
+    let c = run(&mut r, "SELECT name FROM customers");
+    r.open_card();
+    r.wait_armed();
+    r.press("Run");
+    let v = r.answer(c);
+    assert_eq!(v["statements"][0]["outcome"]["error"]["message"], "table does not exist", "{v}");
+    assert_eq!((r.answers_to(first), r.answers_to(second)), (1, 1));
+}
+
 /// R6: the prod profile moves (another path to the file) and says dev while its MCP tab keeps a
 /// paused result. The tab still works on the session opened on prod, so until that session is
 /// replaced a grant covers nothing there, the card offers none and says prod. Afterwards, on
@@ -512,8 +573,8 @@ fn a_session_opened_on_prod_gets_no_grants() {
     let on = card.facts.iter().find(|f| f.label == "On").unwrap();
     assert!(on.value.starts_with("Shop prod · prod"), "{}", on.value);
 
-    // Approved, it ends the paused result and runs on the old session; then the tab connects as
-    // the profile is now, on dev, and the grant counts.
+    // Approved, it ends the paused result, the tab connects as the profile is now, on dev, and
+    // the run goes there; from then on the grant counts.
     r.wait_armed();
     r.press("Run");
     assert_eq!(r.answer(c)["statements"][0]["outcome"], "ok");
@@ -655,4 +716,42 @@ fn canary(r: &Rig) {
     for line in r.answer_lines() {
         assert!(!line.contains("CANARY") && !line.contains("canary-1@"), "a value reached the client: {line}");
     }
+}
+
+/// A SQL Server connection that signs in with Entra ID cannot have its rights established, whatever
+/// the server says. A run or a plan on it is refused as it comes: no card, no notification,
+/// nothing sent. The list says so beforehand, and the schema tools work.
+#[test]
+fn runs_on_an_entra_login_are_refused_before_the_card() {
+    let sql = |id: &str, name: &str, login: &str| {
+        format!(
+            "[[connection]]\nid = \"{id}\"\nname = \"{name}\"\nengine = \"mssql\"\nenv = \"dev\"\nhost = \"{id}\"\ndatabase = \"orders\"\nmcp = \"run\"\n{login}\n"
+        )
+    };
+    let file =
+        [sql("cli", "Cli", "auth = \"entra-cli\""), sql("token", "Token", "auth = \"entra-token\""), sql("login", "Login", "user = \"reader\"")].concat();
+    let Some(mut r) = Rig::builder().connections(&file).mcp("/home/me/shop").scripted() else { return };
+    let told = r.notifications();
+    r.window_focus_at(false, r.now());
+
+    let c = r.request(Request::ListConnections);
+    let list = r.answer_to(c).unwrap();
+    let access = |name: &str| list["connections"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap()["access"].clone();
+    assert_eq!([access("Cli"), access("Token"), access("Login")], ["schema", "schema", "run"], "{list}");
+
+    for name in ["Cli", "Token"] {
+        let before = r.rec.0.lock().unwrap().len();
+        let run = Request::Run { connection: name.into(), sql: "SELECT 1".into(), note: String::new(), timespan: None };
+        let plan = Request::Explain { connection: name.into(), sql: "SELECT 1".into(), note: String::new() };
+        for ask in [run, plan] {
+            let c = r.request(ask);
+            assert_eq!(r.answer_to(c).expect("answered at once")["refused"], refusal::RIGHTS_ENTRA, "{name}");
+        }
+        assert_eq!((r.mcp_waiting(), told.lock().unwrap().len(), r.rec.0.lock().unwrap().len()), (0, 0, before), "{name}");
+        assert!(!r.grant(&r.conns().get(name.to_lowercase().as_str()).unwrap(), GrantFor::Session), "{name}: nothing to grant");
+        let check = r.request(Request::CheckSql { connection: name.into(), sql: "SELECT 1".into() });
+        assert!(r.answer_to(check).is_none(), "{name}: with the engine");
+    }
+    r.request(Request::Run { connection: "Login".into(), sql: "SELECT 1".into(), note: String::new(), timespan: None });
+    assert_eq!((r.mcp_waiting(), told.lock().unwrap().len()), (1, 1), "a SQL login still asks the user");
 }

@@ -340,11 +340,15 @@ pub(crate) fn from_level(listing: &Listing, level: &Level) -> String {
 }
 
 /// What a resource's tooltip says of its settings: each one in effect and where it comes from,
-/// and why MCP is closed where it is set but not open.
+/// why MCP is closed where it is set but not open, and that a SQL database set to `run` is open as
+/// `schema`.
 fn settings_lines(listing: &Listing, c: &AzConn, new_tenant: bool) -> Vec<String> {
     let mut lines = Vec::new();
     let mcp = match (&c.mcp_from, c.open_to_mcp) {
-        (Some(l), true) => format!("MCP: {}, {}", c.mcp_set.key(), from_level(listing, l)),
+        (Some(l), true) => {
+            let less = if c.conn.mcp_level() == c.conn.mcp { "" } else { ", but as schema: it signs in with Entra ID" };
+            format!("MCP: {}, {}{less}", c.mcp_set.key(), from_level(listing, l))
+        }
         (Some(l), false) if c.mcp_set != McpAccess::Off => {
             let why = match &c.state {
                 EntryState::Live => c.problem.clone().unwrap_or_else(|| "on its instance's row".to_string()),

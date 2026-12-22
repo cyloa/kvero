@@ -5,16 +5,17 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Harness, answers, options, tab_state};
 use kvero_core::assist::check::Purpose;
-use kvero_core::assist::shape::PlanStep;
-use kvero_core::config::{Connection, McpAccess};
+use kvero_core::assist::shape::{DescribeScope, PlanStep};
+use kvero_core::config::{Connection, McpAccess, TlsMode};
 use kvero_core::driver::{Column, DbError, Engine as Kind, Flow, Message, Sink};
 use kvero_core::result::{Chunk, ResultState};
-use kvero_core::schema::{IndexPart, KeyKind, TableKind};
+use kvero_core::schema::{IndexPart, KeyKind, SchemaRequest, TableKind};
 use kvero_engine::testing::{DriverSession, OpenMode, SqliteSession};
 use kvero_engine::{Command, Event, History, HistoryLimits, HistorySource, Refusal, RunEvent, TabEvent, TabState};
 
@@ -87,9 +88,11 @@ fn describe_loads_what_the_profile_allows() {
     shop(&db);
     let mut with_details = connection("detailed", &db);
     with_details.mcp_details = true;
-    let mut h = Harness::start(options(dir.path(), vec![connection("shop", &db), with_details], Vec::new()), answers("unused"));
+    let plain = connection("shop", &db);
+    let mut h = Harness::start(options(dir.path(), vec![plain.clone(), with_details.clone()], Vec::new()), answers("unused"));
     let describe = |h: &mut Harness, job: u64, conn: &str, filter: Option<&str>| {
-        h.send(Command::Describe { job, connection: conn.into(), filter: filter.map(str::to_string), page: 0 });
+        let profile = if conn == "shop" { &plain } else { &with_details };
+        h.send(Command::Describe { job, connection: conn.into(), scope: DescribeScope::new(profile, filter, 0) });
         let Event::Described { result, .. } = h.wait_for(T, |e| matches!(e, Event::Described { job: j, .. } if *j == job)) else { unreachable!() };
         result.unwrap()
     };
@@ -128,6 +131,84 @@ fn describe_loads_what_the_profile_allows() {
     assert!(extra.columns.iter().any(|c| c.default.as_deref() == Some("'CANARY-default'")));
     let v = d.tables.iter().find(|t| t.info.name == "big_orders").unwrap();
     assert!(v.details.as_ref().unwrap().extra.as_ref().unwrap().definition.as_deref().unwrap().contains("CANARY-view"));
+}
+
+/// A `describe` shows what the profile let the client see when the call came, not what it says by
+/// the time the engine gets to it: the app compares the profile of then with the one at the
+/// answer, and one changed and changed back between the two would pass.
+#[test]
+fn describe_goes_by_the_limits_the_call_came_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("shop.sqlite");
+    shop(&db);
+    let asked = connection("shop", &db);
+    let mut now = asked.clone();
+    now.mcp_details = true;
+    let mut h = Harness::start(options(dir.path(), vec![now], Vec::new()), answers("unused"));
+    h.send(Command::Describe { job: 1, connection: "shop".into(), scope: DescribeScope::new(&asked, Some("orders"), 0) });
+    let Event::Described { result, .. } = h.wait_for(T, |e| matches!(e, Event::Described { .. })) else { unreachable!() };
+    let d = result.unwrap();
+    assert_eq!(d.tables.len(), 2);
+    assert!(d.tables.iter().all(|t| t.details.as_ref().unwrap().extra.is_none()), "{:?}", d.tables);
+}
+
+/// A server that takes connections and says nothing on them, until it is told to close them.
+/// Counts them.
+fn silent_server() -> (u16, Arc<AtomicU64>, std::sync::mpsc::Sender<()>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let taken = Arc::new(AtomicU64::new(0));
+    let (close, closed) = std::sync::mpsc::channel::<()>();
+    let count = taken.clone();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        l.set_nonblocking(true).unwrap();
+        loop {
+            if let Ok((s, _)) = l.accept() {
+                count.fetch_add(1, Ordering::SeqCst);
+                held.push(s);
+            }
+            match closed.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+                _ => return,
+            }
+        }
+    });
+    (port, taken, close)
+}
+
+/// The estimate of a run waits behind a load whose server does not answer, and the profile goes to
+/// another server meanwhile. What the user approved for the one is not planned on the other: a
+/// plan can call functions.
+#[test]
+fn an_estimate_is_not_planned_at_another_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let ((old, at_old, close_old), (new, at_new, close_new)) = (silent_server(), silent_server());
+    let on = |port: u16| {
+        let mut c = Connection::new(Kind::Postgres);
+        (c.id, c.name, c.mcp) = ("shop".into(), "shop".into(), McpAccess::Run);
+        (c.host, c.port, c.user, c.tls) = (Some("127.0.0.1".into()), Some(port), Some("reader".into()), Some(TlsMode::Off));
+        c
+    };
+    let mut h = Harness::start(options(dir.path(), vec![on(old)], Vec::new()), answers("unused"));
+    let target = h.targets["shop"];
+    h.send(Command::LoadSchema { connection: "shop".into(), request: SchemaRequest::Schemas { database: None } });
+    let deadline = Instant::now() + T;
+    while at_old.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the load connects");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.send(Command::Estimate { job: 1, connection: "shop".into(), sql: "SELECT 1".into(), target });
+    h.send(Command::SetConfig { connections: vec![on(new)], ssh: Vec::new(), scripts: Vec::new(), settings: h.default_settings(), script_scopes: Vec::new() });
+    drop(close_old);
+    // The new server ends what reaches it a little later, so that an estimate sent there fails.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        drop(close_new);
+    });
+    let Event::Estimated { result, .. } = h.wait_for(T, |e| matches!(e, Event::Estimated { .. })) else { unreachable!() };
+    assert_eq!(at_new.load(Ordering::SeqCst), 0, "nothing connects there for it");
+    assert_eq!(result.unwrap(), None);
 }
 
 /// A number for an MCP run, rising as the app's run numbers do.
@@ -321,4 +402,107 @@ async fn a_read_only_session_cannot_write() {
     assert!(r.error.is_some());
     let count: i64 = rusqlite::Connection::open(&db).unwrap().query_row("SELECT count(*) FROM orders", [], |r| r.get(0)).unwrap();
     assert_eq!(count, 3);
+}
+
+/// The same backstop for a pragma that SQLite also runs as a table: `pragma_optimize` writes
+/// statistics of a table whose index the session has used. The check refuses the text, so this
+/// asks the sessions themselves: the client's is stopped by its read-only file, and one that may
+/// write, after the same lookup, shows that there was something to write.
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_only_session_writes_no_statistics() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("shop.sqlite");
+    shop(&db);
+    rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE INDEX orders_total ON orders (total)").unwrap();
+    let statistics = || {
+        let file = rusqlite::Connection::open(&db).unwrap();
+        file.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_stat1'", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    assert_eq!(statistics(), 0);
+    let mut sink = Last;
+    for sql in ["SELECT * FROM pragma_optimize", "SELECT * FROM 'pragma_optimize'(0x10002)"] {
+        assert_eq!(kvero_core::assist::check::check(Kind::Sqlite, sql, Purpose::Run), Err(kvero_core::assist::refusal::NOT_A_READ), "{sql}");
+        let mut s = DriverSession::Sqlite(SqliteSession::open(db.clone(), OpenMode::ReadOnly).await.unwrap());
+        let r = s.run("SELECT id FROM orders WHERE total = 20", &mut sink).await;
+        assert!(r.error.is_none(), "{:?}", r.error);
+        let e = s.run(sql, &mut sink).await.error.expect("stopped by SQLite");
+        assert_eq!(kvero_core::assist::errors::safe_error(Kind::Sqlite, &e, "").message, "a write on a read-only connection", "{sql}");
+        assert_eq!(statistics(), 0, "{sql}");
+    }
+    let mut s = DriverSession::Sqlite(SqliteSession::open(db.clone(), OpenMode::Existing).await.unwrap());
+    for sql in ["SELECT id FROM orders WHERE total = 20", "SELECT * FROM pragma_optimize"] {
+        let r = s.run(sql, &mut sink).await;
+        assert!(r.error.is_none(), "{sql}: {:?}", r.error);
+    }
+    assert_eq!(statistics(), 1, "a session that may write writes them");
+}
+
+/// Where SQLite itself runs `pragma_optimize` named in a SELECT, and where the word is a value
+/// or a name: the check refuses exactly the first. Each statement has a file of its own, in
+/// which the pragma has statistics to write.
+#[test]
+fn where_sqlite_runs_a_pragma_named_in_a_select() {
+    let runs = |sql: &str| {
+        let file = rusqlite::Connection::open_in_memory().unwrap();
+        let sum = "SELECT sum(id) FROM t WHERE total = 20";
+        file.execute_batch(&format!(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, total INT); CREATE INDEX t_total ON t (total);
+             INSERT INTO t VALUES (1, 'pragma_optimize', 10), (2, 'x', 20); {sum};"
+        ))
+        .unwrap();
+        file.query_row(sum, [], |_| Ok(())).unwrap();
+        let mut statement = file.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let mut rows = statement.query([]).unwrap();
+        while rows.next().unwrap_or_else(|e| panic!("{sql}: {e}")).is_some() {}
+        file.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_stat1'", [], |r| r.get::<_, i64>(0)).unwrap() == 1
+    };
+    let refused = |sql: &str| kvero_core::assist::check::check(Kind::Sqlite, sql, Purpose::Run).is_err();
+    for sql in [
+        "SELECT * FROM pragma_optimize",
+        "SELECT * FROM 'pragma_optimize'(0x10002)",
+        "SELECT * FROM \"pragma_optimize\"",
+        "SELECT * FROM [pragma_optimize]",
+        "SELECT * FROM `pragma_optimize`",
+        "SELECT * FROM main . 'pragma_optimize'",
+        "SELECT * FROM 'main'.'pragma_optimize'",
+        "SELECT * FROM ('pragma_optimize')",
+        "SELECT * FROM t, ((t AS a, 'pragma_optimize'))",
+        "SELECT * FROM t AS a JOIN t AS b ON a.id = b.id, 'pragma_optimize'",
+        "SELECT * FROM t AS a JOIN t AS b USING (id), pragma_optimize",
+        "SELECT * FROM t LEFT JOIN 'pragma_optimize' ON 1",
+        "SELECT * FROM t NATURAL JOIN 'pragma_optimize'",
+        "SELECT 1 IN 'pragma_optimize'",
+        "SELECT 1 NOT IN main.pragma_optimize",
+        "SELECT 1 IN 'pragma_optimize'(2)",
+        "SELECT (SELECT count(*) FROM 'pragma_optimize')",
+        "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t, 'pragma_optimize')",
+        "SELECT id FROM t UNION SELECT * FROM 'pragma_optimize'",
+        "WITH o AS (SELECT * FROM 'pragma_optimize') SELECT * FROM o",
+    ] {
+        assert!(runs(sql), "SQLite: {sql}");
+        assert!(refused(sql), "the check: {sql}");
+    }
+    for sql in [
+        "SELECT * FROM t WHERE name = 'pragma_optimize'",
+        "SELECT * FROM t WHERE name = \"pragma_optimize\"",
+        "SELECT * FROM t WHERE name IS NOT DISTINCT FROM 'pragma_optimize'",
+        "SELECT * FROM t WHERE name IN ('pragma_optimize')",
+        "SELECT * FROM t WHERE name IN ('x', 'pragma_optimize')",
+        "SELECT * FROM t WHERE (id, name) IN (VALUES (1, 'x'), (1, 'pragma_optimize'))",
+        "SELECT * FROM t AS a JOIN t AS b ON (a.id, b.name) = (1, 'pragma_optimize')",
+        "SELECT id, 'pragma_optimize', coalesce(name, 'pragma_optimize') FROM t",
+        "SELECT count(*) FROM t GROUP BY id, 'pragma_optimize' ORDER BY id, 'pragma_optimize'",
+        "SELECT * FROM (SELECT id, 'pragma_optimize' FROM t)",
+        "SELECT * FROM pragma_table_info('pragma_optimize')",
+        "SELECT * FROM t, pragma_table_info('pragma_optimize', 'main')",
+        "SELECT id AS 'pragma_optimize' FROM t AS \"pragma_optimize\"",
+        "SELECT pragma_optimize, a.pragma_optimize FROM (SELECT id AS pragma_optimize FROM t) AS a",
+        "VALUES (1, 'pragma_optimize')",
+        "EXPLAIN SELECT * FROM 'pragma_optimize'",
+        "EXPLAIN QUERY PLAN SELECT 1 IN 'pragma_optimize'",
+    ] {
+        assert!(!runs(sql), "SQLite: {sql}");
+        // A bare VALUES is no SELECT, which the check asks for.
+        assert_eq!(refused(sql), sql.starts_with("VALUES"), "the check: {sql}");
+    }
 }

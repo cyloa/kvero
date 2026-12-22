@@ -41,6 +41,17 @@ impl SeenProfiles {
     }
 }
 
+/// How a tab follows a changed profile ([`AppState::follow_profile`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Follows {
+    /// It connects where it did; or it is gone, or its connection is.
+    Stays,
+    /// It connects elsewhere once the session it works on ends its run or transaction.
+    Later,
+    /// It has a new session at the new place.
+    Anew,
+}
+
 impl AppState {
     /// Tells the engine of every connection: the profiles and those the Azure view built.
     pub(super) fn send_config(&self) {
@@ -128,6 +139,9 @@ impl AppState {
     /// moved to a subscription set otherwise. Returns what to add to the notice about it.
     pub(super) fn config_changed(&mut self, host: &mut dyn Host, now: Instant) -> Option<String> {
         self.rebuild_azure();
+        // Before the engine knows of it: a run it has not started would connect as the profile
+        // is now.
+        self.mcp_end_outdated();
         let old = std::mem::replace(&mut self.seen, SeenProfiles::of(&self.conns));
         self.send_config();
         self.rebuild_sidebar();
@@ -146,26 +160,11 @@ impl AppState {
         let (mut reopened, mut kept) = (0, 0);
         let tabs: Vec<TabId> = self.tabs.iter().map(QueryTab::id).collect();
         for tab in tabs {
-            let Some(t) = self.tabs.get_mut(tab) else { continue };
-            let Some(c) = self.conns.find(&t.connection().id).cloned() else { continue };
-            // Compared with where the session connects: while a change waits, `connection`
-            // still holds the session's place and `session_ssh` its SSH profiles, which the
-            // changes since may have left behind.
-            let ssh_then = t.session_ssh().unwrap_or(&old.ssh).to_vec();
-            if !target_changed(t.connection(), &c, &ssh_then, &ssh_new) {
-                // The profile connects where the session does (again): a change that waited
-                // is taken back, and the rest applies as any change of a name or environment.
-                t.profile_back();
-                t.set_connection(c);
-                continue;
+            match self.follow_profile(tab, Some(&old.ssh)) {
+                Follows::Stays => {}
+                Follows::Later => kept += 1,
+                Follows::Anew => reopened += 1,
             }
-            if t.holds_session() {
-                t.defer_profile(c, &ssh_then);
-                kept += 1;
-                continue;
-            }
-            self.reopen_tab(tab, c);
-            reopened += 1;
         }
         // After the tabs: whether an MCP tab still works on a session opened on prod decides
         // the grants (`AppState::mcp_profile`).
@@ -175,6 +174,31 @@ impl AppState {
             (_, 0) => Some("; tabs on a changed connection connect again".to_string()),
             _ => Some("; a tab with a query or transaction open keeps the old settings until it ends, then connects again".to_string()),
         }
+    }
+
+    /// Tab `tab` follows its connection's profile as it is now. `ssh_before` holds the SSH profiles
+    /// from before the change, `None` when they did not change.
+    pub(super) fn follow_profile(&mut self, tab: TabId, ssh_before: Option<&[SshProfile]>) -> Follows {
+        let ssh_now = &self.seen.ssh;
+        let Some(t) = self.tabs.get_mut(tab) else { return Follows::Stays };
+        let Some(c) = self.conns.find(&t.connection().id).cloned() else { return Follows::Stays };
+        // Compared with where the session connects: while a change waits, `connection`
+        // still holds the session's place and `session_ssh` its SSH profiles, which the
+        // changes since may have left behind.
+        let ssh_then = t.session_ssh().or(ssh_before).unwrap_or(ssh_now).to_vec();
+        if !target_changed(t.connection(), &c, &ssh_then, ssh_now) {
+            // The profile connects where the session does (again): a change that waited
+            // is taken back, and the rest applies as any change of a name or environment.
+            t.profile_back();
+            t.set_connection(c);
+            return Follows::Stays;
+        }
+        if t.holds_session() {
+            t.defer_profile(c, &ssh_then);
+            return Follows::Later;
+        }
+        self.reopen_tab(tab, c);
+        Follows::Anew
     }
 
     /// Gives tab `tab` a new session on `c`, as the profile is now. A change that waited for

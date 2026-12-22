@@ -14,7 +14,7 @@ fn rig() -> Option<Rig> {
 
 /// Every command a client's request sends to a connection's schema session names the client as
 /// the request card does, so a connect it needs asks in its name: `describe`, `check_sql`, the
-/// tables of its KQL and the estimate on the card. What the user loads names none.
+/// tables of its KQL and the estimate of a run the user approved. What the user loads names none.
 #[test]
 fn the_schema_session_learns_whose_request_it_works_for() {
     let Some(mut r) = rig() else { return };
@@ -47,7 +47,17 @@ fn the_schema_session_learns_whose_request_it_works_for() {
 
     let run = Request::Run { connection: shop(), sql: "SELECT 1".into(), note: "Looks".into(), timespan: None };
     assert_eq!(sent(&mut r, Some(run)), []);
-    assert_eq!(sent(&mut r, None), [named("Estimate")]);
+    assert_eq!(sent(&mut r, None), [], "nothing is planned for the card");
+    let before = r.rec.0.lock().unwrap().len();
+    r.wait_armed();
+    r.press("Run");
+    let tab = r.mcp_tab("shop");
+    let run = r.start(tab);
+    run.statement(&mut r, 0, 0..8);
+    let cmds = r.rec.0.lock().unwrap();
+    let asked: Vec<_> =
+        cmds[before..].iter().filter_map(|c| if let Command::ForClient { client, command } = c { Some((client.as_str(), &**command)) } else { None }).collect();
+    assert!(matches!(asked[..], [(WHO, Command::Estimate { .. })]), "{asked:?}");
 }
 
 /// Whatever is asked, a question of the client's connect says so before anything else, and is

@@ -1,8 +1,9 @@
 //! A box of highlighted code to be read whole before it is answered: a line longer than the box
 //! wraps (its continuation marked), never cut, and code of more rows than show scrolls with the
 //! wheel or a key, with the rows that show counted under it. The parts the code is made of (the
-//! statements of a batch, say) are numbered in its gutter when there is more than one, and a
-//! line the reader is warned of has a bar beside it.
+//! statements of a batch, say) are numbered in its gutter when there is more than one, a line
+//! that starts several with the first and the last of them (`1–2`), and a line the reader is
+//! warned of has a bar beside it.
 
 use std::ops::Range;
 use std::time::Instant;
@@ -14,9 +15,11 @@ use crate::canvas::{Canvas, Rect};
 use crate::metrics::{CODE_PAD_X, CODE_PAD_Y, CONTROL_RADIUS, EDITOR_LINE};
 use crate::text::Face;
 
-/// The code box's sizes: its gutter's width, the room between the box and the count of rows
-/// under it, and how far inside the box its clip keeps the code from the rounded corners.
+/// The code box's sizes: its gutter's least width, the least room between a number in it and the
+/// code, the room between the box and the count of rows under it, and how far inside the box its
+/// clip keeps the code from the rounded corners.
 const GUTTER_W: f32 = 24.0;
+const GUTTER_GAP: f32 = 8.0;
 const COUNT_GAP: f32 = 6.0;
 const CLIP_INSET: f32 = 4.0;
 
@@ -24,33 +27,48 @@ const CLIP_INSET: f32 = 4.0;
 const ALERT_W: f32 = 2.0;
 
 /// A line of the code, with its highlighting; `part` numbers the part (a statement) it starts,
-/// and `alert` marks it as what the reader is warned of, with a bar at the box's edge.
+/// from 0, the first where it starts several, and `more` counts the others that start on it;
+/// `alert` marks it as what the reader is warned of, with a bar at the box's edge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodeLine {
     pub text: String,
     pub spans: Vec<Span>,
     pub part: Option<usize>,
+    pub more: usize,
     pub alert: bool,
 }
 
-/// The code's lines from a text and a highlighter of its lines, the parts' starts as byte ranges
-/// of `text`: a caller with a lexer of its own hands over its spans.
+impl CodeLine {
+    /// The numbers of the parts that start on it as the gutter shows them, from 1: `3`, `1–2`
+    /// where it starts several, nothing where it starts none.
+    pub fn mark(&self) -> String {
+        match (self.part, self.more) {
+            (None, _) => String::new(),
+            (Some(n), 0) => format!("{}", n + 1),
+            (Some(n), more) => format!("{}–{}", n + 1, n + 1 + more),
+        }
+    }
+}
+
+/// The code's lines from a text and a highlighter of its lines, the parts as byte ranges of
+/// `text`, in order: a caller with a lexer of its own hands over its spans.
 pub fn code_lines(text: &str, parts: &[Range<usize>], mut spans: impl FnMut(&str) -> Vec<Span>) -> Vec<CodeLine> {
     let mut out = Vec::new();
     let mut at = 0;
     for line in text.split('\n') {
         let range = at..at + line.len();
-        // The first part that starts on this line.
-        let part = parts.iter().position(|s| range.start <= s.start && s.start < range.end.max(range.start + 1));
-        out.push(CodeLine { text: line.to_string(), spans: spans(line), part, alert: false });
+        // The parts that start on this line.
+        let first = parts.partition_point(|s| s.start < range.start);
+        let starts = parts[first..].iter().take_while(|s| s.start < range.end.max(range.start + 1)).count();
+        out.push(CodeLine { text: line.to_string(), spans: spans(line), part: (starts > 0).then_some(first), more: starts.saturating_sub(1), alert: false });
         at += line.len() + 1;
     }
     out
 }
 
-/// The code wrapped for a box: the width it was wrapped to, the code's size then, whether it
-/// has a gutter, and each row's line and bytes of it.
-type Wrapped = (i32, usize, bool, Vec<(usize, Range<usize>)>);
+/// The code wrapped for a box: the width it was wrapped to, the code's size then, how wide its
+/// gutter is (0 without one), and each row's line and bytes of it.
+type Wrapped = (i32, usize, i32, Vec<(usize, Range<usize>)>);
 
 /// Rows of code at most, before it scrolls.
 pub const CODE_LINES: usize = 8;
@@ -61,7 +79,8 @@ const LEAST_LINES: usize = 2;
 /// A box of highlighted code on the field colour, at most [`CODE_LINES`] rows high, or fewer
 /// where that is too much ([`CodeBox::fit`]): a line longer than the box wraps, its continuation
 /// marked in a gutter, and more rows scroll, whole rows at a time, with the rows that show counted
-/// under the box. Parts are numbered in the gutter when there is more than one.
+/// under the box. Parts are numbered in the gutter when there is more than one, also where they
+/// all start on one line.
 #[derive(Clone, Debug)]
 pub struct CodeBox {
     /// This view counts rows, not pixels: its offset is the first row that shows. No bar (the
@@ -90,8 +109,10 @@ impl CodeBox {
         EDITOR_LINE.height(ui)
     }
 
-    fn gutter_w(ui: &Ui) -> i32 {
-        ui.px(GUTTER_W)
+    /// The gutter's width, with room for the longest of its marks (`10–12`).
+    fn gutter_w(ui: &mut Ui, lines: &[CodeLine]) -> i32 {
+        let longest = lines.iter().map(CodeLine::mark).max_by_key(|m| m.chars().count()).unwrap_or_default();
+        ui.px(GUTTER_W).max(ui.text.measure(&longest, Face::Mono).ceil() as i32 + ui.px(GUTTER_GAP))
     }
 
     /// Wraps `lines` for a box `w` wide when that is not done yet; the rows.
@@ -105,10 +126,11 @@ impl CodeBox {
             lines.iter().enumerate().flat_map(|(i, l)| wrap_code(ui, &l.text, cw).into_iter().map(move |r| (i, r))).collect()
         };
         let mut rows = rows_at(ui, inner);
-        let numbered = lines.iter().filter(|l| l.part.is_some()).count() > 1;
-        let gutter = numbered || rows.iter().any(|(_, r)| r.start > 0);
-        if gutter {
-            rows = rows_at(ui, inner - Self::gutter_w(ui));
+        let numbered = lines.iter().filter(|l| l.part.is_some()).map(|l| 1 + l.more).sum::<usize>() > 1;
+        let mut gutter = 0;
+        if numbered || rows.iter().any(|(_, r)| r.start > 0) {
+            gutter = Self::gutter_w(ui, lines);
+            rows = rows_at(ui, inner - gutter);
         }
         self.wrapped = Some((w, size, gutter, rows));
     }
@@ -146,7 +168,6 @@ impl CodeBox {
         self.rect = box_r;
         c.round_rect(box_r, CONTROL_RADIUS * ui.scale, t.field);
         let clip = c.narrow_clip(box_r.inset(ui.px(CLIP_INSET), ui.px(CLIP_INSET)));
-        let gw = if gutter { Self::gutter_w(ui) } else { 0 };
         let mut ly = y + ui.px(CODE_PAD_Y);
         let theme = ui.theme;
         for (i, part) in rows.iter().skip(first).take(self.most) {
@@ -155,11 +176,11 @@ impl CodeBox {
             if line.alert {
                 c.fill(Rect::new(x + ui.px(CLIP_INSET), ly, ui.px(ALERT_W).max(1), lh), t.error);
             }
-            if gutter {
-                let mark = if part.start > 0 { "↪".to_string() } else { line.part.map(|n| format!("{}", n + 1)).unwrap_or_default() };
-                ui.text.draw(c, (x + ui.px(CODE_PAD_X), ty), &mark, Face::Mono, t.fg_faint, gw);
+            if gutter > 0 {
+                let mark = if part.start > 0 { "↪".to_string() } else { line.mark() };
+                ui.text.draw(c, (x + ui.px(CODE_PAD_X), ty), &mark, Face::Mono, t.fg_faint, gutter);
             }
-            let at = (x + ui.px(CODE_PAD_X) + gw, ty);
+            let at = (x + ui.px(CODE_PAD_X) + gutter, ty);
             let (spans, from) = (&line.spans, part.start);
             ui.text.with_run(&line.text[part.clone()], Face::Mono, |txt, run| {
                 txt.draw_run_styled(c, run, Face::Mono, at, &mut |b| {
@@ -252,6 +273,57 @@ mod tests {
     use super::*;
     use crate::text::Text;
     use crate::theme::Theme;
+
+    /// The parts that start on each line, as its gutter shows them: one a line, several on a
+    /// line, both in one text; a line inside a part and an empty one start none.
+    #[test]
+    fn lines_are_marked_with_the_parts_that_start_on_them() {
+        // The parts are the texts between the `|`, as a caller finds the statements of a text.
+        let marks = |marked: &str| -> Vec<String> {
+            let (mut text, mut parts) = (String::new(), Vec::new());
+            for (i, piece) in marked.split('|').enumerate() {
+                if i % 2 == 1 {
+                    parts.push(text.len()..text.len() + piece.len());
+                }
+                text.push_str(piece);
+            }
+            code_lines(&text, &parts, |_| Vec::new()).iter().map(CodeLine::mark).collect()
+        };
+        assert_eq!(marks("|SELECT 1|;\n|SELECT 2|"), ["1", "2"]);
+        assert_eq!(marks("|SELECT 1|; |SELECT 2|"), ["1–2"]);
+        assert_eq!(marks("|SELECT 1|; |SELECT 2|;\n|SELECT 3|;"), ["1–2", "3"], "the count goes on");
+        assert_eq!(marks("|SELECT 1|\nGO\n\n|SELECT\n 2| |SELECT 3| |SELECT 4\nFROM t| |SELECT 5|"), ["1", "", "", "2", "3–4", "5"]);
+        assert_eq!(marks("|SELECT 1|"), ["1"], "numbered only where the box has more than one");
+        assert_eq!(marks("SELECT 1\n"), ["", ""]);
+    }
+
+    /// The box has a gutter when the code has more than one part, on one line or on several,
+    /// or a line wraps; one part alone is not numbered. A longer mark widens it, so that the
+    /// code never starts right after a number.
+    #[test]
+    fn a_gutter_for_more_than_one_part() {
+        let Some(mut text) = Text::for_test(14.0) else { return };
+        let theme = Theme::default();
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let gutter = |ui: &mut Ui, code: &str, parts: &[(usize, usize)]| {
+            let parts: Vec<Range<usize>> = parts.iter().map(|&(from, to)| from..to).collect();
+            let lines = code_lines(code, &parts, |_| Vec::new());
+            let mut b = CodeBox::default();
+            b.wrap_for(ui, 600, &lines);
+            let (_, _, gutter, _) = b.wrapped.expect("wrapped");
+            for mark in lines.iter().map(CodeLine::mark).filter(|_| gutter > 0) {
+                assert!(ui.text.measure(&mark, Face::Mono).ceil() as i32 + ui.px(GUTTER_GAP) <= gutter, "{mark} has room in {gutter}");
+            }
+            gutter
+        };
+        assert_eq!(gutter(&mut ui, "SELECT 1", &[(0, 8)]), 0, "one part");
+        assert_eq!(gutter(&mut ui, "SELECT 1\nFROM t", &[(0, 15)]), 0, "one part of two lines");
+        assert!(gutter(&mut ui, "SELECT 1;\nSELECT 2", &[(0, 8), (10, 18)]) > 0);
+        assert!(gutter(&mut ui, "SELECT 1; SELECT 2", &[(0, 8), (10, 18)]) > 0, "two on one line");
+        assert!(gutter(&mut ui, &"SELECT 1 ".repeat(40), &[(0, 360)]) > 0, "a line wraps");
+        let many: Vec<(usize, usize)> = (0..120).map(|i| (i * 2, i * 2 + 1)).collect();
+        assert!(gutter(&mut ui, &"1;".repeat(120), &many) > ui.px(GUTTER_W), "1–120");
+    }
 
     /// A line longer than the box wraps instead of being cut, so nothing of what is asked is
     /// off the box: every byte is on some row, and every row fits.

@@ -98,6 +98,7 @@ const REFUSALS: &[(&str, &str)] = &[
     ("KQL_LITERAL", refusal::KQL_LITERAL),
     ("KQL_NAME", refusal::KQL_NAME),
     ("KQL_UNCLEAR", refusal::KQL_UNCLEAR),
+    ("KQL_OPERATOR", refusal::KQL_OPERATOR),
 ];
 
 fn refusal_name(text: &str) -> String {
@@ -565,6 +566,33 @@ fn the_gate_answers_as_recorded() {
     assert!(wrong.is_empty(), "{} of {} answers differ:\n{}", wrong.len(), got.len(), wrong.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
 }
 
+/// `mvapply` is the older spelling of `mv-apply`: Microsoft's grammar has both in one production.
+/// So each text of the corpus with one in it gets the same answers with the other, wherever the
+/// operator stands: at the start of a subquery, in `fork`, `union`, a `let` or a function's braces,
+/// and in what is refused. The older one is written with a space after it, so both texts are as
+/// long and every place in them is the same.
+///
+/// Where a name goes the two are not alike, which is right: `mvapply` may name a table or a
+/// column and `mv-apply` may not. So the texts that put each word of KQL there are left out, and
+/// a piece of a query that starts with the operator, where its table goes.
+#[test]
+fn both_spellings_of_mv_apply_answer_alike() {
+    let names: std::collections::HashSet<String> = words().into_iter().collect();
+    let (mut compared, mut taken) = (0, 0);
+    for (text, _) in corpus() {
+        if !text.contains("mv-apply") || text.starts_with("mv-apply") || names.contains(&text) {
+            continue;
+        }
+        let older = text.replace("mv-apply", "mvapply ");
+        let (new, old) = (answer(&text), answer(&older));
+        assert_eq!(old.replace("mvapply ", "mv-apply").replace("mvapply", "mv-apply"), new, "{older:?}");
+        compared += 1;
+        taken += usize::from(new.starts_with("run: ok"));
+    }
+    // The corpus keeps enough of both kinds to tell.
+    assert!(taken >= 20 && compared - taken >= 20, "{taken} taken of {compared}");
+}
+
 /// Texts written to find where the gate's readings could part from the server's or from one
 /// another: `let`s named like statement words, brackets nested and unpaired, strings with
 /// escapes, verbatim and fenced, comments in odd places, `union`, `join`, `lookup`,
@@ -776,7 +804,47 @@ const ADVERSARIAL: &[&str] = &[
     "T | project fork",
     "T | extend facet = 1",
     "T | fork",
+    // First in a subquery without a source, where no `|` goes before the operator.
     "T | partition by a (fork (take 1))",
+    "T | partition by a (fork y = (take 1) (count))",
+    "T | partition by a (facet by b)",
+    "T | partition by a (fork)",
+    "T | partition // c\n hint.strategy=native // (\n by // c\n ['a b'] // c\n ( // c\n facet // c\n by b)",
+    "T | partition by a (mv-apply y = x on (facet by b))",
+    "T | mv-apply y = x on (facet by b)",
+    "T | mv-apply with_itemindex=i y = x to typeof(long) limit 2 on (fork (take 1))",
+    "let on = (n:long) { n }; T | mv-apply y = on(1) on (fork (take 1))",
+    "union (T | partition by a (facet by b)), U",
+    "T | extend n = toscalar(U | partition by a (fork (take 1)) | count)",
+    // In braces the subquery has a source: the operator stands nowhere, the names do.
+    "T | partition by a { facet by b }",
+    "T | partition by a { fork (take 1) }",
+    "T | partition by a { U | facet by c }",
+    "let fork = U; T | partition by a { fork | take 1 }",
+    "let fork = (n:long) { U | take n }; T | partition by a { fork(1) }",
+    // Names of a column, a table, a function and a parameter.
+    "print fork = 1 | summarize sum(fork)",
+    "print facet = 1 | project x = tostring(facet)",
+    "T | where (fork == 1)",
+    "T | extend y = (fork)",
+    "T | where a in (fork, 2)",
+    "T | top 1 by (fork)",
+    "T | partition by fork (take 1)",
+    "T | partition by a (where (fork == 1))",
+    "T | mv-apply fork = x on (where (fork == 1))",
+    "let fork = U; T | join (fork) on a",
+    "let fork = (n:long) { n }; T | where (fork(a) == 1)",
+    "let f = (facet:long, fork:long) { facet + fork }; print f(1, 2)",
+    // Operators the documentation leaves out, whose groups would pass for calls or values.
+    "T | mvapply y = x on (take 1)",
+    "let on = (n:long) { n }; T | mvapply y = x on (facet by b)",
+    "let on = (n:long) { n }; T | mvapply y = x on (union *)",
+    "T | __partitionby a (take 1)",
+    "T | __partitionby a id 1 (union *)",
+    "let a = (n:long) { n }; T | __partitionby a (facet by b)",
+    "T | make-graph a --> b with U on a partitioned-by b (graph-to-table nodes)",
+    "let b = (n:long) { n }; T | make-graph a --> b with U on a partitioned-by b (graph-to-table nodes | union *)",
+    "let csv = (s:string) { s }; T | inline_external_table (a:string) kind=storage dataformat=csv (h@'https://example.com/x')",
     "T; U",
     "T;\nU",
     "let x = 1; T; U",

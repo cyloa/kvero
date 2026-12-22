@@ -1,7 +1,5 @@
 //! The schema tree of a SQL Server session, from the catalog views (`sys.*`) of the database
-//! asked for, and the query that asks whether the login can write.
-
-use std::sync::LazyLock;
+//! asked for.
 
 use kvero_core::driver::{ColumnKind, DbError, Engine, ErrorCode};
 use kvero_core::query_store::Status;
@@ -335,36 +333,6 @@ impl MssqlSession {
     }
 }
 
-/// One row of one column: 1 when the login can change anything, 0 when it cannot (see
-/// [`Driver::can_write`](crate::driver::Driver::can_write)). What counts: any fixed server role
-/// but those that only read or connect (SQL Server 2022's `##MS_…Reader##` and
-/// `##MS_DatabaseConnector##`), any fixed database role but `db_datareader` and the two denying
-/// ones, `CONTROL SERVER`, the writing rights on the database, and the same rights on any single
-/// object. For a role the server does not know (the `##MS_…##` ones before 2022)
-/// `IS_SRVROLEMEMBER` is documented to answer NULL, which counts as no. Built once, from the
-/// lists of roles and rights.
-pub(super) static CAN_WRITE: LazyLock<String> = LazyLock::new(|| {
-    const SERVER_ROLES: &[&str] = &[
-        "sysadmin", "serveradmin", "securityadmin", "processadmin", "setupadmin", "bulkadmin", "diskadmin", "dbcreator", "##MS_DatabaseManager##",
-        "##MS_LoginManager##", "##MS_ServerStateManager##",
-    ];
-    const DATABASE_ROLES: &[&str] = &["db_owner", "db_accessadmin", "db_securityadmin", "db_ddladmin", "db_backupoperator", "db_datawriter"];
-    const RIGHTS: &[&str] = &["INSERT", "UPDATE", "DELETE", "EXECUTE", "ALTER", "CONTROL"];
-    const OBJECT: &str = "QUOTENAME(SCHEMA_NAME(o.schema_id)) + '.' + QUOTENAME(o.name)";
-    let mut any: Vec<String> = Vec::new();
-    any.extend(SERVER_ROLES.iter().map(|r| format!("IS_SRVROLEMEMBER('{r}') = 1")));
-    any.extend(DATABASE_ROLES.iter().map(|r| format!("IS_MEMBER('{r}') = 1")));
-    any.push("HAS_PERMS_BY_NAME(NULL, NULL, 'CONTROL SERVER') = 1".to_string());
-    any.extend(RIGHTS.iter().map(|r| format!("HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', '{r}') = 1")));
-    let on_object: Vec<String> = RIGHTS.iter().filter(|r| **r != "CONTROL").map(|r| format!("HAS_PERMS_BY_NAME({OBJECT}, 'OBJECT', '{r}') = 1")).collect();
-    any.push(format!(
-        "EXISTS (SELECT 1 FROM sys.objects o WHERE o.is_ms_shipped = 0 \
-         AND o.type IN ('U', 'V', 'P', 'PC', 'X', 'FN', 'IF', 'TF', 'FS', 'FT') AND ({}))",
-        on_object.join(" OR ")
-    ));
-    format!("SELECT CASE WHEN {} THEN 1 ELSE 0 END", any.join(" OR "))
-});
-
 /// The declared type from `sys.columns` and `sys.types`, as written in DDL.
 fn declared_type(base: &str, max_length: i64, precision: i64, scale: i64) -> String {
     let len = |chars: i64| if max_length == -1 { "max".to_string() } else { chars.to_string() };
@@ -394,23 +362,5 @@ mod tests {
             at.object("a\\\nb"),
             "[erp].sys.objects o JOIN [erp].sys.schemas s ON s.schema_id = o.schema_id WHERE s.name = 'o''k' AND o.name = 'a\\' + '\nb'"
         );
-    }
-
-    /// The query that asks whether the login can write names the writing roles and rights, and
-    /// none that only reads.
-    #[test]
-    fn the_write_check_names_the_writing_roles() {
-        let sql = CAN_WRITE.as_str();
-        assert!(sql.starts_with("SELECT CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 OR "), "{sql}");
-        assert!(sql.ends_with(") THEN 1 ELSE 0 END"), "{sql}");
-        for part in [
-            "IS_MEMBER('db_datawriter') = 1",
-            "HAS_PERMS_BY_NAME(NULL, NULL, 'CONTROL SERVER') = 1",
-            "HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CONTROL') = 1",
-            "'OBJECT', 'INSERT') = 1",
-        ] {
-            assert!(sql.contains(part), "{part}: {sql}");
-        }
-        assert!(!sql.contains("db_datareader") && !sql.contains("'OBJECT', 'CONTROL'"), "{sql}");
     }
 }

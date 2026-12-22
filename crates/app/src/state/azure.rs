@@ -284,6 +284,8 @@ impl AppState {
             self.config_changed(host, now);
         } else {
             self.rebuild_azure();
+            self.mcp_end_outdated();
+            self.mcp_tell_returned();
             self.azure.config_due.set(true);
             self.rebuild_sidebar();
         }

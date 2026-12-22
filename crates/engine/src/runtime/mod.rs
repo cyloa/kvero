@@ -102,6 +102,8 @@ pub struct EngineOptions {
     pub paused_timeout: Option<Duration>,
     /// Overrides how long a watch runs at most ([`Command::Watch`]), an hour, for tests.
     pub watch_for: Option<Duration>,
+    /// Overrides how long the check of a login's rights before an MCP run may take, for tests.
+    pub rights_within: Option<Duration>,
     /// The proxy for HTTPS (Azure Monitor Logs): `HTTPS_PROXY` and `NO_PROXY` as the app's
     /// environment has them, none in a test unless it sets one.
     pub proxy: ProxyEnv,
@@ -137,6 +139,7 @@ impl EngineOptions {
             scratch_dir: kvero_platform::paths::runtime_dir(),
             paused_timeout: None,
             watch_for: None,
+            rights_within: None,
             proxy: ProxyEnv::from_env(),
             wake,
             #[cfg(feature = "testing")]
@@ -176,6 +179,7 @@ impl EngineOptions {
             scratch_dir: dir.join("run"),
             paused_timeout: None,
             watch_for: None,
+            rights_within: None,
             proxy: ProxyEnv::none(),
             wake: Arc::new(|| {}),
             #[cfg(feature = "testing")]

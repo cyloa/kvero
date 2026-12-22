@@ -16,6 +16,10 @@ fn what_reaches_past_the_target() {
         ("let x = 1;\n.set-or-append T <| print 1", Some(Refusal::Management)),
         ("externaldata (a:string) [h@'https://x/y?sig=k'] | take 1", Some(Refusal::ExternalData)),
         ("T | join (external_data (a:string) ['u']) on a", Some(Refusal::ExternalData)),
+        // It reads URLs as `externaldata` does, and after a `|` its groups would pass for calls
+        // of the block's own functions.
+        ("inline_external_table (a:string) kind=storage dataformat=csv (h@'https://x/y')", Some(Refusal::ExternalData)),
+        ("let csv = (x:string) { x }; T | inline_external_table (a:string) kind=storage dataformat=csv (h@'https://x/y')", Some(Refusal::ExternalData)),
         ("workspace('other').AppRequests | take 1", Some(Refusal::OtherResource)),
         ("union T, app ('x').requests", Some(Refusal::OtherResource)),
         ("Resource(\"/subscriptions/x\").T", Some(Refusal::OtherResource)),

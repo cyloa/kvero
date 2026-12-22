@@ -116,6 +116,15 @@ fn protect_counts_tsql_statements_without_semicolons() {
     assert_eq!(d.verdict.as_ref().map(|v| v.detail.as_str()), Some("UPDATE, DELETE, 2 statements"));
     assert_eq!(d.code.iter().map(|l| l.part).collect::<Vec<_>>(), [Some(0), Some(1)], "each statement numbered");
     r.key(NamedKey::Escape, NONE);
+    // Two on one line show as two, and the count goes on after them. A table named as a word
+    // that is a keyword elsewhere hides no statement.
+    r.editor_mut(0).set_text("DELETE FROM first DELETE FROM a\nDELETE FROM b");
+    r.key(NamedKey::Enter, M::CONTROL | M::SHIFT);
+    let d = r.safety_card();
+    assert_eq!(d.title, "Run 3 writes on ERP?");
+    assert_eq!(d.warnings[0], "The DELETE in statement 1 has no WHERE: it deletes every row of first");
+    assert_eq!(d.code.iter().map(|l| l.mark()).collect::<Vec<_>>(), ["1–2", "3"]);
+    r.key(NamedKey::Escape, NONE);
     // A read beside them is no write.
     r.editor_mut(0).set_text("SELECT * FROM a\nDELETE FROM b");
     r.key(NamedKey::Enter, M::CONTROL | M::SHIFT);

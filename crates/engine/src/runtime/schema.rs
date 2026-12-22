@@ -1,8 +1,8 @@
 //! A connection's schema session: one task per connection, opened on its first job, that loads
 //! the schema tree, reads what the schema says of a result's columns ([`SchemaAsks`]: an
 //! enum's order, a MySQL column's collation, a SQL Server alias type's name) and, for the
-//! MCP client, prepares `check_sql`, lists `describe` and asks the planner for the estimate on a
-//! request card. It never queues behind a query in a tab, and is in none of a tab's
+//! MCP client, prepares `check_sql`, lists `describe` and asks the planner for the estimate of a
+//! run the user approved. It never queues behind a query in a tab, and is in none of a tab's
 //! transactions.
 
 use std::cell::RefCell;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use kvero_core::assist::check::{self, Purpose};
 use kvero_core::assist::shape::{self, DescribeScope, Described, DescribedTable, SchemaLimit};
-use kvero_core::driver::{Column, DbError, FromSchema, SchemaSource, Stage};
+use kvero_core::driver::{Column, DbError, Engine, FromSchema, SchemaSource, Stage};
 use kvero_core::query_store::QueryHash;
 use kvero_core::schema::{SchemaPath, SchemaRequest, TableInfo};
 use tokio::sync::mpsc;
@@ -31,12 +31,12 @@ pub(super) enum SchemaJob {
     },
     Describe {
         job: u64,
-        filter: Option<String>,
-        page: u32,
+        scope: DescribeScope,
     },
     Estimate {
         job: u64,
         sql: String,
+        target: u64,
     },
     /// The query that gives the hash of a Query Store query ([`super::Command::HashQuery`]).
     HashQuery {
@@ -66,8 +66,8 @@ impl SchemaJob {
         Some(match cmd {
             Command::LoadSchema { connection, request } => (connection, SchemaJob::Load(request)),
             Command::Check { job, connection, sql } => (connection, SchemaJob::Check { job, sql }),
-            Command::Estimate { job, connection, sql } => (connection, SchemaJob::Estimate { job, sql }),
-            Command::Describe { job, connection, filter, page } => (connection, SchemaJob::Describe { job, filter, page }),
+            Command::Estimate { job, connection, sql, target } => (connection, SchemaJob::Estimate { job, sql, target }),
+            Command::Describe { job, connection, scope } => (connection, SchemaJob::Describe { job, scope }),
             _ => return None,
         })
     }
@@ -177,8 +177,20 @@ impl Core {
                     let result = session.with(&self, async |s| s.check(&sql).await).await;
                     self.ev.send(Event::Checked { job, result });
                 }
-                SchemaJob::Estimate { job, sql } => {
-                    let result = session.with(&self, async |s| estimate(s, &sql).await).await;
+                SchemaJob::Estimate { job, sql, target } => {
+                    // The profile may have changed while other jobs were before this one. The
+                    // session that is open, or opens now, is the one of the profile as it is now.
+                    let result = if self.goes_to(&connection, target) {
+                        session
+                            .with(&self, async |s| {
+                                let result = estimate(s, &sql).await;
+                                drop_locks(s).await;
+                                result
+                            })
+                            .await
+                    } else {
+                        Ok(None)
+                    };
                     self.ev.send(Event::Estimated { job, result });
                 }
                 SchemaJob::HashQuery { job, sql } => {
@@ -190,8 +202,8 @@ impl Core {
                         reply(found);
                     }
                 }
-                SchemaJob::Describe { job, filter, page } => {
-                    let result = session.with(&self, async |s| self.describe(s, &connection, filter.as_deref(), page, &mut listing).await).await;
+                SchemaJob::Describe { job, scope } => {
+                    let result = session.with(&self, async |s| self.describe(s, &connection, &scope, &mut listing).await).await;
                     // What a lost session listed is listed again by the next one.
                     if lost(&result) {
                         listing = None;
@@ -208,19 +220,12 @@ impl Core {
 
     /// A page of `describe` (PLAN-MCP section 3): the schemas the client may see, their tables, and
     /// for a filter the matching tables of the page in full. Hidden schemas are never asked for.
+    /// What the client may see is `scope`'s limit, the profile's as the call came, which the
+    /// answer is held against: the profile may say something else by now.
     /// The table list is kept in `listing` for a while, so a page or another filter costs the
     /// described tables only.
-    async fn describe(
-        &self,
-        s: &mut DriverSession,
-        connection: &str,
-        filter: Option<&str>,
-        page: u32,
-        listing: &mut Option<Listing>,
-    ) -> Result<Described, DbError> {
-        let conn = self.connection(connection)?;
-        let dialect = conn.engine;
-        let scope = DescribeScope::new(&conn, filter, page);
+    async fn describe(&self, s: &mut DriverSession, connection: &str, scope: &DescribeScope, listing: &mut Option<Listing>) -> Result<Described, DbError> {
+        let dialect = self.connection(connection)?.engine;
         if !listing.as_ref().is_some_and(|l| l.limit == scope.limit && l.at.elapsed() < LISTING_AGE) {
             let schemas = s.schemas().await?;
             let mut tables = Vec::new();
@@ -341,6 +346,21 @@ async fn schema_in_transaction(s: &mut DriverSession, columns: &[Column], answer
     Some(s.schema_in_transaction(&asked).await)
 }
 
+/// Gives back the locks that planning took on the session `s`. A function it calls can take one
+/// that outlasts the rollback, and the run being estimated, on a session of its own, would wait
+/// for it. The schema session takes none for itself. A server that knows no such statement
+/// (MariaDB before 10.5) keeps them.
+async fn drop_locks(s: &mut DriverSession) {
+    let sql = match s.engine() {
+        Engine::Postgres => "SELECT pg_advisory_unlock_all()",
+        Engine::Mysql => "SELECT RELEASE_ALL_LOCKS()",
+        _ => return,
+    };
+    if s.is_alive() {
+        let _ = s.quiet(sql).await;
+    }
+}
+
 /// The planner's estimate of an MCP run, statement by statement: the root node's rows and cost,
 /// summed. Each statement is first proven single by the server, so the plan statement around it
 /// can run nothing else. Only where planning is cheap ([`Engine::plans_cheaply`]); `None`
@@ -353,8 +373,8 @@ async fn estimate(s: &mut DriverSession, sql: &str) -> Result<Option<Estimate>, 
         return Ok(None);
     }
     let Ok(batches) = check::check_batches(dialect, sql, Purpose::Run) else { return Ok(None) };
-    // Nobody approved this SQL yet, so its prepare and its plan run in a read-only transaction
-    // that is rolled back, as everything sent for the client's statements does
+    // The user approved the SQL for a read-only run, so its prepare and its plan run in a
+    // read-only transaction that is rolled back, as everything sent for the client's statements does
     // ([`read_only_statement`]). Left open, the schema session's later work would run inside it.
     if s.read_only_tx().is_none() {
         return Ok(None);

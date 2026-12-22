@@ -103,7 +103,8 @@ hosts of its tables). The first start of a version that keeps this record takes 
 as they are.
 
 Only the level and the environment are checked this way. A changed target or account of a connection
-is taken over without a question; it ends the grants you gave for that connection.
+is taken over without a question; it ends the grants you gave for that connection, and what you
+approved there does not run at the new one (see [Approval workflow](#approval-workflow)).
 
 ## Approval workflow
 
@@ -112,8 +113,8 @@ desktop notification if the window is not focused). Press `Ctrl+Shift+A` or clic
 the approval card, which shows:
 - The requesting client's project directory
 - The target connection (in its environment color)
-- Syntax-highlighted SQL with numbered statements
-- The client's note, plus the query planner estimate for `run`
+- Syntax-highlighted SQL with numbered statements (`1–2` beside a line that starts two)
+- The client's note
 
 The SQL comes first. Long SQL and a long note show a few rows each and say how many there are; `↑`,
 `↓` and the mouse wheel scroll through them. In a small window the card itself scrolls and opens on
@@ -141,6 +142,20 @@ when the profile's target, account or an SSH host on the way changes, when its e
 longer `dev` or `staging`, or when its MCP level is no longer `run`. Changing the profile back does
 not restore it.
 
+An approval, like a grant, fixes two things:
+- **What the client may see**: the connection's `mcp_counts` and `mcp_schemas` as they were when you
+  answered the card. What you tighten later applies at once, also to a request you approved before.
+  What you loosen counts for the requests you approve after that; a grant keeps the settings it was
+  given with until it ends. For a request you edited, the settings on its card and those when you
+  press `Ctrl+Enter` both count, the stricter of each.
+- **Where it runs**: the connection's target, account and SSH hosts. When one of them changes,
+  nothing you approved before runs at the new place. A request you approved that waits for its tab,
+  and any that runs, is refused, its run is stopped, and the client is told to call again; so is a
+  `check_sql`, a `describe` or a KQL request waiting for its tables. A request still waiting for you
+  stays, and its card says that the target changed; one that only a grant covered and that has not
+  started joins it. A new name or environment alone changes nothing here: a run you approved
+  individually still runs, that once.
+
 ## Execution and data isolation
 
 Approved queries run in the connection's dedicated **MCP tab** (which keeps its last 10 results):
@@ -148,12 +163,67 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
 - Sessions open read-only on the server.
 - Only plain read-only statements are permitted (no writes, `ANALYZE`, `SHOW`, `INTO`, or variable
   assignments).
+- Functions known to have side effects are refused as well (`nextval`, `dblink`, `query_to_xml`,
+  `GET_LOCK` and others of the servers and their extensions and plugins). That is a list of names,
+  so it cannot judge a function of your own: one that does something the read-only transaction does
+  not stop or undo, such as taking a lock, does it here too. Give the connection a login that may
+  not call such functions.
+- The clients of a connection share its MCP tab, and so its session, which the rollback does not
+  reset. Refused is a function that leaves a lock there, reaches another connection or the
+  outside, or changes how a later statement is checked, limited or resolved (`set_config`).
+  Allowed is one that leaves only a number for a later call of the same kind (`setseed`,
+  `LAST_INSERT_ID(5)`), so do not rely on `random()` being random there.
+- `EXPLAIN` can be sent in two ways: as the text of `run`, which returns the server's plan as rows
+  to your grid, or by giving `explain` the statement without it, which returns a reduced plan to the
+  client. Neither runs the statement (`ANALYZE` is refused), but planning can call functions:
+  PostgreSQL calls those declared `IMMUTABLE`, and `STABLE` ones for its estimates; MySQL and MariaDB
+  run some subqueries. No function of the list is called that way, but one of your own can be.
+- On PostgreSQL and MySQL, the messages of a run you approved on its card show the planner's
+  estimate of its rows and cost. It is asked for once the first statement has started: nothing of a
+  request is planned before you approve it, nor anywhere but where you approved it to run. The
+  client is not told the estimate.
 - On engines that support it (PostgreSQL and MySQL), each statement is verified as a single
   statement via server-side prepare.
 - Queries execute inside a read-only transaction that is always rolled back.
-- On SQL Server, logins with any write permission are refused for MCP runs because
-  `BEGIN TRAN ... ROLLBACK` does not undo all side effects; use a login with `db_datareader` (and
-  `SHOWPLAN` for `explain`).
+- On SQL Server, `run` and `explain` need a login that is seen to only read, because
+  `BEGIN TRAN ... ROLLBACK` does not undo all side effects. Kvero asks the server before each
+  request. Nothing runs when the login can write, when that cannot be established, or when the
+  check fails or takes longer than 30 seconds. The client is told which of these it was. If nothing
+  could be established, the MCP tab shows where and why, with the server's own words if there were
+  any.
+  - **The login can write:** it has a permission, role or ownership beyond reading, connecting and
+    viewing definitions or state, on the server or in any database it can open. On Azure SQL
+    Database only the connection's own database is asked. Kvero knows the permissions that only
+    read; any other counts as writing. Membership in a fixed role that writes, such as
+    `db_datawriter`, is enough, whatever is denied beside it. A permission granted on a table,
+    column or schema does not count when a `DENY` takes it back.
+  - **It cannot be established:** the login may have rights that Kvero is not shown. That holds for
+    - every Microsoft Entra login, since how rights through its groups show is not documented.
+      Kvero does not ask the server or you then: it refuses `run` and `explain` as they come, and
+      `list_connections` shows the connection with access `schema`. That holds for every SQL
+      database the Azure view lists. A SQL database in Fabric has no other logins, so MCP runs do
+      not work there;
+    - a Windows login that SQL Server lists any Windows group for. Windows puts every user in
+      some, so expect this for most;
+    - a login denied `VIEW DEFINITION` on anything, or reading the system catalog
+      (`db_denydatareader`);
+    - a login without `VIEW ANY DATABASE`, as shared hosts often have it: a database that is not
+      shown can still let it in, so that the one it uses is read-only is not enough;
+    - a user of a contained database that has no login;
+    - a connection to `master` on Azure SQL Database.
+  - **What the check leaves out:** `tempdb`; a database the login cannot open, for example one that
+    is offline, being restored or a mirror; `EXECUTE` on a type or an XML schema; and what `public`
+    and `guest` may do with SQL Server's own objects, where a permission somebody granted looks
+    like the many the server comes with. On Azure SQL Managed Instance it also leaves out who owns
+    an endpoint or a Service Broker object.
+  - A database that is starting, being recovered or changing its state, or whose only seat is
+    taken, may open a moment later, so the request is refused; send it again.
+  - A permission granted after the check is not noticed before the next request: all batches of the
+    request under way can use it.
+  - The check is tested with SQL logins on SQL Server 2017, 2019, 2022 and 2025. What it asks of
+    Azure SQL Database, Managed Instance, older servers and Windows or Entra logins follows
+    Microsoft's documentation and has not been tried on real ones.
+  - Use a SQL login with `db_datareader` in the databases it needs, and `SHOWPLAN` for `explain`.
 - MCP tabs never prompt to approve pre-connect scripts; if a connection or its SSH profile uses a
   `before` script that has not been approved yet, the MCP connect fails until you open and approve
   it once in Kvero (see [`scripts.md`](scripts.md)). The same holds for an Azure CLI named in
@@ -165,9 +235,13 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
 You see the full result rows in the grid, while the MCP client receives only:
 - Column names and types
 - Row counts (unless `mcp_counts = false`)
-- Whether more rows exist
+- Whether more rows exist (unless `mcp_counts = false`)
 - Coarse execution duration
 - Outcome status
+
+An answer follows the connection's MCP settings as they are when it is sent: what you tighten while
+a request is under way applies to its whole answer, and what you loosen adds nothing to a run or
+plan you had approved before.
 
 Errors return only the server error code, error position, and Kvero's own message, not raw server
 error text. Server messages are returned only as a count. Query history tags MCP runs and records
@@ -204,11 +278,16 @@ dynamically generated column names or external calls:
   `let pattern = ...; pattern;` counts as two queries and is rejected.)
 - **Disallowed operators and commands:**
   - `fork` and `facet` (branches cannot be statically validated)
-  - Management commands (starting with `.`) and `externaldata`
+  - Management commands (starting with `.`), `externaldata`, and `inline_external_table`
   - Cross-resource functions: `workspace()`, `app()`, `resource()`, `adx()`, `arg()`, `cluster()`,
     and `database()`, including bracketed forms (`['database'](...)`, `[@'database'](...)`)
   - Wildcard `union`, `search`, and `find` (`union *`, `find in (App*)`), as well as `search` or
     `find` without `in (...)`, which also read views (`KQL_WILDCARD`)
+- **Unknown operators:** A word after a `|` that Kvero does not know is left to the server, so a
+  typo such as `| sumarize count()` comes back as the server's syntax error (`SYN0002`) with its
+  position. Function calls after such a word are checked as everywhere else. With a query in its
+  parentheses (`| jion (T | take 1) on Id`) the text is rejected (`KQL_OPERATOR`), as Kvero cannot
+  tell what an operator it does not know would read there.
 - **`evaluate` plugin allowlist (`KQL_PLUGIN`):** Only plugins whose output columns are fixed,
   derived from input columns, or named in the query are allowed: `narrow`, `dcount_intersect`,
   `rows_near`, `schema_merge`, `autocluster`, `basket`, `diffpatterns`, `diffpatterns_text`,

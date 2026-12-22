@@ -323,9 +323,10 @@ enum SeatKind {
     /// A lost session that the next run on a new one has not told of yet. Only the user's tabs
     /// say so: an MCP tab's session holds nothing anyone set up there, as every statement of the
     /// client's runs in a read-only transaction that is rolled back and nothing else runs on it.
-    User { lost: Lost },
-    /// For SQL Server: the session's login can write, checked on connect.
-    Mcp { can_write: bool },
+    User {
+        lost: Lost,
+    },
+    Mcp,
 }
 
 /// What a lost session took with it.
@@ -349,14 +350,9 @@ impl SeatState {
     fn new(kind: TabKind) -> SeatState {
         let kind = match kind {
             TabKind::User => SeatKind::User { lost: Lost::Nothing },
-            TabKind::Mcp => SeatKind::Mcp { can_write: false },
+            TabKind::Mcp => SeatKind::Mcp,
         };
         SeatState { told: Told::default(), kind, had: false, temporary: Vec::new() }
-    }
-
-    /// For an MCP tab: whether its session's login can write.
-    pub(super) fn can_write(&self) -> bool {
-        matches!(self.kind, SeatKind::Mcp { can_write: true })
     }
 
     /// Notes that the session is gone, so the run on the next one says what was lost.
@@ -578,19 +574,12 @@ impl Core {
         let mut quiet = |_| {};
         let open = async {
             match tab.kind {
-                TabKind::User => self.open_session(&conn, &mut quiet).await.map(|s| (s, false)),
-                TabKind::Mcp => {
-                    let mut s = self.open_mcp_session(&conn).await?;
-                    let can_write = s.can_write().await;
-                    Ok((s, can_write))
-                }
+                TabKind::User => self.open_session(&conn, &mut quiet).await,
+                TabKind::Mcp => self.open_mcp_session(&conn).await,
             }
         };
         let r = match ticket.open(open).await {
-            Some(Ok((s, can_write))) => {
-                if let SeatKind::Mcp { can_write: c } = &mut seat.state.kind {
-                    *c = can_write;
-                }
+            Some(Ok(s)) => {
                 // What the lost session held is gone: the uploads' temporary tables among it.
                 if std::mem::replace(&mut seat.state.had, true) {
                     tab.event(TabEvent::SessionReplaced);

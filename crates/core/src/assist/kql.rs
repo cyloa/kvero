@@ -47,6 +47,7 @@ fn kql_refusal(why: kql::Refusal) -> &'static str {
         R::Batch => refusal::KQL_BATCH,
         R::ForkOrFacet => refusal::KQL_FORK,
         R::Unclear => refusal::KQL_UNCLEAR,
+        R::Operator => refusal::KQL_OPERATOR,
     }
 }
 

@@ -3,13 +3,17 @@
 //! grant is for the connection's target and login as they were when it was given
 //! (PLAN-AZURE-VIEW section 10): its id stays when `az` changes the account under a listed
 //! connection, or the user edits a profile's host or an SSH host it goes through. Once it ended
-//! it stays ended, also when the connection is as it was again: the user is asked.
+//! it stays ended, also when the connection is as it was again: the user is asked. What it lets
+//! the client see is fixed with it too: a profile that shows more later shows it to runs approved
+//! or granted after that, not to those this grant covers.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use kvero_core::config::azure::fingerprint;
 use kvero_core::config::{Connection, Env, McpAccess, SshProfile};
+
+use super::Terms;
 
 /// How long a grant lasts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,8 +27,9 @@ pub enum GrantFor {
 #[derive(Clone, Debug)]
 struct Grant {
     connection: String,
-    /// What it was given for ([`fingerprint`]): it covers nothing once that changed.
-    fingerprint: u64,
+    /// What it was given for: it covers nothing once the target changed, and what it covers
+    /// shows the client no more than the profile did then.
+    terms: Terms,
     until: Option<Instant>,
     /// When the runs of the last minute ran, for the rate limit.
     recent: VecDeque<Instant>,
@@ -39,7 +44,7 @@ pub const GRANT_MINUTES: u64 = 15;
 /// Whether a connection can have grants: one open to MCP runs, on dev or staging. A profile
 /// without `env` gets none, and every run on prod gets a card.
 pub fn grants_allowed(conn: &Connection) -> bool {
-    conn.mcp == McpAccess::Run && matches!(conn.env, Some(Env::Dev | Env::Staging))
+    conn.mcp_level() == McpAccess::Run && matches!(conn.env, Some(Env::Dev | Env::Staging))
 }
 
 /// A connected bridge: one MCP client session.
@@ -69,7 +74,7 @@ impl Bridge {
             GrantFor::Duration(d) => Some(now + d),
         };
         self.grants.retain(|g| g.connection != conn.id);
-        self.grants.push(Grant { connection: conn.id.clone(), fingerprint: fingerprint(conn, ssh), until, recent: VecDeque::new() });
+        self.grants.push(Grant { connection: conn.id.clone(), terms: Terms::of(conn, ssh), until, recent: VecDeque::new() });
         true
     }
 
@@ -101,7 +106,7 @@ impl Bridge {
     pub fn end_changed(&mut self, now: &dyn Fn(&str) -> Option<u64>) -> Vec<String> {
         let mut ended = Vec::new();
         self.grants.retain(|g| {
-            let same = now(&g.connection) == Some(g.fingerprint);
+            let same = now(&g.connection) == Some(g.terms.target);
             if !same {
                 ended.push(g.connection.clone());
             }
@@ -110,26 +115,27 @@ impl Bridge {
         ended
     }
 
-    /// Whether a run on `conn` at `now` is covered by a grant; a covered run counts against the
-    /// rate limit. The connection is looked at again: one on prod, closed to runs or pointed
-    /// elsewhere since the grant has none; [`Bridge::end_changed`] ends it. `conn` is the
-    /// profile as grants take it, which is prod also while its MCP tab works on a session opened
-    /// on prod (`AppState::mcp_profile`): that holds the grant back without ending it.
-    pub fn covers(&mut self, conn: &Connection, ssh: &[SshProfile], now: Instant) -> bool {
+    /// The terms a run on `conn` at `now` runs under, if a grant covers it: the grant's, with
+    /// nothing shown that the profile hides now. A covered run counts against the rate limit.
+    /// The connection is looked at again: one on prod, closed to runs or pointed elsewhere since
+    /// the grant has none; [`Bridge::end_changed`] ends it. `conn` is the profile as grants take
+    /// it, which is prod also while its MCP tab works on a session opened on prod
+    /// (`AppState::mcp_profile`): that holds the grant back without ending it.
+    pub fn covers(&mut self, conn: &Connection, ssh: &[SshProfile], now: Instant) -> Option<Terms> {
         if !grants_allowed(conn) {
-            return false;
+            return None;
         }
         self.grants.retain(|g| g.until.is_none_or(|u| u > now));
         let print = fingerprint(conn, ssh);
-        let Some(g) = self.grants.iter_mut().find(|g| g.connection == conn.id && g.fingerprint == print) else { return false };
+        let g = self.grants.iter_mut().find(|g| g.connection == conn.id && g.terms.target == print)?;
         while g.recent.front().is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(60)) {
             g.recent.pop_front();
         }
         if g.recent.len() >= GRANT_RATE {
-            return false;
+            return None;
         }
         g.recent.push_back(now);
-        true
+        Some(g.terms.within(conn))
     }
 
     /// The connections with a grant at `now`, and until when (`None`: the session).
@@ -153,22 +159,47 @@ mod tests {
         let none = conn("none", None);
         assert!(!b.grant(&prod, &[], GrantFor::Session, t0));
         assert!(!b.grant(&none, &[], GrantFor::Session, t0));
-        assert!(!b.covers(&prod, &[], t0));
+        assert!(b.covers(&prod, &[], t0).is_none());
         let dev = conn("dev", Some(Env::Dev));
-        assert!(!b.covers(&dev, &[], t0), "no grant yet");
+        assert!(b.covers(&dev, &[], t0).is_none(), "no grant yet");
         assert!(b.grant(&dev, &[], GrantFor::Duration(Duration::from_secs(15 * 60)), t0));
         for i in 0..GRANT_RATE as u64 {
-            assert!(b.covers(&dev, &[], t0 + Duration::from_millis(i)), "run {i}");
+            assert!(b.covers(&dev, &[], t0 + Duration::from_millis(i)).is_some(), "run {i}");
         }
-        assert!(!b.covers(&dev, &[], t0 + Duration::from_secs(1)), "the 61st run in a minute gets a card");
-        assert!(b.covers(&dev, &[], t0 + Duration::from_secs(61)), "a minute later the grant covers again");
-        assert!(!b.covers(&dev, &[], t0 + Duration::from_secs(15 * 60)), "the grant ran out");
+        assert!(b.covers(&dev, &[], t0 + Duration::from_secs(1)).is_none(), "the 61st run in a minute gets a card");
+        assert!(b.covers(&dev, &[], t0 + Duration::from_secs(61)).is_some(), "a minute later the grant covers again");
+        assert!(b.covers(&dev, &[], t0 + Duration::from_secs(15 * 60)).is_none(), "the grant ran out");
         assert!(b.grants(t0 + Duration::from_secs(15 * 60)).is_empty());
         let staging = conn("staging", Some(Env::Staging));
         assert!(b.grant(&staging, &[], GrantFor::Session, t0));
-        assert!(b.covers(&staging, &[], t0 + Duration::from_secs(86_400)), "a session grant lasts with the bridge");
+        assert!(b.covers(&staging, &[], t0 + Duration::from_secs(86_400)).is_some(), "a session grant lasts with the bridge");
         prod.id = "staging".into();
-        assert!(!b.covers(&prod, &[], t0), "moved to prod, the grant no longer counts");
+        assert!(b.covers(&prod, &[], t0).is_none(), "moved to prod, the grant no longer counts");
+    }
+
+    /// A grant lets the client see what the profile did when it was given, less what it hides as
+    /// a covered run comes; a new grant takes the place of the one before, and its limits.
+    #[test]
+    fn a_grant_shows_no_more_than_when_it_was_given() {
+        let t0 = Instant::now();
+        let mut b = Bridge::default();
+        let dev = |counts: bool, schemas: Option<&[&str]>| Connection {
+            mcp_counts: counts,
+            mcp_schemas: schemas.map(|l| l.iter().map(|s| s.to_string()).collect()),
+            ..conn("dev", Some(Env::Dev))
+        };
+        let mut seen = |given: Option<&Connection>, now: &Connection| {
+            if let Some(c) = given {
+                assert!(b.grant(c, &[], GrantFor::Session, t0));
+            }
+            let limits = b.covers(now, &[], t0).expect("covered").limits;
+            (limits.counts, limits.schema.sees("crm"), limits.schema.sees("hr"))
+        };
+        let (open, narrow) = (dev(true, None), dev(false, Some(&["crm"])));
+        assert_eq!(seen(Some(&narrow), &open), (false, true, false), "widened since: as it was given");
+        assert_eq!(seen(Some(&open), &narrow), (false, true, false), "narrowed since: as it is now");
+        assert_eq!(seen(None, &open), (true, true, true), "and as it was given again");
+        assert_eq!(seen(Some(&dev(true, Some(&["crm"]))), &dev(true, Some(&["hr"]))), (true, false, false), "one schema for another");
     }
 
     /// A connection closed to runs has no grants, and one that can have none for a while loses
@@ -181,10 +212,10 @@ mod tests {
         let schema = Connection { mcp: McpAccess::Schema, ..dev.clone() };
         assert!(!b.grant(&schema, &[], GrantFor::Session, t0));
         assert!(b.grant(&dev, &[], GrantFor::Session, t0));
-        assert!(!b.covers(&schema, &[], t0));
+        assert!(b.covers(&schema, &[], t0).is_none());
         assert_eq!(b.granted().collect::<Vec<_>>(), ["dev"]);
         assert_eq!(b.end_changed(&|_| None), ["dev"]);
-        assert!(!b.covers(&dev, &[], t0), "opened again, it is asked again");
+        assert!(b.covers(&dev, &[], t0).is_none(), "opened again, it is asked again");
     }
 
     /// The SSH host a connection goes through is part of where it goes: edited under the same
@@ -196,10 +227,10 @@ mod tests {
         let dev = Connection { ssh: Some("jump".into()), ..conn("dev", Some(Env::Dev)) };
         let jump = |host: &str| [SshProfile { name: "jump".into(), host: host.into(), ..SshProfile::default() }];
         assert!(b.grant(&dev, &jump("a.example"), GrantFor::Session, t0));
-        assert!(b.covers(&dev, &jump("a.example"), t0));
-        assert!(!b.covers(&dev, &jump("b.example"), t0));
+        assert!(b.covers(&dev, &jump("a.example"), t0).is_some());
+        assert!(b.covers(&dev, &jump("b.example"), t0).is_none());
         assert_eq!(b.end_changed(&|_| Some(fingerprint(&dev, &jump("b.example")))), ["dev"]);
-        assert!(!b.covers(&dev, &jump("a.example"), t0), "ended");
+        assert!(b.covers(&dev, &jump("a.example"), t0).is_none(), "ended");
     }
 
     /// A name shown for one connection that stands for another one now is said to have moved;
@@ -231,13 +262,13 @@ mod tests {
         assert!(b.grant(&dev, &[], GrantFor::Session, t0));
         let mut renamed = dev.clone();
         renamed.name = "Dev, renamed".into();
-        assert!(b.covers(&renamed, &[], t0), "a new name is the same target");
+        assert!(b.covers(&renamed, &[], t0).is_some(), "a new name is the same target");
         let mut other = dev.clone();
         other.account = Some("bob@contoso.com".into());
-        assert!(!b.covers(&other, &[], t0), "another account under the same id");
+        assert!(b.covers(&other, &[], t0).is_none(), "another account under the same id");
         assert!(b.end_changed(&|_| Some(fingerprint(&dev, &[]))).is_empty());
         assert_eq!(b.end_changed(&|_| Some(fingerprint(&other, &[]))), ["dev"]);
         assert!(b.grants(t0).is_empty());
-        assert!(!b.covers(&dev, &[], t0), "ended: even the old login is asked again");
+        assert!(b.covers(&dev, &[], t0).is_none(), "ended: even the old login is asked again");
     }
 }

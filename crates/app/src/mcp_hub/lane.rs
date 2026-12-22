@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 
 use kvero_engine::{HistorySource, RunId, TabId};
 
-use super::{Active, CallRef, Pending, Phase};
+use super::{Active, CallRef, Pending, Phase, Terms};
 use crate::control::BridgeId;
 use crate::tab::Activity;
 
@@ -19,6 +19,8 @@ pub struct Approved {
     /// The SQL as it runs: the request's, or the user's edit of it.
     pub sql: String,
     pub send_back: bool,
+    /// What the user agreed to on its card, or with the grant that covers it.
+    pub terms: Terms,
 }
 
 /// A request whose SQL is in an MCP tab's editor, answered from there with Ctrl+Enter.
@@ -27,6 +29,8 @@ pub struct Editing {
     pub pending: Pending,
     /// The edited SQL goes back to the client with the answer.
     pub send_back: bool,
+    /// What its card stood for when the user chose Edit there.
+    pub terms: Terms,
 }
 
 /// A run the engine is to stop (`Command::CancelMcp`), also before it starts: the request it
@@ -72,7 +76,7 @@ impl McpLane {
     pub fn holds(&self, call: CallRef) -> bool {
         self.waiting.iter().any(|a| a.pending.call == call)
             || self.editing.as_ref().is_some_and(|e| e.pending.call == call)
-            || self.active.as_ref().is_some_and(|a| a.spec.call == call && !matches!(a.phase, Phase::Answered))
+            || self.active.as_ref().is_some_and(|a| a.spec.call == call && !matches!(a.phase, Phase::Answered | Phase::Ending))
     }
 
     /// Whether the next approved request may start, with the tab doing `activity`. The tab is
@@ -83,7 +87,7 @@ impl McpLane {
         let free = match self.active.as_ref().map(|a| &a.phase) {
             None => true,
             Some(Phase::Answered) => activity == Activity::Paused,
-            Some(Phase::Sent(_) | Phase::Running | Phase::StoppedUnstarted) => false,
+            Some(Phase::Sent(_) | Phase::Running | Phase::StoppedUnstarted | Phase::Ending) => false,
         };
         free && !activity.running()
     }
@@ -113,6 +117,18 @@ impl McpLane {
         Some(a.spec.run)
     }
 
+    /// The tab connects anew before the request that waits for it, so the paused result left of
+    /// the run it answered last is to be ended. That run's number, the first time this is asked;
+    /// with nothing waiting the result stays the user's to read.
+    pub fn end_paused(&mut self) -> Option<RunId> {
+        if self.waiting.is_empty() {
+            return None;
+        }
+        let a = self.active.as_mut().filter(|a| matches!(a.phase, Phase::Answered))?;
+        a.phase = Phase::Ending;
+        Some(a.spec.run)
+    }
+
     /// The engine did not start run `run`, and it is done with. Refused because the tab was
     /// still `busy` (its paused result was just fetched on), the request it was to answer
     /// waits for the tab again, first. Refused for another reason, that request is returned, to
@@ -130,11 +146,12 @@ impl McpLane {
         Some(next)
     }
 
-    /// Request `p` goes into the tab's editor. One request is edited at a time: the one there
-    /// before, if any, is given back, to wait for the user's card again.
-    pub fn edit(&mut self, p: Pending) -> Option<Pending> {
+    /// Request `p` goes into the tab's editor, from a card that stood for `terms`. One request is
+    /// edited at a time: the one there before, if any, is given back, to wait for the user's card
+    /// again.
+    pub fn edit(&mut self, p: Pending, terms: Terms) -> Option<Pending> {
         let before = self.editing.take().map(|e| e.pending);
-        self.editing = Some(Editing { pending: p, send_back: true });
+        self.editing = Some(Editing { pending: p, send_back: true, terms });
         before
     }
 
@@ -176,10 +193,14 @@ impl McpLane {
     /// has no grants now (moved to prod, or the tab works on a session opened on prod): they
     /// are taken out, to wait for the user's card.
     pub fn ungranted(&mut self, no_grants: impl Fn(&str) -> bool) -> Vec<Pending> {
-        let (back, kept): (Vec<Approved>, Vec<Approved>) =
-            self.waiting.drain(..).partition(|a| a.source == HistorySource::McpGranted && no_grants(&a.pending.connection));
+        self.take_waiting(|a| a.source == HistorySource::McpGranted && no_grants(&a.pending.connection)).into_iter().map(|a| a.pending).collect()
+    }
+
+    /// The requests waiting for the tab that `which` picks, taken out in their order.
+    pub fn take_waiting(&mut self, which: impl Fn(&Approved) -> bool) -> Vec<Approved> {
+        let (out, kept): (Vec<Approved>, Vec<Approved>) = self.waiting.drain(..).partition(|a| which(a));
         self.waiting = kept.into();
-        back.into_iter().map(|a| a.pending).collect()
+        out
     }
 
     /// Whether closing the tab would cancel a client's call: a run not answered yet, a request
@@ -206,7 +227,7 @@ impl McpLane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp_hub::tests::{active, approved, pending};
+    use crate::mcp_hub::tests::{active, approved, pending, terms};
 
     /// A lane on "dev" whose run 7 answers call 1 of bridge 1, sent and maybe `unstarted`.
     fn running(unstarted: bool) -> McpLane {
@@ -267,7 +288,7 @@ mod tests {
     fn a_cancel_takes_the_request_out_of_its_tab() {
         let mut lane = running(false);
         lane.approved(approved(1, 2, HistorySource::McpApproved));
-        assert!(lane.edit(pending(1, 3)).is_none());
+        assert!(lane.edit(pending(1, 3), terms()).is_none());
         assert!(lane.holds(CallRef { bridge: 1, call: 1 }) && lane.holds(CallRef { bridge: 1, call: 3 }));
         assert!(!lane.holds(CallRef { bridge: 2, call: 1 }));
 
@@ -291,8 +312,8 @@ mod tests {
     #[test]
     fn edits_bridges_and_closes() {
         let mut lane = running(false);
-        assert!(lane.edit(pending(2, 1)).is_none());
-        assert_eq!(lane.edit(pending(2, 2)).map(|p| p.call.call), Some(1));
+        assert!(lane.edit(pending(2, 1), terms()).is_none());
+        assert_eq!(lane.edit(pending(2, 2), terms()).map(|p| p.call.call), Some(1));
         lane.approved(approved(2, 3, HistorySource::McpGranted));
         lane.approved(approved(1, 4, HistorySource::McpApproved));
         assert_eq!(lane.bridge_gone(2), None, "its run is bridge 1's");
@@ -304,7 +325,7 @@ mod tests {
 
         let mut lane = running(true);
         lane.approved(approved(1, 2, HistorySource::McpApproved));
-        lane.edit(pending(1, 3));
+        lane.edit(pending(1, 3), terms());
         assert_eq!(lane.close().iter().map(|c| c.call).collect::<Vec<_>>(), [1, 2, 3]);
     }
 
@@ -320,6 +341,25 @@ mod tests {
         let back = lane.ungranted(|id| id == "dev");
         assert_eq!(back.iter().map(|p| p.call.call).collect::<Vec<_>>(), [1, 3]);
         assert_eq!(lane.waiting.iter().map(|a| a.pending.call.call).collect::<Vec<_>>(), [2]);
+    }
+
+    /// Before the tab connects anew, the paused result of a run that answered is ended, once: the
+    /// tab stays taken until its end comes, and the answered call's number stays free. A run that
+    /// has not answered is not ended so.
+    #[test]
+    fn a_paused_result_is_ended_once_for_a_new_session() {
+        let mut lane = running(false);
+        assert_eq!(lane.end_paused(), None, "its answer is still to come");
+        lane.active.as_mut().unwrap().set_answered();
+        assert!(lane.may_start(Activity::Paused));
+        assert_eq!(lane.end_paused(), None, "nothing waits for the tab");
+        lane.approved(approved(1, 2, HistorySource::McpApproved));
+        assert_eq!(lane.end_paused(), Some(7));
+        assert!(!lane.may_start(Activity::Paused) && !lane.may_start(Activity::Idle), "taken until the end comes");
+        assert_eq!(lane.end_paused(), None, "asked once");
+        assert!(!lane.holds(CallRef { bridge: 1, call: 1 }) && lane.holds(CallRef { bridge: 1, call: 2 }));
+        assert!(lane.active.as_ref().is_some_and(Active::is_answered));
+        assert_eq!(McpLane::new("dev".into()).end_paused(), None);
     }
 
     /// A run stopped before the engine started it moves to `Answered` once it starts: the call

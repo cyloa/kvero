@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use kvero_core::assist::check::Purpose;
-use kvero_core::assist::shape::{Described, PlanStep};
+use kvero_core::assist::shape::{DescribeScope, Described, PlanStep};
 use kvero_core::config::azure::{AzAccounts, PartAnswer, ScriptScope};
 use kvero_core::config::{self, Cloud, Connection, Settings};
 use kvero_core::driver::{Column, DbError, Engine, FromSchema, Message, QueryStats, RangeAsk, RunRange, Stage, Summary};
@@ -459,8 +459,9 @@ pub enum Command {
     /// Prepares one statement on the connection's schema session without running it:
     /// [`Event::Checked`] with its result columns.
     Check { job: u64, connection: String, sql: String },
-    /// Loads a page of `describe` on the connection's schema session: [`Event::Described`].
-    Describe { job: u64, connection: String, filter: Option<String>, page: u32 },
+    /// Loads a page of `describe` on the connection's schema session: [`Event::Described`]. `scope`
+    /// says which page, and what the profile let the client see when the call came.
+    Describe { job: u64, connection: String, scope: DescribeScope },
     /// `command`, sent for a request of the MCP client `client` (its name as the UI shows it):
     /// one of those a connection's schema session takes ([`Command::LoadSchema`],
     /// [`Command::Check`], [`Command::Estimate`], [`Command::Describe`]); another is left out.
@@ -471,10 +472,14 @@ pub enum Command {
     /// `engine` is the connection's, which the SQL was checked in: the connection may be gone
     /// by the time the user answers.
     RecordRejected { connection: String, engine: Engine, sql: String },
-    /// The planner's estimate of what the client's `sql` would read, for its request card: on the
-    /// schema session, each statement proven single by the server first, nothing run. Only
-    /// where planning is cheap (PostgreSQL, MySQL); [`Event::Estimated`] says `None` elsewhere.
-    Estimate { job: u64, connection: String, sql: String },
+    /// The planner's estimate of what the client's `sql` reads, for the messages of its run once
+    /// the user approved it (planning can call functions): on the schema session, each statement
+    /// proven single by the server first, nothing run. Only where planning is cheap (PostgreSQL,
+    /// MySQL); [`Event::Estimated`] says `None` elsewhere. `target` is where the user approved it
+    /// to run ([`fingerprint`]).
+    ///
+    /// [`fingerprint`]: kvero_core::config::azure::fingerprint
+    Estimate { job: u64, connection: String, sql: String, target: u64 },
     /// Copies the rows of `source` into the scratch file and measures them, for the dialog of an
     /// upload into tab `target`'s session: [`UploadEvent::Prepared`]. The copy waits there for
     /// [`Command::Upload`] or [`Command::CancelUpload`].
@@ -632,7 +637,7 @@ pub enum Event {
         result: Result<Described, DbError>,
     },
     /// The answer to [`Command::Estimate`]: estimated rows and cost, summed over the statements,
-    /// as far as the planner gives them. For the user's card only, never for the client.
+    /// as far as the planner gives them. For the messages of the user's tab, never for the client.
     Estimated {
         job: u64,
         result: Result<Option<Estimate>, DbError>,
@@ -759,8 +764,9 @@ pub enum RunEvent {
     /// The plan of a statement of a [`Command::McpRun`] for [`Purpose::Explain`], before its
     /// [`RunEvent::StatementDone`].
     Explained(Result<Vec<PlanStep>, DbError>),
-    /// The engine refused the client's SQL before anything reached the server; the run ends
-    /// without statements.
+    /// The engine refused the client's SQL before anything of it reached the server; the run ends
+    /// without statements. Where the server was asked first, a [`RunEvent::Message`] before this
+    /// may tell the user what it said.
     McpRefused(&'static str),
     /// A batch ended; an error's position points into the run's SQL.
     StatementDone {

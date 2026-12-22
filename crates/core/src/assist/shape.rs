@@ -24,11 +24,12 @@ pub const LISTING_PAGE: usize = 500;
 /// hundred tokens, and a page stays well under 25,000, a usual limit for one tool answer.
 pub const DETAIL_PAGE: usize = 15;
 
-/// The connections the client sees: every profile not set to `off`, in the file's order.
+/// The connections the client sees: every profile not set to `off`, in the file's order, each with
+/// the level in effect ([`Connection::mcp_level`]).
 pub fn connections(list: &[Connection]) -> Vec<ConnectionEntry> {
     list.iter()
         .filter(|c| c.mcp != McpAccess::Off)
-        .map(|c| ConnectionEntry { name: Ident::profile_name(c), engine: c.engine.key(), env: c.env.map(|e| e.key()), access: c.mcp.key() })
+        .map(|c| ConnectionEntry { name: Ident::profile_name(c), engine: c.engine.key(), env: c.env.map(|e| e.key()), access: c.mcp_level().key() })
         .collect()
 }
 
@@ -60,6 +61,24 @@ pub struct SchemaLimit {
 impl SchemaLimit {
     pub fn of(conn: &Connection) -> SchemaLimit {
         SchemaLimit { schemas: conn.mcp_schemas.clone(), details: conn.mcp_details }
+    }
+
+    /// The stricter of the two, setting by setting: the client sees only what both let it see.
+    pub fn and(&self, other: &SchemaLimit) -> SchemaLimit {
+        let schemas = match (&self.schemas, &other.schemas) {
+            (Some(a), Some(b)) => Some(a.iter().filter(|s| b.contains(s)).cloned().collect()),
+            (a, b) => a.as_ref().or(b.as_ref()).cloned(),
+        };
+        SchemaLimit { schemas, details: self.details && other.details }
+    }
+
+    /// Whether both let the client see the same schemas, whatever they say of the details, and in
+    /// whatever order and how often they name them. No list is not the same as an empty one.
+    pub fn same_schemas(&self, other: &SchemaLimit) -> bool {
+        match (&self.schemas, &other.schemas) {
+            (Some(a), Some(b)) => a.iter().all(|s| b.contains(s)) && b.iter().all(|s| a.contains(s)),
+            (a, b) => a.is_none() && b.is_none(),
+        }
     }
 
     /// Whether the client may see schema `name` (a MySQL database).
@@ -413,14 +432,19 @@ pub struct PlanStep {
     pub cost: Option<f64>,
 }
 
-/// The plan for the client, who knows the statement as `sql`. A relation in a schema the profile
-/// hides becomes "hidden". So does one whose schema the plan does not name (MySQL and SQLite
-/// name the alias, if there is one), unless the client's own `sql` names it, in two cases: with
-/// the schemas limited (a view can expand into tables of any schema), and with `edit_kept`, when
-/// the plan is of the user's edit that the client is not to see (an alias is a word of that edit).
+/// The plan for the client as the profile `conn` lets it see it ([`plan_within`]).
 pub fn plan(conn: &Connection, sql: &str, edit_kept: bool, steps: &[PlanStep]) -> Vec<PlanNode> {
-    let names = ClientNames::of(conn.engine, sql);
-    let limit = SchemaLimit::of(conn);
+    plan_within(conn.engine, &SchemaLimit::of(conn), sql, edit_kept, steps)
+}
+
+/// The plan `engine` made, for the client, who knows the statement as `sql`. A relation in a
+/// schema that `limit` hides becomes "hidden". So does one whose schema the plan does not name
+/// (MySQL and SQLite name the alias, if there is one), unless the client's own `sql` names it, in
+/// two cases: with the schemas limited (a view can expand into tables of any schema), and with
+/// `edit_kept`, when the plan is of the user's edit that the client is not to see (an alias is a
+/// word of that edit).
+pub fn plan_within(engine: Engine, limit: &SchemaLimit, sql: &str, edit_kept: bool, steps: &[PlanStep]) -> Vec<PlanNode> {
+    let names = ClientNames::of(engine, sql);
     steps
         .iter()
         .map(|s| {
@@ -458,6 +482,7 @@ pub fn plan(conn: &Connection, sql: &str, edit_kept: bool, steps: &[PlanStep]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DbAuth;
     use crate::driver::Engine;
     use crate::schema::{ColumnExtra, ForeignKey, IndexInfo, TableExtra};
 
@@ -475,6 +500,15 @@ mod tests {
         let entries = connections(&list);
         let shown: Vec<(&str, &str)> = entries.iter().map(|e| (e.name.as_str(), e.access)).collect();
         assert_eq!(shown, [("shop", "schema"), ("Shop dev", "run")]);
+        // An Entra ID login on SQL Server never runs, whatever its level says; one on Azure Monitor
+        // Logs does, and so does another login on SQL Server.
+        let on = |engine, auth| Connection { engine, auth, ..conn("c", McpAccess::Run) };
+        let access = |c| connections(&[c])[0].access;
+        assert_eq!(access(on(Engine::Mssql, DbAuth::EntraCli)), "schema");
+        assert_eq!(access(on(Engine::Mssql, DbAuth::EntraToken)), "schema");
+        assert_eq!(access(on(Engine::Mssql, DbAuth::Sql)), "run");
+        assert_eq!(access(on(Engine::Mssql, DbAuth::Windows)), "run");
+        assert_eq!(access(on(Engine::AzureLogs, DbAuth::EntraCli)), "run");
         assert_eq!(find_connection(&list, "ACME prod"), None, "off is not there at all");
         assert_eq!(find_connection(&list, "id-ACME prod"), None);
         assert_eq!(find_connection(&list, "shop").unwrap().name, "shop");
@@ -506,6 +540,40 @@ mod tests {
         assert_eq!(DescribeScope::new(&c, None, 0).window(1200), (0..500, Some(1)));
         assert_eq!(DescribeScope::new(&c, Some("o"), 9).window(20), (20..20, None));
         assert!(glob("a*b*c", "axxbyyc") && !glob("a*b", "ab_") && glob("*", "") && glob("a?", "ab"));
+    }
+
+    /// Two limits together let the client see what both do: the schemas in both lists, a list
+    /// where only one has one, and the details only when neither hides them.
+    #[test]
+    fn two_limits_together_are_the_stricter() {
+        let limit = |schemas: Option<&[&str]>, details: bool| SchemaLimit { schemas: schemas.map(|l| l.iter().map(|s| s.to_string()).collect()), details };
+        let (all, crm, both, none) = (limit(None, true), limit(Some(&["crm"]), true), limit(Some(&["crm", "hr"]), false), limit(Some(&[]), true));
+        assert_eq!(all.and(&all), all);
+        assert_eq!((all.and(&crm), crm.and(&all)), (crm.clone(), crm.clone()));
+        assert_eq!((both.and(&crm), crm.and(&both)), (limit(Some(&["crm"]), false), limit(Some(&["crm"]), false)));
+        assert_eq!(all.and(&both), both);
+        assert_eq!(crm.and(&limit(Some(&["hr"]), true)), none, "lists with nothing in common hide every schema");
+        assert!(crm.same_schemas(&limit(Some(&["crm"]), false)) && !crm.same_schemas(&all) && !none.same_schemas(&all));
+    }
+
+    /// Two limits show the same schemas whatever order they name them in and however often; the
+    /// names count exactly as written, and "every schema" and "none" are not the same.
+    #[test]
+    fn limits_compare_by_the_schemas_they_show() {
+        let limit = |schemas: &[&str]| SchemaLimit { schemas: Some(schemas.iter().map(|s| s.to_string()).collect()), details: false };
+        let same = |a: &SchemaLimit, b: &SchemaLimit| {
+            assert_eq!(a.same_schemas(b), b.same_schemas(a), "either way round");
+            a.same_schemas(b)
+        };
+        let crm_hr = limit(&["crm", "hr"]);
+        assert!(same(&crm_hr, &limit(&["hr", "crm"])), "another order");
+        assert!(same(&crm_hr, &limit(&["crm", "hr", "crm"])), "one named twice");
+        assert!(same(&crm_hr, &limit(&["hr", "crm", "ops"]).and(&crm_hr)), "two limits together");
+        assert!(!same(&crm_hr, &limit(&["crm"])), "one less");
+        assert!(!same(&crm_hr, &limit(&["CRM", "hr"])), "another schema by its case");
+        let (all, none) = (SchemaLimit::default(), limit(&[]));
+        assert!(!same(&all, &none) && !same(&crm_hr, &all) && !same(&crm_hr, &none));
+        assert!(same(&all, &SchemaLimit::default()) && same(&none, &limit(&[])));
     }
 
     fn orders() -> DescribedTable {
