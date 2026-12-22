@@ -421,15 +421,14 @@ pub fn pretty_xml(s: &str, cap: usize) -> Result<Formatted, Unformatted> {
             out.push((at + i as u32..at + i as u32 + 1, Class::Punctuation.into()));
         }
     }
-    // The tag's name: what follows `<` or `</` up to space, `/` or `>`.
-    fn name(tag: &str) -> &str {
+    // The tag's name, what follows `<` or `</` up to space, `/` or `>`, and what comes after it.
+    fn name(tag: &str) -> (&str, &str) {
         let t = tag.trim_start_matches('<').trim_start_matches('/');
-        let end = t.find(|c: char| c.is_whitespace() || c == '/' || c == '>').unwrap_or(t.len());
-        &t[..end]
+        t.split_at(t.find(|c: char| c.is_whitespace() || c == '/' || c == '>').unwrap_or(t.len()))
     }
     // The value of the attribute `want` in an opening tag.
     fn attr<'a>(tag: &'a str, want: &str) -> Option<&'a str> {
-        let mut rest = &tag[1 + name(tag).len()..];
+        let (_, mut rest) = name(tag);
         loop {
             rest = rest.trim_start();
             let end = rest.find(|c: char| c == '=' || c.is_whitespace() || c == '/' || c == '>')?;
@@ -496,7 +495,7 @@ pub fn pretty_xml(s: &str, cap: usize) -> Result<Formatted, Unformatted> {
             Kind::Open => open.push(i),
             Kind::Close => {
                 let o = open.pop().ok_or(Invalid)?;
-                if name(&s[toks[o].at.clone()]) != name(&s[toks[i].at.clone()]) {
+                if name(&s[toks[o].at.clone()]).0 != name(&s[toks[i].at.clone()]).0 {
                     return Err(Invalid);
                 }
                 toks[o].close = i;
@@ -676,6 +675,47 @@ mod tests {
         assert_eq!(pretty_xml("<a>", SHOW), Err(Unformatted::Invalid));
         let s = shown(&col(ColumnKind::Other, "xml"), Cell::Text("<a><b>1</b></a>"), SHOW);
         assert_eq!(s.format(), Format::Xml);
+    }
+
+    /// A cell can hold anything, and a panic while it is shown ends the app. So every text of a
+    /// few odd pieces is shown, as each kind of column and cut at a few places: a second `<`
+    /// before a name of several bytes a character (`<<é>`) once was read from inside that
+    /// character.
+    #[test]
+    fn odd_values_are_shown_without_a_panic() {
+        let p = pretty_xml("<<é></é>", SHOW).unwrap();
+        assert_eq!(p.text, "<<é>\n</é>");
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let xml = [
+            "<", "<", ">", ">", "/", "</", "/>", "é", "a", "\u{1f600}", "\u{a0}", " ", "\n", "=", "\"", "'", "&", "&#x41;", "&é", ";", "?", "!", "<!--", "-->",
+            "<![CDATA[", "]]>", "xml:space=\"preserve\"", "x='é'", "<é>", "</é>", "<a>", "</a>", "<ShowPlanXML>", "<StmtSimple>", "<RelOp PhysicalOp='é'>",
+        ];
+        let json = ["{", "}", "[", "]", "\"", "\"é\"", "\\", "é", "\u{2003}", " ", "\n", ",", ":", "1", "-", "e", "true", "null", "\"a\":"];
+        let columns = [col(ColumnKind::Text, "text"), col(ColumnKind::Json, "json"), col(ColumnKind::Other, "xml")];
+        for round in 0..60_000 {
+            let pieces: &[&str] = if round % 3 == 0 { &json } else { &xml };
+            let mut t: String = (0..next(9)).map(|_| pieces[next(pieces.len())]).collect();
+            // Most of them as an element, which is formatted only where the tags nest.
+            if round % 3 == 1 {
+                let name = ["<é", "<a", "<é a='é'"][next(3)];
+                t = format!("<{name}>{t}{}", if name == "<a" { "</a>" } else { "</é>" });
+            } else if round % 30 == 2 {
+                t = format!("<ShowPlanXML>{t}");
+            }
+            for c in &columns {
+                let cap = [0, 1, 5, 12, SHOW][next(5)];
+                let (shown, paints, ..) = text(c, &t, cap, next(2) == 0);
+                for (r, _) in &paints {
+                    assert!(shown.get(r.start as usize..r.end as usize).is_some(), "{t:?} up to {cap}: {r:?} in {shown:?}");
+                }
+            }
+        }
     }
 
     /// Each level of nesting indents its lines by two more spaces, so a few kilobytes of deeply
