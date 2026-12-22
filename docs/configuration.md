@@ -55,8 +55,9 @@ user = "report"
 # subscription = "2222..."      # entra-cli: ask az by this subscription's ID, so by the account and
                                 # tenant az keeps for it ("Save as connection…" writes it)
 # tls = "prefer"                # off | prefer | require | verify (default: verify, or prefer behind SSH;
-                                # always verify for Entra ID logins)
-# tls_ca = "~/certs/acme-ca.pem"
+                                # always verify for Entra ID logins); only verify checks the
+                                # server's certificate, see "TLS modes and certificates"
+# tls_ca = "~/certs/acme-ca.pem"  # with verify: trust only the CA certificates in this file
 # tls_legacy = true             # SQL Server only: allow outdated TLS via OpenSSL (only in a
                                 # build with the legacy-tls feature; see install.md)
 # instance = "SALES"            # SQL Server only: named instance (host\SALES); without a port,
@@ -95,11 +96,31 @@ Passwords are never written to `connections.toml`:
 - **No keyring:** If no keyring service is available (or `KVERO_KEYRING=off` is set), Kvero prompts
   once per session and keeps secrets in memory.
 
-### TLS certificates
+### TLS modes and certificates
 
-When `tls = "verify"`, Kvero validates server certificates against `tls_ca` (if set), `$SSL_CERT_FILE`
-(if set), and the system's trusted root certificates (system CA bundles on Linux; the Windows
-certificate store on Windows).
+| `tls` | Encrypted | Certificate checked |
+| --- | --- | --- |
+| `off` | no (SQL Server still encrypts the login message) | no |
+| `prefer` | when the server offers TLS, otherwise not | no |
+| `require` | always; without TLS the connection fails | no |
+| `verify` | always | yes: a trusted CA signed it, and it is for `host` |
+
+Only `verify` protects against someone in the network path. With `prefer` and `require`, whoever
+poses as the server can take the login and read or change the data, although the connection is
+encrypted. Behind an SSH host, the tunnel protects the way to that host, not the way from there to
+the database.
+
+With `verify`, the trusted CA certificates come from one place, the first of these that has any.
+They are not added together:
+
+1. `tls_ca`, if set. No other certificate is trusted then, and a file that cannot be read or holds
+   no CA certificate is an error.
+2. `$SSL_CERT_FILE`, if set.
+3. The system's: its CA bundle on Linux, the certificate store on Windows.
+4. Without any of these, a list built into Kvero (Mozilla's).
+
+So `$SSL_CERT_FILE` replaces the system's certificates. A file with only a private CA in it makes
+servers with a certificate from a public CA fail; for one server with a private CA, use `tls_ca`.
 
 ### Entra ID notes (Azure SQL)
 
