@@ -321,12 +321,12 @@ fn an_edit_in_a_form_takes_the_record_along() {
 #[test]
 fn what_a_target_says_hides_nothing() {
     let at = |host: &str| Target { host: host.into(), user: Some("re\u{200b}port".into()), ..Target::default() };
-    let to = Target { ca: Some("/synced/\u{2066}ca.pem".into()), ..at("db\u{202e}moc.live\nKvero:") };
-    assert_eq!(to.address(), "db\\u{202e}moc.live\\nKvero:");
+    let to = Target { ca: Some("/synced/\u{2066}ca.pem".into()), ..at("db\u{202e}moc.live\nKvero") };
+    assert_eq!(to.address(), "db\\u{202e}moc.live\\nKvero");
     let place = Place { target: to, moved: Some(Moved { from: Some(at("old")) }) };
     assert_eq!(
         place.moved_text("saved password").unwrap(),
         "The saved password was given for re\\u{200b}port@old with this computer's CA certificates, and the login now goes to \
-         re\\u{200b}port@db\\u{202e}moc.live\\nKvero: with the CA certificates of /synced/\\u{2066}ca.pem. It was not sent there."
+         re\\u{200b}port@db\\u{202e}moc.live\\nKvero with the CA certificates of /synced/\\u{2066}ca.pem. It was not sent there."
     );
 }
