@@ -47,6 +47,9 @@ pub(super) struct TestServer {
     pub certificate: Option<Certificate>,
     /// The host key, in place of [`server_host_key`]: a server reinstalled.
     pub host_key: Option<russh::keys::PrivateKey>,
+    /// After the login the server opens a channel of each kind there is, and sends the kinds and
+    /// whether the client refused them.
+    pub opens: Option<tokio::sync::mpsc::UnboundedSender<Vec<(&'static str, bool)>>>,
 }
 
 impl TestServer {
@@ -86,6 +89,26 @@ fn known(s: &[u8]) -> &'static str {
 
 impl server::Handler for TestServer {
     type Error = russh::Error;
+
+    async fn auth_succeeded(&mut self, session: &mut server::Session) -> Result<(), Self::Error> {
+        if let Some(opens) = self.opens.take() {
+            let handle = session.handle();
+            tokio::spawn(async move {
+                let answers = [
+                    ("session", handle.channel_open_session().await),
+                    ("direct-tcpip", handle.channel_open_direct_tcpip("db", 1, "x", 1).await),
+                    ("direct-streamlocal", handle.channel_open_direct_streamlocal("/x").await),
+                    ("forwarded-tcpip", handle.channel_open_forwarded_tcpip("db", 1, "x", 1).await),
+                    ("forwarded-streamlocal", handle.channel_open_forwarded_streamlocal("/x").await),
+                    ("x11", handle.channel_open_x11("x", 1).await),
+                    ("agent", handle.channel_open_agent().await),
+                ];
+                let refused = |r| matches!(r, Err(russh::Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited)));
+                let _ = opens.send(answers.into_iter().map(|(kind, r)| (kind, refused(r))).collect());
+            });
+        }
+        Ok(())
+    }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<server::Auth, Self::Error> {
         self.got("password", password.as_bytes());

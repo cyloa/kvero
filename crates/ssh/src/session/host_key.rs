@@ -2,6 +2,7 @@
 //! hop's known_hosts files, asks the user about an unknown one, and keeps why the session
 //! ended. A host that an `@cert-authority` line names is asked for a host certificate first,
 //! and one the CA vouches for needs no question ([`known_hosts::KnownHosts::check_certificate`]).
+//! Channels are opened by this side only; the handler refuses the server's.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use russh::client;
 use russh::keys::{Algorithm, Certificate, PublicKey, PublicKeyOrCertificate};
+use russh::{Channel, ChannelOpenFailure, client};
 
 use super::describe;
 use crate::keys;
@@ -65,6 +66,13 @@ impl From<russh::Error> for HandlerError {
     }
 }
 
+/// Refuses a channel the server opens, whatever its kind. This client asks for none (no remote
+/// forwarding, no X11, no agent forwarding), and russh would take each one, without a limit.
+async fn refuse(reply: client::ChannelOpenHandle) -> Result<(), HandlerError> {
+    reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+    Ok(())
+}
+
 impl client::Handler for Client {
     type Error = HandlerError;
 
@@ -95,6 +103,84 @@ impl client::Handler for Client {
             client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
             client::DisconnectReason::Error(e) => Err(e),
         }
+    }
+
+    // Every kind of channel a server can open is refused; a kind russh does not know, it
+    // refuses by itself.
+
+    async fn server_channel_open_session(
+        &mut self,
+        _: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), HandlerError> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_direct_tcpip(
+        &mut self,
+        _: Channel<client::Msg>,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), HandlerError> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_direct_streamlocal(
+        &mut self,
+        _: Channel<client::Msg>,
+        _: &str,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), HandlerError> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        _: Channel<client::Msg>,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), HandlerError> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        _: Channel<client::Msg>,
+        _: &str,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), HandlerError> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        _: Channel<client::Msg>,
+        _: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), HandlerError> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        _: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), HandlerError> {
+        refuse(reply).await
     }
 }
 
@@ -316,6 +402,7 @@ mod tests {
     use super::*;
     use russh::keys::HashAlg;
     use russh::keys::ssh_key::private::Ed25519Keypair;
+    use std::time::Duration;
 
     /// L5: the built-in client checks host keys against ssh_config's `UserKnownHostsFile`
     /// and `GlobalKnownHostsFile`, all of their files, and adds an accepted key to the first
@@ -751,6 +838,23 @@ mod tests {
         let answers = Answers::host_key(HostKeyDecision::Reject);
         assert!(connect_with(options, alias_ca, Some(host_certificate(20, &["Cert-Host"], 7200)), answers.clone()).await.is_err());
         assert_eq!(answers.host_keys()[0].certificate_set_aside.as_deref(), Some("it is for Cert-Host, not for cert-host"));
+    }
+
+    /// A channel the server opens is refused, whatever its kind, and the session goes on: the
+    /// channels this side opens work as before. Before, russh accepted every one of them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn channels_the_server_opens_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (opens, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let server = TestServer { opens: Some(opens), ..Default::default() };
+        let env = test_env(dir.path());
+        let session = opened(connect_to(server, &env, &test_hop(stored_password("right")), Answers::new(None, None)).await);
+        let answers = tokio::time::timeout(Duration::from_secs(20), answers.recv()).await.unwrap().unwrap();
+        assert_eq!(answers.len(), 7);
+        for (kind, refused) in answers {
+            assert!(refused, "{kind}");
+        }
+        assert!(session.open_direct("fast", 5432, Duration::from_secs(10)).await.is_ok());
     }
 
     /// Certificates are asked for ahead of every plain key only for a host a CA line names,
