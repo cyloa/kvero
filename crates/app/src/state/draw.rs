@@ -150,8 +150,8 @@ impl AppState {
             segs.push(Segment::left("direct"));
         }
         match tab.tx() {
-            TxState::Open => segs.push(Segment::left("transaction open").dot(t.warn)),
-            TxState::Failed => segs.push(Segment::left("transaction failed: ROLLBACK").dot(t.error).colored(t.error)),
+            TxState::Open => segs.push(Segment::left("transaction open").dot(t.warn).acts(StatusCmd::Transaction)),
+            TxState::Failed => segs.push(Segment::left("transaction failed: ROLLBACK").dot(t.error).colored(t.error).acts(StatusCmd::Transaction)),
             TxState::Idle => {}
         }
         if tab.session_state() == TabState::Connecting {
@@ -243,6 +243,19 @@ impl AppState {
             }
             segs.push(Segment::right("opens the row").key("Enter"));
             segs.push(Segment::right("menu").key("Shift+F4"));
+        }
+        // The grid with the keys: what they do that its looks do not say, and where all of them
+        // are, as far as there is room beside the rest and nothing else is said.
+        if self.notice.is_none() && self.focus_in_use() == Focus::Results && tab.current_result().is_some_and(|r| !r.chart.has_keys() && r.set.rows() > 0) {
+            // With the filter open, what is typed goes there, a space with it.
+            if tab.current_result().is_some_and(|r| r.filter_open()) {
+                segs.push(Segment::right("clears the filter").key("Esc").spare());
+            } else {
+                segs.push(Segment::right("filters").key("Type").spare());
+                segs.push(Segment::right("opens the row").key("Space").spare());
+            }
+            segs.push(Segment::right("the whole value").key("F3").spare());
+            segs.push(Segment::right("every key").key("F1").spare());
         }
         let waiting = self.mcp.waiting();
         if waiting > 0 {
@@ -413,6 +426,7 @@ impl AppState {
         };
         // A server's tab of the user's says which key asks its Query Store.
         let store = self.tabs.active().engine() == kvero_core::driver::Engine::Mssql && !self.tabs.active().is_mcp();
+        let band_lit = self.band_lit();
         let mut ui = ui!(self, now);
         let mut l = self.panes.lay_out(&mut ui, body);
         if let Some((text, _)) = &range {
@@ -421,12 +435,7 @@ impl AppState {
         let t = ui.theme;
         c.reset_clip();
         c.fill(l.window, t.bg);
-        let live: Vec<&str> = self
-            .tabs
-            .iter()
-            .filter(|t| matches!(t.session_state(), TabState::Idle | TabState::Running | TabState::Paused))
-            .map(|t| t.connection().id.as_str())
-            .collect();
+        let live = self.tabs.live();
         let active_index = self.tabs.active_index();
         let elsewhere: Vec<&str> = self.tabs.iter().enumerate().filter(|(i, _)| *i != active_index).map(|(_, t)| t.connection().id.as_str()).collect();
         let tab_name = strip_tabs.get(active_index).map(|t| t.title.clone()).unwrap_or_default();
@@ -435,6 +444,7 @@ impl AppState {
             pins: self.pins.list(),
             pinning: self.pins.under_way(),
             active: Some(self.tabs.active().connection()),
+            active_live: self.tabs.active().live(),
             tab_name: &tab_name,
             elsewhere: &elsewhere,
             live: &live,
@@ -485,10 +495,10 @@ impl AppState {
                 // The keys, in the empty editor until the first keystroke.
                 if tab.editor.field().is_empty() {
                     let title = if starters.is_empty() { format!("Write {language}, then:") } else { format!("Or write {language}, then:") };
-                    draw_keymap(c, &mut ui, l.editor, under, &title, store);
+                    draw_keymap(c, &mut ui, l.editor, under, &title, language, store);
                 }
             } else {
-                draw_results(c, &mut ui, &l, focus, now, tab, self.viewer_open.then_some(&mut self.viewer), &controls);
+                draw_results(c, &mut ui, &l, focus, now, tab, self.viewer_open.then_some(&mut self.viewer), &controls, band_lit);
                 if l.chart != l.grid && !l.chart.is_empty() {
                     let both = Rect::new(l.chart.x, l.chart.y, l.chart.w, l.grid.bottom() - l.chart.y);
                     self.panes.chart_split.draw(c, &mut ui, both);
@@ -539,6 +549,7 @@ fn draw_results(
     tab: &mut QueryTab,
     viewer: Option<&mut crate::viewer::CellViewer>,
     controls: &crate::results::strip::StripControls,
+    band_lit: bool,
 ) {
     let activity = tab.activity();
     let out = tab.output_parts();
@@ -549,7 +560,7 @@ fn draw_results(
             Activity::Running { since } => now.saturating_duration_since(since),
             _ => Duration::ZERO,
         };
-        draw_running(c, ui, l.band, &running_duration(since));
+        draw_running(c, ui, l.band, &running_duration(since), band_lit);
     }
     match out.view {
         View::Result(i) if i < out.results.len() => {
@@ -582,11 +593,11 @@ fn draw_results(
     }
 }
 /// The band over the results while a query runs: a dot, "running", how long, and the key that
-/// cancels it.
-fn draw_running(c: &mut Canvas, ui: &mut Ui, r: Rect, elapsed: &str) {
+/// cancels it, as a click on the band does: it is `lit` under the pointer.
+fn draw_running(c: &mut Canvas, ui: &mut Ui, r: Rect, elapsed: &str, lit: bool) {
     let t = ui.theme;
     let was = c.narrow_clip(r);
-    c.fill(r, t.alt);
+    c.fill(r, if lit { t.hover_of(t.alt) } else { t.alt });
     c.fill(Rect::new(r.x, r.bottom() - 1, r.w, 1), t.line);
     let mut x = dot(c, ui, r, r.x + ui.px(PANE_PAD), SMALL_DOT, t.accent, true) + ui.px(GAP);
     x += ui.text.draw(c, (x, ui.text_y(r, Face::Small)), "running", Face::Small, t.fg, r.right() - x) + ui.px(GAP);
@@ -596,7 +607,7 @@ fn draw_running(c: &mut Canvas, ui: &mut Ui, r: Rect, elapsed: &str) {
     let right = r.right() - ui.px(PANE_PAD);
     let kx = right - ww - ui.px(MARK_GAP) - keycap_width(ui, "Esc");
     keycap(c, ui, r, kx, "Esc");
-    ui.text.draw(c, (right - ww, ui.text_y(r, Face::Small)), what, Face::Small, t.fg_muted, ww + 1);
+    ui.text.draw(c, (right - ww, ui.text_y(r, Face::Small)), what, Face::Small, if lit { t.fg } else { t.fg_muted }, ww + 1);
     c.set_clip(was);
 }
 
@@ -640,20 +651,31 @@ fn keymap_columns(ui: &Ui, editor: Rect) -> crate::starters::Columns {
     crate::starters::Columns { keys_right, text_x: keys_right + ui.px(KEYMAP_GAP) }
 }
 
+/// What the key list says that depends on the language: what Ctrl+Enter runs, and the files. A
+/// query of KQL is a block between blank lines, not a statement.
+fn keymap_words(language: &str) -> [&'static str; 2] {
+    match language {
+        "KQL" => ["runs the selection, or the query under the cursor; a blank line ends a query", "open and save .kql files"],
+        _ => ["runs the selection, or the statement under the cursor", "open and save .sql files"],
+    }
+}
+
 /// The keys, in the empty editor before anything ran, from `top` under `title`: each as
-/// keycaps, right-aligned in a column, and what it does after it. `store`: the tab is on a SQL
-/// Server, whose Query Store has a key.
-fn draw_keymap(c: &mut Canvas, ui: &mut Ui, editor: Rect, top: i32, title: &str, store: bool) {
+/// keycaps, right-aligned in a column, and what it does after it. `language`: what the tab's
+/// connection is asked in, which says what Ctrl+Enter runs and which files there are. `store`:
+/// the tab is on a SQL Server, whose Query Store has a key.
+fn draw_keymap(c: &mut Canvas, ui: &mut Ui, editor: Rect, top: i32, title: &str, language: &str, store: bool) {
     let t = ui.theme;
     let was = c.narrow_clip(editor);
+    let [runs, files] = keymap_words(language);
     let lines: [(&[&str], &str); 7] = [
-        (&["Ctrl+Enter"], "runs the selection, or the statement under the cursor"),
+        (&["Ctrl+Enter"], runs),
         (&["Ctrl+Shift+Enter"], "runs everything in the editor"),
         (&["Ctrl+P"], "switches the connection; Ctrl+Enter there opens a new tab"),
         (&["Ctrl+Shift+P"], "pins a result into Local, to join it with others"),
         (&["Ctrl+Space"], "completes table and column names"),
         (&["Ctrl+R"], "searches the history; Ctrl+Shift+R of every connection"),
-        (&["Ctrl+O", "Ctrl+S"], "open and save .sql files"),
+        (&["Ctrl+O", "Ctrl+S"], files),
     ];
     let of_server: &[(&[&str], &str)] = if store { &[(&["Ctrl+Shift+Q"], "asks the Query Store: the load, slow queries, who runs them")] } else { &[] };
     let key_col = ui.px(KEYMAP_KEYS_W);
@@ -663,7 +685,9 @@ fn draw_keymap(c: &mut Canvas, ui: &mut Ui, editor: Rect, top: i32, title: &str,
     let text_x = x0 + key_col + ui.px(KEYMAP_GAP);
     ui.text.draw(c, (text_x, y), title, Face::Bold, t.fg, editor.right() - text_x);
     y += ui.line_h(Face::Bold) + ui.px(KEYMAP_TITLE_GAP);
-    for (keys, what) in lines.iter().chain(of_server) {
+    // The last line leads to all the others.
+    let all: [(&[&str], &str); 1] = [(&["F1"], "every action and its key")];
+    for (keys, what) in lines.iter().chain(of_server).chain(&all) {
         let r = Rect::new(x0, y, key_col, row_h - ui.px(KEYMAP_ROW_PAD));
         let w: i32 = keys.iter().map(|k| keycap_width(ui, k)).sum::<i32>() + ui.px(KEYMAP_KEY_GAP) * (keys.len() as i32 - 1);
         let mut kx = x0 + key_col - w;
@@ -699,4 +723,24 @@ fn draw_mcp_bar(c: &mut Canvas, ui: &mut Ui, bar: Rect, switch: Rect, project: &
     checkbox(c, ui, check, send_back, t.line);
     let label_x = check.right() + ui.px(GAP);
     ui.text.draw(c, (label_x, y), crate::layout::SEND_BACK, Face::Sans, t.fg_muted, switch.right() - pad - label_x + 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvero_core::driver::Engine;
+    use kvero_core::query;
+
+    /// The key list of a KQL tab speaks of its files and of what Ctrl+Enter runs there, which is
+    /// the block between blank lines and no statement up to a `;`.
+    #[test]
+    fn the_key_list_speaks_the_tab_s_language() {
+        assert_eq!(keymap_words("SQL"), ["runs the selection, or the statement under the cursor", "open and save .sql files"]);
+        let [runs, files] = keymap_words("KQL");
+        assert_eq!(files, "open and save .kql files");
+        assert!(runs.contains("a blank line ends a query") && !runs.contains("statement"), "{runs}");
+        let text = "let n = 5;\nAppTraces | take n\n\nAppRequests";
+        let ran: Vec<_> = query::run_at(Engine::AzureLogs, text, 0).iter().map(|b| text[b.sql.clone()].to_string()).collect();
+        assert_eq!(ran, ["let n = 5;\nAppTraces | take n"]);
+    }
 }

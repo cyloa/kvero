@@ -27,7 +27,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use kvero_core::config::TlsMode;
-use kvero_core::driver::{DbError, Stage};
+use kvero_core::driver::{CertificateProblem, DbError, Obstacle, Stage};
 #[cfg(feature = "legacy-tls")]
 use openssl::error::ErrorStack;
 #[cfg(feature = "legacy-tls")]
@@ -177,6 +177,52 @@ pub(crate) fn legacy_connector(verify: bool, ca_file: Option<&str>) -> Result<Ss
     Ok(b.build())
 }
 
+/// Why the server's certificate was not accepted, when `e` or one of its causes is `rustls`
+/// saying so. An `io::Error` holds the error it was made from without naming it as its cause.
+pub(crate) fn certificate_problem(e: &(dyn std::error::Error + 'static)) -> Option<Obstacle> {
+    let mut cur = Some(e);
+    while let Some(e) = cur {
+        let inner = e.downcast_ref::<std::io::Error>().and_then(|io| io.get_ref());
+        let found = e.downcast_ref::<rustls::Error>().or_else(|| inner.and_then(|i| i.downcast_ref::<rustls::Error>()));
+        if let Some(rustls::Error::InvalidCertificate(why)) = found {
+            return problem_of(why);
+        }
+        cur = e.source();
+    }
+    None
+}
+
+/// [`certificate_problem`] for `tiberius`, which gives the error of the handshake as a text
+/// only: `rustls`'s own words in it, which are the same on every machine.
+pub(crate) fn certificate_problem_in(text: &str) -> Option<Obstacle> {
+    let why = text.split_once("invalid peer certificate: ")?.1;
+    let starts = |words: &str| why.starts_with(words);
+    let problem = if starts("UnknownIssuer") {
+        CertificateProblem::Untrusted
+    } else if starts("certificate not valid for") || starts("NotValidForName") {
+        CertificateProblem::OtherName
+    } else if starts("certificate expired") || starts("Expired") {
+        CertificateProblem::Expired
+    } else if starts("certificate not valid yet") || starts("NotValidYet") {
+        CertificateProblem::NotYetValid
+    } else {
+        return None;
+    };
+    Some(Obstacle::Certificate(problem))
+}
+
+fn problem_of(why: &CertificateError) -> Option<Obstacle> {
+    use CertificateError as E;
+    let problem = match why {
+        E::UnknownIssuer => CertificateProblem::Untrusted,
+        E::NotValidForName | E::NotValidForNameContext { .. } => CertificateProblem::OtherName,
+        E::Expired | E::ExpiredContext { .. } => CertificateProblem::Expired,
+        E::NotValidYet | E::NotValidYetContext { .. } => CertificateProblem::NotYetValid,
+        _ => return None,
+    };
+    Some(Obstacle::Certificate(problem))
+}
+
 /// The name the certificate must carry: the database host from the profile.
 pub(crate) fn server_name(host: &str) -> Result<ServerName<'static>, DbError> {
     ServerName::try_from(host.to_string()).map_err(|e| DbError::new(Stage::Tls, format!("\"{host}\" cannot be checked against a certificate: {e}")))
@@ -310,9 +356,42 @@ fn der(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
 #[cfg(test)]
 mod tests {
     use kvero_core::config::TlsMode;
-    use kvero_core::driver::Stage;
+    use kvero_core::driver::{CertificateProblem, Obstacle, Stage};
     use rustls::pki_types::CertificateDer;
     use rustls::pki_types::pem::{PemObject, SliceIter};
+
+    /// Why a certificate was not accepted is found in the error as the drivers hand it over (an
+    /// I/O error of the handshake, or one that names it as its cause), and in `rustls`'s words
+    /// where only those are left: this fails when a new `rustls` writes them otherwise. Other
+    /// TLS failures say nothing of the certificate.
+    #[test]
+    fn why_a_certificate_was_not_accepted() {
+        use CertificateProblem::*;
+        use rustls::pki_types::{ServerName, UnixTime};
+        use rustls::{CertificateError as E, Error};
+        let at = |secs| UnixTime::since_unix_epoch(std::time::Duration::from_secs(secs));
+        let name = ServerName::try_from("db.example").unwrap();
+        for (why, problem) in [
+            (E::UnknownIssuer, Some(Untrusted)),
+            (E::NotValidForName, Some(OtherName)),
+            (E::NotValidForNameContext { expected: name, presented: vec!["other.example".into()] }, Some(OtherName)),
+            (E::Expired, Some(Expired)),
+            (E::ExpiredContext { time: at(200), not_after: at(100) }, Some(Expired)),
+            (E::NotValidYet, Some(NotYetValid)),
+            (E::NotValidYetContext { time: at(100), not_before: at(200) }, Some(NotYetValid)),
+            (E::Revoked, None),
+        ] {
+            let want = problem.map(Obstacle::Certificate);
+            let e = Error::InvalidCertificate(why);
+            assert_eq!(super::certificate_problem_in(&e.to_string()), want, "{e}");
+            assert_eq!(super::certificate_problem(&e), want, "{e}");
+            let io = std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+            assert_eq!(super::certificate_problem(&io), want, "{io}");
+            assert_eq!(super::certificate_problem(&mysql_async::Error::from(io)), want);
+        }
+        let other = Error::HandshakeNotComplete;
+        assert_eq!((super::certificate_problem(&other), super::certificate_problem_in(&other.to_string())), (None, None));
+    }
 
     /// Every TLS 1.3 handshake offers the hybrid post-quantum key exchange first: ours, and
     /// `mysql_async`'s, which builds its configuration from `rustls`'s default provider. This

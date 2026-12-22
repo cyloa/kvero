@@ -8,6 +8,7 @@
 use std::time::Instant;
 
 use kvero_engine::TabId;
+use kvero_ui::canvas::Rect;
 use kvero_ui::widgets::statusbar::StatusAction;
 use kvero_ui::widgets::tabs::TabsAction;
 use kvero_ui::widgets::{Host, Input, Reply, Ui};
@@ -30,6 +31,21 @@ pub(super) enum StatusCmd {
     TimeRange,
     /// The watch that runs, or why it ended: its menu.
     Watch,
+    /// The open transaction, or the failed one: Commit and Roll back.
+    Transaction,
+}
+
+impl StatusCmd {
+    /// What the click does, and the key that does the same.
+    pub(super) fn tip(self) -> &'static str {
+        match self {
+            StatusCmd::Switcher => "Change this tab's connection (Ctrl+P)",
+            StatusCmd::McpCard => "Look at the request (Ctrl+Shift+A)",
+            StatusCmd::TimeRange => "Choose the time range (Ctrl+Shift+D)",
+            StatusCmd::Watch => "What there is to do with the watch",
+            StatusCmd::Transaction => "Commit or roll back",
+        }
+    }
 }
 
 /// What the pointer is dragging.
@@ -66,6 +82,8 @@ pub(super) enum Region {
     Editor,
     /// The strip of the results' sub-tabs.
     ResultTabs,
+    /// The band over the results while a query runs: a click cancels it.
+    Band,
     /// The cell viewer, beside the grid.
     Viewer,
     /// The filter strip over the grid; `close`: its ✕.
@@ -109,6 +127,8 @@ impl AppState {
             Region::Editor
         } else if l.result_tabs.contains(x, y) {
             Region::ResultTabs
+        } else if l.band.contains(x, y) {
+            Region::Band
         } else if l.viewer.contains(x, y) {
             Region::Viewer
         } else if l.filter.contains(x, y) {
@@ -135,6 +155,9 @@ impl AppState {
         }
         if self.strip.dragging() {
             return CursorIcon::Grabbing;
+        }
+        if self.band_lit() {
+            return CursorIcon::Pointer;
         }
         if region == Region::Editor && self.panes.capture.is_none() && self.starters.hit(x, y).is_some() {
             return CursorIcon::Pointer;
@@ -209,6 +232,7 @@ impl AppState {
         match input {
             Input::PointerMove { .. } | Input::PointerLeft => {
                 let (px, py) = if matches!(input, Input::PointerLeft) { (-1.0, -1.0) } else { (x, y) };
+                redraw |= self.over_band(region == Region::Band && !matches!(input, Input::PointerLeft));
                 redraw |= self.range_hover_at(px, py);
                 redraw |= self.starters.pointer_move(px, py);
                 // The result strip's controls light under the pointer, and say what they do
@@ -218,8 +242,13 @@ impl AppState {
                 // So does the activity bar's button, with its view's name and key.
                 let schema_tip = self.schema_tip(px, py).is_some();
                 redraw |= self.activity.pointer_move(px, py);
+                // A row of the sidebar may, once it is drawn under the pointer; so may the "+"
+                // after the tabs, a part of the status bar that does something, and a column's
+                // header.
+                let side_tip = !self.panes.side_folded && self.sidebar.may_tip(px, py);
+                let frame_tip = self.band_lit() || self.strip.over_new(px, py) || self.status.action_at(px, py).is_some() || self.header_tip(px, py).is_some();
                 // And what is on a Query Store's page, and the texts it cuts.
-                let bar_tip = self.activity.tip(px, py).is_some() || self.side_tip(px, py).is_some() || self.page_tip(px, py).is_some();
+                let bar_tip = self.activity.tip(px, py).is_some() || side_tip || frame_tip || self.page_tip(px, py).is_some();
                 let controls = &mut self.tabs.active_mut().result_tabs_mut().controls;
                 redraw |= controls.pointer_move(px, py);
                 let tip = schema_tip || bar_tip || controls.tip(px, py).is_some() || self.strip.tab_at(px, py).is_some();
@@ -263,7 +292,14 @@ impl AppState {
                         // The result of the run before is only shown: it does not scroll.
                         View::Stale => false,
                     },
-                    Region::Status | Region::Activity | Region::McpSwitch | Region::RangeBox | Region::Tabs | Region::ResultTabs | Region::Nothing => false,
+                    Region::Status
+                    | Region::Activity
+                    | Region::McpSwitch
+                    | Region::RangeBox
+                    | Region::Tabs
+                    | Region::ResultTabs
+                    | Region::Band
+                    | Region::Nothing => false,
                 }
             }
             _ => redraw,
@@ -279,6 +315,7 @@ impl AppState {
                     Reply::Action(StatusAction::Clicked(StatusCmd::Switcher)) => self.open_switcher(host, now),
                     Reply::Action(StatusAction::Clicked(StatusCmd::McpCard)) => self.open_mcp_card(host, now),
                     Reply::Action(StatusAction::Clicked(StatusCmd::Watch)) => self.watch_menu(),
+                    Reply::Action(StatusAction::Clicked(StatusCmd::Transaction)) => self.transaction_menu(),
                     Reply::Action(StatusAction::Clicked(StatusCmd::TimeRange)) => self.range_list(super::range::ListFrom::Status, now),
                     _ => {}
                 }
@@ -385,15 +422,16 @@ impl AppState {
                 true
             }
             // A line of the empty editor's starter queries puts its query in; a right click
-            // opens the editor's menu of them, where the tab offers some, with the caret moved
-            // to the place clicked, where the one picked goes in.
+            // opens the editor's menu, with the caret moved to the place clicked, where what it
+            // puts in goes, unless that is in the selection, which the menu is then for.
             Region::Editor if button == MouseButton::Left && self.starters.hit(x, y).is_some() => self.starter_clicked(host, x, y),
-            Region::Editor if button == MouseButton::Right && !self.offered_starters().is_empty() => {
+            Region::Editor if button == MouseButton::Right => {
                 if self.focus != Focus::Editor {
                     self.set_focus(host, Focus::Editor);
                 }
                 self.tabs.active_mut().editor.field_mut().caret_to_point(&mut self.text, x, y);
-                self.editor_menu((x as i32, y as i32))
+                self.editor_menu((x as i32, y as i32));
+                true
             }
             // Other buttons go through the find bar to the editor under it.
             Region::Find(_) | Region::Editor => {
@@ -426,6 +464,11 @@ impl AppState {
                 }
                 true
             }
+            Region::Band if button == MouseButton::Left => {
+                self.cancel_what_runs(now);
+                true
+            }
+            Region::Band => false,
             Region::Viewer => {
                 if self.focus != Focus::Viewer {
                     self.set_focus(host, Focus::Viewer);
@@ -473,6 +516,25 @@ impl AppState {
             }
             Region::Nothing => false,
         }
+    }
+
+    /// The pointer came over the band of a running query, or left it: whether that changes how
+    /// it is drawn.
+    fn over_band(&mut self, over: bool) -> bool {
+        std::mem::replace(&mut self.panes.over_band, over) != over
+    }
+
+    /// Whether the band of a running query is lit: the pointer is over it, and nothing is over
+    /// the window that would take the click.
+    pub(super) fn band_lit(&self) -> bool {
+        self.panes.over_band && !self.panes.layout.band.is_empty() && self.menu.is_none() && self.modals.is_empty()
+    }
+
+    /// Where the segment of the status bar that does `cmd` was drawn, for its menu; the bar's
+    /// left end while it does not show.
+    pub(super) fn status_menu_at(&self, cmd: StatusCmd) -> Rect {
+        let segment = self.status.segments.iter().position(|s| s.action == Some(cmd)).and_then(|i| self.status.rect(i));
+        segment.filter(|r| r.w > 0).unwrap_or_else(|| Rect::new(0, self.panes.layout.status.y, 0, 0))
     }
 
     /// Lets go of a tab held in the strip, if one is: the strip shows the tab that shows, in

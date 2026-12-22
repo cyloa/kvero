@@ -18,11 +18,17 @@
 //! session lists them, as they are the tab's own, so the app hands them in
 //! ([`ConnSchema::set_temporary`]) as the active tab changes.
 //!
+//! The tree's filter finds what is loaded. It loads by itself the tables and routines of the
+//! schemas the tab works among, which nobody may have opened yet, but no other database's and
+//! no table's columns: what it did not look through it says ([`ConnSchema::unsearched`]).
+//!
 //! After the schemas of a SQL Server database comes its Query Store (PLAN-QUERY-STORE.md section
 //! 3): whether it records, a script where one would help, and the ready queries over it.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
+use kvero_core::assist::shape::is_system_schema;
 use kvero_core::config::Connection;
 use kvero_core::driver::{DbError, Engine, Language};
 use kvero_core::query_store::{self, Fix, Preset};
@@ -31,7 +37,7 @@ use kvero_core::schema::{
     TableInfo, TableKind, TriggerInfo,
 };
 use kvero_ui::icons::Icon;
-use kvero_ui::widgets::tree::{Children, Node, Tree};
+use kvero_ui::widgets::tree::{Children, Node, Search, Tree};
 
 mod schemas;
 pub use schemas::{Arrived, CompletionWait, Schemas};
@@ -312,6 +318,17 @@ pub struct ConnSchema {
     /// for. They open again (and the cursor goes back) as their levels arrive.
     reopen: Vec<ItemKey>,
     reselect: Option<ItemKey>,
+    /// The node the cursor goes back to, made again, which the filter shows once it finds
+    /// something under it.
+    back_at: Option<u64>,
+    /// With them the nodes that were opened or folded among what the filter found.
+    returned: Vec<(ItemKey, bool)>,
+    /// A table to show in the tree ([`ConnSchema::show_table`]), until the levels over it are
+    /// here.
+    wanted: Option<(SchemaPath, String)>,
+    /// The table shown last ([`ConnSchema::show_table`]) while what is in it is on its way: it
+    /// comes into sight with the table.
+    opening: Option<u64>,
     /// Requests the reopening asked for, for the caller to send.
     outbox: Vec<SchemaRequest>,
     /// The schema session could not connect: until then nothing is asked by itself (completion
@@ -335,6 +352,24 @@ pub struct ConnSchema {
 
 /// The first wait after the schema session could not connect, and the longest.
 const BACKOFF: (std::time::Duration, std::time::Duration) = (std::time::Duration::from_secs(30), std::time::Duration::from_secs(300));
+
+/// The most schemas of a database a filter loads by itself. Where there are more it looks
+/// through those that were opened and the default one: each costs the server two questions.
+const SEARCHED_SCHEMAS: usize = 50;
+
+/// How many tables, views and routines make a tree without schemas long.
+const LONG_TREE: usize = 12;
+
+/// What the tree has not loaded of the databases and schemas a filter looks through.
+#[derive(Default)]
+struct Unread {
+    /// To be loaded for it.
+    load: Vec<u64>,
+    loading: bool,
+    /// Left out until the user opens them.
+    databases: usize,
+    schemas: usize,
+}
 
 /// A database's detail in the tree, with `current` the database marked so.
 fn database_detail(current: Option<&str>, name: &str) -> &'static str {
@@ -396,6 +431,10 @@ impl ConnSchema {
             session_database: None,
             reopen: Vec::new(),
             reselect: None,
+            back_at: None,
+            returned: Vec::new(),
+            wanted: None,
+            opening: None,
             outbox: Vec::new(),
             held_until: None,
             backoff: std::time::Duration::ZERO,
@@ -483,6 +522,9 @@ impl ConnSchema {
         self.session_database = None;
         self.reopen.clear();
         self.reselect = None;
+        self.back_at = None;
+        self.returned.clear();
+        self.wanted = None;
         self.outbox.clear();
         self.connected();
         self.failed.clear();
@@ -541,6 +583,172 @@ impl ConnSchema {
                 detail.push_str(database_detail(current.as_deref(), name));
             }
         });
+        // The filter looks through the database the tab works in.
+        self.load_for_filter();
+    }
+
+    /// The tree's filter changed: the requests for what it is to look through.
+    pub fn filter_changed(&mut self) -> Vec<SchemaRequest> {
+        // The cursor goes to the best of what it finds now.
+        self.back_at = None;
+        self.load_for_filter();
+        self.take_requests()
+    }
+
+    /// Loads what the filter is to look through and nobody opened yet ([`ConnSchema::unread`]):
+    /// the requests go to the outbox.
+    fn load_for_filter(&mut self) {
+        if !self.tree.filtering() || self.held_back(Instant::now()) {
+            return;
+        }
+        let load = self.unread().load;
+        if load.is_empty() {
+            return;
+        }
+        self.tree.set_loading(&load);
+        for id in load {
+            let more = self.expand(id);
+            self.outbox.extend(more);
+        }
+    }
+
+    /// What of the tree's databases and schemas is not loaded. The schemas of the current
+    /// database, and of those that were opened, load for a filter, if they are not too many;
+    /// where a database is what other servers call a schema (MySQL), so do the databases. The
+    /// server's own schemas (`pg_catalog`) neither load nor count: they are looked through once
+    /// opened.
+    fn unread(&self) -> Unread {
+        let mut unread = Unread::default();
+        self.unread_among(self.tree.roots(), &mut unread);
+        unread
+    }
+
+    fn unread_among(&self, nodes: &[Node], unread: &mut Unread) {
+        let engine = self.cache.engine();
+        let named = |n: &Node| match self.items.get(&n.id)? {
+            Item::Database(name) => Some((true, name.clone())),
+            Item::Schema { name, .. } => Some((false, name.clone())),
+            _ => None,
+        };
+        let own = |database: bool, name: &str| (!database || engine.databases_are_schemas()) && is_system_schema(engine, name);
+        let groups: Vec<(&Node, bool, String)> =
+            nodes.iter().filter_map(|n| named(n).map(|(db, name)| (n, db, name))).filter(|(_, db, name)| !own(*db, name)).collect();
+        // All of Azure Monitor Logs' groups come with one answer.
+        let few = groups.len() <= SEARCHED_SCHEMAS || engine == Engine::AzureLogs;
+        for (n, database, name) in groups {
+            let at_hand = if database { self.current_database() } else { engine.default_schema() };
+            let loads = at_hand.is_some_and(|a| a.eq_ignore_ascii_case(&name)) || (few && (!database || engine.databases_are_schemas()));
+            match &n.children {
+                Children::Loaded(kids) => {
+                    if database && engine.has_schemas() {
+                        self.unread_among(kids, unread);
+                    }
+                }
+                Children::Loading => unread.loading = true,
+                Children::Unloaded if loads => unread.load.push(n.id),
+                _ if database => unread.databases += 1,
+                _ => unread.schemas += 1,
+            }
+        }
+    }
+
+    /// What the filter could not look through, a line each, and whether some of it is on its
+    /// way. Nothing without a filter.
+    pub fn unsearched(&self) -> (Vec<String>, bool) {
+        if !self.tree.filtering() {
+            return (Vec::new(), false);
+        }
+        let unread = self.unread();
+        let count = |n: usize, what: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {what}")),
+            n => Some(format!("{n} {what}s")),
+        };
+        let left: Vec<String> = [count(unread.databases, "database"), count(unread.schemas, "schema")].into_iter().flatten().collect();
+        let mut lines = Vec::new();
+        if !left.is_empty() {
+            lines.push(format!("Not searched: {} not opened", left.join(", ")));
+        }
+        if self.tree.parts_unread() {
+            lines.push("Columns: only of tables you opened".to_string());
+        }
+        (lines, unread.loading)
+    }
+
+    /// Whether the tree is long: it has databases or schemas to open, or a good many objects.
+    pub fn is_long(&self) -> bool {
+        let engine = self.cache.engine();
+        let kids = |n: &Node| if let Children::Loaded(k) = &n.children { k.len() } else { 0 };
+        engine.has_databases() || engine.has_schemas() || self.tree.roots().iter().map(kids).sum::<usize>() > LONG_TREE
+    }
+
+    /// Puts the tree's cursor on `table` of `path` and brings it in sight: the nodes over it
+    /// open, it opens to its columns, which come into sight with it, and a filter that hides it is
+    /// emptied. The levels over it that are not loaded are asked for, and the cursor goes there
+    /// once they came, unless there is no such table.
+    /// Without a schema in `path` it is the engine's default one, and in Azure Monitor Logs the
+    /// first group with the table. The requests to send.
+    pub fn show_table(&mut self, path: &SchemaPath, table: &str) -> Vec<SchemaRequest> {
+        self.wanted = Some((path.clone(), table.to_string()));
+        if !matches!(self.tree.top(), Children::Loading | Children::Loaded(_)) {
+            let roots = self.load_roots();
+            self.outbox.extend(roots);
+        }
+        self.show_wanted();
+        self.take_requests()
+    }
+
+    /// Goes on towards the table wanted, as far as the tree is loaded.
+    fn show_wanted(&mut self) {
+        let Some((path, table)) = self.wanted.clone() else { return };
+        let Children::Loaded(roots) = self.tree.top() else { return };
+        let engine = self.cache.engine();
+        let schema = path.schema.as_deref().or(engine.default_schema());
+        // The nodes it may be under, level by level: the first that has it, else those to load.
+        let mut level: Vec<&Node> = roots.iter().collect();
+        let (mut load, mut loading) = (Vec::new(), false);
+        while !level.is_empty() {
+            let mut below = Vec::new();
+            for n in level {
+                let over = match self.items.get(&n.id) {
+                    Some(Item::Table { info, .. }) if info.name == table => {
+                        let id = n.id;
+                        self.wanted = None;
+                        self.tree.show(id);
+                        if self.tree.expand(id).is_some() {
+                            let more = self.expand(id);
+                            self.outbox.extend(more);
+                        }
+                        self.opening = Some(id);
+                        self.tree.show_under(id);
+                        return;
+                    }
+                    Some(Item::Database(d)) => self.db_key(d) == path.database,
+                    Some(Item::Schema { name, .. }) => schema.is_none_or(|s| s == name),
+                    Some(Item::Kind { .. }) => true,
+                    _ => false,
+                };
+                match &n.children {
+                    Children::Loaded(kids) if over => below.extend(kids),
+                    Children::Unloaded | Children::Failed(_) if over => load.push(n.id),
+                    Children::Loading if over => loading = true,
+                    _ => {}
+                }
+            }
+            level = below;
+        }
+        if load.is_empty() {
+            // Nothing more to come: there is no such table.
+            if !loading {
+                self.wanted = None;
+            }
+            return;
+        }
+        self.tree.set_loading(&load);
+        for id in load {
+            let more = self.expand(id);
+            self.outbox.extend(more);
+        }
     }
 
     /// Requests made by reopening nodes after F5, to be sent.
@@ -724,7 +932,9 @@ impl ConnSchema {
         let mut open = Vec::new();
         self.expanded_keys(self.tree.roots(), &mut open);
         self.reopen = open;
-        self.reselect = self.tree.selected().and_then(|id| self.items.get(&id)).map(ItemKey::of);
+        let turned = self.tree.take_turned();
+        self.returned = turned.into_iter().filter_map(|(id, open)| Some((ItemKey::of(self.items.get(&id)?), open))).collect();
+        self.reselect = self.tree.selected().or(self.back_at.take()).and_then(|id| self.items.get(&id)).map(ItemKey::of);
         self.cache.clear();
         self.items.clear();
         self.waiting.clear();
@@ -740,18 +950,18 @@ impl ConnSchema {
             // Azure Monitor Logs' table groups take the schema level (PLAN-APPINSIGHTS section 6).
             Item::Schema { name, .. } => Node::lazy(id, name, if self.cache.engine() == Engine::AzureLogs { "group" } else { "schema" }),
             Item::Kind { kind, .. } => Node::heading(id, kind.label(), kind.icon(), Vec::new()),
-            Item::Table { info, .. } => Node::lazy(id, &info.name, &table_detail(info)).activating().with_icon(Kind::of(info).icon()),
+            Item::Table { info, .. } => Node::lazy(id, &info.name, &table_detail(info)).activating().with_icon(Kind::of(info).icon()).searched(Search::Whole),
             Item::Routine { info, .. } => Node::leaf(id, &info.name, "").activating().with_icon(Kind::of_routine(info).icon()),
             // A column's detail is its type; a primary key shows as the key icon.
             Item::Column { info, .. } => Node::leaf(id, &info.name, &info.type_name).with_icon_slot((info.key == KeyKind::Primary).then_some(Icon::Key)),
             Item::Index { info, .. } => Node::leaf(id, &info.name, &index_detail(info)).with_icon(Icon::Index),
             Item::Trigger { info, .. } => Node::leaf(id, &info.name, &info.fires).with_icon(Icon::Trigger),
-            Item::Note { text, .. } => Node::leaf(id, text, ""),
+            Item::Note { text, .. } => Node::leaf(id, text, "").searched(Search::Skip),
             Item::TemporaryHeading => Node::heading(id, "Temporary", Icon::Table, Vec::new()),
-            Item::Temporary { table, .. } => Node::branch(id, table, Vec::new()).with_icon(Icon::Table),
+            Item::Temporary { table, .. } => Node::branch(id, table, Vec::new()).with_icon(Icon::Table).searched(Search::Whole),
             Item::QueryStore { .. } => Node::lazy(id, "Query Store", "").with_icon(Icon::Telemetry),
-            Item::StoreState { line, warns: true, .. } => Node::leaf(id, line, "").warning(),
-            Item::StoreState { line, .. } => Node::leaf(id, line, ""),
+            Item::StoreState { line, warns: true, .. } => Node::leaf(id, line, "").warning().searched(Search::Skip),
+            Item::StoreState { line, .. } => Node::leaf(id, line, "").searched(Search::Skip),
             Item::StoreScript { fix, .. } => Node::leaf(id, fix.label, ""),
             Item::StoreWatch { .. } => Node::leaf(id, "Watch who runs what…", ""),
             Item::StorePage { .. } => Node::leaf(id, "Open the page", "page"),
@@ -906,7 +1116,7 @@ impl ConnSchema {
     }
 
     /// Puts what the cache holds under `node` (or at the top). Nodes that were expanded before
-    /// F5 open again, which may ask for their levels.
+    /// F5 open again, which may ask for their levels, and so do a filter and a table wanted.
     fn fill(&mut self, node: Option<u64>) {
         let Some(kids) = self.children(node) else { return };
         // The nodes made, the headings' children among them, for reopening after F5.
@@ -927,21 +1137,44 @@ impl ConnSchema {
                 self.tree.set_roots(kids);
             }
         }
-        if self.reopen.is_empty() && self.reselect.is_none() {
+        self.open_again(ids);
+        self.load_for_filter();
+        if let Some(id) = self.back_at {
+            self.tree.select(id, Instant::now());
+            if self.tree.selected() == Some(id) || self.waiting.is_empty() {
+                self.back_at = None;
+            }
+        }
+        self.show_wanted();
+    }
+
+    /// Of the nodes `ids`, just made, those that were expanded before F5 open again, and the
+    /// cursor goes back to the one it was on.
+    fn open_again(&mut self, ids: Vec<u64>) {
+        if self.reopen.is_empty() && self.reselect.is_none() && self.returned.is_empty() {
             return;
         }
         for id in ids {
             let Some(key) = self.items.get(&id).map(ItemKey::of) else { continue };
-            if self.reselect.as_ref() == Some(&key) {
-                self.reselect = None;
-                self.tree.select(id, std::time::Instant::now());
-            }
+            let mut load = None;
             if let Some(i) = self.reopen.iter().position(|k| *k == key) {
                 self.reopen.remove(i);
-                if self.tree.expand(id).is_some() {
-                    let more = self.expand(id);
-                    self.outbox.extend(more);
+                load = self.tree.unfold(id);
+            }
+            if let Some(i) = self.returned.iter().position(|(k, _)| *k == key) {
+                if self.returned.remove(i).1 {
+                    load = load.or(self.tree.expand(id));
+                } else {
+                    self.tree.collapse(id);
                 }
+            }
+            if load.is_some() {
+                let more = self.expand(id);
+                self.outbox.extend(more);
+            }
+            if self.reselect.as_ref() == Some(&key) {
+                self.reselect = None;
+                self.back_at = Some(id);
             }
         }
     }
@@ -992,6 +1225,8 @@ impl ConnSchema {
                 // still waited for only goes into the cache.
                 Err(e) if self.is_first_for(req, n) => {
                     self.waiting.retain(|(_, m)| *m != n);
+                    // A table wanted is not looked for later on, when the user is elsewhere.
+                    self.wanted = None;
                     match n {
                         Some(id) => self.tree.set_failed(id, &e.message),
                         None => self.tree.set_top(Children::Failed(e.message.clone())),
@@ -1000,6 +1235,9 @@ impl ConnSchema {
                 _ => {
                     if !self.waiting.iter().any(|(_, m)| *m == n) {
                         self.fill(n);
+                        if let Some(id) = self.opening.take_if(|o| n == Some(*o)) {
+                            self.tree.show_under(id);
+                        }
                     }
                 }
             }

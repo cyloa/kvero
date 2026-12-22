@@ -239,3 +239,124 @@ fn commit_and_quit_waits_for_every_commit() {
         }
     }
 }
+
+/// On production the steps around a careful change run without a question, as they change
+/// nothing: `BEGIN`, `SAVEPOINT` and `ROLLBACK`. The change asks, and so does its `COMMIT`.
+#[test]
+fn a_careful_change_on_production_asks_for_the_change_only() {
+    let Some(mut r) = Rig::builder().connections(&sqlite_conn("p", "ERP", "p.sqlite", "env = \"prod\"")).start() else { return };
+    sqlite_file(r.dir.path(), "p.sqlite");
+    r.run_to_end("CREATE TABLE t (x INTEGER)");
+    let without_asking = |r: &mut Rig, sql: &str| {
+        let before = r.tab().run_id();
+        r.run_all(sql);
+        assert!(r.no_modal(), "{sql} asks nothing");
+        r.pump_until("the run to start", move |r| r.tab().run_id() != before);
+        r.wait_run();
+    };
+    let asks = |r: &mut Rig, sql: &str| {
+        r.run_all(sql);
+        assert!(matches!(r.top::<Confirm>(), Some(Confirm::Run { .. })), "{sql} asks");
+        r.key(NamedKey::Escape, NONE);
+    };
+    without_asking(&mut r, "BEGIN;");
+    r.pump_until("the transaction", |a| a.tabs()[0].tx() == TxState::Open);
+    without_asking(&mut r, "SAVEPOINT before_fix");
+    asks(&mut r, "INSERT INTO t VALUES (1)");
+    asks(&mut r, "ROLLBACK; DELETE FROM t WHERE x = 1");
+    asks(&mut r, "RELEASE before_fix");
+    asks(&mut r, "COMMIT");
+    without_asking(&mut r, "ROLLBACK TO before_fix;\nROLLBACK;");
+    r.pump_until("the end of it", |a| a.tabs()[0].tx() == TxState::Idle);
+}
+
+/// MySQL and MariaDB commit the open transaction when another begins, so there a `BEGIN` asks
+/// while one is open, and the card says why; a `ROLLBACK` still does not. While a run that may
+/// have opened one goes on, `BEGIN` asks as well.
+#[test]
+fn a_begin_that_commits_asks_on_production() {
+    let conn = "[[connection]]\nid = \"my\"\nname = \"ERP\"\nenv = \"prod\"\nengine = \"mysql\"\nhost = \"db\"\nuser = \"u\"\n";
+    let Some(mut r) = Rig::builder().connections(conn).scripted() else { return };
+    let tab = r.tab_id();
+    r.run_all("START TRANSACTION");
+    assert!(r.no_modal(), "none is open");
+    let run = r.start(tab);
+    run.tx(&mut r, TxState::Open);
+    run.done(&mut r);
+    r.run_all("BEGIN");
+    let card = r.safety_card();
+    let why = card.hint.clone().unwrap_or_default();
+    assert!(why.contains("A transaction is open") && why.contains("commits it when another begins"), "{why}");
+    r.key(NamedKey::Escape, NONE);
+    r.run_all("COMMIT");
+    assert_eq!(r.safety_card().hint, None, "nothing to explain");
+    r.key(NamedKey::Escape, NONE);
+    r.run_all("ROLLBACK");
+    assert!(r.no_modal());
+    assert_eq!(r.sent_runs(tab), ["START TRANSACTION", "ROLLBACK"]);
+}
+
+/// A click on "transaction open" in the status bar opens a menu with Commit and Roll back,
+/// which run as the user's own statements do; a failed transaction can only be rolled back.
+#[test]
+fn the_status_bar_ends_the_transaction() {
+    let Some(mut r) = Rig::builder().connections(&sqlite_conn("a", "A", "a.sqlite", "")).start() else { return };
+    sqlite_file(r.dir.path(), "a.sqlite");
+    let click = |r: &mut Rig, text: &str| {
+        let at = r.status_rect(text).unwrap_or_else(|| panic!("{text:?} shows: {:?}", r.status()));
+        r.click(at.x + at.w / 2, at.y + at.h / 2, MouseButton::Left);
+        at
+    };
+    let rows = |r: &mut Rig| {
+        r.run_to_end("SELECT x FROM t");
+        r.tab().results()[0].set.rows()
+    };
+    r.run_to_end("CREATE TABLE t (x INTEGER)");
+    for (choice, left) in [("Roll back", 0), ("Commit", 1)] {
+        r.run_to_end("BEGIN; INSERT INTO t VALUES (1)");
+        r.pump_until("the transaction", |a| a.tab().tx() == TxState::Open);
+        let at = r.status_rect("transaction open").expect("it shows");
+        assert_eq!(r.rest_on(at.x + at.w / 2, at.y + at.h / 2).as_deref(), Some("Commit or roll back"));
+        let at = click(&mut r, "transaction open");
+        let menu = r.menu_rect().expect("the menu");
+        assert!(menu.bottom() <= at.y, "over the segment: {menu:?} {at:?}");
+        assert_eq!(r.menu_entries().iter().map(|it| (it.label.as_str(), it.enabled)).collect::<Vec<_>>(), [("Commit", true), ("Roll back", true)]);
+        let text = r.tab().editor().text();
+        r.menu_pick(choice);
+        r.pump_until("its end", |a| a.tab().tx() == TxState::Idle && !a.tab().busy());
+        assert!(r.status_rect("transaction open").is_none());
+        assert_eq!(r.tab().editor().text(), text, "the editor's text is not touched");
+        assert_eq!(rows(&mut r), left, "{choice}");
+    }
+
+    let Some(mut r) = Rig::builder().connections(&sqlite("p", "P").replace("engine", "env = \"prod\"\nengine")).scripted() else { return };
+    let tab = r.tab_id();
+    r.tab_event(tab, TabEvent::Transaction(TxState::Open));
+    click(&mut r, "transaction open");
+    r.menu_pick("Commit");
+    assert!(matches!(r.top::<Confirm>(), Some(Confirm::Run { .. })), "COMMIT asks on production");
+    assert!(r.sent_runs(tab).is_empty());
+    r.key(NamedKey::Escape, NONE);
+    r.tab_event(tab, TabEvent::Transaction(TxState::Failed));
+    click(&mut r, "transaction failed: ROLLBACK");
+    let commit = &r.menu_entries()[0];
+    assert_eq!((commit.enabled, commit.why.as_str()), (false, "It failed: it can only be rolled back"));
+    r.menu_pick("Roll back");
+    assert!(r.no_modal(), "ROLLBACK does not");
+    assert_eq!(r.sent_runs(tab), ["ROLLBACK"]);
+}
+
+/// While a query runs in the transaction neither can go: the menu says so.
+#[test]
+fn a_running_query_holds_the_transaction() {
+    let Some(mut r) = Rig::builder().connections(&sqlite("a", "A")).scripted() else { return };
+    let tab = r.tab_id();
+    r.run_all("SELECT 1 AS one");
+    let run = r.start(tab);
+    run.started(&mut r);
+    run.tx(&mut r, TxState::Open);
+    let at = r.status_rect("transaction open").expect("it shows");
+    r.click(at.x + 4, at.y + at.h / 2, MouseButton::Left);
+    let items = r.menu_entries();
+    assert!(items.iter().all(|it| !it.enabled && it.why == "A query is running"), "{items:?}");
+}

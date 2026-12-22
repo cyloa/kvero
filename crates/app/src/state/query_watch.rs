@@ -8,7 +8,6 @@ use std::time::Instant;
 use kvero_core::driver::{Engine, ErrorCode};
 use kvero_core::query_store::{Server, explain_refusal, watch as watched};
 use kvero_engine::{Command, LOCAL_CONNECTION_ID, TabId, WatchEnd, WatchEvent, WatchId, WatchRequest, Watched};
-use kvero_ui::canvas::Rect;
 use kvero_ui::widgets::dialog::Body;
 use kvero_ui::widgets::form::Form;
 use kvero_ui::widgets::form_dialog::FormDialog;
@@ -236,8 +235,7 @@ impl AppState {
         if self.watch.running.is_none() {
             entries.insert(0, item("Read the whole message…", "", MenuCmd::WatchReason));
         }
-        let segment = self.status.segments.iter().position(|s| s.action == Some(StatusCmd::Watch)).and_then(|i| self.status.rect(i));
-        let at = segment.filter(|r| r.w > 0).unwrap_or_else(|| Rect::new(0, self.panes.layout.status.y, 0, 0));
+        let at = self.status_menu_at(StatusCmd::Watch);
         let gap = (2.0 * self.scale).round() as i32;
         self.menu = Some(Menu::with_flip(scoped(entries, |_| Scope::Window), (at.x, at.bottom()), (at.right(), at.y - gap)));
     }

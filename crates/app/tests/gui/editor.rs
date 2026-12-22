@@ -65,7 +65,7 @@ fn status_bar_name_opens_the_switcher() {
 }
 
 /// B32: a segment of the status bar does what it stands for, and nothing else does. A click on
-/// another segment at the left of the bar ("transaction failed: ROLLBACK") opens no switcher;
+/// another segment at the left of the bar ("transaction failed: ROLLBACK") opens its own menu;
 /// a notice that names MCP requests is not the MCP badge, and only the badge opens the card.
 #[test]
 fn status_segments_do_only_what_they_stand_for() {
@@ -82,6 +82,8 @@ fn status_segments_do_only_what_they_stand_for() {
     assert!(x < r.layout().status.w / 3, "in the left third, where any click used to open the switcher");
     r.click(x, y, MouseButton::Left);
     assert!(r.no_modal(), "the failed transaction opens no switcher");
+    assert_eq!(r.menu_entries().len(), 2, "but its menu");
+    r.key(NamedKey::Escape, NONE);
 
     // A notice about MCP requests, with a request waiting: the notice is not the badge.
     r.chord("A", M::CONTROL | M::SHIFT);
@@ -248,4 +250,80 @@ fn a_failed_copy_from_the_editor_shows_in_the_status_bar() {
     r.host.copy_error = None;
     r.chord("c", M::CONTROL);
     assert_eq!(r.host.clipboard.as_deref(), Some("SELECT 1"));
+}
+
+/// With the keyboard in the grid the status bar tells its keys, as it does the chart's. They
+/// give way to a notice, to a narrow window, and to the chart's own.
+#[test]
+fn the_grids_keys_in_the_status_bar() {
+    let hints = ["filters", "opens the row", "the whole value", "every key"];
+    let shown = |r: &Rig| hints.iter().filter(|h| r.status_rect(h).is_some_and(|at| at.w > 0)).count();
+    let with_result = |w: u32| {
+        let mut r = Rig::builder().connections(&sqlite("a", "Orders")).window(w, 700).scripted()?;
+        r.run_all("SELECT 1 AS one");
+        let run = r.start(r.tab_id());
+        run.select(&mut r, "one", &[1, 2, 3]);
+        run.done(&mut r);
+        r.focus(Focus::Editor);
+        assert_eq!(shown(&r), 0, "the editor has the keys");
+        r.focus(Focus::Results);
+        Some(r)
+    };
+    let Some(mut r) = with_result(1400) else { return };
+    assert_eq!(shown(&r), 4, "{:?}", r.status());
+    // A notice takes their place, until it goes.
+    r.chord("=", M::CONTROL);
+    assert!(r.notice().is_some());
+    assert_eq!(shown(&r), 0);
+    r.pass(Duration::from_secs(60));
+    let now = r.now();
+    r.wake(now);
+    r.draw();
+    assert_eq!((r.notice(), shown(&r)), (None, 4));
+    // With the filter open a space is typed there, and opens no row.
+    r.type_text("2");
+    r.draw();
+    let shows = |r: &Rig, h: &str| r.status_rect(h).is_some_and(|at| at.w > 0);
+    assert!(shows(&r, "clears the filter") && !shows(&r, "opens the row") && !shows(&r, "filters"), "{:?}", r.status());
+    r.key(NamedKey::Escape, NONE);
+    assert_eq!(shown(&r), 4, "{:?}", r.status());
+    // The chart has its own.
+    r.key(NamedKey::F4, NONE);
+    assert_eq!(shown(&r), 0, "{:?}", r.status());
+
+    // Narrower they go, the last first, and all the others stay.
+    let mut seen = Vec::new();
+    for w in [1400, 700, 600, 500, 400] {
+        let Some(r) = with_result(w) else { return };
+        for text in ["Orders", "3 rows"] {
+            assert!(r.status_rect(text).is_some_and(|at| at.w > 0), "{text} at {w}");
+        }
+        seen.push(shown(&r));
+        assert!(hints[..shown(&r)].iter().all(|h| r.status_rect(h).is_some_and(|at| at.w > 0)), "the last first, at {w}");
+    }
+    assert!(seen.is_sorted_by(|a, b| a >= b) && seen[4] < 2, "{seen:?}");
+}
+
+/// The empty editor's keys end with the one that leads to all the others.
+#[test]
+fn the_empty_editor_ends_with_f1() {
+    // Where the last text of the empty editor is drawn, F1's line is: a window with room for
+    // one line less does not draw it.
+    let Some(mut r) = Rig::builder().connections(&sqlite("a", "Orders")).scripted() else { return };
+    r.draw();
+    let e = r.layout().editor;
+    let lines = |r: &Rig| {
+        // The rows of pixels of the keys' column that hold anything but the background.
+        let bg = r.theme().bg;
+        let inked = |y: i32| (e.x + 60..e.x + 208).any(|x| r.buf[(y * r.w as i32 + x) as usize] & 0xff_ff_ff != bg & 0xff_ff_ff);
+        let mut n = 0;
+        let mut was = false;
+        for y in e.y + 100..e.bottom() {
+            let now = inked(y);
+            n += usize::from(now && !was);
+            was = now;
+        }
+        n
+    };
+    assert_eq!(lines(&r), 8, "seven keys and F1");
 }

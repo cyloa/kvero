@@ -123,7 +123,7 @@ impl<'a, F: Copy + Into<Field>> Fields<'a, F> {
         let text = self.string(field)?;
         let range = TimeRange::parse(&text);
         if range.is_none() {
-            self.wrong(field, format!("\"{text}\" is not a time range: a duration such as P1D, PT30M or PT1H30M, or \"query\""), None);
+            self.wrong(field, "not a time range: a duration such as P1D, PT30M or PT1H30M, or \"query\"".to_string(), None);
         }
         range
     }
@@ -223,7 +223,7 @@ impl<'a, F: Copy + Into<Field>> Fields<'a, F> {
     fn parse_keyword<K: Keyword>(&mut self, field: F, word: &str) -> Option<K> {
         let parsed = K::parse(word);
         if parsed.is_none() {
-            self.wrong(field, format!("\"{word}\" is not one of {}", one_of::<K>()), None);
+            self.wrong(field, format!("not one of {}", one_of::<K>()), None);
         }
         parsed
     }

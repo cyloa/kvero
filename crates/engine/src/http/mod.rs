@@ -401,7 +401,9 @@ async fn read(answer: hyper::Response<hyper::body::Incoming>, limit: usize, host
 /// A failed TLS handshake with `host`: a certificate that was not accepted says so.
 fn tls_error(host: &str, e: &std::io::Error) -> DbError {
     match e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
-        Some(rustls::Error::InvalidCertificate(_)) => DbError::new(Stage::Tls, format!("the certificate of {host} was not accepted: {e}")),
+        Some(rustls::Error::InvalidCertificate(_)) => {
+            DbError::new(Stage::Tls, format!("the certificate of {host} was not accepted: {e}")).with_obstacle(crate::tls::certificate_problem(e))
+        }
         _ => DbError::new(Stage::Tls, format!("the TLS handshake with {host} failed: {e}")),
     }
 }

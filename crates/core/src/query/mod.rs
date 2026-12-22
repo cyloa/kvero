@@ -11,10 +11,12 @@
 //! Besides this file:
 //!
 //! - `statements`: what a text reads and changes, as the questions around a run ask it: whether
-//!   it only reads ([`is_plain_read`]), the table that names its result ([`first_table`]), what
-//!   the safety question says it runs ([`outline`]), what it leaves in the session and the
-//!   schema ([`changes_session`], [`changes_schema`], [`may_drop_tables`]), and the statements
-//!   of a batch that each made a result ([`statements_if_all_read`]).
+//!   it only reads ([`is_plain_read`]) or only begins a transaction or rolls one back
+//!   ([`begins_or_rolls_back`]), its `DELETE`s and `UPDATE`s without a `WHERE` ([`unfiltered`]),
+//!   the table that names its result ([`first_table`]), what the safety question says it runs
+//!   ([`outline`]), what it leaves in the session and the schema ([`changes_session`],
+//!   [`changes_schema`], [`may_drop_tables`]), and the statements of a batch that each made a
+//!   result ([`statements_if_all_read`]).
 //! - `kept`: what of a tab's text the history holds ([`Kept`]), which the close of an untitled
 //!   tab asks.
 //!
@@ -30,8 +32,11 @@ mod kept;
 pub mod refine;
 mod statements;
 
+pub use crate::sql::Unfiltered;
 pub use kept::Kept;
-pub use statements::{Outline, changes_schema, changes_session, first_table, is_plain_read, may_drop_tables, outline, statements_if_all_read};
+pub use statements::{
+    Outline, begins_or_rolls_back, changes_schema, changes_session, first_table, is_plain_read, may_drop_tables, outline, statements_if_all_read, unfiltered,
+};
 
 /// What "run all" (or a selection) runs, in order: SQL's statements, or for SQL Server what
 /// lies between `GO` lines ([`sql::batches`]); KQL's blocks, each sent whole, the server taking

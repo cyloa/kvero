@@ -467,6 +467,11 @@ async fn before_refuses_what_it_cannot_run() {
         said(before(&ctx, &connection(None, Some("jump")), &mut |_| {}).await),
         script_err("SSH profile \"jump\" names the script \"gone\", which connections.toml does not have; the connection waits until it is added")
     );
+    // A command in the place of the name may hold a password.
+    assert_eq!(
+        said(before(&ctx, &connection(Some("/opt/vpn/up.sh --password hunter2"), None), &mut |_| {}).await),
+        script_err("connection \"Shop\" names a script that connections.toml does not have; the connection waits until it is added")
+    );
     let mut file = connection(Some("fails"), None);
     (file.engine, file.database) = (Engine::Sqlite, Some("/tmp/x.db".into()));
     assert_eq!(said(before(&ctx, &file, &mut |_| {}).await), script_err("SQLite has no network step to run a script before; leave before out"));

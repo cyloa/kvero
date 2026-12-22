@@ -13,7 +13,7 @@ use kvero_core::driver::MessageLevel;
 use kvero_core::result::{ResultSet, ResultState};
 use kvero_engine::{RunEvent, RunId, TabState};
 
-use super::{QueryTab, ResultAt, error_message, script_output};
+use super::{QueryTab, ResultAt, advice, error_message, script_output};
 use crate::fmt::thousands;
 use crate::results::ResultKey;
 use crate::results::chart::shifted::Shift;
@@ -132,6 +132,7 @@ impl QueryTab {
                 let end = if let Some(e) = &summary.error {
                     out.messages.push(MessageLevel::Error, format!("{label} failed:"));
                     out.messages.push_line(error_message(e, &c.sql, engine));
+                    out.messages.extend(advice(e, &self.connection));
                     out.messages.extend(script_output(e));
                     CompareEnd { text: format!("{label} failed: the messages say why"), error: true }
                 } else if summary.cancelled {

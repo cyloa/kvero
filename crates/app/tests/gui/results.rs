@@ -155,7 +155,7 @@ fn results_carry_their_own_sql() {
     let Some(mut r) = Rig::builder().connections(&sqlite_conn("a", "A", "a.sqlite", "")).scripted() else { return };
     let rec = r.rec.clone();
     let tab = r.tabs()[0].id();
-    r.editor_mut(0).set_text("DELETE FROM t");
+    r.editor_mut(0).set_text("DELETE FROM t WHERE n = 1");
     r.key(NamedKey::Enter, M::CONTROL | M::SHIFT);
     r.event(Event::RunRefused { tab, run: last_run(&rec, tab), why: Refusal::Busy });
     r.editor_mut(0).set_text("SELECT n FROM t");
@@ -164,7 +164,7 @@ fn results_carry_their_own_sql() {
     assert_eq!(r.tab().results()[0].sql, "SELECT n FROM t");
 
     // Sent to the old session, then the connection switched: it never starts.
-    r.editor_mut(0).set_text("DELETE FROM t");
+    r.editor_mut(0).set_text("DELETE FROM t WHERE n = 1");
     r.key(NamedKey::Enter, M::CONTROL | M::SHIFT);
     r.chord("p", M::CONTROL);
     r.type_text("local");
@@ -243,7 +243,7 @@ fn batch_results_know_their_statement() {
     assert_eq!((t.results()[0].name.as_str(), t.results()[1].name.as_str()), ("a", "b"));
     assert_eq!(t.results()[1].rerun.as_deref(), Some("SELECT * FROM b"));
     // With a write in the batch, the second result keeps the batch and cannot be pinned.
-    let batch = "UPDATE c SET x = 1; SELECT * FROM a; SELECT * FROM b";
+    let batch = "UPDATE c SET x = 1 WHERE y = 2; SELECT * FROM a; SELECT * FROM b";
     r.editor_mut(0).set_text(batch);
     r.key(NamedKey::Enter, M::CONTROL | M::SHIFT);
     let run = last_run(&rec, tab);
@@ -539,6 +539,69 @@ fn viewer_sort_filter_and_copies() {
     assert!(!r.viewer_open());
 }
 
+/// Ctrl+F in the results opens their filter, empty and with the keyboard, as typing opens it;
+/// again, what is typed there is selected. Esc closes it, and leaving it empty does too. The
+/// editor's Ctrl+F is the find bar still, over a chart it is the filter typing opens there, and
+/// in the messages there is nothing to filter.
+#[test]
+fn ctrl_f_in_the_results_opens_the_filter() {
+    let Some(mut r) = Rig::builder().start() else { return };
+    r.run_to_end("SELECT 'a b' AS name, 1 AS n UNION ALL SELECT 'ab', 2 UNION ALL SELECT 'c', 3");
+    r.focus(Focus::Results);
+    let filter = |r: &Rig| r.tab().current_result().unwrap().filter_text();
+    let shown = |r: &Rig| r.layout().filter.h > 0;
+    assert!(!shown(&r));
+    r.chord("f", M::CONTROL);
+    assert!(shown(&r) && r.find_bar().is_none());
+    assert_eq!(r.focused(), Focus::Results);
+    r.snap("ctrl-f-filter");
+    // Every row stays while it is empty, and a space is text here, no key of the grid's.
+    assert_eq!(r.tab().current_result().unwrap().shown_rows(), 3);
+    r.key(NamedKey::Space, NONE);
+    r.pass(Duration::from_secs(1));
+    r.pump_now();
+    assert_eq!(filter(&r), " ");
+    // Again: the text is selected, so what is typed takes its place.
+    r.chord("f", M::CONTROL);
+    r.type_text("c");
+    assert_eq!(filter(&r), "c");
+    r.key(NamedKey::Escape, NONE);
+    assert!(!shown(&r) && filter(&r).is_empty());
+
+    // Opened and closed with nothing typed; the grid has the keys again.
+    r.chord("f", M::CONTROL);
+    r.key(NamedKey::Escape, NONE);
+    assert!(!shown(&r));
+    // Opened, then left for the editor; there Ctrl+F finds.
+    r.chord("f", M::CONTROL);
+    r.focus(Focus::Editor);
+    assert!(!shown(&r), "an empty filter goes with the keyboard");
+    r.focus(Focus::Results);
+    assert!(!shown(&r));
+    r.focus(Focus::Editor);
+    r.chord("f", M::CONTROL);
+    assert!(r.find_bar().is_some() && !shown(&r));
+    r.key(NamedKey::Escape, NONE);
+
+    // Over a chart it is the same filter.
+    r.focus(Focus::Results);
+    r.key(NamedKey::F4, NONE);
+    r.chord("f", M::CONTROL);
+    assert!(shown(&r));
+    r.type_text("ab");
+    assert_eq!(filter(&r), "ab");
+    r.key(NamedKey::Escape, NONE);
+    r.key(NamedKey::Escape, NONE);
+    assert!(!shown(&r), "{:?}", filter(&r));
+
+    // The messages have none.
+    r.run_all("SELECT nothing_here");
+    r.pump_until("the error", |r| r.tab().view() == View::Messages && !r.tab().busy());
+    r.focus(Focus::Results);
+    r.chord("f", M::CONTROL);
+    assert!(!shown(&r) && r.find_bar().is_none() && r.no_modal());
+}
+
 /// Sorting or filtering a paused result says so and offers to load the rest; then it is done.
 #[test]
 fn sort_and_filter_on_a_paused_result() {
@@ -557,7 +620,9 @@ fn sort_and_filter_on_a_paused_result() {
     // Typing a filter asks too; loading the rest then filters.
     r.type_text("9");
     assert!(r.top::<Confirm>().is_some());
-    r.confirm_with("Load the rest");
+    // The question starts on what was asked for: Enter loads.
+    assert_eq!(r.confirm_dialog().focused_button(), Some("Load the rest"));
+    r.key(NamedKey::Enter, NONE);
     r.pump_until("all rows", |a| a.tabs()[0].results()[0].set.state() == ResultState::Complete);
     r.pump_now();
     let res = r.tab().current_result().unwrap();

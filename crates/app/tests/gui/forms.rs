@@ -14,7 +14,7 @@ fn form_switcher_batch_and_error() {
     let file = sqlite_file(r.dir.path(), "shop.sqlite");
     assert_eq!(r.tab().connection().name, "Local", "no connections: the first tab is Local");
 
-    // Ctrl+N belongs to the connection list.
+    // Ctrl+N works from the connection list as from anywhere.
     r.focus(Focus::Sidebar);
     r.chord("n", M::CONTROL);
     assert!(r.top::<ConnForm>().is_some());
@@ -776,8 +776,9 @@ fn the_content_does_not_scroll_under_an_open_choice() {
 
 /// Images of the dialogs and forms for a person to look at, in the themes and at twice the
 /// scale, written where `snapshots::snapshots` writes its own (`$KVERO_SNAPSHOT_DIR`): the
-/// connection form after a failed test, the script form over it, the confirmation of a write on production, the pin
-/// form, the export dialog, the path prompt, a plain confirmation, the request card, and the
+/// connection form with the environment its name sets and after a failed test, the script form
+/// over it, the confirmation of a write on production and of an `UPDATE` without a `WHERE`, the
+/// pin form, the export dialog, the path prompt, a plain confirmation, the request card, and the
 /// engine's questions. Ignored, as that one is.
 #[test]
 #[ignore = "writes snapshot images to look at; see the header of main.rs"]
@@ -801,9 +802,26 @@ fn dialog_snapshots() {
         r.window_focus_at(true, Instant::now() - Duration::from_secs(5));
         s(&mut r, "d28b-confirm-write-armed");
         r.key(NamedKey::Escape, NONE);
+        // Without a WHERE, in a batch, here and off production.
+        let batch = "INSERT INTO log (what) VALUES ('fix');\nUPDATE orders\n   SET paid = 1;\nSELECT count(*) FROM orders";
+        r.run_all(batch);
+        s(&mut r, "d28c-no-where-prod");
+        r.key(NamedKey::Escape, NONE);
+        r.switch_to("shop-pg");
+        r.run_all(batch);
+        s(&mut r, "d28d-no-where-dev");
+        r.key(NamedKey::Escape, NONE);
+        r.switch_to("ACME ERP prod");
 
-        // The connection form, with a test that failed at its stage.
+        // The connection form, its environment set by the name, and with a test that failed at
+        // its stage.
         r.focus(Focus::Sidebar);
+        r.chord("n", M::CONTROL);
+        r.key(NamedKey::Tab, NONE);
+        r.key(NamedKey::Tab, NONE);
+        r.type_text("ACME CRM prod");
+        s(&mut r, "d07b-conn-form-environment");
+        r.key(NamedKey::Escape, NONE);
         r.chord("n", M::CONTROL);
         r.key(NamedKey::Tab, NONE); // environment
         for _ in 0..3 {

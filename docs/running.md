@@ -15,12 +15,16 @@ cargo build --release -p kvero
 `<connection>` can be a connection's `name` or `id` from `connections.toml`, or `local`.
 
 `--exec` writes result sets as TSV to stdout (`NULL` for SQL NULLs, backslash-escaped special
-characters, and a blank line between result sets) and prints messages and errors to stderr.
+characters, and a blank line between result sets) and prints messages and errors to stderr (after a
+failed connect also what to check).
 
 Exit codes:
 - `0`: query succeeded
 - `1`: connection or server error
 - `2`: usage or configuration error
+
+`--exec` runs the SQL as given: it does not ask before a write on a `prod` connection or before a
+`DELETE` or `UPDATE` without a `WHERE`, as the window does.
 
 Interactive prompts (passwords, SSH passphrases, pasted Entra ID tokens, unknown SSH host keys,
 legacy TLS confirmation, and unapproved pre-connect scripts) are asked on the terminal. Without a

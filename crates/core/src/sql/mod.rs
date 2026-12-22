@@ -29,7 +29,9 @@ mod redact;
 mod refine;
 mod script;
 mod split;
+mod transaction;
 mod tsql;
+mod unfiltered;
 
 pub(crate) use classify::{changes_schema, changes_session, first_table, may_drop_tables, named_tables, statements_if_all_read};
 pub(crate) use code::Code;
@@ -52,6 +54,9 @@ pub use refine::{Filtered, Refusal as FilterRefusal, add_filter};
 pub use script::{Command, Piece, PieceKind, Role, Script, Splitter, Stmt};
 pub(crate) use split::batches_of;
 pub use split::{Batch, batches, run_at, split, statement_at};
+pub use transaction::begins_or_rolls_back;
+pub use unfiltered::Unfiltered;
+pub(crate) use unfiltered::unfiltered;
 
 #[cfg(test)]
 mod fuzz {
@@ -183,6 +188,14 @@ mod fuzz {
         "OPENROWSET(",
         "RECEIVE ",
         "create or alter proc ",
+        "delete ",
+        " from t",
+        "update t set a = 1",
+        " where ",
+        "do $$",
+        "COPY (",
+        "ANALYZE FORMAT ",
+        "SET STATEMENT ",
     ];
 
     fn random_text(rng: &mut Rng) -> String {
@@ -287,6 +300,8 @@ mod fuzz {
                 // lies in the text.
                 let e = d.engine();
                 let _ = (query::first_table(e, &text), query::changes_session(e, &text), query::changes_schema(e, &text), query::may_drop_tables(e, &text));
+                let _ = query::begins_or_rolls_back(e, &text, true);
+                assert!(query::unfiltered(e, &text).iter().all(|u| text.get(u.range.clone()).is_some()), "{d:?} round {round}: {text:?}");
                 let outline = query::outline(e, &text);
                 assert!(outline.ranges.iter().all(|r| text.get(r.clone()).is_some()), "{d:?} round {round}: {text:?}");
                 if let Some(ranges) = query::statements_if_all_read(e, &text) {

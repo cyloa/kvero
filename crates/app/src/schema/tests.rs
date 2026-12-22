@@ -414,3 +414,114 @@ fn f5_puts_the_cursor_back_in_its_own_table() {
         assert_eq!(s.tree.selected(), Some(under(&s, table(&s, "sales"), index)), "index: {index}");
     }
 }
+
+/// Answers what `s` asked with `requests`, and what it asks on those answers, until it asks no
+/// more: two schemas and the server's own, each with a table `orders` and one named after it. What
+/// is in a table is asked for only where one is gone to, never for a filter: it fails the test.
+fn answer_all(s: &mut ConnSchema, requests: Vec<SchemaRequest>) -> Vec<SchemaRequest> {
+    let asked = answer_all_into_tables(s, requests);
+    assert!(!asked.iter().any(in_a_table), "the filter asks for {asked:?}");
+    asked
+}
+
+/// Whether `r` asks for what is in a table.
+fn in_a_table(r: &SchemaRequest) -> bool {
+    matches!(r, SchemaRequest::Columns { .. } | SchemaRequest::TableObjects { .. })
+}
+
+/// As [`answer_all`], a table's own levels among them.
+fn answer_all_into_tables(s: &mut ConnSchema, mut requests: Vec<SchemaRequest>) -> Vec<SchemaRequest> {
+    let mut asked = Vec::new();
+    while !requests.is_empty() {
+        for r in std::mem::take(&mut requests) {
+            let part = match &r {
+                SchemaRequest::Databases => SchemaPart::Databases(vec!["archive".into(), "erp".into()]),
+                SchemaRequest::Schemas { .. } => SchemaPart::Schemas(vec!["dbo".into(), "sales".into(), "sys".into()]),
+                SchemaRequest::Tables { path } => {
+                    let own = format!("{}_log", path.schema.as_deref().unwrap_or("db"));
+                    SchemaPart::Tables(vec![TableInfo::new("orders", TableKind::Table), TableInfo::new(&own, TableKind::Table)])
+                }
+                SchemaRequest::Routines { .. } => SchemaPart::Routines(Vec::new()),
+                SchemaRequest::Columns { .. } => SchemaPart::Columns(Vec::new()),
+                SchemaRequest::TableObjects { .. } => SchemaPart::TableObjects(Default::default()),
+                other => panic!("nothing asks for {other:?}"),
+            };
+            s.apply(&r, &Ok(part));
+            requests.extend(s.take_requests());
+            asked.push(r);
+        }
+    }
+    asked
+}
+
+fn cursor(s: &ConnSchema) -> Option<&str> {
+    s.tree.selected().and_then(|id| s.tree.node(id)).map(|n| n.label.as_str())
+}
+
+/// A table wanted from elsewhere brings the levels over it, one after the other, and then has the
+/// cursor; the other database stays as it is. One that is not there, or whose level failed, is
+/// not looked for any more.
+#[test]
+fn a_wanted_table_brings_its_levels() {
+    let mut s = ConnSchema::new(&conn(Engine::Mssql, Some("erp")));
+    let first = s.show_table(&SchemaPath::new(None, Some("sales")), "sales_log");
+    assert_eq!(first, [SchemaRequest::Databases]);
+    let sales = SchemaPath::new(None, Some("sales"));
+    let (inside, over): (Vec<_>, Vec<_>) = answer_all_into_tables(&mut s, first).into_iter().partition(in_a_table);
+    assert_eq!(
+        over,
+        [
+            SchemaRequest::Databases,
+            SchemaRequest::Schemas { database: None },
+            SchemaRequest::Tables { path: sales.clone() },
+            SchemaRequest::Routines { path: sales.clone() },
+        ]
+    );
+    assert_eq!(cursor(&s), Some("sales_log"));
+    let columns = SchemaRequest::Columns { path: sales.clone(), table: "sales_log".into() };
+    assert!(inside.contains(&columns), "it opens to its columns: {inside:?}");
+    let top = |s: &ConnSchema| s.tree.shown().into_iter().filter(|(depth, _)| *depth < 2).map(|(_, l)| l).collect::<Vec<_>>();
+    assert_eq!(top(&s), ["archive", "erp", "dbo", "sales", "sys", "Query Store"]);
+    // The default schema's, in the other database.
+    let other = SchemaPath::new(Some("archive"), None);
+    let more = s.show_table(&other, "orders");
+    answer_all_into_tables(&mut s, more);
+    assert_eq!((cursor(&s), s.wanted.is_none()), (Some("orders"), true));
+    let id = s.tree.selected().unwrap();
+    assert_eq!(s.insert_text(id, &in_db(None)).as_deref(), Some("archive.dbo.orders"));
+    // Not there.
+    assert_eq!(s.show_table(&sales, "nothing"), []);
+    assert_eq!((s.tree.selected(), s.wanted.is_none()), (Some(id), true));
+    // Its level fails: the schema says why, and a later answer moves no cursor.
+    let dbo = SchemaPath::new(None, Some("dbo"));
+    let more = s.show_table(&dbo, "orders");
+    assert_eq!(more[0], SchemaRequest::Tables { path: dbo });
+    s.apply(&more[0], &Err(DbError::new(Stage::Schema, "permission denied")));
+    assert!(s.wanted.is_none());
+}
+
+/// F5 keeps the filter with what was folded among its finds, and what it looks through loads
+/// again, also a schema nobody opened.
+#[test]
+fn f5_keeps_the_filter() {
+    let mut s = ConnSchema::new(&conn(Engine::Mssql, Some("erp")));
+    let roots = s.load_roots().into_iter().collect();
+    answer_all(&mut s, roots);
+    s.tree.set_filter("orders");
+    let more = s.filter_changed();
+    answer_all(&mut s, more);
+    let label = |s: &ConnSchema, text: &str| s.items.iter().find(|(id, _)| s.tree.node(**id).is_some_and(|n| n.label == text)).map(|(id, _)| *id).unwrap();
+    let dbo = label(&s, "dbo");
+    s.tree.select(dbo, Instant::now());
+    s.tree.collapse(dbo);
+    let before = s.tree.shown();
+    assert_eq!(before.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(), ["erp", "dbo", "sales", "Tables", "orders"]);
+    let again = s.refresh();
+    let again = answer_all(&mut s, again.into_iter().collect());
+    assert_eq!((s.tree.filter(), s.tree.shown()), ("orders", before));
+    assert!(!again.iter().any(|r| matches!(r, SchemaRequest::Schemas { database: Some(_) })), "{again:?}");
+    // Without it, what is over the cursor's row is open and nothing else.
+    s.tree.set_filter("");
+    assert_eq!(cursor(&s), Some("dbo"));
+    assert_eq!(s.tree.shown().iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(), ["archive", "erp", "dbo", "sales", "sys", "Query Store"]);
+}

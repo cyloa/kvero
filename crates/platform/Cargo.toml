@@ -6,6 +6,13 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# The file dialog through a private bus with a portal of the test's own. It has no harness, as
+# the program it tests is started a second time to ask for the dialog (`picker/linux.rs`), and
+# that is this test itself.
+[[test]]
+name = "picker"
+harness = false
+
 [dependencies]
 # Wipes a `Secret`'s memory when it is dropped (`secret.rs`).
 zeroize = "1"
@@ -17,6 +24,11 @@ socket2 = { version = "0.6", features = ["all"] }
 # without it.
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+# The session bus, for the desktop portal's file dialog (`picker/linux`): libdbus, which the
+# keyring store core opens is built on already.
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9"
 
 [dev-dependencies]
 # `skip_under_wine`, for the few tests of what Wine lacks.
@@ -52,8 +64,13 @@ windows-sys = { version = "0.61", features = [
 ] }
 # DirectWrite, for the fonts (`fonts/windows.rs`): its COM interfaces, and implementing the
 # text source its font fallback reads, are in `windows` only. Already in the tree through
-# pageant.
-windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite"] }
+# pageant. The file dialog (`picker/windows.rs`) is COM as well.
+windows = { version = "0.62", features = [
+    "Win32_Graphics_DirectWrite", # the fonts (fonts)
+    "Win32_System_Com", # making the dialog (picker)
+    "Win32_UI_Shell_Common", # the dialog and its kinds of file (picker)
+    "Win32_UI_WindowsAndMessaging", # the timer that sees it is to close (picker)
+] }
 # What `windows`' `#[implement]` macro names by its own crate name; the same crate `windows`
 # builds on.
 windows-core = "0.62"

@@ -23,7 +23,7 @@ fn page(r: &Rig) -> &StorePage {
 }
 
 /// Opens the page of `shop` with Ctrl+Shift+Q, whose store is `status`: its first line.
-fn open_by_key(r: &mut Rig, status: Status) {
+pub(super) fn open_by_key(r: &mut Rig, status: Status) {
     let asked = |r: &Rig| r.schema_requests("ms").iter().filter(|q| matches!(q, SchemaRequest::QueryStore { database: None })).count();
     let before = asked(r);
     r.chord("Q", M::CONTROL | M::SHIFT);
@@ -636,6 +636,28 @@ fn a_restart_keeps_what_the_page_shows_and_asks_once_it_shows() {
     let sent = r.sent_runs(page_tab);
     assert!(sent[0].contains("avg_cpu_time") && sent[0].contains("DATEADD(day, -7, "), "{}", sent[0]);
     assert_eq!(page(&r).waiting(), [PartKind::List, PartKind::History, PartKind::Plans]);
+}
+
+/// The page has no messages: what is wrong in `connections.toml` when only the page is open
+/// waits for the next tab, whose messages have it.
+#[test]
+fn problems_of_the_config_wait_for_the_next_tab() {
+    let Some(mut r) = rig(SHOP) else { return };
+    opened(&mut r);
+    let page_tab = r.tab_id();
+    while r.tabs().len() > 1 {
+        r.chord("1", M::CONTROL);
+        assert_ne!(r.tab_id(), page_tab);
+        r.chord("w", M::CONTROL);
+    }
+    r.rewrite_config(&format!("colour = 1\n{SHOP}"));
+    let line = "connections.toml: file, field \"colour\": unknown entry, ignored";
+    assert!(r.notice().unwrap().starts_with(line), "{:?}", r.notice());
+    r.chord("t", M::CONTROL);
+    assert_ne!(r.tab_id(), page_tab);
+    assert_eq!(r.messages(r.tab_id()), ["connections.toml was read again", line]);
+    r.chord("t", M::CONTROL);
+    assert!(r.messages(r.tab_id()).is_empty(), "once");
 }
 
 /// Where replicas are told apart a plan has a row for each, chosen on its own: the second

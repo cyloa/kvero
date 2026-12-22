@@ -62,8 +62,9 @@ right-click on it.
 
 A resource or database row opens as a connection row does: `Enter` or `Ctrl` with a double click
 in the current tab, `Ctrl+Enter` or a double click in a new tab, or the two buttons under the
-pointer. The row shows its environment's dot and the marks of the tabs that use it. On SQL rows, marks tell what the listing
-knows before a connect; rest the pointer on a mark for what it means:
+pointer. The row shows its environment's dot, filled while a tab has a session on it, and the marks
+of the tabs that use it. On SQL rows, marks tell what the listing knows before a connect; rest the
+pointer on a mark for what it means:
 
 | Mark | Meaning |
 | --- | --- |

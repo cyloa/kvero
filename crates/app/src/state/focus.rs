@@ -26,7 +26,8 @@ pub(super) enum FocusTarget {
     Modal(usize),
     Editor(TabId),
     /// The results of the tab: the grid and the messages keep no focus of their own; the
-    /// filter of result `filter` has the keyboard once something is typed in it.
+    /// filter of result `filter` has the keyboard once something is typed in it, or Ctrl+F
+    /// opened it.
     Results {
         tab: TabId,
         filter: Option<usize>,
@@ -65,7 +66,7 @@ impl AppState {
         match self.focus_in_use() {
             Focus::Editor => FocusTarget::Editor(t.id()),
             Focus::Results => {
-                let filter = t.current_index().ok().filter(|&i| !t.results()[i].filter.is_empty());
+                let filter = t.current_index().ok().filter(|&i| t.results()[i].filter_open());
                 FocusTarget::Results { tab: t.id(), filter }
             }
             Focus::Viewer => FocusTarget::Viewer,
@@ -128,6 +129,8 @@ impl AppState {
                 for (i, r) in t.results_mut().enumerate() {
                     if r.filter.focused() && Some(i) != keep {
                         r.filter.set_focused(host, false);
+                        // Left empty, it goes.
+                        r.filter_asked = false;
                     }
                 }
                 // A filter typed into when the run started is now of the stale result.

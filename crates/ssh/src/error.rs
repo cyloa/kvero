@@ -6,6 +6,7 @@
 //! are passed on as they are.
 
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// The step of a tunnelled connection that failed, in the order they happen.
@@ -215,6 +216,46 @@ pub enum Unreached {
     Target,
 }
 
+/// Why an address could not be reached, as far as it is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// Nothing listens on the port there.
+    Refused,
+    /// No answer came in time, or no way leads there.
+    NoAnswer,
+    /// No address is known for the name.
+    UnknownName,
+}
+
+impl Cause {
+    /// What a TCP connection made here failed with.
+    pub(crate) fn of(kind: io::ErrorKind) -> Option<Cause> {
+        match kind {
+            io::ErrorKind::ConnectionRefused => Some(Cause::Refused),
+            io::ErrorKind::TimedOut | io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable => Some(Cause::NoAnswer),
+            _ => None,
+        }
+    }
+
+    /// What an SSH host, or the system ssh, says of a connection it could not make. The protocol
+    /// has one code for all of them ("connect failed") and the system's words beside it, which
+    /// OpenSSH writes in English whatever the host's language; "did not answer" is this crate's
+    /// own, for an SSH host that was not heard from in time. Other words give none.
+    pub(crate) fn in_words(reason: &str) -> Option<Cause> {
+        let reason = reason.to_ascii_lowercase();
+        let says = |words: &[&str]| words.iter().any(|w| reason.contains(w));
+        if says(&["refused"]) {
+            Some(Cause::Refused)
+        } else if says(&["timed out", "no route to host", "unreachable", "did not answer"]) {
+            Some(Cause::NoAnswer)
+        } else if says(&["name or service not known", "nodename nor servname", "no address associated", "name resolution", "unknown host", "no such host"]) {
+            Some(Cause::UnknownName)
+        } else {
+            None
+        }
+    }
+}
+
 /// A failed SSH connection or tunnel, by stage. `ssh_host` texts read `user@host:port`, with
 /// `via …` for hosts reached through a jump host.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -232,6 +273,7 @@ pub enum SshError {
         reason: String,
         /// The profile whose SSH host it is ([`Unreached::Ssh`]).
         profile: String,
+        cause: Option<Cause>,
     },
 
     #[error("SSH session with {ssh_host}: {reason}")]
@@ -251,7 +293,7 @@ pub enum SshError {
         detail: Option<String>,
     },
 
-    #[error("{}", channel_text(.ssh_host, .target, .reason))]
+    #[error("Channel to {target} through SSH host {ssh_host}: {reason}")]
     Channel {
         ssh_host: String,
         /// `host:port` as seen from the SSH host.
@@ -274,6 +316,17 @@ impl SshError {
         match self {
             SshError::Tcp { profile, .. } => Some(Unreached::Ssh(profile.clone())),
             SshError::Channel { unreached, .. } => unreached.clone(),
+            _ => None,
+        }
+    }
+
+    /// Why the address could not be reached, for a name, a TCP connection or a channel that
+    /// failed for a reason known.
+    pub fn cause(&self) -> Option<Cause> {
+        match self {
+            SshError::Dns { .. } => Some(Cause::UnknownName),
+            SshError::Tcp { cause, .. } => *cause,
+            SshError::Channel { reason, unreached: Some(_), .. } => Cause::in_words(reason),
             _ => None,
         }
     }
@@ -312,17 +365,6 @@ fn auth_text(host: &str, tried: &[String], server: &[String], detail: Option<&st
     s
 }
 
-fn channel_text(host: &str, target: &str, reason: &str) -> String {
-    let mut s = format!("Channel to {target} through SSH host {host}: {reason}");
-    if reason.to_ascii_lowercase().contains("refused") {
-        s.push_str(
-            ". \"Connection refused\" from the SSH host usually means nothing listens on that \
-             port there: check the port, as seen from the SSH host.",
-        );
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,17 +380,28 @@ mod tests {
         assert_eq!(HostKeyError::remove_command("o'neil", Path::new("/home/u/.ssh/known_hosts")), "ssh-keygen -R 'o'\\''neil' -f /home/u/.ssh/known_hosts");
     }
 
+    /// A channel the SSH host could not connect says so in the host's words alone, and why, so
+    /// that the app says what to check: OpenSSH's texts for a port nothing listens on, an
+    /// address that does not answer and a name it does not know. A reason in other words, and a
+    /// channel refused for a reason of the SSH server's own, has none.
     #[test]
-    fn refused_channel_hints_at_the_port() {
-        let e = SshError::Channel {
-            ssh_host: "me@jump:22".into(),
-            target: "10.0.0.4:1435".into(),
-            reason: "connect failed: Connection refused".into(),
-            unreached: Some(Unreached::Target),
-        };
-        let t = e.to_string();
-        assert!(t.contains("10.0.0.4:1435") && t.contains("check the port"), "{t}");
+    fn a_refused_channel_says_why() {
+        let channel =
+            |reason: &str, unreached| SshError::Channel { ssh_host: "me@jump:22".into(), target: "10.0.0.4:1435".into(), reason: reason.into(), unreached };
+        let e = channel("connect failed: Connection refused", Some(Unreached::Target));
+        assert_eq!(e.to_string(), "Channel to 10.0.0.4:1435 through SSH host me@jump:22: connect failed: Connection refused");
         assert_eq!(e.stage(), Stage::Channel);
+        for (reason, cause) in [
+            ("connect failed: Connection refused", Some(Cause::Refused)),
+            ("connect failed: Connection timed out", Some(Cause::NoAnswer)),
+            ("connect failed: No route to host", Some(Cause::NoAnswer)),
+            ("connect failed: Name or service not known", Some(Cause::UnknownName)),
+            ("connect failed: Temporary failure in name resolution", Some(Cause::UnknownName)),
+            ("connect failed", None),
+        ] {
+            assert_eq!(channel(reason, Some(Unreached::Target)).cause(), cause, "{reason}");
+        }
+        assert_eq!(channel("administratively prohibited: connection refused by policy", None).cause(), None);
     }
 
     #[test]

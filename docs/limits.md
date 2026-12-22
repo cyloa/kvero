@@ -1,9 +1,13 @@
 # Known limits
 
 - **No inline grid editing:** `INSERT`, `UPDATE`, `DELETE`, and DDL statements are run from the
-  editor. On `prod` connections, anything other than a plain `SELECT`, `WITH`, `SHOW`, or `EXPLAIN`
-  prompts for confirmation (including when pinning or refreshing a pinned result). Full-result
-  export is only available for read-only queries.
+  editor. A `DELETE` or `UPDATE` without a `WHERE` prompts for confirmation on every connection. On
+  `prod` connections, so does anything other than a plain `SELECT`, `WITH`, `SHOW`, or `EXPLAIN`
+  and the steps that begin or roll back a transaction (see
+  [Questions before a run](keys.md#questions-before-a-run)). Pinning or refreshing a result whose
+  SQL does more than read prompts too. What a procedure, a trigger, or dynamic SQL does is not
+  looked at, and `kvero --exec` never prompts. Full-result export is only available for read-only
+  queries.
 - **SQL Server:**
   - Supports SQL logins and, on Windows, the signed-in Windows user (`auth = "windows"`, through
     Negotiate: Kerberos where the domain has an SPN for the profile's host and port, NTLM
@@ -50,6 +54,8 @@
   statements may land on a different backend connection where the table does not exist ("relation
   does not exist"), leaving the temporary table behind on a connection reused by other clients.
   Kvero cannot detect transaction pooling; use **Copy as VALUES table** instead.
+- **Screen readers:** Not supported. Kvero draws its window itself and does not describe it to the
+  system's accessibility interface.
 - **Pre-connect scripts:** Scripts run directly without a shell (invoke `sh -c` or similar if you
   need shell features), and MCP tabs refuse unapproved scripts rather than prompting (see
   [`scripts.md`](scripts.md)).
@@ -68,6 +74,11 @@
 - **Clipboard and large pastes:** Pasting ignores clipboard payloads larger than 16 MiB or
   containing invalid UTF-8. Pasting or undoing very large blocks of text in the editor is slow
   (roughly 0.2 s for 10,000 lines).
+- **File dialog:** **Browse…** uses the desktop portal (`org.freedesktop.portal.FileChooser`) on
+  Linux and the system's own dialog on Windows. Without a session bus or on another system there is
+  no button; if the portal turns out to have no file chooser, Kvero says so and paths are typed. On
+  Wayland the dialog is not tied to Kvero's window, so it can end up behind it. Whether a file
+  chosen for saving may be replaced is the dialog's question: one that does not ask replaces it.
 - **Windows Credential Manager secret size:** Saved passwords and passphrases on Windows are
   limited to 1,280 UTF-16 characters by Credential Manager; longer secrets stay in memory for the
   session only.

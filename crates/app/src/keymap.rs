@@ -4,7 +4,7 @@
 //! this map is asked.
 
 use kvero_ui::widgets::KeyInput;
-use kvero_ui::window::{Key, NamedKey};
+use kvero_ui::window::{Key, ModifiersState, NamedKey};
 
 use crate::sidebar::View;
 
@@ -41,6 +41,9 @@ impl Focus {
 /// What a key asks the application to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// F1: every action, found by typing what it does, and with nothing typed the list of the
+    /// keys.
+    Commands,
     /// Ctrl+P / Ctrl+K: the connection switcher.
     Switcher,
     /// Ctrl+Enter: the selection, or the statement under the cursor.
@@ -56,9 +59,12 @@ pub enum Action {
     /// F2 outside the sidebar (where F2 edits the row): the name of the tab that shows, typed
     /// in place.
     RenameTab,
-    /// Shift+F10 or the Menu key outside the sidebar (where they open the row's menu): the menu
-    /// of the tab that shows.
+    /// Shift+F10 or the Menu key in the results: the menu of the tab that shows. In the sidebar
+    /// they open the row's.
     TabMenu,
+    /// Shift+F10 or the Menu key in the editor: its menu at the caret, whose last item leads to
+    /// the tab's.
+    EditorMenu,
     /// Ctrl+Shift+O: a tab found by typing its name, connection or file.
     FindTab,
     NextTab,
@@ -92,7 +98,7 @@ pub enum Action {
     Chart,
     /// Shift+F4: the chart's kind menu (what fits, stacking, log y, More… for the rest).
     ChartMenu,
-    /// Ctrl+F in the editor: find.
+    /// Ctrl+F: find in the editor; in the results their filter.
     Find,
     /// F5: refresh the schema.
     RefreshSchema,
@@ -104,7 +110,7 @@ pub enum Action {
     /// tab a pin or a Local tab's result. Not Ctrl+Shift+U, which IBus takes for Unicode input,
     /// nor Ctrl+Shift+E, its emoji picker.
     Upload,
-    /// Ctrl+N in the connection list.
+    /// Ctrl+N: the form of a new connection.
     NewConnection,
     /// Ctrl+D in the connection list.
     DuplicateConnection,
@@ -151,8 +157,12 @@ pub fn action(k: &KeyInput, focus: Focus) -> Option<Action> {
         Key::Named(NamedKey::Space) if ctrl && !shift && focus == Focus::Editor => Some(Action::Completion),
         Key::Named(NamedKey::F6) if !ctrl => Some(Action::Focus { back: shift }),
         Key::Named(NamedKey::F2) if !ctrl && !shift && focus != Focus::Sidebar => Some(Action::RenameTab),
-        Key::Named(NamedKey::F10) if !ctrl && shift && focus != Focus::Sidebar => Some(Action::TabMenu),
-        Key::Named(NamedKey::ContextMenu) if !ctrl && !shift && focus != Focus::Sidebar => Some(Action::TabMenu),
+        Key::Named(NamedKey::F1) if !ctrl && !shift => Some(Action::Commands),
+        Key::Named(NamedKey::F10 | NamedKey::ContextMenu) if k.asks_for_menu() && !ctrl => match focus {
+            Focus::Sidebar => None,
+            Focus::Editor => Some(Action::EditorMenu),
+            Focus::Results | Focus::Viewer | Focus::Find => Some(Action::TabMenu),
+        },
         Key::Named(NamedKey::F3) if !ctrl && !shift => Some(Action::CellViewer),
         Key::Named(NamedKey::F4) if !ctrl => Some(if shift { Action::ChartMenu } else { Action::Chart }),
         Key::Named(NamedKey::F5) if !ctrl && !shift => Some(Action::RefreshSchema),
@@ -176,8 +186,8 @@ pub fn action(k: &KeyInput, focus: Focus) -> Option<Action> {
                 "o" => Some(Action::OpenFile),
                 "s" => Some(Action::SaveFile { as_new: shift }),
                 "e" if !shift => Some(Action::Export),
-                "f" if !shift && matches!(focus, Focus::Editor | Focus::Find) => Some(Action::Find),
-                "n" if !shift && focus == Focus::Sidebar => Some(Action::NewConnection),
+                "f" if !shift && matches!(focus, Focus::Editor | Focus::Find | Focus::Results) => Some(Action::Find),
+                "n" if !shift => Some(Action::NewConnection),
                 "d" if !shift && focus == Focus::Sidebar => Some(Action::DuplicateConnection),
                 "c" if focus == Focus::Results => Some(Action::Copy { headers: shift }),
                 "=" | "+" => Some(Action::FontBigger),
@@ -190,6 +200,41 @@ pub fn action(k: &KeyInput, focus: Focus) -> Option<Action> {
         }
         _ => None,
     }
+}
+
+/// The key press that `text` names, as the menus and the palette of actions write their keys
+/// ("Ctrl+Shift+P", "Space"); none for what is no one key ("Drag").
+pub fn key_named(text: &str) -> Option<KeyInput> {
+    let mut mods = ModifiersState::empty();
+    let mut rest = text;
+    for (name, m) in [("Ctrl+", ModifiersState::CONTROL), ("Shift+", ModifiersState::SHIFT), ("Alt+", ModifiersState::ALT)] {
+        if let Some(after) = rest.strip_prefix(name) {
+            mods |= m;
+            rest = after;
+        }
+    }
+    let key = match rest {
+        "Enter" => Key::Named(NamedKey::Enter),
+        "Esc" => Key::Named(NamedKey::Escape),
+        "Space" => Key::Named(NamedKey::Space),
+        "Tab" => Key::Named(NamedKey::Tab),
+        "Left" => Key::Named(NamedKey::ArrowLeft),
+        "Home" => Key::Named(NamedKey::Home),
+        "End" => Key::Named(NamedKey::End),
+        "PageUp" => Key::Named(NamedKey::PageUp),
+        "PageDown" => Key::Named(NamedKey::PageDown),
+        "Delete" => Key::Named(NamedKey::Delete),
+        "F1" => Key::Named(NamedKey::F1),
+        "F2" => Key::Named(NamedKey::F2),
+        "F3" => Key::Named(NamedKey::F3),
+        "F4" => Key::Named(NamedKey::F4),
+        "F5" => Key::Named(NamedKey::F5),
+        "F6" => Key::Named(NamedKey::F6),
+        "F10" => Key::Named(NamedKey::F10),
+        one if one.chars().count() == 1 => Key::Character(one.to_lowercase().into()),
+        _ => return None,
+    };
+    Some(KeyInput { key, text: None, mods, repeat: false })
 }
 
 #[cfg(test)]
@@ -234,7 +279,13 @@ mod tests {
             (Input::named(NamedKey::F6, M::SHIFT), e, Some(Action::Focus { back: true })),
             (Input::named(NamedKey::F2, M::empty()), e, Some(Action::RenameTab)),
             (Input::named(NamedKey::F2, M::empty()), Focus::Results, Some(Action::RenameTab)),
-            (Input::named(NamedKey::F10, M::SHIFT), e, Some(Action::TabMenu)),
+            (Input::named(NamedKey::F1, M::empty()), e, Some(Action::Commands)),
+            (Input::named(NamedKey::F1, M::empty()), Focus::Sidebar, Some(Action::Commands)),
+            (Input::named(NamedKey::F1, M::empty()), Focus::Viewer, Some(Action::Commands)),
+            (Input::named(NamedKey::F1, M::empty()), Focus::Find, Some(Action::Commands)),
+            (Input::named(NamedKey::F10, M::SHIFT), e, Some(Action::EditorMenu)),
+            (Input::named(NamedKey::ContextMenu, M::empty()), e, Some(Action::EditorMenu)),
+            (Input::named(NamedKey::F10, M::SHIFT), Focus::Results, Some(Action::TabMenu)),
             (Input::named(NamedKey::ContextMenu, M::empty()), Focus::Results, Some(Action::TabMenu)),
             (Input::named(NamedKey::ContextMenu, M::empty()), Focus::Sidebar, None),
             (Input::named(NamedKey::F10, M::SHIFT), Focus::Sidebar, None),
@@ -275,8 +326,12 @@ mod tests {
             (Input::chord("m", ctrl), e, None),
             (Input::chord("n", ctrl), Focus::Sidebar, Some(Action::NewConnection)),
             (Input::chord("d", ctrl), Focus::Sidebar, Some(Action::DuplicateConnection)),
-            // Ctrl+N and Ctrl+D belong to the connection list only.
-            (Input::chord("n", ctrl), e, None),
+            // A new connection can be asked for from anywhere; Ctrl+D belongs to the connection
+            // list only.
+            (Input::chord("n", ctrl), e, Some(Action::NewConnection)),
+            (Input::chord("n", ctrl), Focus::Results, Some(Action::NewConnection)),
+            (Input::chord("n", ctrl), Focus::Find, Some(Action::NewConnection)),
+            (Input::chord("N", cs), e, None),
             (Input::chord("d", ctrl), e, None),
             // Undo is the focused field's.
             (Input::chord("z", ctrl), e, None),
@@ -292,7 +347,8 @@ mod tests {
             (Input::chord("c", ctrl), Focus::Viewer, None),
             (Input::chord("f", ctrl), e, Some(Action::Find)),
             (Input::chord("f", ctrl), Focus::Find, Some(Action::Find)),
-            (Input::chord("f", ctrl), Focus::Results, None),
+            (Input::chord("f", ctrl), Focus::Results, Some(Action::Find)),
+            (Input::chord("f", ctrl), Focus::Viewer, None),
             (Input::named(NamedKey::F3, M::empty()), Focus::Viewer, Some(Action::CellViewer)),
             (Input::typed("a"), e, None),
             (Input::named(NamedKey::Enter, M::empty()), e, None),

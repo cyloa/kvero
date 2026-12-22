@@ -813,17 +813,39 @@ fn header_types_and_widths() {
     assert!(widths[4] as f32 >= g.headers[4].width() + TYPE_GAP + g.types[4].width() + pad - 1.0);
     // "city text": a few pixels more, so it is in.
     assert!(widths[2] as f32 >= g.headers[2].width() + TYPE_GAP + g.types[2].width() + pad - 1.0);
-    // A tooltip has the full type.
-    let x = (g.body().x + g.offsets[1] as i32 + 10) as f64;
-    let y = (g.rect.y + 6) as f64;
-    assert_eq!(g.header_tip(&v.src, x, y).as_deref(), Some("customer_name\ncharacter varying(120)"));
-    // The last column, scrolled into view: wider with their types, the columns pass 1400.
-    let at = g.offsets[7];
-    let mut v = v;
+}
+
+/// A header its column has no room for has its name and full type as a tooltip: with the name
+/// cut, or only the type left out. One that shows whole has none.
+#[test]
+fn a_cut_header_is_told_in_full() {
+    let Some((mut v, mut off)) = view(1400, 400, 1.0, Theme::default()) else { return };
+    let tip = |v: &View, col: usize| {
+        let g = &v.grid;
+        g.header_tip(&v.src, (g.body().x as i64 + g.offsets[col] - g.scroll().0 + 10) as f64, (g.rect.y + 6) as f64)
+    };
+    let narrow = |v: &mut View, off: &mut Offscreen<()>, col: usize, w: i32| {
+        v.grid.resized(col, w);
+        off.frame(v, Instant::now());
+    };
+    let name_w = v.grid.headers[1].width().ceil() as i32 + 2 * PAD as i32;
+    let type_w = v.grid.types[1].width().ceil() as i32 + TYPE_GAP as i32;
+    narrow(&mut v, &mut off, 1, name_w + type_w);
+    assert_eq!(tip(&v, 1), None, "all of it shows");
+    narrow(&mut v, &mut off, 1, name_w + type_w - 1);
+    assert_eq!(tip(&v, 1).as_deref(), Some("customer_name\ncharacter varying(120)"), "the type has no room");
+    narrow(&mut v, &mut off, 1, 48);
+    assert_eq!(tip(&v, 1).as_deref(), Some("customer_name\ncharacter varying(120)"), "nor the name");
+    // A column without a type, the last, scrolled into view.
+    let at = v.grid.offsets[7];
     v.grid.scroll_to(at, 0);
-    let g = &v.grid;
-    let x = (g.body().x as i64 + at - g.scroll().0 + 10) as f64;
-    assert_eq!(g.header_tip(&v.src, x, y).as_deref(), Some("deleted_at"));
+    off.frame(&mut v, Instant::now());
+    assert_eq!(tip(&v, 7), None);
+    narrow(&mut v, &mut off, 7, 48);
+    let end = v.grid.max_x();
+    v.grid.scroll_to(end, 0);
+    off.frame(&mut v, Instant::now());
+    assert_eq!(tip(&v, 7).as_deref(), Some("deleted_at"));
 }
 
 /// The wheel glides by whole rows; Shift turns it sideways; a touchpad moves at once; the

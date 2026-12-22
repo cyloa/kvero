@@ -286,6 +286,19 @@ pub struct KeyInput {
     pub repeat: bool,
 }
 
+impl KeyInput {
+    /// Whether it asks for the menu of what the cursor is on: the Menu key, or Shift+F10, as
+    /// many laptops have no Menu key.
+    pub fn asks_for_menu(&self) -> bool {
+        let plain = !self.mods.control_key() && !self.mods.alt_key() && !self.mods.super_key();
+        match self.key {
+            Key::Named(NamedKey::ContextMenu) => true,
+            Key::Named(NamedKey::F10) => plain && self.mods.shift_key(),
+            _ => false,
+        }
+    }
+}
+
 /// Input for a widget, translated from window events (see [`InputState`]). Positions are in
 /// physical pixels, in window coordinates.
 #[derive(Clone, Debug, PartialEq)]

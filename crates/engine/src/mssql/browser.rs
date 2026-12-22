@@ -41,8 +41,7 @@ enum Found {
 /// The TCP port of `instance` on `host`, asking the Browser at `browser_port` (1434 but in
 /// tests). Each address of the name is asked in turn until one answers.
 pub(super) async fn instance_port(host: &str, browser_port: u16, instance: &str) -> Result<u16, DbError> {
-    let addrs: Vec<SocketAddr> =
-        tokio::net::lookup_host((host, browser_port)).await.map_err(|e| DbError::new(Stage::Dns, format!("cannot resolve {host}: {e}")))?.collect();
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, browser_port)).await.map_err(|e| crate::session::unknown_name(host, &e))?.collect();
     let mut refused = false;
     for addr in addrs {
         match ask(addr, instance).await {

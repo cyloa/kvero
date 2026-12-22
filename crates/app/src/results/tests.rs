@@ -76,6 +76,37 @@ fn the_grid_takes_numbers_as_core_does() {
     assert_eq!((src.column_align(0), src.column_align(1), src.column_align(2)), (Align::Right, Align::Right, Align::Left));
 }
 
+/// The head of a column without a type stands over its values: at the right where the first of
+/// them is a number, and there it stays as more rows load, whatever they hold. The cells keep
+/// the side each has for itself.
+#[test]
+fn the_head_of_an_untyped_column_is_over_its_values() {
+    let cols: Vec<Column> = ["sum", "text", "nulls", "late"].map(|n| Column::new(n, "", ColumnKind::Other)).into();
+    let mut set = ResultSet::new(cols);
+    let heads = |set: &ResultSet| {
+        let src = SetSource::plain(set);
+        [0, 1, 2, 3].map(|c| (src.head_align(c), src.column_align(c)))
+    };
+    let l = (Align::Left, Align::Left);
+    let r = (Align::Right, Align::Left);
+    assert_eq!(heads(&set), [l; 4], "no rows yet");
+    let chunk = |rows: &[[Cell; 4]]| {
+        let mut b = ChunkBuilder::new(4);
+        for row in rows {
+            row.iter().for_each(|c| b.push(*c));
+            b.end_row();
+        }
+        b.take().unwrap()
+    };
+    let null = Cell::Null;
+    set.push(chunk(&[[Cell::Int(3), Cell::Text("12"), null, null], [null, Cell::Int(4), null, Cell::Float(0.5)]]));
+    assert_eq!(heads(&set), [r, l, l, r]);
+    // Pages that hold something else move no head.
+    set.push(chunk(&vec![[Cell::Text("n/a"), Cell::Int(1), null, Cell::Text("x")]; 300]));
+    set.push(chunk(&[[Cell::Text("n/a"), Cell::Int(1), Cell::Int(9), Cell::Text("x")]]));
+    assert_eq!(heads(&set), [r, l, l, r]);
+}
+
 /// A sort or filter asked for while a result is paused waits for every row. It is done then,
 /// once: the last header click, with the filter as typed, so a filter typed after the click
 /// keeps the click. Declining to load the rest gives it up.

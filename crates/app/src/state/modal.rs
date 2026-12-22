@@ -14,12 +14,12 @@ use kvero_ui::widgets::form_dialog::FormDialog;
 use kvero_ui::widgets::palette::{Palette, PaletteAction};
 use kvero_ui::widgets::tabs::{NameAction, NameEdit};
 use kvero_ui::widgets::{ButtonKind, Host, Input, Overlay, Reply, Ui};
-use kvero_ui::window::MouseButton;
+use kvero_ui::window::{Key, ModifiersState, MouseButton};
 
 use crate::card::{Card, CardAction};
-use crate::connections::{ConnForm, FormButton, ScriptForm, SshButton, SshForm, TargetFinder};
-use crate::export::{ExportForm, Plan};
-use crate::files::PathPrompt;
+use crate::connections::{ConnForm, FormButton, ScriptButton, ScriptForm, SshButton, SshForm, TargetFinder};
+use crate::export::{ExportButton, ExportForm, Plan};
+use crate::files::{PathButton, PathPrompt};
 use crate::history::HistoryView;
 use crate::panel::ModalReply;
 use crate::pins::PinForm;
@@ -34,28 +34,45 @@ use super::mcp;
 use super::pins::AfterRefresh;
 use super::transactions::AfterTx;
 
+/// Closing a tab once its text is in its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseAfter {
+    /// The user chose already to roll back the transaction the tab has open: it closes without
+    /// asking about that again.
+    pub given_up: bool,
+}
+
 /// What a confirmation dialog confirms.
 #[derive(Clone, Debug)]
 pub enum Confirm {
-    /// A statement that is not a plain read, on a protected (prod) connection.
+    /// SQL that is not a plain read, on a protected (prod) connection, or that holds a `DELETE`
+    /// or `UPDATE` without a `WHERE`, on any.
     Run {
         tab: TabId,
         run: RunText,
     },
     DeleteConnection(String),
     DropPin(String),
-    /// Closing a tab whose text differs from its file.
-    CloseTab(TabId),
+    /// Closing a tab whose text differs from its file. `given_up`: the user chose already to roll
+    /// back the transaction it has open, so that is not asked again.
+    CloseTab {
+        tab: TabId,
+        given_up: bool,
+    },
     /// Closing several tabs at once (the tab strip's menu), some of whose text is in no file
-    /// and not in the history: `tabs` close, and `show` shows after, if it is still open.
+    /// and not in the history: `tabs` close, and `show` shows after, if it is still open. The
+    /// text of `unsaved`, each with a file, is what the question is about, where all of it can
+    /// be saved first.
     CloseTabs {
         tabs: Vec<TabId>,
+        unsaved: Vec<TabId>,
         show: Option<TabId>,
     },
-    /// Saving over a file that is there already.
+    /// Saving over a file that is there already; the tab closes after it with `close`.
     Overwrite {
         tab: TabId,
         path: PathBuf,
+        close: Option<CloseAfter>,
     },
     /// Saving the picture of the chart of result `result` of tab `tab` over a file that is
     /// there already.
@@ -100,17 +117,19 @@ pub enum Confirm {
 }
 
 /// What a confirmation's button answers. Each confirmation has Cancel and one button that goes
-/// ahead; the transaction question has two, Roll back and Commit.
+/// ahead; the transaction question has two, Roll back and Commit, and so has the one about
+/// changes not saved, which can be saved first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
     Cancel,
     Go,
+    Save,
     RollBack,
     Commit,
 }
 
 /// A confirmation: Cancel, and `go` (of the look `kind`), which goes ahead: the destructive
-/// button of a Delete, Drop or Replace, the primary one of a Load the rest. Cancel has the
+/// button of a Delete, Drop or Replace, the primary one of a large upload. Cancel has the
 /// focus first, so a stray Enter does nothing; Tab goes to `go`.
 pub fn confirmation(title: &str, message: &str, go: &str, kind: ButtonKind) -> FormDialog<Choice> {
     confirmation_of(title, message, &[("Cancel", ButtonKind::Normal, Choice::Cancel), (go, kind, Choice::Go)], 0)
@@ -121,6 +140,28 @@ pub fn confirmation_paragraphs(title: &str, paragraphs: Vec<String>, go: &str, k
     let mut dialog = confirmation(title, "", go, kind);
     dialog.body = Body::new(paragraphs.into_iter().map(Block::Text).collect());
     dialog
+}
+
+/// The question about closing with changes that are in no file yet, each of `paragraphs` a block
+/// of its own: Cancel, "Close without saving", and "Save and close", which has the focus first
+/// as it loses nothing. Ctrl+S answers it too ([`saves`]).
+pub fn unsaved_question(title: &str, paragraphs: Vec<String>) -> FormDialog<Choice> {
+    let buttons = [
+        ("Cancel", ButtonKind::Normal, Choice::Cancel),
+        ("Close without saving", ButtonKind::Destructive, Choice::Go),
+        ("Save and close", ButtonKind::Primary, Choice::Save),
+    ];
+    let mut dialog = confirmation_of(title, "", &buttons, buttons.len() - 1);
+    dialog.body = Body::new(paragraphs.into_iter().map(Block::Text).collect());
+    dialog
+}
+
+/// Whether `input` is Ctrl+S in a question that offers to save: it answers that, as it saves in
+/// the editor. Held down it answers nothing, as the press may have been the editor's.
+fn saves(dialog: &FormDialog<Choice>, input: &Input) -> bool {
+    let Input::Key(k) = input else { return false };
+    let offered = (0..).map_while(|i| dialog.form.button(i)).any(|c| c == Choice::Save);
+    offered && !k.repeat && k.mods == ModifiersState::CONTROL && matches!(&k.key, Key::Character(c) if c.eq_ignore_ascii_case("s"))
 }
 
 /// A confirmation of `buttons`, each with what it answers, the focus first on button `focus`.
@@ -138,6 +179,7 @@ pub fn confirmation_of(title: &str, message: &str, buttons: &[(&str, ButtonKind,
 pub enum Modal {
     Switcher {
         palette: Box<Palette>,
+        /// The connection each item stands for; the last item, a new connection, has none.
         ids: Vec<String>,
     },
     Conn(Box<ConnForm>),
@@ -150,7 +192,8 @@ pub enum Modal {
         dialog: Box<FormDialog<Choice>>,
         what: Confirm,
     },
-    /// A write on production, asked as the request card asks.
+    /// A write on production, or a `DELETE` or `UPDATE` without a `WHERE` anywhere, asked as the
+    /// request card asks.
     Safety {
         card: Box<Card<Choice>>,
         what: Confirm,
@@ -180,6 +223,8 @@ pub enum Modal {
     /// The Azure Monitor Logs connections, one of which a query of a Query Store is looked for
     /// on.
     LogsList(Box<super::query_store::LogsList>),
+    /// Every action with its key, found by typing (F1).
+    Commands(Box<super::commands::CommandList>),
     /// The Azure Monitor Logs targets the account can read, over the connection form that
     /// opened it ("Find…").
     FindTarget(Box<TargetFinder>),
@@ -209,6 +254,7 @@ impl Modal {
             Modal::TabFinder(f) => f.palette.as_mut(),
             Modal::StoreList(l) => l.palette.as_mut(),
             Modal::LogsList(l) => l.palette.as_mut(),
+            Modal::Commands(l) => l.palette.as_mut(),
             Modal::FindTarget(f) => f.palette.as_mut(),
         }
     }
@@ -227,6 +273,7 @@ impl Modal {
             Modal::TabFinder(f) => f.palette.animating(),
             Modal::StoreList(l) => l.palette.animating(),
             Modal::LogsList(l) => l.palette.animating(),
+            Modal::Commands(l) => l.palette.animating(),
             Modal::FindTarget(f) => f.palette.animating(),
             _ => false,
         }
@@ -370,10 +417,11 @@ enum Then {
         id: String,
         alt: bool,
     },
+    /// The switcher's last item.
+    NewConnection,
     Conn(FormButton),
     Ssh(SshButton),
-    /// The script form's Save: its only button besides Cancel.
-    ScriptSave,
+    Script(ScriptButton),
     Answer(Answer),
     PinGo,
     /// What was confirmed, and with which answer besides Cancel.
@@ -384,8 +432,8 @@ enum Then {
         chosen: crate::history::Chosen,
         new_tab: bool,
     },
-    PathGo,
-    ExportGo,
+    Path(PathButton),
+    Export(ExportButton),
     RangeGo,
     Card(CardAction<mcp::CardCmd>),
     UploadPicked(PickOption),
@@ -398,6 +446,8 @@ enum Then {
     StoreLine(usize),
     /// A line of the connections to look for a query on.
     LogsLine(usize),
+    /// A line of the palette of actions.
+    Command(usize),
     /// An Azure Monitor Logs target chosen from the list of "Find…", for the form under it.
     TargetChosen(Box<kvero_engine::AzureResource>),
 }
@@ -415,8 +465,11 @@ impl<A> ModalReply<A> {
 
 impl AppState {
     /// Shows `m` over the window and what was over it; it takes the keyboard.
-    pub(super) fn push_modal(&mut self, host: &mut dyn Host, m: Modal) {
+    pub(super) fn push_modal(&mut self, host: &mut dyn Host, mut m: Modal) {
         self.menu = None;
+        if self.can_browse() {
+            m.offer_browse();
+        }
         self.modals.push(m);
         self.focus_new_modal(host);
     }
@@ -446,7 +499,8 @@ impl AppState {
         let Some(top) = self.modals.last_mut() else { return false };
         let then = match top {
             Modal::Switcher { palette, ids } => match palette.handle(&mut ui, host, input) {
-                Reply::Action(PaletteAction::Chosen { index, alt }) => Then::Switch { id: ids[index].clone(), alt },
+                // The last item is none of the connections: it asks for a new one.
+                Reply::Action(PaletteAction::Chosen { index, alt }) => ids.get(index).map_or(Then::NewConnection, |id| Then::Switch { id: id.clone(), alt }),
                 Reply::Action(PaletteAction::Closed) => Then::Close,
                 r => Then::Redraw(r.redraw()),
             },
@@ -465,6 +519,13 @@ impl AppState {
                 Reply::Action(PaletteAction::Closed) => Then::Close,
                 r => Then::Redraw(r.redraw()),
             },
+            // Its key again closes it.
+            Modal::Commands(_) if matches!(input, Input::Key(k) if super::commands::is_the_key(k)) => Then::Close,
+            Modal::Commands(l) => match l.palette.handle(&mut ui, host, input) {
+                Reply::Action(PaletteAction::Chosen { index, .. }) => Then::Command(index),
+                Reply::Action(PaletteAction::Closed) => Then::Close,
+                r => Then::Redraw(r.redraw()),
+            },
             Modal::FindTarget(f) => match f.palette.handle(&mut ui, host, input) {
                 Reply::Action(PaletteAction::Chosen { index, .. }) => f.chosen(index).map_or(Then::Close, |r| Then::TargetChosen(Box::new(r.clone()))),
                 // Esc goes back to the form as it was; what the engine still does for the list
@@ -474,9 +535,10 @@ impl AppState {
             },
             Modal::Conn(f) => f.handle(&mut ui, host, input).then(Then::Conn),
             Modal::Ssh(f) => f.handle(&mut ui, host, input).then(Then::Ssh),
-            Modal::Script(f) => f.handle(&mut ui, host, input).then(|_| Then::ScriptSave),
+            Modal::Script(f) => f.handle(&mut ui, host, input).then(Then::Script),
             Modal::Prompt(p) => p.handle(&mut ui, host, input).then(Then::Answer),
             Modal::Pin(p) => p.handle(&mut ui, host, input).then(|_| Then::PinGo),
+            Modal::Confirm { dialog, what } if saves(dialog, input) => Then::Confirmed(what.clone(), Choice::Save),
             Modal::Confirm { dialog, what } => match dialog.handle(&mut ui, host, input) {
                 Reply::Action(FormAction::Pressed(Choice::Cancel) | FormAction::Cancel) => Then::NotConfirmed(what.clone()),
                 Reply::Action(FormAction::Pressed(c)) => {
@@ -515,8 +577,8 @@ impl AppState {
                     Then::Redraw(r.redraw())
                 }
             },
-            Modal::Export(f) => f.handle(&mut ui, host, input, &base).then(|_| Then::ExportGo),
-            Modal::Path(p) => p.handle(&mut ui, host, input, &base).then(|_| Then::PathGo),
+            Modal::Export(f) => f.handle(&mut ui, host, input, &base).then(Then::Export),
+            Modal::Path(p) => p.handle(&mut ui, host, input, &base).then(Then::Path),
             Modal::Card(c) => match c.card.handle(&mut ui, host, input) {
                 Reply::Action(a) => Then::Card(a),
                 r => Then::Redraw(r.redraw()),
@@ -547,19 +609,25 @@ impl AppState {
                 self.pop_modal(host);
                 self.open_connection(host, &id, alt);
             }
+            Then::NewConnection => {
+                self.pop_modal(host);
+                self.new_connection(host, None, now);
+            }
             Then::GoToTab(tab) => {
                 self.pop_modal(host);
                 self.activate(host, tab);
             }
             Then::StoreLine(index) => self.store_line_chosen(host, index, now),
             Then::LogsLine(index) => self.logs_line_chosen(host, index, now),
+            Then::Command(index) => self.command_chosen(host, index, now),
             Then::TargetChosen(r) => {
                 self.pop_modal(host);
                 self.target_chosen(host, &r);
             }
             Then::Conn(b) => self.conn_button(host, b, now),
             Then::Ssh(b) => self.ssh_button(host, b, now),
-            Then::ScriptSave => self.save_script(host, now),
+            Then::Script(ScriptButton::Browse) => self.browse(),
+            Then::Script(ScriptButton::Save | ScriptButton::Cancel) => self.save_script(host, now),
             Then::Answer(answer) => {
                 // The engine keeps what is answered with "Remember", database passwords and SSH
                 // secrets alike, under the connection or SSH profile its question names.
@@ -589,8 +657,11 @@ impl AppState {
                 self.pop_modal(host);
                 self.history_chosen(host, &chosen.sql, &chosen.connection, chosen.range, new_tab, now);
             }
-            Then::PathGo => self.path_chosen(host, now),
-            Then::ExportGo => self.export_chosen(host, now),
+            Then::Path(PathButton::Browse) => self.browse(),
+            Then::Path(PathButton::Recent(i)) => self.recent_chosen(host, i, now),
+            Then::Path(PathButton::Go | PathButton::Cancel) => self.path_chosen(host, now),
+            Then::Export(ExportButton::Browse) => self.browse(),
+            Then::Export(ExportButton::Export | ExportButton::Cancel) => self.export_chosen(host, now),
             Then::RangeGo => self.custom_range_chosen(host),
             Then::Card(a) => self.card_action(host, a, now),
             Then::UploadPicked(o) => {
@@ -653,9 +724,12 @@ impl AppState {
             }
             Confirm::DeleteConnection(id) => self.delete_connection(host, &id, now),
             Confirm::DropPin(name) => self.send(Command::DropPin { name }),
-            Confirm::CloseTab(tab) => self.close_tab(host, tab),
-            Confirm::CloseTabs { tabs, show } => self.close_tabs_now(host, &tabs, show, now),
-            Confirm::Overwrite { tab, path } => {
+            Confirm::CloseTab { tab, given_up } if choice == Choice::Save => self.save_and_close(host, tab, CloseAfter { given_up }, now),
+            Confirm::CloseTab { tab, .. } => self.close_tab(host, tab),
+            Confirm::CloseTabs { tabs, unsaved, show } if choice == Choice::Save => self.save_and_close_tabs(host, tabs, &unsaved, show, now),
+            Confirm::CloseTabs { tabs, show, .. } => self.close_tabs_now(host, &tabs, show, Vec::new(), now),
+            Confirm::Overwrite { tab, path, close: Some(after) } => self.write_and_close(host, tab, &path, after, now),
+            Confirm::Overwrite { tab, path, close: None } => {
                 if self.write_file(tab, &path, now).is_ok() && matches!(self.modals.last(), Some(Modal::Path(_))) {
                     self.pop_modal(host);
                 }

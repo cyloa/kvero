@@ -1,7 +1,8 @@
 //! A box of highlighted code to be read whole before it is answered: a line longer than the box
 //! wraps (its continuation marked), never cut, and code of more rows than show scrolls with the
 //! wheel or a key, with the rows that show counted under it. The parts the code is made of (the
-//! statements of a batch, say) are numbered in its gutter when there is more than one.
+//! statements of a batch, say) are numbered in its gutter when there is more than one, and a
+//! line the reader is warned of has a bar beside it.
 
 use std::ops::Range;
 use std::time::Instant;
@@ -19,12 +20,17 @@ const GUTTER_W: f32 = 24.0;
 const COUNT_GAP: f32 = 6.0;
 const CLIP_INSET: f32 = 4.0;
 
-/// A line of the code, with its highlighting; `part` numbers the part (a statement) it starts.
+/// The bar before a line with an alert.
+const ALERT_W: f32 = 2.0;
+
+/// A line of the code, with its highlighting; `part` numbers the part (a statement) it starts,
+/// and `alert` marks it as what the reader is warned of, with a bar at the box's edge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodeLine {
     pub text: String,
     pub spans: Vec<Span>,
     pub part: Option<usize>,
+    pub alert: bool,
 }
 
 /// The code's lines from a text and a highlighter of its lines, the parts' starts as byte ranges
@@ -36,7 +42,7 @@ pub fn code_lines(text: &str, parts: &[Range<usize>], mut spans: impl FnMut(&str
         let range = at..at + line.len();
         // The first part that starts on this line.
         let part = parts.iter().position(|s| range.start <= s.start && s.start < range.end.max(range.start + 1));
-        out.push(CodeLine { text: line.to_string(), spans: spans(line), part });
+        out.push(CodeLine { text: line.to_string(), spans: spans(line), part, alert: false });
         at += line.len() + 1;
     }
     out
@@ -49,16 +55,21 @@ type Wrapped = (i32, usize, bool, Vec<(usize, Range<usize>)>);
 /// Rows of code at most, before it scrolls.
 pub const CODE_LINES: usize = 8;
 
-/// A box of highlighted code on the field colour, at most [`CODE_LINES`] rows high: a line
-/// longer than the box wraps, its continuation marked in a gutter, and more rows scroll, whole
-/// rows at a time, with the rows that show counted under the box. Parts are numbered in the
-/// gutter when there is more than one.
+/// Rows at least, however little room there is ([`CodeBox::fit`]).
+const LEAST_LINES: usize = 2;
+
+/// A box of highlighted code on the field colour, at most [`CODE_LINES`] rows high, or fewer
+/// where that is too much ([`CodeBox::fit`]): a line longer than the box wraps, its continuation
+/// marked in a gutter, and more rows scroll, whole rows at a time, with the rows that show counted
+/// under the box. Parts are numbered in the gutter when there is more than one.
 #[derive(Clone, Debug)]
 pub struct CodeBox {
     /// This view counts rows, not pixels: its offset is the first row that shows. No bar (the
     /// rows that show are counted under it) and no glide.
     view: ScrollView,
     rows: usize,
+    /// How many rows it shows at most.
+    most: usize,
     wrapped: Option<Wrapped>,
     /// The box as of the last draw, for the wheel.
     rect: Rect,
@@ -68,7 +79,7 @@ impl Default for CodeBox {
     fn default() -> Self {
         let mut view = ScrollView::new(false, false);
         view.set_glide(false);
-        CodeBox { view, rows: 0, wrapped: None, rect: Rect::default() }
+        CodeBox { view, rows: 0, most: CODE_LINES, wrapped: None, rect: Rect::default() }
     }
 }
 
@@ -100,12 +111,22 @@ impl CodeBox {
         self.wrapped = Some((w, size, gutter, rows));
     }
 
+    /// Shows as many rows as fit in `room`, the count under them included, so that what does not
+    /// fit is scrolled to instead of being covered; two rows at least.
+    pub fn fit(&mut self, ui: &mut Ui, w: i32, lines: &[CodeLine], room: i32) {
+        self.most = CODE_LINES;
+        if self.height(ui, w, lines) > room {
+            let rows = room - 2 * ui.px(CODE_PAD_Y) - ui.px(COUNT_GAP) - ui.line_h(Face::Small);
+            self.most = usize::try_from(rows / Self::line_h(ui)).unwrap_or(0).clamp(LEAST_LINES, CODE_LINES);
+        }
+    }
+
     /// The height the box takes `w` wide for `lines`, the note under it included.
     pub fn height(&mut self, ui: &mut Ui, w: i32, lines: &[CodeLine]) -> i32 {
         self.wrap_for(ui, w, lines);
         let n = self.wrapped.as_ref().map_or(0, |(_, _, _, r)| r.len());
-        let more = n > CODE_LINES;
-        n.clamp(1, CODE_LINES) as i32 * Self::line_h(ui) + 2 * ui.px(CODE_PAD_Y) + if more { ui.px(COUNT_GAP) + ui.line_h(Face::Small) } else { 0 }
+        let more = n > self.most;
+        n.clamp(1, self.most) as i32 * Self::line_h(ui) + 2 * ui.px(CODE_PAD_Y) + if more { ui.px(COUNT_GAP) + ui.line_h(Face::Small) } else { 0 }
     }
 
     /// Draws `lines` from (x, y), `w` wide; the height it took.
@@ -114,21 +135,24 @@ impl CodeBox {
         let h = self.height(ui, w, lines);
         let Some((ww, size, gutter, rows)) = self.wrapped.take() else { return h };
         self.rows = rows.len();
-        let more = rows.len() > CODE_LINES;
-        let in_rows = Rect::new(0, 0, 0, CODE_LINES as i32);
+        let more = rows.len() > self.most;
+        let in_rows = Rect::new(0, 0, 0, self.most as i32);
         self.view.layout(in_rows, in_rows, (0, rows.len() as i64), ui.scale);
         let first = self.view.offset().1 as usize;
         let lh = Self::line_h(ui);
-        let box_r = Rect::new(x, y, w, rows.len().clamp(1, CODE_LINES) as i32 * lh + 2 * ui.px(CODE_PAD_Y));
+        let box_r = Rect::new(x, y, w, rows.len().clamp(1, self.most) as i32 * lh + 2 * ui.px(CODE_PAD_Y));
         self.rect = box_r;
         c.round_rect(box_r, CONTROL_RADIUS * ui.scale, t.field);
         let clip = c.narrow_clip(box_r.inset(ui.px(CLIP_INSET), ui.px(CLIP_INSET)));
         let gw = if gutter { Self::gutter_w(ui) } else { 0 };
         let mut ly = y + ui.px(CODE_PAD_Y);
         let theme = ui.theme;
-        for (i, part) in rows.iter().skip(first).take(CODE_LINES) {
+        for (i, part) in rows.iter().skip(first).take(self.most) {
             let line = &lines[*i];
             let ty = ly + (lh - ui.line_h(Face::Mono)) / 2;
+            if line.alert {
+                c.fill(Rect::new(x + ui.px(CLIP_INSET), ly, ui.px(ALERT_W).max(1), lh), t.error);
+            }
             if gutter {
                 let mark = if part.start > 0 { "↪".to_string() } else { line.part.map(|n| format!("{}", n + 1)).unwrap_or_default() };
                 ui.text.draw(c, (x + ui.px(CODE_PAD_X), ty), &mark, Face::Mono, t.fg_faint, gw);
@@ -146,7 +170,7 @@ impl CodeBox {
         c.set_clip(clip);
         if more {
             // Said in the waiting colour: part of what is asked does not show yet.
-            let note = format!("rows {}–{} of {} · ↑ ↓ or the wheel shows the rest", first + 1, (first + CODE_LINES).min(rows.len()), rows.len());
+            let note = format!("rows {}–{} of {} · ↑ ↓ or the wheel shows the rest", first + 1, (first + self.most).min(rows.len()), rows.len());
             ui.text.draw(c, (x, box_r.bottom() + ui.px(COUNT_GAP)), &note, Face::Small, t.warn, w);
         }
         self.wrapped = Some((ww, size, gutter, rows));

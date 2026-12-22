@@ -12,7 +12,7 @@ keeps startup time and memory usage low.
 - **SSH tunneling:** Shares one SSH session per profile across all database connections behind it.
   Supports SSH agent, key files, password and keyboard-interactive auth, `ProxyJump`,
   `~/.ssh/config` aliases, and `~/.ssh/known_hosts`, and reports which stage failed on connection
-  errors.
+  errors and what to check.
 - **Paged results:** Loads the first 1,000 rows and pauses until you scroll near the bottom. Results
   stop at a 256 MB memory limit by default (configurable) and show a notice when capped.
 - **Cross-server joins:** Pin results from different servers into a local scratch SQLite database
@@ -33,14 +33,14 @@ cargo build --release -p kvero
 ./target/release/kvero mcp --print-config           # print MCP client config
 ```
 
-On Linux, runtime dependencies are `libdbus-1` (for the Secret Service keyring), OpenSSL's
-`libssl`, and `wl-copy`/`wl-paste` or `xclip` for clipboard access. See
+On Linux, runtime dependencies are `libdbus-1` (for the Secret Service keyring and the file dialog),
+OpenSSL's `libssl`, and `wl-copy`/`wl-paste` or `xclip` for clipboard access. See
 [`docs/install.md`](docs/install.md) for Linux and Windows installation details.
 
 ## Configuration
 
-Config files are plain TOML in `~/.config/kvero/` (`%APPDATA%\kvero\` on Windows). Example
-`connections.toml`:
+Add a connection with Ctrl+N, or write it into `connections.toml`: config files are plain TOML in
+`~/.config/kvero/` (`%APPDATA%\kvero\` on Windows). Example `connections.toml`:
 
 ```toml
 [ssh.acme-jump]
@@ -65,6 +65,8 @@ Passwords are stored in the system keyring, not in `connections.toml`.
 
 | Key | Action |
 | --- | --- |
+| F1 | Every action and its key; type what you want to do, or a table's name |
+| Ctrl+N | New connection |
 | Ctrl+P | Switch connection |
 | Ctrl+Enter / Ctrl+Shift+Enter | Run statement under cursor / run entire editor |
 | Esc | Close active popup or panel, or cancel running query |

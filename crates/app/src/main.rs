@@ -11,6 +11,8 @@ use kvero_platform::terminal::use_parent_console;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The file dialog of a running Kvero, on a system where a second process asks for it.
+    kvero_platform::picker::run_helper(&args);
     // Not the MCP bridge, which talks through the pipes its client gave it and nothing else.
     if !args.is_empty() && args != ["mcp"] {
         use_parent_console();

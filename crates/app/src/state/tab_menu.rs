@@ -1,7 +1,8 @@
-//! The tab strip's menu of a tab (a right click on it, Shift+F10 or the Menu key) and of the
-//! strip past its tabs, and what their items do that is not done elsewhere: the tab's name
-//! typed in place over it, a copy of the tab, the path of its file, and closing several tabs
-//! at once with one question; and a tab found by typing (Ctrl+Shift+O).
+//! The tab strip's menu of a tab (a right click on it, Shift+F10 or the Menu key in the results,
+//! "This tab" in the editor's menu) and of the strip past its tabs, and what their items do that
+//! is not done elsewhere: the tab's name typed in place over it, a copy of the tab, the path of
+//! its file, and closing several tabs at once with one question; and a tab found by typing
+//! (Ctrl+Shift+O).
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -16,7 +17,7 @@ use crate::colors::look;
 use crate::tab::{News, QueryTab, TabKind};
 
 use super::menu::{MenuCmd, Scope, scoped};
-use super::modal::confirmation_paragraphs;
+use super::modal::{confirmation_paragraphs, unsaved_question};
 use super::tabs::{CLOSED_KEPT, Place, worth_reopening};
 use super::{AppState, Confirm, Modal};
 
@@ -160,7 +161,14 @@ impl AppState {
             let detail = [Some(connection.as_str()), shows, pinned, file.as_deref(), unsaved, state].into_iter().flatten().collect::<Vec<_>>().join(" · ");
             let extra = [Some(connection.as_str()), file.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
             let tag = l.word.zip(l.colors).map(|(w, e)| (w.to_string(), e.tinted()));
-            items.push(PaletteItem { color: l.colors.map(|e| e.env), extra, tag, kind: l.engine.to_string(), ..PaletteItem::new(&name, &detail) });
+            items.push(PaletteItem {
+                color: Some(l.dot(self.theme.fg_faint)),
+                hollow: !t.live(),
+                extra,
+                tag,
+                kind: l.engine.to_string(),
+                ..PaletteItem::new(&name, &detail)
+            });
         }
         let mut palette = Palette::new(items, "Go to tab…");
         palette.set_footer(&[("Enter", "show"), ("Esc", "close")]);
@@ -168,7 +176,8 @@ impl AppState {
         self.push_modal(host, Modal::TabFinder(Box::new(TabFinder { palette: Box::new(palette), tabs })));
     }
 
-    /// Shift+F10 or the Menu key: the menu of the tab that shows, under it.
+    /// Shift+F10 or the Menu key in the results, or the last item of the editor's menu: the menu
+    /// of the tab that shows, under it.
     pub(super) fn tab_menu_from_keys(&mut self) {
         let i = self.tabs.active_index();
         let r = self.strip.tab_rect(i).unwrap_or_else(|| self.strip.bounds());
@@ -322,12 +331,15 @@ impl AppState {
             }
         }
         if asked.is_empty() {
-            return self.close_tabs_now(host, &picked, show, now);
+            return self.close_tabs_now(host, &picked, show, Vec::new(), now);
         }
         let n = closing.len();
         let title = if n == 1 { format!("Close {}?", self.tab_names(&closing)) } else { format!("Close {n} tabs?") };
+        // Saved first, they lose nothing: offered where every one of them has a file to go to.
+        let has_file = |s: &AppState, id: TabId| s.tabs.get(id).is_some_and(|t| t.file().is_some());
+        let unsaved = if asked.iter().all(|&id| has_file(self, id)) { asked.clone() } else { Vec::new() };
         let (lost, asked): (Vec<TabId>, Vec<TabId>) = asked.iter().partition(|id| pushed_out.contains(id));
-        let (filed, unfiled): (Vec<TabId>, Vec<TabId>) = asked.iter().partition(|&&id| self.tabs.get(id).is_some_and(|t| t.file().is_some()));
+        let (filed, unfiled): (Vec<TabId>, Vec<TabId>) = asked.iter().partition(|&&id| has_file(self, id));
         let mut paragraphs = Vec::new();
         if !filed.is_empty() {
             let (files, back) = if filed.len() == 1 { ("its file", "the tab") } else { ("their files", "the tabs") };
@@ -349,9 +361,13 @@ impl AppState {
             let using = if mcp.len() == 1 { "an MCP client is using it" } else { "MCP clients are using them" };
             paragraphs.push(format!("Left open, as {using}: {}.", self.tab_names(&mcp)));
         }
-        let go = if n == 1 { "Close".to_string() } else { format!("Close {n} tabs") };
-        let dialog = confirmation_paragraphs(&title, paragraphs, &go, ButtonKind::Destructive);
-        self.ask(host, dialog, Confirm::CloseTabs { tabs: closing, show });
+        let dialog = if unsaved.is_empty() {
+            let go = if n == 1 { "Close".to_string() } else { format!("Close {n} tabs") };
+            confirmation_paragraphs(&title, paragraphs, &go, ButtonKind::Destructive)
+        } else {
+            unsaved_question(&title, paragraphs)
+        };
+        self.ask(host, dialog, Confirm::CloseTabs { tabs: closing, unsaved, show });
     }
 
     /// Why tab `tab` stays open when several close, if it does: a transaction open, or an MCP
@@ -370,8 +386,9 @@ impl AppState {
     /// Closes those of `tabs` still open, but not those that stay open by now
     /// ([`AppState::stays_open`]), which the status bar names; then `show` shows if it is open
     /// and the tab that showed was closed. One Ctrl+Shift+T brings them back, which the status
-    /// bar says too.
-    pub(super) fn close_tabs_now(&mut self, host: &mut dyn Host, tabs: &[TabId], show: Option<TabId>, now: Instant) {
+    /// bar says too, after `failed`: what went wrong with saving the ones that are not among
+    /// `tabs` for it.
+    pub(super) fn close_tabs_now(&mut self, host: &mut dyn Host, tabs: &[TabId], show: Option<TabId>, failed: Vec<String>, now: Instant) {
         let shown = self.tabs.active().id();
         let (mut tx, mut mcp, mut back) = (Vec::new(), Vec::new(), 0);
         self.tabs.begin_batch();
@@ -389,7 +406,8 @@ impl AppState {
         if let Some(s) = show.filter(|&s| self.tabs.get(s).is_some() && self.tabs.get(shown).is_none()) {
             self.activate(host, s);
         }
-        let mut said = Vec::new();
+        let error = !failed.is_empty();
+        let mut said = failed;
         match tx.len() {
             0 => {}
             1 => said.push(format!("Kept {} open: its transaction is open", self.tab_names(&tx))),
@@ -407,7 +425,7 @@ impl AppState {
             k => said.push(format!("Ctrl+Shift+T brings the {k} closed tabs back")),
         }
         if !said.is_empty() {
-            self.note(said.join(". "), false, now);
+            self.note(said.join(". "), error, now);
         }
     }
 

@@ -23,7 +23,7 @@ pub mod testing;
 mod trusted;
 
 pub use config::{HostConfig, SshConfig};
-pub use error::{CertificateRefusal, HostKeyError, SshError, Stage, Unreached};
+pub use error::{Cause, CertificateRefusal, HostKeyError, SshError, Stage, Unreached};
 pub use manager::{SshManager, TunnelStream};
 pub use profile::{SshAuth, SshEnv, SshOptions, SshProfile, Via};
 pub use prompt::{ChainHop, Destination, HopChain, HostKeyDecision, KeyboardInteractive, LoginTarget, PromptFuture, Prompter, UnknownHostKey};

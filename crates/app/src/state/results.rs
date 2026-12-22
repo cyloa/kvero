@@ -7,7 +7,7 @@ use std::time::Instant;
 use kvero_core::config::Env;
 use kvero_core::driver::{DbError, Summary};
 use kvero_core::export::RowFormat;
-use kvero_core::query::{self, changes_schema, is_plain_read, outline};
+use kvero_core::query::{self, begins_or_rolls_back, changes_schema, is_plain_read, outline};
 use kvero_core::result::ResultState;
 use kvero_engine::{Command, Delivery, Refusal, RunEvent, RunId, SessionId, TabEvent, TabId, TabState, TxState};
 use kvero_ui::widgets::grid::GridAction;
@@ -18,11 +18,11 @@ use crate::card::Card;
 use crate::fmt::thousands;
 use crate::keymap::Focus;
 use crate::results::{Asked, ResultKey};
-use crate::safety::{env_strip, verdict};
+use crate::safety::{env_strip, mark_slips, no_where, verdict};
 use crate::tab::{Activity, QueryTab, ResultAt, Rewritten, RunText, target_words};
 use crate::viewer::{ViewerAction, ViewerKey};
 
-use super::modal::{Choice, confirmation};
+use super::modal::{Choice, confirmation_of};
 use super::{About, AppState, Confirm, Modal};
 
 impl AppState {
@@ -73,37 +73,69 @@ impl AppState {
         self.note(format!("Added {written}: Ctrl+Z takes it out"), false, now);
     }
 
-    /// Runs `run` in the active tab, which runs nothing now; on a protected connection SQL that
-    /// writes asks first. The run's number, when it was sent now.
+    /// Runs `run` in the active tab, which runs nothing now, unless it asks first
+    /// ([`AppState::safety_question`]). The run's number, when it was sent now.
     pub(super) fn run_now(&mut self, host: &mut dyn Host, run: RunText, now: Instant) -> Option<RunId> {
         let t = self.tabs.active();
-        if t.is_protected() && !is_plain_read(t.engine(), &run.sql) {
-            // A safety question, drawn as the request card: where it runs, what it writes, the
-            // SQL itself. Cancel has the focus, so a stray Enter runs nothing. The run button
-            // waits until the question has been up a moment, as the request card's buttons
-            // wait, so a key or a click meant for what was under it does not run the write:
-            // Enter, Space, a click and the run key alike. It is drawn as waiting until then,
-            // and waits again when the window comes back to the front. Only SQL asks: KQL only
-            // ever reads ([`is_plain_read`]).
-            let engine = t.engine();
-            let name = t.connection().name.clone();
-            let outline = outline(engine, &run.sql);
-            let writes = outline.writes;
-            let mut dialog = Card::new(&format!("Run {writes} write{} on {name}?", if writes == 1 { "" } else { "s" }), now);
-            dialog.subtitle = "from the editor".into();
-            dialog.env = Some(env_strip(&self.theme, t.connection(), Some(Env::Prod)));
-            dialog.verdict = Some(verdict(engine, &outline, true, true));
-            dialog.code = crate::highlight::card_lines(engine, &run.sql, &outline.ranges);
-            dialog.keys = vec![("Esc".into(), "cancels".into()), ("Ctrl+Enter".into(), "runs".into())];
-            dialog.add_button("Cancel", ButtonKind::Normal, false, Choice::Cancel);
-            dialog.add_button(&format!("Run on {name}"), ButtonKind::Primary, true, Choice::Go);
-            dialog.arm(now + super::mcp::ARM_DELAY);
-            let tab = t.id();
-            self.push_modal(host, Modal::Safety { card: Box::new(dialog), what: Confirm::Run { tab, run } });
+        let tab = t.id();
+        if let Some(card) = self.safety_question(t, &run.sql, None, now) {
+            self.push_modal(host, Modal::Safety { card: Box::new(card), what: Confirm::Run { tab, run } });
             return None;
         }
-        let tab = t.id();
         self.send_run(tab, run)
+    }
+
+    /// What is asked before `sql` runs in `t`, or `None` when it runs without a question. On
+    /// every connection, Local too, a `DELETE` or `UPDATE` without a `WHERE` asks
+    /// ([`query::unfiltered`]). On a protected one so does everything that does more than read,
+    /// but for the steps around a careful change, which change nothing (`BEGIN`, `SAVEPOINT`,
+    /// `ROLLBACK`: [`begins_or_rolls_back`]); the change and its `COMMIT` ask. Only SQL asks: KQL
+    /// only ever reads. `first`: what comes before the run when the question is about both, as the
+    /// words of its title and its button ("Refresh the pins", "Refresh").
+    ///
+    /// It is drawn as the request card: where it runs, what it writes, the SQL itself. Cancel has
+    /// the focus, so a stray Enter runs nothing. The run button waits until the question has been
+    /// up a moment, as the request card's buttons wait, so a key or a click meant for what was
+    /// under it does not run the write: Enter, Space, a click and the run key alike. It is drawn
+    /// as waiting until then, and waits again when the window comes back to the front.
+    pub(super) fn safety_question(&self, t: &QueryTab, sql: &str, first: Option<(&str, &str)>, now: Instant) -> Option<Card<Choice>> {
+        let engine = t.engine();
+        let slips = query::unfiltered(engine, sql);
+        let protected = t.is_protected();
+        if slips.is_empty() && !(protected && !is_plain_read(engine, sql) && !begins_or_rolls_back(engine, sql, t.may_have_transaction())) {
+            return None;
+        }
+        let name = &t.connection().name;
+        let outline = outline(engine, sql);
+        let writes = format!("{} write{}", outline.writes, if outline.writes == 1 { "" } else { "s" });
+        let title = match first {
+            Some((first, _)) => format!("{first}, then run {writes} on {name}?"),
+            None => format!("Run {writes} on {name}?"),
+        };
+        let mut card = Card::new(&title, now);
+        card.subtitle = "from the editor".into();
+        // Production as it was when the tab's session opened, whatever the profile says now.
+        card.env = Some(env_strip(&self.theme, t.connection(), if protected { Some(Env::Prod) } else { t.connection().env }));
+        card.verdict = Some(verdict(engine, &outline, true, protected));
+        card.warnings = no_where(&slips, &outline.ranges);
+        card.code = crate::highlight::card_lines(engine, sql, &outline.ranges);
+        // Of several statements, which.
+        if outline.count > 1 {
+            mark_slips(&mut card.code, &slips);
+        }
+        // A `BEGIN` asks only here: why.
+        if t.tx() != TxState::Idle && begins_or_rolls_back(engine, sql, false) {
+            card.hint = Some(format!("A transaction is open, and {} commits it when another begins.", engine.label()));
+        }
+        card.keys = vec![("Esc".into(), "cancels".into()), ("Ctrl+Enter".into(), "runs".into())];
+        card.add_button("Cancel", ButtonKind::Normal, false, Choice::Cancel);
+        let go = match first {
+            Some((_, first)) => format!("{first} and run"),
+            None => format!("Run on {name}"),
+        };
+        card.add_button(&go, ButtonKind::Primary, true, Choice::Go);
+        card.arm(now + super::mcp::ARM_DELAY);
+        Some(card)
     }
 
     /// Sends `text` to run in tab `tab`; the run's number.
@@ -526,14 +558,16 @@ impl AppState {
             _ => 0,
         };
         let budget = self.settings.memory_budget_bytes() / (1024 * 1024);
-        let dialog = confirmation(
+        // Loading the rest is what was asked for, takes nothing away and stops with Esc: Enter
+        // does it.
+        let dialog = confirmation_of(
             "Load the rest of the result?",
             &format!(
                 "{what} needs every row, and only the first {} are loaded: the result is paused. The rest load as fast as the server sends them, up to the memory budget of {budget} MB; Esc cancels.",
                 thousands(rows)
             ),
-            "Load the rest",
-            ButtonKind::Primary,
+            &[("Cancel", ButtonKind::Normal, Choice::Cancel), ("Load the rest", ButtonKind::Primary, Choice::Go)],
+            1,
         );
         self.ask(host, dialog, Confirm::LoadRest { tab, result: key });
     }
@@ -598,6 +632,16 @@ impl AppState {
         }
     }
 
+    /// Ctrl+F in the results: the filter over the result that shows, as typing opens it, but
+    /// empty; one with text in it has the text selected, so typing replaces it. Nothing where
+    /// there is no result to filter (the messages).
+    pub(super) fn open_filter(&mut self) {
+        if let Some(r) = self.tabs.active_mut().current_result_mut() {
+            r.filter_asked = true;
+            r.filter.select_all();
+        }
+    }
+
     /// Text typed (or deleted) in the results goes to the filter. Whether it was the filter's.
     pub(super) fn filter_input(&mut self, host: &mut dyn Host, input: &Input, now: Instant) -> Option<bool> {
         let typing = match input {
@@ -606,9 +650,9 @@ impl AppState {
                 let text = k.text.as_deref().is_some_and(|t| !t.chars().any(char::is_control) && !t.is_empty());
                 let editing = matches!(k.key, kvero_ui::window::Key::Named(kvero_ui::window::NamedKey::Backspace | kvero_ui::window::NamedKey::Delete));
                 let r = self.tabs.active().current_result()?;
-                // Space belongs to the grid (Shift+Space selects rows) until a filter is typed.
+                // Space belongs to the grid (Shift+Space selects rows) until a filter is open.
                 let space = matches!(k.key, kvero_ui::window::Key::Named(kvero_ui::window::NamedKey::Space));
-                (!ctrl && text && (!space || !r.filter.is_empty()))
+                (!ctrl && text && (!space || r.filter_open()))
                     || (!ctrl && editing && !r.filter.is_empty())
                     || (ctrl
                         && r.filter.focused()
@@ -632,7 +676,9 @@ impl AppState {
         if !matches!(reply, Reply::Action(kvero_ui::widgets::textfield::FieldAction::Changed)) {
             return Some(reply.redraw());
         }
-        // Emptied, the filter gives the keyboard back to the grid ([`AppState::focus_target`]).
+        // Emptied, the filter gives the keyboard back to the grid ([`AppState::focus_target`]),
+        // however it was opened.
+        r.filter_asked = false;
         if r.filter_changed(now) == (Asked::Waits { first: true }) && !self.tabs.active().loading_rest() {
             self.ask_load_rest(host, tab, key, "Filtering");
         }

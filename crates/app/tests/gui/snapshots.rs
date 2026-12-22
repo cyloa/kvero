@@ -803,6 +803,7 @@ fn tab_snapshots() {
         s(&mut r, "05-pinned-menu");
         r.key(NamedKey::Escape, NONE);
         r.key(NamedKey::F10, M::SHIFT);
+        r.menu_pick("This tab ▸");
         s(&mut r, "06-menu-from-keys");
         r.key(NamedKey::Escape, NONE);
         let (x, y) = (r.layout().tabs.right() - 40, t.y + t.h / 2);
@@ -843,6 +844,7 @@ fn tab_overflow_snapshots() {
         for i in [1, 2] {
             r.chord(&i.to_string(), M::CONTROL);
             r.key(NamedKey::F10, M::SHIFT);
+            r.menu_pick("This tab ▸");
             r.menu_pick("Pin tab");
         }
         let ids: Vec<_> = r.tabs().iter().map(|t| t.id()).collect();
@@ -864,6 +866,7 @@ fn tab_overflow_snapshots() {
         for i in [3, 4, 5] {
             r.chord(&i.to_string(), M::CONTROL);
             r.key(NamedKey::F10, M::SHIFT);
+            r.menu_pick("This tab ▸");
             r.menu_pick("Pin tab");
         }
         r.chord("9", M::CONTROL);
@@ -871,6 +874,7 @@ fn tab_overflow_snapshots() {
         for i in [6, 7] {
             r.chord(&i.to_string(), M::CONTROL);
             r.key(NamedKey::F10, M::SHIFT);
+            r.menu_pick("This tab ▸");
             r.menu_pick("Pin tab");
         }
         r.chord("9", M::CONTROL);

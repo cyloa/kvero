@@ -211,6 +211,88 @@ fn text_reads_on_every_surface() {
     assert!((contrast(0x000000, 0xffffff) - 21.0).abs() < 0.01);
 }
 
+/// Themes nobody designed for reading: a background in the middle of the greys, an accent as
+/// bright as the text or as dark as the background, text hardly apart from its background.
+const ODD: [&str; 6] = [
+    "background = \"#777777\"\nforeground = \"#c8c8c8\"\naccent = \"#808080\"\n",
+    "background = \"#101010\"\nforeground = \"#c0c0c0\"\naccent = \"#ffff00\"\nred = \"#800000\"\n",
+    "background = \"#000000\"\nforeground = \"#ffffff\"\naccent = \"#ffffff\"\n",
+    "background = \"#ffffff\"\nforeground = \"#555555\"\naccent = \"#000000\"\nred = \"#ff9999\"\n",
+    "background = \"#fdf6e3\"\nforeground = \"#93a1a1\"\naccent = \"#b58900\"\nred = \"#dc322f\"\n",
+    "background = \"#002b36\"\nforeground = \"#586e75\"\naccent = \"#268bd2\"\nred = \"#dc322f\"\n",
+];
+
+/// Text on a row that is lit, by the selection with or without the keyboard, the pointer or the
+/// grid's cursor, has 4.5:1 on any theme, the quiet and the red as well; so has any other fill a
+/// row is given. On a row that is not lit it is the panes' own, no brighter than before.
+#[test]
+fn text_reads_on_a_lit_row() {
+    let designed = [Theme::default(), Theme::of(LATTE), Theme::of(NUMBERED)];
+    for t in designed.iter().cloned().chain(ODD.map(Theme::of)) {
+        for fill in [t.sel, t.sel_blur, t.hover, t.cell_focus, t.sel_on(t.raised), t.accent, 0x808080] {
+            let i = t.ink(Some(fill));
+            for (name, c) in
+                [("fg", i.fg), ("muted", i.muted), ("faint", i.faint), ("error", i.error), ("warn", i.warn), ("accent", i.accent), ("binary", i.binary)]
+            {
+                assert!(contrast(c, fill) >= 4.5, "{name} #{c:06x} on #{fill:06x}: {:.2}", contrast(c, fill));
+            }
+        }
+        let i = t.ink(None);
+        assert_eq!((i.fg, i.muted, i.faint, i.error, i.warn), (t.fg, t.fg_muted, t.fg_faint, t.error, t.warn));
+    }
+    // The steps from loud to quiet stay in their order on the selection, and apart where the
+    // theme leaves room between them: the third one's own text has 4.8:1 there.
+    for (k, t) in designed.into_iter().enumerate() {
+        let i = t.ink(Some(t.sel));
+        let [fg, muted, faint] = [i.fg, i.muted, i.faint].map(|c| contrast(c, t.sel));
+        assert!(fg >= muted && muted > faint, "{fg:.2} {muted:.2} {faint:.2}");
+        assert!(fg > muted || k == 2, "{fg:.2} {muted:.2} {faint:.2}");
+        assert!(contrast(t.fg_faint, t.sel) < 4.5, "the panes' own is why there are others");
+    }
+}
+
+/// What is wrong in a `colors.toml` is told by its line, without the value; a comment after a
+/// colour is none of it, and names Kvero has no use for are not told.
+#[test]
+fn problems_of_a_colours_file() {
+    let read = |src: &str| {
+        let (t, p) = Theme::read(src);
+        (t.accent, p)
+    };
+    assert_eq!(read("accent = \"#112233\" # the brand's\ncursor = \"none\"\n[colors]\n\n# mine\n"), (0x112233, Vec::new()));
+    assert_eq!(read("accent='#112233'"), (0x112233, Vec::new()));
+    let plain = Theme::default().accent;
+    for bad in ["\"blue\"", "\"#12345\"", "\"#+12345\"", "\"#112233\" x", "", "\"\""] {
+        let (accent, p) = read(&format!("red = \"#aa0000\"\naccent = {bad}\n"));
+        assert_eq!((accent, p), (plain, vec!["line 2, \"accent\": must be a color as \"#89b4fa\"".to_string()]), "{bad}");
+    }
+    assert_eq!(read("accent \"#112233\"").1, ["line 1: not a color's name and its value"]);
+}
+
+/// The first file there is gives the theme. Kvero's own, the first of them, tells its problems,
+/// and that it cannot be read, in which case the next one is taken; the system's say nothing.
+#[test]
+fn the_first_colours_file_there_is() {
+    let dir = std::env::temp_dir().join(format!("kvero-theme-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = [dir.join("ours.toml"), dir.join("theirs.toml")];
+    let load = || {
+        let l = Theme::from_files(&files);
+        (l.theme.bg, l.unreadable.is_some(), l.problems.len())
+    };
+    let built_in = Theme::default().bg;
+    assert_eq!(load(), (built_in, false, 0), "no file is no problem");
+    std::fs::write(&files[1], "background = \"#222222\"\naccent = 1\n").unwrap();
+    assert_eq!(load(), (0x222222, false, 0));
+    std::fs::create_dir(&files[0]).unwrap();
+    assert_eq!(load(), (0x222222, true, 0));
+    std::fs::remove_dir(&files[0]).unwrap();
+    std::fs::write(&files[0], "background = \"#111111\"\naccent = 1\n").unwrap();
+    assert_eq!(load(), (0x111111, false, 1));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The title bar the system draws takes the tab bar's surface under it, the foreground for its
 /// text and the pane lines for the border, and is light or dark with the theme.
 #[test]

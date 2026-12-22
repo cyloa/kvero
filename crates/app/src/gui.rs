@@ -2,22 +2,27 @@
 //! the event loop, turns window events into widget input, hands engine events over as they
 //! arrive, and follows theme changes. Everything else is the state's.
 
-use std::sync::mpsc::Receiver;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kvero_core::config::{ConnectionsFile, Settings};
 use kvero_core::secrets::Secrets;
 use kvero_engine::{Engine, EngineOptions, Event as EngineEvent};
+use kvero_platform::picker;
 use kvero_platform::themewatch::ThemeWatcher;
 use kvero_ui::canvas::Canvas;
 use kvero_ui::text::Text;
 use kvero_ui::theme::Theme;
 use kvero_ui::widgets::InputState;
-use kvero_ui::window::{self, App, Context, CursorIcon, Event, WindowOptions};
+use kvero_ui::window::{self, App, Context, CursorIcon, Event, Waker, WindowOptions};
 
 use crate::control::{ControlEvent, ControlServer};
-use crate::state::{AppState, Options};
+use crate::problems::FileProblems;
+use crate::state::{AppState, FilePicker, Options};
 
 /// What other threads tell the window.
 pub enum Msg {
@@ -27,6 +32,36 @@ pub enum Msg {
     Theme,
     /// An MCP client's bridge sent something on the control socket.
     Control,
+    /// The system's file dialog was answered.
+    Picked,
+}
+
+/// The system's file dialog, whose answers wake the window.
+struct SystemPicker {
+    waker: Waker<Msg>,
+    answers: Sender<(u64, picker::Answer)>,
+    /// The window the dialog goes over, once it is known.
+    owner: Rc<Cell<Option<picker::Owner>>>,
+    /// The dialog opened last: it closes when this goes.
+    dialog: Option<picker::Dialog>,
+}
+
+impl FilePicker for SystemPicker {
+    fn open(&mut self, id: u64, request: picker::Request) -> Result<(), String> {
+        self.dialog = None;
+        let (waker, answers) = (self.waker.clone(), self.answers.clone());
+        let request = picker::Request { owner: self.owner.get(), ..request };
+        self.dialog = Some(picker::open(request, move |answer| {
+            if answers.send((id, answer)).is_ok() {
+                waker.send(Msg::Picked);
+            }
+        })?);
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        self.dialog = None;
+    }
 }
 
 struct Shell {
@@ -35,6 +70,10 @@ struct Shell {
     /// The control socket's events; `None` when it could not start (another Kvero serves
     /// MCP clients, or there is no runtime folder).
     control: Option<Receiver<ControlEvent>>,
+    /// The answers of the system's file dialog, each with the dialog's number.
+    picked: Receiver<(u64, picker::Answer)>,
+    /// The window as such a dialog names the one it goes over.
+    owner: Rc<Cell<Option<picker::Owner>>>,
     input: InputState,
     /// Kept for as long as the window lives: its thread watches the theme files.
     _theme: Option<ThemeWatcher>,
@@ -73,7 +112,10 @@ impl App for Shell {
                 }
                 return true;
             }
-            Event::Focused(f) => return self.state.window_focus(cx, *f, now),
+            Event::Focused(f) => {
+                self.owner.set(cx.dialog_owner());
+                return self.state.window_focus(cx, *f, now);
+            }
             _ => {}
         }
         let redraw = match self.input.translate(&ev, now) {
@@ -97,9 +139,10 @@ impl App for Shell {
                 redraw
             }
             Msg::Theme => {
-                let theme = Theme::load();
+                let (theme, problems) = load_theme();
                 cx.set_frame(theme.window_frame());
                 self.state.set_theme(theme);
+                self.state.tell_problems(vec![problems], now);
                 true
             }
             Msg::Control => {
@@ -108,6 +151,13 @@ impl App for Shell {
                     while let Ok(ev) = rx.try_recv() {
                         redraw |= self.state.control_event(cx, ev, now);
                     }
+                }
+                redraw
+            }
+            Msg::Picked => {
+                let mut redraw = false;
+                while let Ok((id, answer)) = self.picked.try_recv() {
+                    redraw |= self.state.file_picked(cx, id, answer, now);
                 }
                 redraw
             }
@@ -147,24 +197,44 @@ impl Shell {
     }
 }
 
-/// `settings.toml`, its problems said on stderr; the defaults when it cannot be read.
-pub fn load_settings() -> Settings {
-    match Settings::load(&Settings::default_path()) {
-        Ok((settings, problems)) => {
-            for p in problems {
-                eprintln!("kvero: settings.toml: {p}");
-            }
-            settings
-        }
-        Err(e) => {
-            eprintln!("kvero: {e}; using default settings");
-            Settings::default()
-        }
-    }
+/// The user's `settings.toml` ([`settings_from`]).
+pub fn load_settings() -> (Settings, FileProblems) {
+    settings_from(&Settings::default_path())
 }
 
-/// What the window's state starts from: the system's paths for every file.
-pub fn options(settings: Settings, secrets: Arc<Secrets>, theme: Theme) -> Options {
+/// The settings in the file at `path` and what is wrong there, said on stderr too; the defaults
+/// when it cannot be read.
+pub fn settings_from(path: &Path) -> (Settings, FileProblems) {
+    const FILE: &str = "settings.toml";
+    let (settings, problems) = match Settings::load(path) {
+        Ok((settings, problems)) => (settings, FileProblems::found(FILE, problems)),
+        Err(e) => (Settings::default(), FileProblems::unreadable(FILE, e.reason(), Some("the default settings are used"))),
+    };
+    problems.print();
+    (settings, problems)
+}
+
+/// The theme of the system's colours files ([`theme_from`]).
+fn load_theme() -> (Theme, FileProblems) {
+    theme_from(&kvero_platform::themewatch::theme_files())
+}
+
+/// The theme of the first of `files` there is, and what is wrong in the first of them, Kvero's
+/// own `colors.toml`, said on stderr too. The others are the system's: not the user's to mend.
+pub fn theme_from(files: &[PathBuf]) -> (Theme, FileProblems) {
+    const FILE: &str = "colors.toml";
+    let read = Theme::from_files(files);
+    let problems = match read.unreadable {
+        Some(why) => FileProblems::unreadable(FILE, why, Some("the system's theme is used, or the built-in one")),
+        None => FileProblems::found(FILE, read.problems),
+    };
+    problems.print();
+    (read.theme, problems)
+}
+
+/// What the window's state starts from: the system's paths for every file. `problems`: what was
+/// wrong in the files `settings` and `theme` are from.
+pub fn options(settings: Settings, secrets: Arc<Secrets>, theme: Theme, problems: Vec<FileProblems>) -> Options {
     Options {
         connections: ConnectionsFile::default_path(),
         recent: Some(kvero_platform::paths::state_dir().join("recent-connections")),
@@ -172,6 +242,7 @@ pub fn options(settings: Settings, secrets: Arc<Secrets>, theme: Theme) -> Optio
         settings,
         secrets,
         theme,
+        problems,
         history: Some(kvero_engine::History::default_path()),
         session: Some(kvero_platform::paths::state_dir().join("session")),
         azure: Some(kvero_platform::paths::state_dir().join("azure")),
@@ -182,7 +253,7 @@ pub fn options(settings: Settings, secrets: Arc<Secrets>, theme: Theme) -> Optio
 /// Opens the window and runs until it closes. The engine shuts down (and deletes Local) when
 /// the state goes.
 pub fn run() -> Result<(), String> {
-    let settings = load_settings();
+    let (settings, settings_problems) = load_settings();
     // Result rows and passwords are in this process's memory: no core dumps, and no other
     // process of the user reads it through /proc or a debugger (PLAN-MCP section 8).
     if !settings.crash_dumps {
@@ -197,7 +268,8 @@ pub fn run() -> Result<(), String> {
     let fonts = kvero_platform::fonts::ui_fonts_named(settings.ui_font.as_deref(), settings.mono_font.as_deref());
     let text = Text::with_fonts(&fonts, settings.ui_size * 4.0 / 3.0).ok_or("no usable font was found")?;
     // The title bar Windows draws takes the theme's colours from the window's first frame.
-    let theme = Theme::load();
+    let (theme, theme_problems) = load_theme();
+    let problems = vec![settings_problems, theme_problems];
     // On Windows the icon is resource 1 of the program (`build.rs`).
     let window_options = WindowOptions { frame: Some(theme.window_frame()), icon_resource: Some(1), ..WindowOptions::default() };
     window::run(window_options, move |waker| {
@@ -221,7 +293,9 @@ pub fn run() -> Result<(), String> {
                 w.send(Msg::Theme);
             }
         });
-        let mut state = AppState::new(options(settings, secrets, theme), text, Box::new(engine));
+        let mut state = AppState::new(options(settings, secrets, theme, problems), text, Box::new(engine));
+        // The other files' were printed as they were read.
+        state.problems().iter().filter(|p| p.file == "connections.toml").for_each(FileProblems::print);
         // An MCP client reaches the app here (`kvero mcp`); only the first running app serves it.
         let control_waker = Mutex::new(waker.clone());
         let control = match ControlServer::start(&kvero_platform::paths::control_socket(), move || {
@@ -241,6 +315,11 @@ pub fn run() -> Result<(), String> {
         state.set_notifier(Box::new(|connection: &str| {
             kvero_platform::notify::desktop("An MCP client asks to run SQL", &format!("on {connection}. The request waits in Kvero."));
         }));
-        Shell { state, events, control, input: InputState::default(), _theme: watcher }
+        let (answers, picked) = channel();
+        let owner = Rc::new(Cell::new(None));
+        if picker::available() {
+            state.set_picker(Box::new(SystemPicker { waker: waker.clone(), answers, owner: owner.clone(), dialog: None }));
+        }
+        Shell { state, events, control, picked, owner, input: InputState::default(), _theme: watcher }
     })
 }

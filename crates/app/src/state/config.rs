@@ -7,7 +7,7 @@ use kvero_core::config::{ConnField, Connection, Problem, Script, SshProfile, jum
 use kvero_core::driver::{DbError, Engine as Kind, Stage};
 use kvero_core::secrets::{Secret, SecretKey, SecretOp};
 use kvero_engine::{AzureResource, AzureResources, Command, LOCAL_CONNECTION_ID, SessionInfo, TabId};
-use kvero_ui::widgets::palette::Palette;
+use kvero_ui::widgets::palette::{Palette, PaletteItem};
 use kvero_ui::widgets::{ButtonKind, Host};
 
 use crate::connections::{ConnForm, Connections, EditError, FormButton, ScriptForm, SshButton, SshChoice, SshForm, TargetFinder, TestView, cap};
@@ -52,9 +52,16 @@ impl AppState {
         });
     }
 
+    /// The switcher: the connections, their dots filled where a tab has a session on them, and
+    /// after them a new one, which has no id among `ids` ([`Modal::Switcher`]).
     pub(super) fn open_switcher(&mut self, host: &mut dyn Host, now: Instant) {
         self.check_config(host, now);
-        let (items, ids) = self.conns.switcher_items(&self.theme);
+        let (mut items, ids) = self.conns.switcher_items(&self.theme);
+        let live = self.tabs.live();
+        for (item, id) in items.iter_mut().zip(&ids) {
+            item.hollow = !live.contains(&id.as_str());
+        }
+        items.push(PaletteItem { last: true, ..PaletteItem::new("New connection…", "Ctrl+N") });
         let palette = Palette::new(items, "Connect to…");
         self.push_modal(host, Modal::Switcher { palette: Box::new(palette), ids });
     }
@@ -64,13 +71,12 @@ impl AppState {
         if !self.conns.changed_on_disk() {
             return false;
         }
-        match self.conns.reload() {
-            Ok(()) => {
-                let reconnect = self.config_changed(host, now);
-                self.note(format!("connections.toml was read again{}", reconnect.unwrap_or_default()), false, now);
-            }
-            Err(e) => self.note(format!("connections.toml: {e}"), true, now),
+        // Why it could not be read is one of its problems, said below.
+        if self.conns.reload().is_ok() {
+            let reconnect = self.config_changed(host, now);
+            self.note(format!("connections.toml was read again{}", reconnect.unwrap_or_default()), false, now);
         }
+        self.tell_problems(vec![self.connection_problems()], now);
         true
     }
 
@@ -79,6 +85,7 @@ impl AppState {
     pub(super) fn prepare_config_write(&mut self, host: &mut dyn Host, now: Instant) -> Result<(), String> {
         if self.conns.prepare_write()? {
             self.config_changed(host, now);
+            self.tell_problems(vec![self.connection_problems()], now);
         }
         Ok(())
     }
@@ -191,10 +198,12 @@ impl AppState {
         true
     }
 
-    pub(super) fn new_connection(&mut self, host: &mut dyn Host, now: Instant) {
+    /// The form of a new connection, in `group` if one is given.
+    pub(super) fn new_connection(&mut self, host: &mut dyn Host, group: Option<String>, now: Instant) {
         self.check_config(host, now);
         let (aliases, _) = self.conns.ssh_aliases();
-        let form = ConnForm::new(Connection::new(Kind::Postgres), None, &self.conns.file, &aliases);
+        let start = Connection { group, ..Connection::new(Kind::Postgres) };
+        let form = ConnForm::new(start, None, &self.conns.file, &aliases);
         self.push_modal(host, Modal::Conn(Box::new(form)));
     }
 
@@ -208,6 +217,7 @@ impl AppState {
         self.push_modal(host, Modal::Conn(Box::new(form)));
         if focus_name && let Some(Modal::Conn(f)) = self.modals.last_mut() {
             f.focus_name(host);
+            f.is_copy();
         }
     }
 
@@ -407,6 +417,7 @@ impl AppState {
                 let form = SshForm::new(profile, editing, &self.conns.file, &aliases, cfg);
                 self.push_modal(host, Modal::Ssh(Box::new(form)));
             }
+            FormButton::Browse => self.browse(),
             FormButton::Save => self.save_connection(host, now),
         }
     }
@@ -506,7 +517,9 @@ impl AppState {
         let reconnect = self.config_changed(host, now);
         let grouped = c.group.is_some();
         self.sidebar.select(&Row::Conn { id, grouped });
-        self.note(format!("Saved {}{}", c.name, reconnect.unwrap_or_default()), false, now);
+        // The tab stays on its connection: a new one is not opened by saving it.
+        let next = if editing { "" } else { ". Ctrl+P opens it in this tab" };
+        self.note(format!("Saved {}{}{next}", c.name, reconnect.unwrap_or_default()), false, now);
     }
 
     /// The script form for `chosen`, the script a form's "Before connecting" names: that
@@ -531,6 +544,7 @@ impl AppState {
                 let form = self.script_form(f.script_choice());
                 self.push_modal(host, Modal::Script(Box::new(form)));
             }
+            SshButton::Browse => self.browse(),
             SshButton::Save => self.save_ssh(host, now),
         }
     }

@@ -4,6 +4,11 @@
 //! the form's buttons and the keys that answer it. The application's forms, the engine's
 //! questions and its dialogs are all drawn this way, in the one [`frame`](super::frame).
 //!
+//! Rows to choose from can stand under the notes ([`FormDialog::set_picks`]: the files opened
+//! last under a path's field), each standing for a value of the form's as a button does. While a
+//! field has the keyboard, Down goes into them and Up back out, Enter chooses the row the keys
+//! are on, and a click chooses one from anywhere.
+//!
 //! A dialog is a form dialog whose form has buttons and no fields ([`FormDialog::message`]):
 //! a confirmation, or a notice such as a changed host key. It differs from a form in two ways
 //! only. A click outside it cancels it, where a form is not thrown away by a stray click, as
@@ -33,7 +38,9 @@ use super::scroll::ScrollView;
 use super::{Host, Input, Reply, Ui, dot};
 use crate::canvas::{Canvas, Rect};
 use crate::icons::{self, Icon};
-use crate::metrics::{BLOCK_GAP, GROUP_GAP, ICON_SIZE, LINE_GAP, MENU_RADIUS, PANE_PAD, PANEL_WIDTH, SMALL_LINE_GAP};
+use crate::metrics::{
+    BLOCK_GAP, GAP, GROUP_GAP, ICON_SIZE, LABEL_GAP, LINE_GAP, MENU_RADIUS, MENU_ROW, PANE_PAD, PANEL_WIDTH, ROW_RADIUS, SMALL_LINE_GAP, TEXT_INSET,
+};
 use crate::text::Face;
 use crate::window::{Key, MouseButton, NamedKey};
 
@@ -50,6 +57,27 @@ pub enum NoteColor {
     Good,
     Bad,
     Plain,
+}
+
+/// A row to choose under the form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pick<B> {
+    pub text: String,
+    /// After the text, dim: the folder of a file.
+    pub detail: String,
+    /// What choosing it hands back, as a button's press does ([`FormAction::Pressed`]).
+    pub value: B,
+}
+
+/// The rows to choose from, and which of them the keys and the pointer are on.
+struct Picks<B> {
+    title: String,
+    rows: Vec<Pick<B>>,
+    /// The row Up and Down went to; `None` while they are in the form.
+    lit: Option<usize>,
+    hover: Option<usize>,
+    /// Where each row lies in the content, top and bottom, as last laid out.
+    spans: Vec<(i32, i32)>,
 }
 
 /// The step list's sizes, logical: the room above and under its rows (at its sides it is a
@@ -106,6 +134,8 @@ pub struct FormDialog<B> {
     pub body: Body,
     pub form: Form<B>,
     pub notes: Vec<Note>,
+    /// Rows to choose from, under the notes.
+    picks: Picks<B>,
     /// The steps of a test; in an error box when one failed.
     pub steps: Vec<Step>,
     /// The keys the footer names at its left: a key and what it does.
@@ -156,6 +186,7 @@ impl<B: Copy> FormDialog<B> {
             body: Body::default(),
             form,
             notes: Vec::new(),
+            picks: Picks { title: String::new(), rows: Vec::new(), lit: None, hover: None, spans: Vec::new() },
             steps: Vec::new(),
             keys: Vec::new(),
             width: PANEL_WIDTH,
@@ -223,6 +254,49 @@ impl<B: Copy> FormDialog<B> {
         self.reveal_focus |= focused;
     }
 
+    /// Shows `rows` to choose from under the form, `title` over them; none takes them away. The
+    /// keys start in the form again.
+    pub fn set_picks(&mut self, title: &str, rows: Vec<Pick<B>>) {
+        self.picks = Picks { title: title.into(), rows, lit: None, hover: None, spans: Vec::new() };
+    }
+
+    /// The rows to choose from that show.
+    pub fn picks(&self) -> &[Pick<B>] {
+        &self.picks.rows
+    }
+
+    /// The row the keys are on, if they are on one.
+    pub fn lit_pick(&self) -> Option<usize> {
+        self.picks.lit.filter(|_| self.form.focused_field().is_some())
+    }
+
+    /// Row `i`'s place in the window, as of the last draw, also where it is scrolled out of
+    /// [`FormDialog::view`].
+    pub fn pick_rect(&self, i: usize) -> Option<Rect> {
+        let &(top, bottom) = self.picks.spans.get(i)?;
+        let view = self.scroll.view();
+        let x = self.frame.x;
+        Some(Rect::new(x, self.origin + top, (view.right() - x).min(self.frame.w), bottom - top))
+    }
+
+    /// The row that shows at (x, y).
+    fn pick_at(&self, x: f64, y: f64) -> Option<usize> {
+        self.scroll.view().contains(x, y).then(|| (0..self.picks.rows.len()).find(|&i| self.pick_rect(i).is_some_and(|r| r.contains(x, y))))?
+    }
+
+    /// Up or Down (`down`) that the form left: the row the keys are on next. Up from the first
+    /// goes back into the form. Whether anything changed.
+    fn step_pick(&mut self, down: bool) -> bool {
+        let last = self.picks.rows.len().checked_sub(1);
+        let to = match (self.lit_pick(), down) {
+            (None, true) => last.map(|_| 0),
+            (Some(i), true) => last.map(|l| (i + 1).min(l)),
+            (Some(i), false) => i.checked_sub(1),
+            (None, false) => None,
+        };
+        std::mem::replace(&mut self.picks.lit, to) != to
+    }
+
     /// Gives the keyboard to the first field with an error under it, which the next draw
     /// scrolls into view: a save or a test refused for a field shows the field, wherever the
     /// content was scrolled to and whichever button was pressed. Whether a field has an error.
@@ -237,6 +311,9 @@ impl<B: Copy> FormDialog<B> {
     /// one as the last layout put it, or a Copy button of the message as the last draw did.
     /// `None` on a button of the footer, which always shows.
     fn focus_span(&self) -> Option<(i32, i32)> {
+        if let Some(i) = self.lit_pick() {
+            return self.picks.spans.get(i).copied();
+        }
         match self.form.focused_outer() {
             Some(k) => {
                 let i = *self.body.codes().get(k)?;
@@ -352,6 +429,43 @@ impl<B: Copy> FormDialog<B> {
         y + pad_y - y0
     }
 
+    /// Lays the rows to choose from out from (x, `y`), `w` wide, under their title, drawing
+    /// them when there is a canvas; the height they take. `top` is where the content starts.
+    fn lay_picks(&mut self, mut c: Option<&mut Canvas>, ui: &mut Ui, (x, y0): (i32, i32), w: i32, top: i32) -> i32 {
+        let t = ui.theme;
+        let lit = self.lit_pick();
+        let mut y = y0;
+        if let Some(c) = c.as_deref_mut() {
+            ui.text.draw(c, (x, y), &self.picks.title, Face::Small, t.fg_muted, w);
+        }
+        y += ui.line_h(Face::Small) + ui.px(LABEL_GAP);
+        let (row_h, pad, gap) = (MENU_ROW.height(ui), ui.px(TEXT_INSET), ui.px(GAP));
+        self.picks.spans.clear();
+        for (i, p) in self.picks.rows.iter().enumerate() {
+            self.picks.spans.push((y - top, y - top + row_h));
+            if let Some(c) = c.as_deref_mut() {
+                let r = Rect::new(x, y, w, row_h);
+                let lit = lit == Some(i);
+                if lit || self.picks.hover == Some(i) {
+                    c.round_rect(r, ROW_RADIUS * ui.scale, if lit { t.sel } else { t.hover });
+                }
+                let room = w - 2 * pad;
+                // The text whole if it fits; the detail gets what it leaves. Either is cut in
+                // its middle, as a path's start and end say more than what is between them.
+                let text = ui.text.fit_middle(&p.text, Face::Sans, room).into_owned();
+                let text_w = ui.text.draw(c, (x + pad, ui.text_y(r, Face::Sans)), &text, Face::Sans, t.fg, room);
+                let left = room - text_w - gap;
+                if left > 0 && !p.detail.is_empty() {
+                    let detail = ui.text.fit_middle(&p.detail, Face::Small, left).into_owned();
+                    let color = if lit { t.fg_muted } else { t.fg_faint };
+                    ui.text.draw(c, (x + pad + text_w + gap, ui.text_y(r, Face::Small)), &detail, Face::Small, color, left);
+                }
+            }
+            y += row_h;
+        }
+        y - y0
+    }
+
     /// Lays out what is between the header and the footer from (x, y), `w` wide, drawing it
     /// when there is a canvas; the height it takes, without the room above the footer.
     /// Measuring and drawing are this one walk, so they cannot disagree.
@@ -409,6 +523,10 @@ impl<B: Copy> FormDialog<B> {
                 }
             }
             y -= ui.px(LINE_GAP);
+        }
+        if !self.picks.rows.is_empty() {
+            y += gap;
+            y += self.lay_picks(c.as_deref_mut(), ui, (x, y), w, y0);
         }
         if !self.steps.is_empty() {
             y += ui.px(GROUP_GAP);
@@ -492,9 +610,22 @@ impl<B: Copy> FormDialog<B> {
             Input::Press { x, y, button: MouseButton::Left, .. } if self.scroll.press(*x, *y, (0, i64::from(view.h)), ui.now) => Reply::Redraw,
             // A Copy button beside a fingerprint, where it shows.
             Input::Press { x, y, button: MouseButton::Left, .. } if view.contains(*x, *y) && self.body.press(host, *x, *y) => Reply::Redraw,
+            // A row to choose, by a click, or by Enter while the keys are on it.
+            Input::Press { x, y, button: MouseButton::Left, .. } if let Some(i) = self.pick_at(*x, *y) => {
+                Reply::Action(FormAction::Pressed(self.picks.rows[i].value))
+            }
+            Input::Key(k)
+                if k.key == Key::Named(NamedKey::Enter)
+                    && k.mods.is_empty()
+                    && let Some(p) = self.lit_pick().and_then(|i| self.picks.rows.get(i)) =>
+            {
+                Reply::Action(FormAction::Pressed(p.value))
+            }
             Input::PointerMove { x, y } => {
                 let (bx, by) = if view.contains(*x, *y) { (*x, *y) } else { (-1.0, -1.0) };
-                let mine = self.body.pointer_move(bx, by) | self.header.pointer_move(*x, *y) | self.scroll.drag(*x, *y);
+                let row = self.pick_at(*x, *y);
+                let rows = std::mem::replace(&mut self.picks.hover, row) != row;
+                let mine = self.body.pointer_move(bx, by) | self.header.pointer_move(*x, *y) | self.scroll.drag(*x, *y) | rows;
                 match self.form.handle(ui, host, input) {
                     Reply::Ignored | Reply::Handled if mine => Reply::Redraw,
                     r => r,
@@ -502,7 +633,7 @@ impl<B: Copy> FormDialog<B> {
             }
             Input::Release { .. } if self.scroll.release() => Reply::Redraw,
             Input::PointerLeft => {
-                let left = self.scroll.leave();
+                let left = self.scroll.leave() | self.picks.hover.take().is_some();
                 match self.form.handle(ui, host, input) {
                     Reply::Ignored | Reply::Handled if left => Reply::Redraw,
                     r => r,
@@ -521,6 +652,14 @@ impl<B: Copy> FormDialog<B> {
                 Reply::Ignored => match input {
                     // Ctrl+C the form left: the first code block, if there is one.
                     Input::Key(k) if is_copy_key(k) && !self.body.is_empty() => Reply::changed(self.body.copy_first(host)),
+                    Input::Key(k)
+                        if matches!(k.key, Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown))
+                            && k.mods.is_empty()
+                            && self.form.focused_field().is_some()
+                            && !self.picks.rows.is_empty() =>
+                    {
+                        Reply::changed(self.step_pick(k.key == Key::Named(NamedKey::ArrowDown)))
+                    }
                     // The wheel the form left (no choice is open) scrolls the content.
                     Input::WheelLines { y, .. } => Reply::changed(self.scroll.wheel(0.0, *y, false, ui.line_h(Face::Sans), ui.now)),
                     Input::WheelPixels { y, .. } => Reply::changed(self.scroll.wheel_pixels(0.0, *y)),
@@ -649,6 +788,58 @@ mod tests {
         d.draw(&mut c, &mut ui, Rect::new(0, 0, 800, 800));
         let outside = Input::Press { x: 2.0, y: 2.0, button: MouseButton::Left, clicks: 1, mods: NONE };
         assert_eq!(d.handle(&mut ui, &mut host, &outside), Reply::Handled);
+    }
+
+    /// The rows under a form: Down goes into them from the field and stops at the last, Up
+    /// back into the field, and Enter chooses the one the keys are on, scrolled into view; from
+    /// the field, and on a button, Enter is the form's. A click chooses one where it shows.
+    #[test]
+    fn rows_under_a_form_are_chosen_with_the_arrows_or_a_click() {
+        let (Some(mut text), theme, mut host) = (Text::for_test(14.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let mut form: Form<char> = Form::new();
+        form.add_text("File", "~/");
+        form.add_button("Cancel", ButtonKind::Normal, 'c');
+        form.add_button("Open", ButtonKind::Primary, 'o');
+        let mut d = FormDialog::new("Open", "", form);
+        d.set_focused(&mut host, true);
+        d.set_picks("Opened last", ['1', '2', '3'].map(|v| Pick { text: format!("{v}.sql"), detail: "~/queries".into(), value: v }).to_vec());
+        let mut buf = vec![0u32; 700 * 260];
+        let mut c = Canvas::new(&mut buf, 700, 260);
+        let window = Rect::new(0, 0, 700, 260);
+        d.draw(&mut c, &mut ui, window);
+        let measured = d.lay(None, &mut ui, (0, 0), 400);
+        assert_eq!(d.lay(Some(&mut c), &mut ui, (10, 10), 400), measured);
+        d.draw(&mut c, &mut ui, window);
+        assert!(d.pick_rect(2).unwrap().bottom() > d.view().bottom(), "the last one does not show yet");
+
+        let mut key = |d: &mut FormDialog<char>, k: NamedKey| d.handle(&mut ui, &mut host, &Input::named(k, NONE));
+        assert_eq!(key(&mut d, NamedKey::ArrowUp), Reply::Handled, "nothing over the field");
+        assert_eq!(key(&mut d, NamedKey::Enter), Reply::Action(FormAction::Pressed('o')));
+        assert_eq!((key(&mut d, NamedKey::ArrowDown), d.lit_pick()), (Reply::Redraw, Some(0)));
+        assert_eq!((key(&mut d, NamedKey::ArrowUp), d.lit_pick()), (Reply::Redraw, None));
+        for _ in 0..3 {
+            assert_eq!(key(&mut d, NamedKey::ArrowDown), Reply::Redraw);
+        }
+        assert_eq!((key(&mut d, NamedKey::ArrowDown), d.lit_pick()), (Reply::Handled, Some(2)), "stops at the last");
+        assert_eq!(key(&mut d, NamedKey::Enter), Reply::Action(FormAction::Pressed('3')));
+        key(&mut d, NamedKey::Tab);
+        assert_eq!(d.lit_pick(), None);
+        assert_eq!(key(&mut d, NamedKey::Enter), Reply::Action(FormAction::Pressed('c')), "a button's Enter is its own");
+        d.form.focus_field(&mut host, 0);
+        d.reveal_focus = true;
+        d.draw(&mut c, &mut ui, window);
+        let last = d.pick_rect(2).unwrap();
+        assert!(last.y >= d.view().y && last.bottom() <= d.view().bottom(), "{last:?} scrolled into {:?}", d.view());
+
+        let at = |r: Rect| (f64::from(r.x) + 4.0, f64::from(r.y) + 4.0);
+        let press = |(x, y): (f64, f64)| Input::Press { x, y, button: MouseButton::Left, clicks: 1, mods: NONE };
+        let (x, y) = at(d.pick_rect(1).unwrap());
+        assert_eq!(d.handle(&mut ui, &mut host, &Input::PointerMove { x, y }), Reply::Redraw);
+        assert_eq!(d.handle(&mut ui, &mut host, &press((x, y))), Reply::Action(FormAction::Pressed('2')));
+        d.set_picks("", Vec::new());
+        d.draw(&mut c, &mut ui, window);
+        assert!(d.picks().is_empty() && !matches!(d.handle(&mut ui, &mut host, &press((x, y))), Reply::Action(_)), "gone");
     }
 
     /// A form taller than the window stays inside it and scrolls between the header and the

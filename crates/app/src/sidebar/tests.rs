@@ -113,7 +113,8 @@ fn a_pin_is_one_row_of_two_lines() {
         s.rows,
         [
             Row::Section(Section::Connections),
-            Row::Note(Note::NoConnections),
+            Row::Message(Message::NoConnections),
+            Row::Button(Button::NewConnection),
             Row::Group(Group::Local),
             Row::Local,
             Row::Pin("orders".into()),
@@ -257,7 +258,7 @@ fn headers_fold() {
 fn frame(s: &mut Sidebar, ui: &mut Ui, conns: &[Connection], h: i32) -> Rect {
     let mut buf = vec![0u32; 256 * h as usize];
     let mut c = Canvas::new(&mut buf, 256, h);
-    let content = SideContent { conns, pins: &[], pinning: &[], active: None, tab_name: "", elsewhere: &[], live: &[], history: &[] };
+    let content = SideContent { conns, pins: &[], pinning: &[], active: None, active_live: false, tab_name: "", elsewhere: &[], live: &[], history: &[] };
     s.draw(&mut c, ui, Rect::new(0, 0, 256, h), content, None, SystemTime::now());
     s.schema_header()
 }

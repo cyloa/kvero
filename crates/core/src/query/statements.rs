@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use crate::driver::Engine;
 use crate::kql;
-use crate::sql::{self, Script, Tally};
+use crate::sql::{self, Script, Tally, Unfiltered};
 
 /// Whether protect lets `text` run on a production connection without asking: SQL that only
 /// reads ([`sql::is_plain_read`]). Every KQL text: both query APIs read only and refuse
@@ -19,6 +19,22 @@ pub fn is_plain_read(engine: Engine, text: &str) -> bool {
         Some(dialect) => sql::is_plain_read(dialect, text),
         None => true,
     }
+}
+
+/// Whether `text` is nothing but SQL that begins a transaction, marks a savepoint or rolls back
+/// ([`sql::begins_or_rolls_back`]): on a production connection the steps around a careful change
+/// run without a question, the change and its `COMMIT` with one. `open`: a transaction is open
+/// where it runs, or may be, which MySQL commits when another begins. It is no plain read
+/// ([`is_plain_read`]): a pin or an export has no use for it. Never KQL.
+pub fn begins_or_rolls_back(engine: Engine, text: &str, open: bool) -> bool {
+    engine.sql_dialect().is_some_and(|dialect| sql::begins_or_rolls_back(dialect, text, open))
+}
+
+/// Each `DELETE` and `UPDATE` without a `WHERE` that running `text` carries out ([`Unfiltered`]),
+/// in the order of the text: what is asked about on every connection, production or not. None in
+/// KQL, which only reads.
+pub fn unfiltered(engine: Engine, text: &str) -> Vec<Unfiltered> {
+    engine.sql_dialect().map_or_else(Vec::new, |dialect| sql::unfiltered(&Script::new(dialect, text)))
 }
 
 /// The first table `text` reads from, as written and without its quotes: what names its

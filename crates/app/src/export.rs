@@ -1,6 +1,6 @@
 //! Export (Ctrl+E, PLAN section 10): CSV (RFC 4180, with the delimiter and byte order mark
-//! options Excel needs), JSON lines or TSV, into a file whose path is typed with Tab completion,
-//! from one of two sources:
+//! options Excel needs), JSON lines or TSV, into a file whose path is typed with Tab completion
+//! or chosen in the system's dialog ([`crate::browse`]), from one of two sources:
 //!
 //! - **the loaded rows**, in the grid's order (sorted and filtered as it shows them), from a copy
 //!   of the result's chunks (they are shared, so the copy costs nothing);
@@ -32,12 +32,14 @@ use std::time::Instant;
 use kvero_core::driver::Engine;
 use kvero_core::export::{CsvOptions, ExportFile, RowFormat, TsvOptions};
 use kvero_engine::{Command, ExportId, ExportSource, TabId};
+use kvero_platform::picker::{FileType, Purpose, Request};
 use kvero_ui::widgets::dialog::{Block, Body};
 use kvero_ui::widgets::form::{Choice, Form, FormAction};
 use kvero_ui::widgets::form_dialog::{FormDialog, Note};
 use kvero_ui::widgets::{ButtonKind, Host, Input, Reply, Ui};
 
-use crate::files::PathField;
+use crate::browse::{BROWSE, Chosen, browse_hint, is_browse_key, starts_at};
+use crate::files::{PathField, said};
 use crate::fmt::thousands;
 use crate::panel::{ModalReply, form_overlay};
 
@@ -207,6 +209,8 @@ pub struct Exported {
 pub enum ExportButton {
     Cancel,
     Export,
+    /// The system's file dialog, for the path.
+    Browse,
 }
 
 /// The export dialog.
@@ -223,6 +227,10 @@ pub struct ExportForm {
     /// Whether the full result is chosen (the loaded rows when not).
     source: Choice<bool>,
     path: PathField,
+    /// Browse… is there.
+    browse: bool,
+    /// The file the system's dialog put into the path field.
+    chosen: Option<Chosen>,
     /// The connection and SQL of the result, for the full re-run.
     pub(crate) connection: String,
     pub(crate) sql: String,
@@ -326,6 +334,8 @@ impl ExportForm {
             header,
             source,
             path: p,
+            browse: false,
+            chosen: None,
             connection,
             sql,
             dialect,
@@ -340,8 +350,10 @@ impl ExportForm {
     /// Input; what the window does about it. Tab in the path completes it, and another format
     /// gives the file name its extension.
     pub fn handle(&mut self, ui: &mut Ui, host: &mut dyn Host, input: &Input, base: &Path) -> ModalReply<ExportButton> {
-        if self.path.takes_tab(&self.dialog, input) {
-            self.path.complete(&mut self.dialog, base);
+        if self.browse && is_browse_key(input) && !self.dialog.form.choice_open() {
+            return ModalReply::Act(ExportButton::Browse);
+        }
+        if self.path.tab(&mut self.dialog, input, base) {
             return ModalReply::Redraw(true);
         }
         match self.dialog.handle(ui, host, input) {
@@ -355,6 +367,49 @@ impl ExportForm {
             }
             r => ModalReply::of_form(r, ExportButton::Cancel),
         }
+    }
+
+    /// Adds Browse… beside the path: this system has a file dialog.
+    pub fn offer_browse(&mut self) {
+        self.browse = true;
+        self.dialog.form.add_side_button(self.path.field(), BROWSE, ExportButton::Browse);
+        // Three keys share the footer with the buttons, so Tab's is said in a word.
+        self.dialog.keys.truncate(1);
+        self.dialog.keys.extend([("Tab".into(), "completes".into()), browse_hint()]);
+    }
+
+    /// The system's dialog for the file to export to, with the name the field has.
+    pub fn request(&self, base: &Path) -> Request {
+        let (folder, name) = starts_at(&self.path_text(), base);
+        let format = self.dialog.form.get(&self.format);
+        let label = FORMATS.iter().find(|(f, _)| *f == format).map_or("", |(_, l)| l);
+        let types = vec![FileType::new(&format!("{label} files"), &[format.extension()])];
+        Request { purpose: Purpose::Save, title: self.dialog.title.clone(), folder: Some(folder), name, types, owner: None }
+    }
+
+    /// Puts `path`, chosen in the system's dialog, into the path field. The export starts with
+    /// its button only: the format and the rest of the choices are still to be made.
+    pub fn choose(&mut self, host: &mut dyn Host, path: PathBuf) {
+        let chosen = Chosen::new(path);
+        self.path.set_text(&mut self.dialog, chosen.text());
+        self.path.focus_end(&mut self.dialog, host);
+        self.dialog.notes.clear();
+        self.chosen = Some(chosen);
+    }
+
+    /// Whether `path` was chosen in the system's dialog, which asked about replacing it.
+    pub fn may_replace(&self, path: &Path) -> bool {
+        self.chosen.as_ref().is_some_and(|c| c.may_replace(&self.path_text(), path))
+    }
+
+    /// The panel the form is drawn in: where it and its parts were drawn, for tests.
+    pub fn dialog(&self) -> &FormDialog<ExportButton> {
+        &self.dialog
+    }
+
+    /// Says `text` under the fields, in red when it is an error; `None` takes away what is said.
+    pub fn say(&mut self, text: Option<&str>, error: bool) {
+        self.dialog.notes = said(text, error);
     }
 
     /// The path field takes the keyboard, the caret before the extension: the name is what is
@@ -497,15 +552,15 @@ impl ExportForm {
         self.full_offered
     }
 
-    /// The path typed, `~` expanded and relative to `base`; the format's extension added when
-    /// the name has none.
+    /// The path typed, `~` expanded and relative to `base`, or the file chosen; the format's
+    /// extension added when the name has none.
     pub fn path(&self, base: &Path) -> Option<PathBuf> {
-        let v = self.path_text();
-        let v = v.trim();
+        let text = self.path_text();
+        let v = text.trim();
         if v.is_empty() || v.ends_with('/') {
             return None;
         }
-        let mut p = base.join(crate::files::expand(v));
+        let mut p = self.chosen.as_ref().and_then(|c| c.path(&text)).map_or_else(|| base.join(crate::files::expand(v)), Path::to_path_buf);
         if p.extension().is_none() {
             p.set_extension(self.dialog.form.get(&self.format).extension());
         }

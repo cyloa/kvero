@@ -44,11 +44,16 @@ pub fn fit_width(ui: &Ui, window: Rect, w: i32) -> i32 {
 }
 
 impl Frame {
+    /// The height `window` leaves for the content above the footer.
+    pub fn content_room(ui: &Ui, window: Rect) -> i32 {
+        window.h - ui.px(2.0 * PANEL_MARGIN) - ui.px(DIALOG_FOOTER)
+    }
+
     /// A panel `w` wide (see [`fit_width`]) whose content takes `content_h` above the footer,
     /// in the middle of `window`; no taller than the window leaves room for.
     pub fn place(ui: &Ui, window: Rect, w: i32, content_h: i32) -> Frame {
         let footer_h = ui.px(DIALOG_FOOTER);
-        let h = (content_h + footer_h).min(window.h - ui.px(2.0 * PANEL_MARGIN));
+        let h = content_h.min(Self::content_room(ui, window)) + footer_h;
         let panel = Rect::new(window.x + (window.w - w) / 2, window.y + (window.h - h) / 2, w, h);
         let pad = pad(ui);
         let (x, w) = (panel.x + pad, w - 2 * pad);

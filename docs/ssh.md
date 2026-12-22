@@ -12,6 +12,11 @@ Connection errors report which stage failed: pre-connect script, DNS lookup, TCP
 host key check, SSH login, channel open to `host:port` (including the SSH server's reason), TLS
 handshake, or database login.
 
+Where the cause is known, a sentence under the error says what to check: a port nothing listens on,
+a server that does not answer, a name that is not found, a TLS certificate, a wrong login, or an
+unknown database. Behind an SSH host it speaks of that host's side, where the connection to the
+database starts.
+
 If an SSH profile sets `before = "<script>"`, Kvero runs that script before opening the session
 (for `ProxyJump` chains, outermost jump host first). See [`scripts.md`](scripts.md).
 
@@ -21,7 +26,8 @@ Kvero supports:
 - **SSH agent:** Uses `$SSH_AUTH_SOCK` on Linux and Windows. On Windows, when `SSH_AUTH_SOCK` is
   unset, Kvero automatically connects to the Windows OpenSSH agent named pipe. Setting
   `SSH_AUTH_SOCK=""` disables agent access.
-- **Key files:** Passphrase is prompted once and optionally saved to the keyring.
+- **Key files:** Type the key's path in the SSH profile form, or choose it with **Browse…**, which
+  starts in `~/.ssh`. Passphrase is prompted once and optionally saved to the keyring.
 - **Passwords:** Optionally saved to the keyring.
 - **Keyboard-interactive prompts:** Multi-round prompts (such as 2FA codes) open in a dialog.
 

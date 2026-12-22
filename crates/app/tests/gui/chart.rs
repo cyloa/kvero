@@ -351,7 +351,7 @@ fn plot(r: &Rig) -> Rect {
 }
 
 /// Opens the chart's menu from the keyboard: Shift+F4's kinds, then More….
-fn more_menu(r: &mut Rig) {
+pub fn more_menu(r: &mut Rig) {
     r.key(NamedKey::F4, M::SHIFT);
     r.menu_pick("More…");
 }
@@ -1080,7 +1080,7 @@ fn the_strip_switches_the_view_and_picks_the_kind_by_mouse() {
     assert!(!res(&r).chart.shown());
     assert!(!r.tab().chart().on);
     assert!(r.layout().chart.is_empty());
-    assert!(!r.status().iter().any(|s| s == "opens the row"));
+    assert!(!r.status().iter().any(|s| s == "menu"), "the grid's keys now: {:?}", r.status());
 }
 
 /// Split shows the chart over the grid, with a divider between them that drags. The chart

@@ -155,7 +155,11 @@ impl AppState {
     /// switches, or the window may close.
     fn after_transaction(&mut self, host: &mut dyn Host, then: AfterTx, now: Instant) {
         match then {
-            AfterTx::Close(tab) => self.close_unless_unsaved(host, tab, now),
+            // One still open is one the user chose to roll back: a commit has ended it.
+            AfterTx::Close(tab) => {
+                let given_up = self.tabs.get(tab).is_some_and(|t| t.tx() != TxState::Idle);
+                self.close_unless_unsaved(host, tab, given_up, now);
+            }
             AfterTx::Switch { tab, connection } => {
                 if let Some(conn) = self.conns.get(&connection) {
                     self.switch_now(host, tab, conn);
@@ -221,6 +225,7 @@ impl AppState {
     /// with the window.
     pub fn quit(&mut self) {
         self.quit_ready = false;
+        self.close_picker();
         self.save_session();
         if let Some(job) = self.export.take() {
             self.link.send(Command::CancelExport { export: job.export });

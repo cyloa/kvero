@@ -416,7 +416,7 @@ fn a_local_query_never_follows_its_tab_to_another_connection() {
     r.switch_to("local");
     let tab = r.tab_id();
     let i = r.tabs().active_index();
-    r.editor_mut(i).set_text("DELETE FROM p1");
+    r.editor_mut(i).set_text("DELETE FROM p1 WHERE n = 1");
     refresh_from(&mut r, Row::Local);
     assert_eq!(refreshes(&r), 1);
     r.switch_to("ERP");
@@ -541,4 +541,32 @@ fn a_refresh_failing_before_an_earlier_one_leaves_that_ones_query() {
     run.select(&mut r, "id", &[1]);
     run.done(&mut r);
     assert_eq!(r.results(tab), ["SELECT * FROM p1"]);
+}
+
+/// The grid's menu pins the result that shows, as Ctrl+Shift+P does, with that key beside it.
+/// A result of Local's own is there already: its menu has the way out of it instead.
+#[test]
+fn pinned_from_the_grids_menu() {
+    let Some(mut r) = Rig::builder().connections(&sqlite("a", "Orders")).scripted() else { return };
+    r.run_all("SELECT 1 AS one");
+    let run = r.start(r.tab_id());
+    run.select(&mut r, "one", &[1]);
+    run.done(&mut r);
+    let grid_menu = |r: &mut Rig| {
+        let g = r.layout().grid;
+        r.click(g.x + g.w / 2, g.y + g.h / 2, MouseButton::Right);
+        r.menu_entries().into_iter().map(|it| (it.label, it.hint)).collect::<Vec<_>>()
+    };
+    let items = grid_menu(&mut r);
+    assert!(items.contains(&("Pin into Local…".to_string(), "Ctrl+Shift+P".to_string())), "{items:?}");
+    r.menu_pick("Pin into Local…");
+    assert!(r.top::<PinForm>().is_some());
+
+    let Some((mut r, tab)) = local_with_pins("SELECT * FROM p1") else { return };
+    r.run_all("SELECT 1 AS one");
+    let run = r.start(tab);
+    run.select(&mut r, "one", &[1]);
+    run.done(&mut r);
+    let items = grid_menu(&mut r);
+    assert!(!items.iter().any(|(l, _)| l == "Pin into Local…") && items.iter().any(|(l, _)| l == "Upload to…"), "{items:?}");
 }

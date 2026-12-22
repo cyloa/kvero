@@ -520,10 +520,30 @@ pub enum JumpError {
     Loop(String),
 }
 
+/// What is said of the SSH profile `name`, which is not there. What looks like a login (`user:password@host`)
+/// is not repeated: it may hold a password.
+pub fn no_ssh_profile(name: &str) -> String {
+    if name.contains(['@', ':']) { "no SSH profile of that name: a login goes into a profile of its own".into() } else { format!("no SSH profile \"{name}\"") }
+}
+
+/// The name of a script that is not there, where a message may repeat it: only a single plain
+/// word. Anything else may be a command written in the place of the name, with a password in it.
+pub fn repeatable_script_name(name: &str) -> Option<&str> {
+    name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')).then_some(name)
+}
+
+/// What is said of the script `name`, which is not there ([`repeatable_script_name`]).
+pub fn no_script(name: &str) -> String {
+    match repeatable_script_name(name) {
+        Some(name) => format!("no script \"{name}\""),
+        None => "no script of that name: a command goes into a script of its own".into(),
+    }
+}
+
 impl fmt::Display for JumpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            JumpError::Missing(n) => write!(f, "no SSH profile \"{n}\""),
+            JumpError::Missing(n) => f.write_str(&no_ssh_profile(n)),
             JumpError::Loop(n) => write!(f, "jump hosts loop through \"{n}\""),
         }
     }

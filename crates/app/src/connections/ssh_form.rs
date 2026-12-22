@@ -3,6 +3,7 @@
 //! connecting.
 
 use kvero_core::config::{ConnectionsFile, Problem, SshAuth, SshField, SshProfile, SshVia};
+use kvero_platform::picker::{Purpose, Request};
 use kvero_ssh::SshConfig;
 use kvero_ui::metrics::PANEL_WIDE;
 use kvero_ui::widgets::form::{Choice, Form, FormAction};
@@ -11,6 +12,7 @@ use kvero_ui::widgets::{ButtonKind, Host, Input, Reply, Ui};
 
 use super::conn_form::{add_script_choice, script_names};
 use super::show_problems;
+use crate::browse::{BROWSE, complete_typed, is_browse_key, starts_at_saved, type_into};
 use crate::panel::{ModalReply, form_overlay};
 
 /// What a button of the SSH profile form asks for.
@@ -18,6 +20,8 @@ use crate::panel::{ModalReply, form_overlay};
 pub enum SshButton {
     /// The script form, for the script chosen before connecting or a new one.
     Script,
+    /// The system's file dialog, for the key file.
+    Browse,
     Cancel,
     Save,
 }
@@ -39,6 +43,8 @@ pub struct SshForm {
     via: Choice<SshVia>,
     /// The script before connecting.
     before: Choice<Option<String>>,
+    /// The key file has Browse… beside it.
+    browse: bool,
 }
 
 impl SshForm {
@@ -77,13 +83,19 @@ impl SshForm {
         };
         let mut dialog = FormDialog::new(title, &intro, f);
         dialog.width = PANEL_WIDE;
-        let mut s = SshForm { dialog, editing, intro, config, name, host, user, port, auth, key, jump, via, before };
+        let mut s = SshForm { dialog, editing, intro, config, name, host, user, port, auth, key, jump, via, before, browse: false };
         s.host_changed();
         s
     }
 
     /// Input; what the window does about it. A changed host says what `~/.ssh/config` fills in.
     pub fn handle(&mut self, ui: &mut Ui, host: &mut dyn Host, input: &Input) -> ModalReply<SshButton> {
+        if self.browse && is_browse_key(input) && !self.dialog.form.choice_open() {
+            return ModalReply::Act(SshButton::Browse);
+        }
+        if complete_typed(&mut self.dialog.form, Some(self.key), input) {
+            return ModalReply::Redraw(true);
+        }
         match self.dialog.handle(ui, host, input) {
             Reply::Action(FormAction::Changed(i)) => {
                 // The user takes part in what ssh_config says (`Match user`); a change of it
@@ -95,6 +107,38 @@ impl SshForm {
             }
             r => ModalReply::of_form(r, SshButton::Cancel),
         }
+    }
+
+    /// Puts Browse… beside the key file: this system has a file dialog.
+    pub fn offer_browse(&mut self) {
+        self.browse = true;
+        self.dialog.form.add_side_button(self.key, BROWSE, SshButton::Browse);
+        // A path and the button share the row.
+        self.dialog.form.wide(self.key);
+    }
+
+    /// The system's dialog for the key file, starting in `folder` when the field is empty. Keys
+    /// have no extension of their own, so every file is offered.
+    pub fn key_request(&self, folder: &std::path::Path) -> Request {
+        let (folder, name) = starts_at_saved(&self.dialog.form.value(self.key), folder);
+        Request { purpose: Purpose::Open, title: "Choose a private key".into(), folder: Some(folder), name, types: Vec::new(), owner: None }
+    }
+
+    /// Puts the key file chosen into its field, as if `path` were typed.
+    pub fn choose_key(&mut self, host: &mut dyn Host, path: &str) {
+        self.dialog.form.focus_field(host, self.key);
+        type_into(&mut self.dialog.form, self.key, path);
+        self.dialog.form.set_message(self.key, None, false);
+    }
+
+    /// Says `text` under the key file, an error or not; `None` takes it away.
+    pub fn say_at_key(&mut self, text: Option<&str>, error: bool) {
+        self.dialog.form.set_message(self.key, text, error);
+    }
+
+    /// The panel the form is drawn in: where it and its parts were drawn, for tests.
+    pub fn dialog(&self) -> &FormDialog<SshButton> {
+        &self.dialog
     }
 
     /// The host or user field changed: an alias from `~/.ssh/config` says what it fills in for
@@ -179,6 +223,9 @@ impl SshForm {
         let mut s = SshForm::new(p, self.editing.take(), file, &[], self.config.clone());
         s.intro.clone_from(&self.intro);
         s.dialog.message.clone_from(&self.intro);
+        if self.browse {
+            s.offer_browse();
+        }
         *self = s;
     }
 

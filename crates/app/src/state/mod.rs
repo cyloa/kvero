@@ -49,6 +49,7 @@ mod azure;
 mod azure_menu;
 mod chart;
 mod chart_setup;
+mod commands;
 mod compare;
 mod config;
 mod draw;
@@ -61,8 +62,10 @@ mod menu;
 mod modal;
 mod operation;
 mod panes;
+mod picker;
 mod pins;
 mod pointer;
+mod problems;
 mod query_store;
 mod query_watch;
 mod range;
@@ -81,7 +84,9 @@ mod transactions;
 mod upload;
 mod views;
 
+pub use commands::CommandList;
 pub use modal::{Choice, Confirm, Modal, Modals};
+pub use picker::FilePicker;
 pub use query_store::{LogsList, StoreList};
 pub use tab_menu::TabFinder;
 pub use tabs::TabSet;
@@ -122,6 +127,8 @@ pub struct Options {
     /// Shared with the engine.
     pub secrets: Arc<Secrets>,
     pub theme: Theme,
+    /// What was wrong in the files the settings and the theme were read from.
+    pub problems: Vec<crate::problems::FileProblems>,
     /// `history.db`, which the engine records into and Ctrl+R searches.
     pub history: Option<PathBuf>,
     /// The session file: the tabs are restored from it and saved to it.
@@ -226,6 +233,10 @@ pub struct AppState {
     /// Where relative paths in the file prompt start, and where it starts: the folder of the
     /// last file opened or saved.
     base_dir: PathBuf,
+    /// The files opened or saved last, the latest first, which Open lists; kept in the session.
+    recent_files: Vec<PathBuf>,
+    /// The system's file dialog, and the form it is open for.
+    picker: picker::Picker,
     /// The cell viewer (F3) and whether it shows.
     viewer: CellViewer,
     viewer_open: bool,
@@ -265,6 +276,8 @@ pub struct AppState {
     store: query_store::StoreState,
     /// The watch of who runs a database's queries.
     watch: query_watch::Watch,
+    /// What is wrong in the configuration files.
+    problems: problems::Problems,
 }
 
 impl AppState {
@@ -315,6 +328,8 @@ impl AppState {
             session_file: SessionFile::new(opts.session),
             clock_due: None,
             base_dir: opts.base_dir,
+            recent_files: Vec::new(),
+            picker: Default::default(),
             viewer: CellViewer::new(),
             viewer_open: false,
             find: None,
@@ -333,12 +348,10 @@ impl AppState {
             azure: Default::default(),
             store: Default::default(),
             watch: Default::default(),
+            problems: Default::default(),
         };
         s.panes.bar = s.views().len() > 1;
         s.send_config();
-        if let Some(e) = s.conns.load_error.clone() {
-            s.note(format!("connections.toml: {e}"), true, Instant::now());
-        }
         if !s.restore_session() {
             let first = s
                 .conns
@@ -356,6 +369,10 @@ impl AppState {
         s.send_config();
         s.rebuild_sidebar();
         s.apply_font();
+        // Once there is a tab whose messages can hold them. The connections come first: without
+        // them there is little else to do.
+        let found = [vec![s.connection_problems()], opts.problems].concat();
+        s.tell_problems(found, Instant::now());
         s.settle();
         s
     }
@@ -684,6 +701,7 @@ impl AppState {
             return;
         }
         match a {
+            Action::Commands => self.open_commands(host),
             Action::Switcher => self.open_switcher(host, now),
             Action::RunCurrent => self.run(host, false, now),
             Action::RunAll => self.run(host, true, now),
@@ -696,6 +714,7 @@ impl AppState {
                 self.start_rename(host, tab);
             }
             Action::TabMenu => self.tab_menu_from_keys(),
+            Action::EditorMenu => self.editor_menu_from_keys(),
             Action::FindTab => self.open_tab_finder(host),
             Action::MoveTab { right } => {
                 let i = self.tabs.active_index();
@@ -713,6 +732,7 @@ impl AppState {
             Action::CellViewer => self.toggle_viewer(host),
             Action::Chart => self.toggle_chart(host, now),
             Action::ChartMenu => self.kind_menu(None, now),
+            Action::Find if self.focus_in_use() == Focus::Results => self.open_filter(),
             Action::Find => self.open_find(host),
             Action::RefreshSchema => self.refresh_schema(now),
             Action::Export => self.open_export(host, now),
@@ -736,7 +756,7 @@ impl AppState {
             }
             Action::Pin => self.open_pin(host, now),
             Action::Upload => self.open_upload(host, now),
-            Action::NewConnection => self.new_connection(host, now),
+            Action::NewConnection => self.new_connection(host, None, now),
             Action::DuplicateConnection => {
                 if let Some(Row::Conn { id, .. }) = self.sidebar.selected().cloned() {
                     self.duplicate_connection(host, &id, now);
@@ -766,7 +786,8 @@ impl AppState {
     /// that waited for the schema in the tab that shows is offered, the chart of
     /// the result that shows is grouped, the cell viewer shows the cell under the grid's cursor
     /// (or the chart's crosshair), the editor marks the statement the result that shows came
-    /// from, and a paused result near its end asks for more (a chart's comparison, in any tab,
+    /// from, the palette of actions greys what cannot be done now, and a paused result near its
+    /// end asks for more (a chart's comparison, in any tab,
     /// for all of it).
     fn settle(&mut self) {
         // A tab held in the strip is let go where it is once a menu, a panel or a dialog takes
@@ -781,6 +802,7 @@ impl AppState {
         self.ensure_active_schema();
         self.sync_temporary();
         self.sync_find();
+        self.sync_picker();
         self.completion_came_back();
         self.ensure_side_history();
         self.sync_chart();
@@ -793,6 +815,7 @@ impl AppState {
             self.follow_cell();
         }
         self.tabs.active_mut().sync_source_mark();
+        self.grey_commands();
         self.maintain();
     }
 

@@ -27,7 +27,7 @@ pub(super) fn tds_error(e: &tiberius::error::Error, stage: Stage) -> DbError {
         // From severity 20 on the server has ended the connection, as [`server_error`] reads it.
         E::Server(t) => DbError::new(if t.class() >= 20 { Stage::Disconnected } else { stage }, t.message()).with_number(i64::from(t.code())),
         E::Io { message, .. } => DbError::new(Stage::Disconnected, message.clone()),
-        E::Tls(m) | E::TlsRefused(m) => DbError::new(Stage::Tls, m.clone()),
+        E::Tls(m) | E::TlsRefused(m) => DbError::new(Stage::Tls, m.clone()).with_obstacle(crate::tls::certificate_problem_in(m)),
         // The Windows login's security context failed on this side: its words say what Windows
         // could not do.
         E::Sspi(m) => DbError::new(Stage::Login, m.clone()),

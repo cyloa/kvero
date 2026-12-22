@@ -6,7 +6,7 @@
 //! results and, on Azure Monitor Logs, their time range as chosen, the active tab, the sizes of the
 //! sidebar and the editor, the sidebar's folded headers, the view the activity bar shows in it
 //! and whether it is folded away, the choices of the last export
-//! ([`ExportChoices`]), and the closed tabs kept to be reopened ([`ClosedTab`]), kept in
+//! ([`ExportChoices`]), the files opened or saved last, and the closed tabs kept to be reopened ([`ClosedTab`]), kept in
 //! `session` in the state directory. It is written on exit and a few seconds after an edit, and read on start; the
 //! tabs come back without connecting until one is used.
 //!
@@ -163,6 +163,8 @@ pub struct Session {
     pub export: Option<ExportChoices>,
     /// The closed tabs kept to be reopened, the latest last.
     pub closed: Vec<ClosedTab>,
+    /// The files opened or saved last, the latest first.
+    pub recent_files: Vec<PathBuf>,
 }
 
 impl Session {
@@ -191,6 +193,11 @@ impl Session {
         }
         for (key, value) in self.export.iter().flat_map(ExportChoices::encode) {
             s.push_str(&format!("{key} {value}\n"));
+        }
+        // A name that is not valid Unicode, or has a line break in it, would read back as
+        // another file: it is not kept.
+        for f in self.recent_files.iter().filter_map(|f| f.to_str()).filter(|f| !f.contains('\n')) {
+            s.push_str(&format!("recent-file {f}\n"));
         }
         for t in &self.tabs {
             encode_tab(&mut s, "", t);
@@ -244,6 +251,7 @@ impl Session {
                 "side-folded" => s.side_folded = true,
                 "azure-open" => s.azure_open.push(value.to_string()),
                 "azure-show" => s.azure_show = Some(crate::azure_tree::AzShow::decode(value)),
+                "recent-file" => s.recent_files.push(PathBuf::from(value)),
                 k if k.starts_with("export-") => {
                     s.export.get_or_insert_with(ExportChoices::default).decode(k, value);
                 }
@@ -382,8 +390,10 @@ fn encode_tab(s: &mut String, pre: &str, t: &SavedTab) {
         s.push_str(&format!("{pre}pinned\n"));
     }
     s.push_str(&format!("{pre}caret {} {}\n", t.caret.0, t.caret.1));
-    if let Some(f) = &t.file {
-        s.push_str(&format!("{pre}file {}\n", f.to_string_lossy().replace('\n', " ")));
+    // A name this file cannot hold is left out, as among the recent files: the tab comes back with
+    // its text and no file, and saving asks where, instead of naming another file.
+    if let Some(f) = t.file.as_ref().and_then(|f| f.to_str()).filter(|f| !f.contains('\n')) {
+        s.push_str(&format!("{pre}file {f}\n"));
     }
     if t.modified {
         s.push_str(&format!("{pre}modified\n"));
@@ -565,6 +575,18 @@ mod tests {
         assert_eq!(SessionFile::new(None).load(), None);
     }
 
+    /// A tab whose file's name the session file cannot hold comes back with its text and no file,
+    /// not with the name of another one.
+    #[test]
+    fn a_file_name_that_does_not_fit_is_left_out() {
+        let tab = |file: &str| SavedTab { connection: "a".into(), text: "SELECT 1;".into(), file: Some(file.into()), modified: true, ..Default::default() };
+        let s = Session { tabs: vec![tab("/tmp/two\nlines.sql"), tab("/tmp/orders.sql")], ..Default::default() };
+        let back = Session::decode(&s.encode()).expect("a session");
+        let files: Vec<Option<&str>> = back.tabs.iter().map(|t| t.file.as_ref().and_then(|f| f.to_str())).collect();
+        assert_eq!(files, [None, Some("/tmp/orders.sql")]);
+        assert_eq!(back.tabs[0].text, "SELECT 1;");
+    }
+
     #[test]
     fn round_trip() {
         let s = Session {
@@ -670,6 +692,7 @@ mod tests {
                 },
                 ClosedTab { tab: SavedTab { connection: "b".into(), text: "x".into(), ..SavedTab::default() }, at: 0, batch: 2, shown: false },
             ],
+            recent_files: vec!["/tmp/Umsätze 2026.sql".into(), "/tmp/orders.sql ".into()],
         };
         assert_eq!(Session::decode(&s.encode()), Some(s.clone()));
         // A closed tab's lines all start with `closed-`, its text on its one line, so a build

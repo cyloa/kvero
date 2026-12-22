@@ -2,7 +2,6 @@
 
 use std::time::Instant;
 
-use crate::tab::Activity;
 use kvero_ui::widgets::editor::EditorAction;
 use kvero_ui::widgets::{Host, Input, KeyInput, Reply, Ui};
 
@@ -115,12 +114,18 @@ impl AppState {
     }
 
     /// Esc: the completion popup closes, then the find bar, then the cell viewer gives the
-    /// keyboard back and a chart gives way to the grid, then the filter is cleared, then the
-    /// running query is cancelled, then a running export.
+    /// keyboard back and a chart gives way to the grid, then the filter is cleared (the grid's or
+    /// the schema tree's, wherever the keyboard is), then the running query is cancelled, then a
+    /// running export.
     pub(super) fn escape(&mut self, host: &mut dyn Host, now: Instant) {
         let focus = self.focus_in_use();
         // On a page: the hours picked go, then what it asks is cancelled.
         if focus == Focus::Editor && self.page_escape(now) {
+            return;
+        }
+        // The schema tree's filter empties while the tree has the keys, and the tree is as it was;
+        // a field that was asked for goes, also an empty one.
+        if focus == Focus::Sidebar && self.clear_schema_filter() {
             return;
         }
         let t = self.tabs.active_mut();
@@ -144,18 +149,13 @@ impl AppState {
         }
         if focus == Focus::Results
             && let Some(r) = t.current_result_mut()
-            && !r.filter.is_empty()
+            && r.filter_open()
         {
             // The filter loses the keyboard with its text.
             r.clear_filter();
             return;
         }
-        if t.busy() || t.activity() == Activity::Connecting || t.page().is_some_and(|p| p.busy()) {
-            return self.cancel(now);
-        }
-        if self.export.is_some() {
-            self.cancel_export(now);
-        }
+        self.cancel_what_runs(now);
     }
 
     /// Ctrl+F: the find bar over the editor, its field taking the selection or the word at the

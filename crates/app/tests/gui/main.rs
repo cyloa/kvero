@@ -13,14 +13,23 @@
 //! their start and the engine's refusals), `row_details` (a row opened under itself, and the filters its
 //! lines' menus write into the query and run), `chart` (a result as a chart, F4, and the controls around it), `grid_times` (times with an
 //! offset in the grid: their fractions lined up, and local time), `viewer` (the cell viewer with values of megabytes),
-//! `schema` (the tree and completion), `history`,
+//! `schema` (the tree and completion), `schema_filter` (typing in the tree filters it),
+//! `narrow_sidebar` (names before what stands beside them in the smallest window), `history`,
 //! `legacy_tls` (the question about outdated TLS and where its answer is saved), `windows_login`
 //! (SQL Server's Windows login in the connection form), `named_instance`
-//! (a SQL Server instance typed into the host), `files` (files and the session), `pins` (and their refreshes), `export`, `profiles` (config changes under open
+//! (a SQL Server instance typed into the host), `files` (files and the session), `unsaved` (changes
+//! not in a tab's file: the dot for them, and saving them on closing), `file_picker` (Browse…
+//! beside every field that takes a file, and what the system's file dialog answers),
+//! `recent_files` (the files opened or saved last, under Open's field), `first_connection` (the
+//! ways to a new connection), `tooltips` (what the window's frame says under the pointer), `dots`
+//! (the dot before a connection, wherever it is drawn), `pins` (and their refreshes), `export`, `profiles` (config changes under open
 //! tabs, and a tab whose connection is replaced), `transactions` (and the wait for a COMMIT),
-//! `confirmations` (the questions asked before something is done), `menus` (a context menu
+//! `command_palette` (F1: every action with its key, and the tables it finds),
+//! `confirmations` (the questions asked before something is done), `config_problems` (what is
+//! wrong in the files edited by hand, said in the window), `connect_advice` (what a failed
+//! connect says to check), `contrast` (text on a lit row, measured in the pixels), `menus` (a context menu
 //! chosen from after the tab or result it was for stopped showing), `editor` (tabs, keys, find,
-//! sizes and the status bar), `kql_tabs` (a tab on Azure Monitor Logs: its blocks),
+//! sizes and the status bar), `editor_menu` (the editor's right click), `kql_tabs` (a tab on Azure Monitor Logs: its blocks),
 //! `kql_completion` (completion in a KQL tab, through the pipes), `kql_errors` (a KQL error
 //! that names no place: the name marked, what was meant, classic names rewritten), `kql_tree`
 //! (a workspace's tree: a table's latest rows, a column's description), `operation` ("Show this
@@ -42,11 +51,13 @@
 //!
 //! No password is ever printed: secrets are compared, and the messages say which one differed.
 //!
-//! Thirteen tests are ignored. Eleven write PPM images to `$KVERO_SNAPSHOT_DIR` (default
+//! Nineteen tests are ignored. Seventeen write PPM images to `$KVERO_SNAPSHOT_DIR` (default
 //! `$TMPDIR/kvero-app-snapshots`) for a person to look at: those of `snapshots` (the main states,
 //! the time range, the chart view, the switcher, the tabs, the tabs past the window's width and
-//! the Azure view), `forms::dialog_snapshots`, `query_store::query_store_snapshots` and
-//! `store_page::store_page_snapshots`. Two need Docker: `end_to_end::end_to_end_through_ssh`,
+//! the Azure view), `forms::dialog_snapshots`, `file_picker::file_picker_snapshots`,
+//! `query_store::query_store_snapshots`, `store_page::store_page_snapshots`,
+//! `first_connection::first_connection_snapshots`, `tooltips::tooltip_snapshots`,
+//! `schema_filter::schema_filter_snapshots`, `command_palette::command_palette_snapshots` and `unsaved::unsaved_snapshots`. Two need Docker: `end_to_end::end_to_end_through_ssh`,
 //! with the rig of `docker`, and `ssh::a_jump_chain_asks_each_hop_once_and_remembers_it`, with
 //! two sshds of its own. All run with `cargo test -p kvero --test gui -- --ignored`.
 
@@ -64,7 +75,7 @@ use kvero::prompts::PromptDialog;
 use kvero::results::View;
 use kvero::sidebar::Row;
 use kvero::state::mcp::RequestCard;
-use kvero::state::{AfterTx, Confirm};
+use kvero::state::{AfterTx, Choice, Confirm};
 use kvero_core::assist::Request;
 use kvero_core::config::{DbAuth, Settings};
 use kvero_core::driver::{DbError, HostKeyFailure, SqlPosition, Stage, Summary};
@@ -90,13 +101,22 @@ mod azure_logs;
 mod azure_mcp;
 mod azure_view;
 mod chart;
+mod command_palette;
+mod config_problems;
 mod confirmations;
+mod connect_advice;
 mod connect_script;
+mod contrast;
+mod dots;
 mod editor;
+mod editor_menu;
 mod end_to_end;
 mod entra_login;
+mod env_from_name;
 mod export;
+mod file_picker;
 mod files;
+mod first_connection;
 mod forms;
 mod grid_times;
 mod history;
@@ -109,14 +129,18 @@ mod mcp;
 mod mcp_requests;
 mod menus;
 mod named_instance;
+mod narrow_sidebar;
+mod no_where;
 mod operation;
 mod pins;
 mod profiles;
 mod query_store;
+mod recent_files;
 mod results;
 mod row_details;
 mod runs;
 mod schema;
+mod schema_filter;
 mod snapshots;
 mod ssh;
 mod ssh_prompts;
@@ -125,7 +149,9 @@ mod starters;
 mod store_page;
 mod tabs;
 mod time_range;
+mod tooltips;
 mod transactions;
+mod unsaved;
 mod upload;
 mod viewer;
 mod windows_login;

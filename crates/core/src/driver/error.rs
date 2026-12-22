@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use super::Engine;
+use crate::config::Connection;
 
 /// The step a connection or query failed at. Naming it is the most useful thing a tunnel-first
 /// tool can do (PLAN section 7).
@@ -248,6 +249,36 @@ pub struct DbError {
     /// the scripts run before connecting run again (PLAN-CONNECT-SCRIPT section 4). Set where
     /// the failure is read, never from a message. Boxed for the same reason as `host_key`.
     pub blocked: Option<Box<Blocked>>,
+    /// What stopped the connect, where the driver can tell it from the kind of an error:
+    /// [`DbError::advice`] says what to check from it. Set where the failure is read, never from
+    /// a server's message, which may be in the server's own language.
+    pub obstacle: Option<Obstacle>,
+}
+
+/// What a connect ran into, as the network and the TLS library tell it apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Obstacle {
+    /// The address answered that nothing listens on the port.
+    Refused,
+    /// No answer came in time, or no way leads there.
+    NoAnswer,
+    /// No address is known for the host's name.
+    UnknownName,
+    /// The server's certificate was not accepted.
+    Certificate(CertificateProblem),
+}
+
+/// Why a server's certificate was not accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertificateProblem {
+    /// None of the trusted certificates signed it.
+    Untrusted,
+    /// It was issued for other names than the profile's host.
+    OtherName,
+    /// It has run out.
+    Expired,
+    /// It is valid from a later time on.
+    NotYetValid,
 }
 
 /// Where a connect was stopped in a way an allow list (a firewall, a server's own list of
@@ -353,7 +384,14 @@ impl DbError {
             host_key: None,
             script_output: None,
             blocked: None,
+            obstacle: None,
         }
+    }
+
+    /// What the connect ran into, if it is known.
+    pub fn with_obstacle(mut self, obstacle: Option<Obstacle>) -> DbError {
+        self.obstacle = obstacle;
+        self
     }
 
     /// What stopped the connect, where an allow list would stop it.
@@ -444,6 +482,77 @@ impl DbError {
         self.text(code.as_deref())
     }
 
+    /// What to check after a connect of `c` that failed so, in one sentence, for the usual
+    /// causes; `None` for every other failure. It stands under the error's own text, which stays
+    /// as it is. Read from the stage, the kind of the failure and the server's code, not from a
+    /// message. Behind an SSH host the network's failures come from its side, so the sentence
+    /// says to look from there. For the user alone: an MCP client gets
+    /// [`crate::assist::errors::safe_error`]'s fields.
+    pub fn advice(&self, c: &Connection) -> Option<&'static str> {
+        use CertificateProblem as P;
+        use Obstacle as O;
+        Some(match (self.stage, self.obstacle) {
+            (Stage::Tcp, Some(O::Refused)) => "Nothing listens on that port: check the port, and that the server runs.",
+            (Stage::Tcp, Some(O::NoAnswer)) => "Nothing answered there: a firewall may be in the way, or the connection needs an SSH host.",
+            // Behind SSH the only name looked up here is the SSH host's.
+            (Stage::Dns, Some(O::UnknownName)) if c.ssh.is_some() => "Check the SSH host's name in the SSH profile.",
+            (Stage::Dns, Some(O::UnknownName)) => "Check the host. If only an SSH host knows this name, the connection has to go through that SSH host.",
+            (Stage::SshTcp, Some(O::Refused)) => {
+                "Nothing listens on that port of the SSH host: check the port in the SSH profile, and that its SSH server runs."
+            }
+            (Stage::SshTcp, Some(O::NoAnswer)) => "The SSH host did not answer: check its name in the SSH profile, and whether a firewall is in the way.",
+            (Stage::Channel, obstacle) => match (self.blocked.as_deref()?, obstacle) {
+                (Blocked::Ssh(_), _) => "The jump host could not reach the next SSH host: check that host and its port as the jump host sees them.",
+                (_, Some(O::Refused)) => {
+                    "The refusal came from the SSH host's side: nothing listens on that port there. Check the host and the port as the SSH host sees them."
+                }
+                (_, Some(O::NoAnswer)) => {
+                    "The SSH host got no answer: check the host and the port as the SSH host sees them, and whether a firewall is between the two."
+                }
+                (_, Some(O::UnknownName)) => "The SSH host does not know this name: check the host as the SSH host sees it.",
+                _ => "The SSH host could not connect there: check the host and the port as the SSH host sees them.",
+            },
+            (Stage::Tls, Some(O::Certificate(p))) => match p {
+                P::Untrusted if c.tls_ca.is_some() => "The CA certificates of the connection did not sign the server's certificate: check that file.",
+                P::Untrusted => {
+                    "This computer does not know who signed the server's certificate: if you trust the signer, name its certificate file as tls_ca in connections.toml."
+                }
+                P::OtherName => "The server's certificate is for another name: use the host name it was issued for.",
+                P::Expired => "The server's certificate has run out: the server needs a new one, or this computer's clock is wrong.",
+                P::NotYetValid => "The server's certificate is not valid yet: check this computer's clock.",
+            },
+            (Stage::Login, _) => self.login_advice(c)?,
+            _ => return None,
+        })
+    }
+
+    /// [`DbError::advice`] on a login the server refused, by the server's code: a wrong user or
+    /// password, or a database it does not have. A Windows or Entra ID login has no password in
+    /// the profile, and its error says what the refusal means there.
+    fn login_advice(&self, c: &Connection) -> Option<&'static str> {
+        let code = self.code?;
+        let sqlstate = |s: &str| matches!(code, ErrorCode::SqlState(c) if c.as_str() == s);
+        let number = |n: &[i64]| matches!(code, ErrorCode::Number(c) if n.contains(&c));
+        let (login, database) = match c.engine {
+            Engine::Postgres => (sqlstate("28P01"), sqlstate("3D000")),
+            // 1698 is what MariaDB, and MySQL with a socket login, say for 1045.
+            Engine::Mysql => (number(&[1045, 1698]), number(&[1044, 1049])),
+            Engine::Mssql => (number(&[18456]) && c.uses_password(), number(&[4060])),
+            Engine::Sqlite | Engine::AzureLogs => (false, false),
+        };
+        if login {
+            return Some("Check the user and the password.");
+        }
+        // SQL Server's 4060 and MySQL's 1044 are the same for a database the server does not have
+        // and one this login may not open; MySQL says 1049 only to a login that may open any.
+        let either = c.engine == Engine::Mssql || number(&[1044]);
+        database.then_some(if either {
+            "Check the database: the server has none of that name, or this user may not open it."
+        } else {
+            "Check the database: the server has none of that name."
+        })
+    }
+
     /// The stage (unless it is the query), the message and `code` in parentheses.
     fn text(&self, code: Option<&str>) -> String {
         let mut s = if self.stage == Stage::Query { self.message.clone() } else { format!("{}: {}", self.stage, self.message) };
@@ -514,6 +623,70 @@ mod tests {
         let e = DbError::new(Stage::Query, "Query could not be parsed at 'by' on line [3,22]").with_kql_code("SYN0002");
         assert_eq!(e.describe(Engine::AzureLogs), "Query could not be parsed at 'by' on line [3,22] (SYN0002)");
         assert_eq!(e.server_code().as_deref(), Some("SYN0002"));
+    }
+
+    /// What to check after a failed connect, from the stage, the kind of the failure and the
+    /// server's code: never from the message, which is another language's here. Behind an SSH
+    /// host the same failure of the network is one of its side.
+    #[test]
+    fn what_to_check_after_a_failed_connect() {
+        use crate::config::DbAuth;
+        let direct = Connection::new(Engine::Postgres);
+        let behind = Connection { ssh: Some("jump".into()), ..direct.clone() };
+        let e = |stage, obstacle| DbError::new(stage, "Verbindungsaufbau abgelehnt").with_obstacle(obstacle);
+        let says = |e: &DbError, c: &Connection, words: &[&str]| {
+            let a = e.advice(c).unwrap_or_else(|| panic!("nothing for {e:?}"));
+            assert!(words.iter().all(|w| a.contains(w)), "{a:?} without {words:?}");
+        };
+        says(&e(Stage::Tcp, Some(Obstacle::Refused)), &direct, &["check the port", "the server runs"]);
+        says(&e(Stage::Tcp, Some(Obstacle::NoAnswer)), &direct, &["firewall", "SSH host"]);
+        says(&e(Stage::Dns, Some(Obstacle::UnknownName)), &direct, &["Check the host", "only an SSH host knows"]);
+        says(&e(Stage::Dns, Some(Obstacle::UnknownName)), &behind, &["the SSH host's name"]);
+        says(&e(Stage::SshTcp, Some(Obstacle::Refused)), &behind, &["port of the SSH host", "SSH profile"]);
+        says(&e(Stage::SshTcp, Some(Obstacle::NoAnswer)), &behind, &["SSH host did not answer"]);
+        let channel = |obstacle| e(Stage::Channel, obstacle).with_blocked(Blocked::Database);
+        for (obstacle, words) in [
+            (Some(Obstacle::Refused), "nothing listens on that port there"),
+            (Some(Obstacle::NoAnswer), "got no answer"),
+            (Some(Obstacle::UnknownName), "does not know this name"),
+            (None, "could not connect there"),
+        ] {
+            says(&channel(obstacle), &behind, &[words, "the SSH host sees"]);
+        }
+        says(&e(Stage::Channel, Some(Obstacle::Refused)).with_blocked(Blocked::Ssh("inner".into())), &behind, &["jump host", "next SSH host"]);
+        // A channel the SSH server does not allow says so itself, as does any other failure.
+        for quiet in [e(Stage::Channel, None), e(Stage::Tcp, None), e(Stage::Query, None), e(Stage::SshAuth, None), e(Stage::Disconnected, None)] {
+            assert_eq!(quiet.advice(&behind), None, "{quiet:?}");
+        }
+
+        use CertificateProblem as P;
+        let tls = |p| e(Stage::Tls, Some(Obstacle::Certificate(p)));
+        says(&tls(P::Untrusted), &direct, &["does not know who signed", "tls_ca in connections.toml"]);
+        says(&tls(P::Untrusted), &Connection { tls_ca: Some("~/ca.pem".into()), ..direct.clone() }, &["did not sign", "that file"]);
+        says(&tls(P::OtherName), &direct, &["another name"]);
+        says(&tls(P::Expired), &direct, &["run out"]);
+        says(&tls(P::NotYetValid), &direct, &["clock"]);
+
+        let refused = |n| DbError::new(Stage::Login, "Anmeldung fehlgeschlagen").with_number(n);
+        for (engine, e, words) in [
+            (Engine::Postgres, DbError::new(Stage::Login, "x").with_sqlstate("28P01"), "the password"),
+            (Engine::Postgres, DbError::new(Stage::Login, "x").with_sqlstate("3D000"), "none of that name"),
+            (Engine::Mysql, DbError::new(Stage::Login, "x").with_errno(1045, "28000"), "the password"),
+            (Engine::Mysql, DbError::new(Stage::Login, "x").with_errno(1049, "42000"), "none of that name."),
+            (Engine::Mysql, DbError::new(Stage::Login, "x").with_errno(1044, "42000"), "may not open it"),
+            (Engine::Mssql, refused(18456), "the password"),
+            (Engine::Mssql, refused(4060), "may not open it"),
+        ] {
+            says(&e, &Connection::new(engine), &[words]);
+        }
+        // An address the server does not let in is no wrong password, though PostgreSQL has one
+        // code for it and other refusals; and a token or a Windows login has no password.
+        let hba = DbError::new(Stage::Login, "no pg_hba.conf entry").with_sqlstate("28000").with_blocked(Blocked::Login { seen: None });
+        assert_eq!(hba.advice(&direct), None);
+        let entra = Connection { auth: DbAuth::EntraCli, ..Connection::new(Engine::Mssql) };
+        assert_eq!(refused(18456).advice(&entra), None);
+        // The same number from another server means something else.
+        assert_eq!(refused(4060).advice(&Connection::new(Engine::Mysql)), None);
     }
 
     /// A script's output is the screen's only: its last lines for the dialog, and neither the

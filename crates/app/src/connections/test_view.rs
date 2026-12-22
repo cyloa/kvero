@@ -17,6 +17,8 @@ pub struct TestView {
     pub expected: Vec<Stage>,
     pub passed: Vec<Stage>,
     pub result: Option<Result<SessionInfo, DbError>>,
+    /// The connection as it is tested: what to check when it fails depends on it.
+    connection: Connection,
     /// What an Azure Monitor Logs connection queries, and the host its requests go to (the
     /// API's, or the profile's `endpoint`): its steps name the host, and the last one the
     /// target. `None` for the database servers.
@@ -54,7 +56,7 @@ impl TestView {
             let host = api_host(&t.base_url(c.cloud, c.endpoint.as_deref()));
             (t, host)
         });
-        TestView { id, expected, passed: Vec::new(), result: None, azure, scripts, took: Vec::new() }
+        TestView { id, expected, passed: Vec::new(), result: None, connection: c.clone(), azure, scripts, took: Vec::new() }
     }
 
     /// A run of `script`, started for `reason`, ended after `took`: the test's Script step says
@@ -127,10 +129,13 @@ impl TestView {
             _ => None,
         };
         // A host key failure is one line here; its dialog has the fingerprint and what to do.
-        let failure = |e: &DbError| Step {
-            label: self.label(e.stage),
-            state: StepState::Failed,
-            detail: Some(crate::prompts::host_key_note(e).unwrap_or_else(|| e.message.clone())),
+        // Any other is what the driver said, and under it what to check.
+        let failure = |e: &DbError| {
+            let detail = crate::prompts::host_key_note(e).unwrap_or_else(|| match e.advice(&self.connection) {
+                Some(a) => format!("{}\n{a}", e.message),
+                None => e.message.clone(),
+            });
+            Step { label: self.label(e.stage), state: StepState::Failed, detail: Some(detail) }
         };
         let step = |s: &Stage, state| Step { label: self.label(*s), state, detail: None };
         let mut out = Vec::new();

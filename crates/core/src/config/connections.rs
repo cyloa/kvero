@@ -16,7 +16,7 @@ use super::endpoint::endpoint_problem;
 use super::fields::{put, read_connection, read_script, read_ssh, run_problem, write_script, write_ssh};
 use super::model::{
     Cloud, ConnField, Connection, DbAuth, ENTRA_NEEDS_A_NAME, JumpError, LOCAL_ID, MAX_SCRIPT_TIMEOUT, MAX_WAIT, Reach, Script, ScriptField, SshField,
-    SshProfile, TlsMode, generate_id, is_ip_address, jump_chain, valid_guid, valid_id, valid_tenant,
+    SshProfile, TlsMode, generate_id, is_ip_address, jump_chain, no_script, no_ssh_profile, valid_guid, valid_id, valid_tenant,
 };
 use super::{ConfigError, Field, Problem, Severity, Subject, parse_doc, read_file};
 
@@ -198,7 +198,7 @@ fn read_tables(shapes: Shapes) -> Model {
         if let Some(s) = &c.ssh
             && !ssh.iter().any(|p: &SshProfile| &p.name == s)
         {
-            problems.push(Problem::at(&c.subject(), ConnField::Ssh, format!("no SSH profile \"{s}\""), Severity::Warning));
+            problems.push(Problem::at(&c.subject(), ConnField::Ssh, no_ssh_profile(s), Severity::Warning));
         }
         // Kept, as the script may still be added; it does not connect until then.
         if let Some(problem) = missing_script(&scripts, &c.subject(), ConnField::Before, c.before.as_deref(), Severity::Warning) {
@@ -241,7 +241,7 @@ fn read_tables(shapes: Shapes) -> Model {
 /// have.
 fn missing_script(scripts: &[Script], subject: &Subject, field: impl Into<Field>, before: Option<&str>, severity: Severity) -> Option<Problem> {
     let name = before?;
-    (!scripts.iter().any(|s| s.name == name)).then(|| Problem::at(subject, field, format!("no script \"{name}\""), severity))
+    (!scripts.iter().any(|s| s.name == name)).then(|| Problem::at(subject, field, no_script(name), severity))
 }
 
 /// The connection the `index`th table holds, unless it is broken; its problems go to `problems`.
@@ -667,8 +667,8 @@ impl ConnectionsFile {
             return wrong(format!("\"{bad}\" is not a GUID"));
         }
         match (field, &value) {
-            (AzField::Ssh, Some(AzValue::Text(n))) if self.ssh_profile(n).is_none() => return wrong(format!("no SSH profile \"{n}\"")),
-            (AzField::Before, Some(AzValue::Text(n))) if self.script(n).is_none() => return wrong(format!("no script \"{n}\"")),
+            (AzField::Ssh, Some(AzValue::Text(n))) if self.ssh_profile(n).is_none() => return wrong(no_ssh_profile(n)),
+            (AzField::Before, Some(AzValue::Text(n))) if self.script(n).is_none() => return wrong(no_script(n)),
             (AzField::McpTenants, Some(AzValue::List(ts))) if ts.iter().any(|t| !valid_guid(t)) => return wrong("a list of tenant IDs (GUIDs)".into()),
             _ => {}
         }
@@ -733,7 +733,7 @@ impl ConnectionsFile {
         if let Some(s) = &c.ssh
             && self.ssh_profile(s).is_none()
         {
-            problems.push(Problem::at(&c.subject(), ConnField::Ssh, format!("no SSH profile \"{s}\""), Severity::Skipped));
+            problems.push(Problem::at(&c.subject(), ConnField::Ssh, no_ssh_profile(s), Severity::Skipped));
         }
         if !c.id.is_empty() && !valid_id(&c.id) {
             problems.push(Problem::at(&c.subject(), ConnField::Id, "may only hold letters, digits, '-' and '_'", Severity::Skipped));
@@ -821,7 +821,7 @@ impl ConnectionsFile {
         // A jump through itself is a loop, which the chain below finds.
         let missing = p.jump.as_deref().filter(|j| *j != p.name && self.ssh_profile(j).is_none() && replacing != Some(*j));
         if let Some(j) = missing {
-            problems.push(Problem::at(&subject, SshField::Jump, format!("no SSH profile \"{j}\""), Severity::Skipped));
+            problems.push(Problem::at(&subject, SshField::Jump, no_ssh_profile(j), Severity::Skipped));
         }
         // The profile as the form has it comes first: its name means it, not the profile it
         // replaces or another that has its name. A first hop that is missing was said above, as

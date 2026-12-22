@@ -170,6 +170,10 @@ pub struct Theme {
 
     /// A chart's series colours, in the order series take them (see [`series_palette`]).
     pub series: [u32; SERIES_COLORS],
+
+    /// The fills a row or a cell is lit with (`sel`, `sel_blur`, `hover`, `cell_focus`) and the
+    /// text colours on each, worked out once: [`Theme::ink`] gives them.
+    lit: [(u32, Ink); 4],
 }
 
 /// How many colours a chart's series take before they start over: as many as a chart draws
@@ -302,28 +306,62 @@ struct Base {
 }
 
 /// Reads a `colors.toml`'s colours over `base`: the terminal palette by name, as Omarchy 4
-/// writes it (`red`, `green`, …), or by number (`color1`–`color6`), as earlier ones did.
-fn parse(src: &str, base: &mut Base) {
-    for line in src.lines() {
-        let Some((key, val)) = line.split_once('=') else { continue };
-        let val = val.trim().trim_matches(['"', '\'']).trim_start_matches('#');
-        let Ok(rgb) = u32::from_str_radix(val, 16) else { continue };
-        if val.len() != 6 {
+/// writes it (`red`, `green`, …), or by number (`color1`–`color6`), as earlier ones did. What it
+/// could not use of the file, by line: a colour that is none, and a line that is no entry. The
+/// names Kvero has no use for are not told, since a terminal's palette has many of them.
+fn parse(src: &str, base: &mut Base) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (n, line) in src.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(['#', '[']) {
             continue;
         }
-        match key.trim() {
-            "background" => base.bg = rgb,
-            "foreground" => base.fg = rgb,
-            "accent" => base.accent = rgb,
-            "color1" | "red" => base.red = rgb,
-            "color2" | "green" => base.green = rgb,
-            "color3" | "yellow" => base.yellow = rgb,
-            "color4" | "blue" => base.blue = rgb,
-            "color5" | "magenta" => base.magenta = rgb,
-            "color6" | "cyan" => base.cyan = rgb,
-            _ => {}
+        let Some((key, val)) = line.split_once('=') else {
+            problems.push(format!("line {}: not a color's name and its value", n + 1));
+            continue;
+        };
+        let key = key.trim();
+        let slot = match key {
+            "background" => &mut base.bg,
+            "foreground" => &mut base.fg,
+            "accent" => &mut base.accent,
+            "color1" | "red" => &mut base.red,
+            "color2" | "green" => &mut base.green,
+            "color3" | "yellow" => &mut base.yellow,
+            "color4" | "blue" => &mut base.blue,
+            "color5" | "magenta" => &mut base.magenta,
+            "color6" | "cyan" => &mut base.cyan,
+            _ => continue,
+        };
+        match rgb(val) {
+            Some(c) => *slot = c,
+            None => problems.push(format!("line {}, \"{key}\": must be a color as \"#89b4fa\"", n + 1)),
         }
     }
+    problems
+}
+
+/// The colour a line's value writes, `#rrggbb` in quotes, with or without a comment after it.
+fn rgb(val: &str) -> Option<u32> {
+    let val = val.trim();
+    let quoted = val.strip_prefix(['"', '\'']).and_then(|v| v.split_once(['"', '\''])).map(|(v, rest)| (v, rest.trim_start()));
+    let hex = match quoted {
+        Some((v, rest)) if rest.is_empty() || rest.starts_with('#') => v,
+        Some(_) => return None,
+        None => val,
+    };
+    let hex = hex.trim_start_matches('#');
+    let digits = hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    digits.then(|| u32::from_str_radix(hex, 16).ok()).flatten()
+}
+
+/// A theme as read from the colours files, and what was wrong in Kvero's own.
+pub struct Loaded {
+    pub theme: Theme,
+    /// Why Kvero's own file cannot be read, when there is one that cannot.
+    pub unreadable: Option<String>,
+    /// What could not be used of Kvero's own file, each by its line.
+    pub problems: Vec<String>,
 }
 
 const WHITE: u32 = 0xffffff;
@@ -395,6 +433,45 @@ fn on(c: u32, bg: u32, fg: u32) -> u32 {
     push(best, to, &[c], 4.5)
 }
 
+/// The text colours of one row of a list, loudest first. The panes' own are picked for the
+/// surfaces, and are too faint on a row lit by the selection, which is nearer to the text: a lit
+/// row takes its own ([`Theme::ink`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ink {
+    /// The row's name.
+    pub fg: u32,
+    /// What stands beside it: at least 5:1, between the name and what is faint, or as `fg` where
+    /// that reads no better.
+    pub muted: u32,
+    /// A type, a key, a note: at least 4.5:1, as those below.
+    pub faint: u32,
+    pub error: u32,
+    pub warn: u32,
+    /// The letters a search found.
+    pub accent: u32,
+    /// Binary values in the grid.
+    pub binary: u32,
+}
+
+impl Ink {
+    /// `rest`, the colours beside the row, each as little changed as it takes to read on `fill`:
+    /// the quieter ones towards the text, so they stay shades of it.
+    fn on(fill: u32, rest: Ink) -> Ink {
+        // One of the two always has 4.5:1, whatever the fill is.
+        let away = if contrast(WHITE, fill) >= contrast(BLACK, fill) { WHITE } else { BLACK };
+        let fg = push(rest.fg, away, &[fill], 4.5);
+        Ink {
+            fg,
+            muted: push(rest.muted, fg, &[fill], 5.0),
+            faint: push(rest.faint, fg, &[fill], 4.5),
+            error: push(rest.error, away, &[fill], 4.5),
+            warn: push(rest.warn, away, &[fill], 4.5),
+            accent: push(rest.accent, away, &[fill], 4.5),
+            binary: push(rest.binary, away, &[fill], 4.5),
+        }
+    }
+}
+
 impl Default for Theme {
     /// The built-in dark theme.
     fn default() -> Theme {
@@ -412,12 +489,34 @@ impl Theme {
 
     /// The theme of the first colours file there is (see `kvero_platform::themewatch`).
     pub fn load() -> Theme {
-        let src = kvero_platform::themewatch::theme_files().into_iter().find_map(|p| std::fs::read_to_string(p).ok());
-        Theme::of(src.as_deref().unwrap_or_default())
+        Theme::from_files(&kvero_platform::themewatch::theme_files()).theme
+    }
+
+    /// The theme of the first of `files` that can be read, the built-in one without any. The
+    /// first is Kvero's own, which the user writes: what is wrong in it is told. The others are
+    /// the system's.
+    pub fn from_files(files: &[std::path::PathBuf]) -> Loaded {
+        let mut unreadable = None;
+        for (i, p) in files.iter().enumerate() {
+            match std::fs::read_to_string(p) {
+                Ok(src) => {
+                    let (theme, problems) = Theme::read(&src);
+                    return Loaded { theme, unreadable, problems: if i == 0 { problems } else { Vec::new() } };
+                }
+                Err(e) if i == 0 && e.kind() != std::io::ErrorKind::NotFound => unreadable = Some(e.to_string()),
+                Err(_) => {}
+            }
+        }
+        Loaded { theme: Theme::of(""), unreadable, problems: Vec::new() }
     }
 
     /// The theme a `colors.toml` holding `src` gives: what it leaves out is the built-in one's.
     pub fn of(src: &str) -> Theme {
+        Theme::read(src).0
+    }
+
+    /// [`Theme::of`], and what could not be used of `src`.
+    fn read(src: &str) -> (Theme, Vec<String>) {
         // Omarchy's Catppuccin (Mocha).
         let mut base = Base {
             bg: 0x1e1e2e,
@@ -430,8 +529,8 @@ impl Theme {
             blue: 0x89b4fa,
             magenta: 0xf5c2e7,
         };
-        parse(src, &mut base);
-        Theme::from_inputs(base)
+        let problems = parse(src, &mut base);
+        (Theme::from_inputs(base), problems)
     }
 
     /// A filled button under the pointer: its fill lifted 12% towards white on a dark theme and
@@ -444,6 +543,17 @@ impl Theme {
     /// taken 12% towards the text.
     pub fn lift_on(&self, surface: u32) -> u32 {
         lerp(surface, self.fg, 0.12)
+    }
+
+    /// The text colours of a row on `under`, the fill it is lit with; those of the panes for a
+    /// row that is not lit.
+    pub fn ink(&self, under: Option<u32>) -> Ink {
+        let rest =
+            Ink { fg: self.fg, muted: self.fg_muted, faint: self.fg_faint, error: self.error, warn: self.warn, accent: self.accent_text, binary: self.binary };
+        match under {
+            None => rest,
+            Some(fill) => self.lit.iter().find(|(f, _)| *f == fill).map_or_else(|| Ink::on(fill, rest), |(_, ink)| *ink),
+        }
     }
 
     /// The selection on `surface`: the accent mixed into it as far as `sel` is into the
@@ -492,7 +602,12 @@ impl Theme {
             let tint = lerp(chrome, c, 0.20);
             EnvColors { env: c, on: on(c, bg, fg), tint, text: ensure(c, light, &[bg, chrome, alt, raised, tint], 4.5), inactive: lerp(chrome, c, 0.5) }
         };
+        let sel_blur = lerp(bg, fg, 0.10);
+        let warn = ensure(yellow, light, &surfaces, 4.5);
+        let binary = ensure(magenta, light, &[bg, zebra, cell_focus], 4.5);
+        let rest = Ink { fg, muted: fg_muted, faint: fg_faint, error, warn, accent: accent_text, binary };
         Theme {
+            lit: [sel, sel_blur, hover, cell_focus].map(|fill| (fill, Ink::on(fill, rest))),
             bg,
             fg,
             accent,
@@ -522,7 +637,7 @@ impl Theme {
             accent_text,
             on_accent,
             sel,
-            sel_blur: lerp(bg, fg, 0.10),
+            sel_blur,
             cell_focus,
             error,
             on_error: on(error, bg, fg),
@@ -530,9 +645,9 @@ impl Theme {
             error_chip: lerp(bg, red, 0.16),
             error_box: lerp(raised, red, 0.10),
             error_border: lerp(raised, red, 0.35),
-            warn: ensure(yellow, light, &surfaces, 4.5),
+            warn,
             ok: ensure(green, light, &surfaces, 4.5),
-            binary: ensure(magenta, light, &[bg, zebra, cell_focus], 4.5),
+            binary,
             kw: ensure(blue, light, &code, 4.5),
             string: ensure(green, light, &code, 4.5),
             num: ensure(yellow, light, &code, 4.5),

@@ -86,7 +86,7 @@ impl TextField {
     }
 
     /// The caret in window pixels, from the last layout.
-    pub(crate) fn caret_rect(&mut self, text: &mut Text) -> Rect {
+    pub fn caret_rect(&mut self, text: &mut Text) -> Rect {
         let x = self.caret_x(text);
         self.caret_rect_at(x)
     }

@@ -58,6 +58,24 @@ const OPEN_LIST: &str = "Open the list as a query";
 /// pixels.
 const SLIDE: f32 = 60.0;
 
+/// Whether `action` is the editor's or the results', which a page has none of.
+pub(super) fn not_on_a_page(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Completion
+            | Action::EditorMenu
+            | Action::Find
+            | Action::SaveFile { .. }
+            | Action::CellViewer
+            | Action::Chart
+            | Action::ChartMenu
+            | Action::Copy { .. }
+            | Action::Export
+            | Action::Pin
+            | Action::Upload
+    )
+}
+
 impl AppState {
     /// Opens the page of the store `of`, whose state is known, beside the tab that shows; or
     /// shows the one there is of that database.
@@ -783,7 +801,12 @@ impl AppState {
         if !alt && self.page_viewer_key(host, k, now) {
             return true;
         }
-        let Some(action) = keymap::action(k, Focus::Results) else { return false };
+        keymap::action(k, Focus::Results).is_some_and(|action| self.page_action(host, action, now))
+    }
+
+    /// `action` as the page that shows does it, where it does it its own way. Whether it does.
+    pub(super) fn page_action(&mut self, host: &mut dyn Host, action: Action, now: Instant) -> bool {
+        let tab = self.tabs.active().id();
         match action {
             Action::RunCurrent | Action::RunAll => self.page_ask_again(now),
             Action::Escape => self.escape(host, now),
@@ -813,11 +836,10 @@ impl AppState {
     /// it does nothing then, whatever has the keyboard, as it would act on the empty editor behind
     /// the page. What one may look for on the page, the status bar says where to find.
     pub(super) fn page_refuses(&mut self, action: Action, now: Instant) -> bool {
-        if self.tabs.active().page().is_none() {
+        if self.tabs.active().page().is_none() || !not_on_a_page(action) {
             return false;
         }
         match action {
-            Action::Completion | Action::CellViewer | Action::Chart | Action::ChartMenu | Action::Find | Action::Upload => {}
             Action::SaveFile { .. } => self.note("A page has no text to save: a part's ⋯ opens it as a query, which can be saved", false, now),
             Action::Export | Action::Pin | Action::Copy { .. } => {
                 self.note(
@@ -826,7 +848,7 @@ impl AppState {
                     now,
                 );
             }
-            _ => return false,
+            _ => {}
         }
         true
     }

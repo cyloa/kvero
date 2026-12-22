@@ -894,6 +894,7 @@ fn status_line(r: &mut Rig, part: &str) -> Option<String> {
 fn status_click(r: &mut Rig, part: &str) {
     let text = status_line(r, part).unwrap_or_else(|| panic!("no {part:?} in {:?}", r.status()));
     let at = r.status_rect(&text).expect("drawn");
+    assert_eq!(r.rest_on(at.x + at.w / 2, at.y + at.h / 2).as_deref(), Some("What there is to do with the watch"));
     r.click(at.x + at.w / 2, at.y + at.h / 2, MouseButton::Left);
 }
 

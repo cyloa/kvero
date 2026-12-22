@@ -1,8 +1,9 @@
 //! A safety question, drawn as the request card (PLAN-MCP section 6, "The request card"):
 //! something another program asks the user to approve, in a panel the user opened, and the
-//! confirmation of a write on production. An environment strip on top, the title, a verdict
-//! (what the SQL does, and to which tables), the highlighted SQL, and the buttons in a footer,
-//! the safe one first. The focus starts where a stray Enter answers nothing: the reason field,
+//! confirmation of a write on production, or of a `DELETE` or `UPDATE` without a `WHERE` on any
+//! connection. An environment strip on top, the title, a verdict (what the SQL does, and to which
+//! tables) with what it warns of, the highlighted SQL, and the buttons in a footer, the safe one
+//! first. The focus starts where a stray Enter answers nothing: the reason field,
 //! or the safe button. [`crate::safety`] builds the strip and the verdict.
 //!
 //! Besides those the card has facts (who asks), the asker's note, a text field for a reason,
@@ -222,6 +223,9 @@ pub struct Card<B> {
     pub env: Option<EnvStrip>,
     /// What the SQL does, over it; without one the code's label says what it is.
     pub verdict: Option<Verdict>,
+    /// Under the verdict in the error colour, a line each: what the user may not have meant (a
+    /// `DELETE` without a `WHERE`).
+    pub warnings: Vec<String>,
     pub facts: Vec<Fact>,
     pub code: Vec<CodeLine>,
     /// Over the code when there is no verdict: what it is ("2 statements").
@@ -261,6 +265,7 @@ impl<B: Copy> Card<B> {
             tag: None,
             env: None,
             verdict: None,
+            warnings: Vec::new(),
             facts: Vec::new(),
             code: Vec::new(),
             code_label: String::new(),
@@ -368,8 +373,8 @@ impl<B: Copy> Card<B> {
     }
 
     /// Lays out what is under the title from (x, y), `w` wide, drawing it when there is a
-    /// canvas: the facts, the verdict or the code's label, the code, the note, the field and
-    /// the switches, the hint. The height it takes; measuring and drawing are this one walk.
+    /// canvas: the facts, the verdict or the code's label, the warnings, the code, the note, the
+    /// field and the switches, the hint. The height it takes; measuring and drawing are this one walk.
     fn lay(&mut self, mut c: Option<&mut Canvas>, ui: &mut Ui, (x, y0): (i32, i32), w: i32) -> i32 {
         let t = ui.theme;
         let small = ui.line_h(Face::Small);
@@ -408,6 +413,16 @@ impl<B: Copy> Card<B> {
                 }
                 y += small;
             }
+        }
+        if !self.warnings.is_empty() {
+            y += ui.px(SMALL_LINE_GAP);
+        }
+        for l in self.warnings.iter().flat_map(|s| wrap(ui.text, s, Face::SmallBold, w)).collect::<Vec<_>>() {
+            y += ui.px(SMALL_LINE_GAP);
+            if let Some(c) = c.as_deref_mut() {
+                ui.text.draw(c, (x, y), &l, Face::SmallBold, t.error, w);
+            }
+            y += small;
         }
         y += ui.px(GAP);
         y += match c.as_deref_mut() {
@@ -464,9 +479,17 @@ impl<B: Copy> Card<B> {
         let text_w = w - 2 * pad;
         let strip_h = if self.env.is_some() { strip_height(ui) } else { 0 };
         let position_w = if self.position.is_some_and(|(_, n)| n > 1) { ui.px(PAGER_W) } else { 0 };
-        let body_h = self.lay(None, ui, (0, 0), text_w);
         let title = (self.title.as_str(), self.tag.as_deref(), self.subtitle.as_str());
         let head_h = strip_h + ui.px(TITLE_TOP) + title_row(None, ui, (0, 0, text_w), title, position_w) + ui.px(BLOCK_GAP);
+        // In a window too short for all of it the code gives way: it scrolls, the rest does not.
+        self.code_box.fit(ui, text_w, &self.code, i32::MAX);
+        let mut body_h = self.lay(None, ui, (0, 0), text_w);
+        let over = head_h + body_h + ui.px(GROUP_GAP) - Frame::content_room(ui, window);
+        if over > 0 {
+            let code_h = self.code_box.height(ui, text_w, &self.code);
+            self.code_box.fit(ui, text_w, &self.code, code_h - over);
+            body_h = self.lay(None, ui, (0, 0), text_w);
+        }
         let f = Frame::place(ui, window, w, head_h + body_h + ui.px(GROUP_GAP));
         self.frame = f;
         let p = f.panel;

@@ -3,7 +3,9 @@
 //! asks). A file opens whatever its extension (`.kql`, Kusto's own `.csl`, or any text), on the
 //! tab's connection; a name saved without one gets the tab's language's, [`extension`]. The path is typed into a prompt
 //! where Tab completes it from the folder's entries, as a shell does: the one match in full, or
-//! as far as several matches agree, listing them under the field.
+//! as far as several matches agree, listing them under the field. With nothing left to
+//! complete Tab goes on, to Browse… ([`crate::browse`]). While nothing is typed, the prompt that
+//! opens a file lists the files opened or saved last under the field.
 //!
 //! These are the user's own files, not customer data the app keeps: saving writes a temporary
 //! file beside the old one and renames it over it, so a full disk or a crash leaves the old
@@ -15,15 +17,17 @@ use std::time::SystemTime;
 use kvero_core::driver::Language;
 use kvero_engine::TabId;
 use kvero_platform::paths::NewFile;
+use kvero_platform::picker::{FileType, Purpose, Request};
 use kvero_ui::widgets::form::Form;
-use kvero_ui::widgets::form_dialog::{FormDialog, Note, NoteColor};
+use kvero_ui::widgets::form_dialog::{FormDialog, Note, NoteColor, Pick};
 use kvero_ui::widgets::{ButtonKind, Host, Input, Ui};
 use kvero_ui::window::{Key, NamedKey};
 
+use crate::browse::{BROWSE, Chosen, browse_hint, is_browse_key, query_files, starts_at};
 use crate::panel::{ModalReply, form_overlay};
 
-/// Matches listed under the field at most.
-const LISTED: usize = 8;
+/// Matches listed under the field at most, and files opened or saved last.
+pub const LISTED: usize = 8;
 
 /// What the prompt's path is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +64,10 @@ pub enum PathButton {
     Cancel,
     /// Open, or Save.
     Go,
+    /// The system's file dialog.
+    Browse,
+    /// The file at this place of those opened or saved last.
+    Recent(usize),
 }
 
 /// The path prompt.
@@ -69,6 +77,15 @@ pub struct PathPrompt {
     field: PathField,
     /// What saving adds to a name without an extension, the tab's language's.
     extension: &'static str,
+    language: Language,
+    /// What the field held when the prompt opened, while which the files used last show.
+    start: String,
+    /// The files opened or saved last, the latest first (opening only).
+    recent: Vec<PathBuf>,
+    /// Browse… is there.
+    browse: bool,
+    /// The file the system's dialog put into the field.
+    chosen: Option<Chosen>,
 }
 
 /// A form's field for a file's path, as the path prompt and the export dialog have one: Tab in
@@ -93,10 +110,16 @@ impl PathField {
         self.field
     }
 
-    /// Whether `input` is Tab while the field has the keyboard: it completes the path, which
-    /// [`PathField::complete`] does.
-    pub fn takes_tab<B: Copy>(self, d: &FormDialog<B>, input: &Input) -> bool {
-        is_plain_tab(input) && d.form.focused_field() == Some(self.field)
+    /// Tab while the field has the keyboard completes the path ([`PathField::complete`]).
+    /// Whether `input` was that and did something: with nothing left to add and nothing new to
+    /// say, Tab goes on to the next control, as in every form.
+    pub fn tab<B: Copy>(self, d: &mut FormDialog<B>, input: &Input, base: &Path) -> bool {
+        if !is_plain_tab(input) || d.form.focused_field() != Some(self.field) {
+            return false;
+        }
+        let was = (self.text(d), d.notes.clone());
+        self.complete(d, base);
+        (self.text(d), &d.notes) != (was.0, &was.1)
     }
 
     /// The path as typed.
@@ -136,14 +159,14 @@ impl PathField {
                 shown.push(format!("and {} more", matches.len() - LISTED));
             }
             d.notes.push(Note { text: shown.join("   "), color: NoteColor::Dim });
-        } else if self.tells_all && matches.is_empty() && done == v && !v.is_empty() {
+        } else if self.tells_all && matches.is_empty() && done == v && !v.is_empty() && !base.join(expand(&v)).exists() {
             d.notes.push(Note { text: "Nothing here starts like that".into(), color: NoteColor::Dim });
         }
     }
 
     /// Says what went wrong under the field.
     pub fn problem<B: Copy>(d: &mut FormDialog<B>, text: &str) {
-        d.notes = vec![Note { text: text.to_string(), color: NoteColor::Bad }];
+        d.notes = said(Some(text), true);
     }
 }
 
@@ -479,6 +502,12 @@ pub fn complete(input: &str, base: &Path) -> (String, Vec<String>) {
     }
 }
 
+/// The notes of a path's form that say `text`, or nothing.
+pub fn said(text: Option<&str>, error: bool) -> Vec<Note> {
+    let color = if error { NoteColor::Bad } else { NoteColor::Plain };
+    text.map(|t| Note { text: t.to_string(), color }).into_iter().collect()
+}
+
 /// A path the way the prompt shows it: under the home folder as `~/…`.
 pub fn display(path: &Path) -> String {
     let home = kvero_platform::paths::expand_tilde("~");
@@ -511,16 +540,95 @@ impl PathPrompt {
         let mut dialog = FormDialog::new(&title, &message, f);
         dialog.keys = vec![("Tab".into(), "completes the path".into()), ("Enter".into(), go.into())];
         dialog.width = 560.0;
-        PathPrompt { dialog, purpose, field, extension }
+        PathPrompt { dialog, purpose, field, extension, language, start: path.to_string(), recent: Vec::new(), browse: false, chosen: None }
+    }
+
+    /// Adds Browse… beside the field: this system has a file dialog.
+    pub fn offer_browse(&mut self) {
+        self.browse = true;
+        self.dialog.form.add_side_button(self.field.field(), BROWSE, PathButton::Browse);
+        // Three keys share the footer with the buttons, so Tab's is said in a word.
+        let go = self.dialog.keys.pop();
+        self.dialog.keys = vec![("Tab".into(), "completes".into()), browse_hint()];
+        self.dialog.keys.extend(go);
+    }
+
+    /// Lists `files` under the field for as long as nothing is typed into it.
+    pub fn offer_recent(&mut self, files: Vec<PathBuf>) {
+        self.recent = files;
+        self.recent_follow();
+    }
+
+    /// The files used last show while the field is empty or still holds what it started with.
+    fn recent_follow(&mut self) {
+        let text = self.text();
+        let wanted = !self.recent.is_empty() && (text.trim().is_empty() || text == self.start);
+        if wanted == !self.dialog.picks().is_empty() {
+            return;
+        }
+        let rows = self.recent.iter().enumerate().filter(|_| wanted).map(|(i, f)| Pick {
+            text: f.file_name().unwrap_or(f.as_os_str()).to_string_lossy().into_owned(),
+            detail: f.parent().map(display).unwrap_or_default(),
+            value: PathButton::Recent(i),
+        });
+        self.dialog.set_picks("Opened or saved last", rows.collect());
     }
 
     /// Input; what the window does about it. Tab in the field completes the path.
     pub fn handle(&mut self, ui: &mut Ui, host: &mut dyn Host, input: &Input, base: &Path) -> ModalReply<PathButton> {
-        if self.field.takes_tab(&self.dialog, input) {
-            self.field.complete(&mut self.dialog, base);
-            return ModalReply::Redraw(true);
+        if self.browse && is_browse_key(input) {
+            return ModalReply::Act(PathButton::Browse);
         }
-        ModalReply::of_form(self.dialog.handle(ui, host, input), PathButton::Cancel)
+        let reply = if self.field.tab(&mut self.dialog, input, base) {
+            ModalReply::Redraw(true)
+        } else {
+            ModalReply::of_form(self.dialog.handle(ui, host, input), PathButton::Cancel)
+        };
+        self.recent_follow();
+        reply
+    }
+
+    /// The system's dialog for this prompt: for a file to open, or one to save as with the name
+    /// the field has.
+    pub fn request(&self, base: &Path) -> Request {
+        let (folder, name) = starts_at(&self.text(), base);
+        let (purpose, title, types) = match self.purpose {
+            PathPurpose::Open => (Purpose::Open, self.dialog.title.clone(), query_files(self.language)),
+            PathPurpose::Save(_) => (Purpose::Save, self.dialog.title.clone(), query_files(self.language).into_iter().take(1).collect()),
+            PathPurpose::Picture(_, _, PictureFormat::Png) => (Purpose::Save, self.dialog.title.clone(), vec![FileType::new("PNG pictures", &["png"])]),
+            PathPurpose::Picture(_, _, PictureFormat::Svg) => (Purpose::Save, self.dialog.title.clone(), vec![FileType::new("SVG pictures", &["svg"])]),
+        };
+        Request { purpose, title, folder: Some(folder), name, types, owner: None }
+    }
+
+    /// Puts `path`, a file chosen in the system's dialog or from the list, into the field.
+    pub fn choose(&mut self, host: &mut dyn Host, path: PathBuf) {
+        let chosen = Chosen::new(path);
+        self.field.set_text(&mut self.dialog, chosen.text());
+        self.field.focus_end(&mut self.dialog, host);
+        self.dialog.notes.clear();
+        self.chosen = Some(chosen);
+        self.recent_follow();
+    }
+
+    /// The file at place `i` of those the prompt lists.
+    pub fn recent(&self, i: usize) -> Option<&Path> {
+        self.recent.get(i).map(PathBuf::as_path)
+    }
+
+    /// Whether `path` was chosen in the system's dialog, which asked about replacing it.
+    pub fn may_replace(&self, path: &Path) -> bool {
+        self.chosen.as_ref().is_some_and(|c| c.may_replace(&self.text(), path))
+    }
+
+    /// The panel the prompt is drawn in: where it and its parts were drawn, for tests.
+    pub fn dialog(&self) -> &FormDialog<PathButton> {
+        &self.dialog
+    }
+
+    /// Says `text` under the field, in red when it is an error; `None` takes away what is said.
+    pub fn say(&mut self, text: Option<&str>, error: bool) {
+        self.dialog.notes = said(text, error);
     }
 
     /// The field takes the keyboard, the caret at the end of the path.
@@ -535,6 +643,7 @@ impl PathPrompt {
 
     pub fn set_text(&mut self, text: &str) {
         self.field.set_text(&mut self.dialog, text);
+        self.recent_follow();
     }
 
     /// What the prompt says under its title.
@@ -547,15 +656,15 @@ impl PathPrompt {
         &self.dialog.notes
     }
 
-    /// The path typed, `~` expanded and relative to `base`; for saving, the tab's language's
-    /// extension added to a name without one.
+    /// The path typed, `~` expanded and relative to `base`, or the file chosen; for saving, the
+    /// tab's language's extension added to a name without one.
     pub fn path(&self, base: &Path) -> Option<PathBuf> {
-        let v = self.text();
-        let v = v.trim();
+        let text = self.text();
+        let v = text.trim();
         if v.is_empty() {
             return None;
         }
-        let mut p = base.join(expand(v));
+        let mut p = self.chosen.as_ref().and_then(|c| c.path(&text)).map_or_else(|| base.join(expand(v)), Path::to_path_buf);
         if matches!(self.purpose, PathPurpose::Save(_) | PathPurpose::Picture(..)) && p.extension().is_none() && !v.ends_with('/') {
             p.set_extension(self.extension);
         }
@@ -623,6 +732,12 @@ mod tests {
         p.field.complete(&mut p.dialog, d);
         assert_eq!(p.text(), "queries/order");
         assert!(p.notes()[0].text.contains("orders.sql"));
+        p.set_text("queries/orders.sql");
+        p.field.complete(&mut p.dialog, d);
+        assert!(p.notes().is_empty(), "all of a file's name leaves nothing to say: {:?}", p.notes());
+        p.set_text("nothing");
+        p.field.complete(&mut p.dialog, d);
+        assert_eq!(p.notes()[0].text, "Nothing here starts like that");
     }
 
     /// B42: a file's version is told by its stamp, and where the stamp is the same by the hash

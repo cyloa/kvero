@@ -9,7 +9,11 @@
 //! toggles, a click on a row selects it, a double click toggles a branch and activates a leaf.
 //! A branch made with [`Node::activating`] (a table, whose children are its columns) is
 //! activated by Enter and a double click like a leaf; the chevron and the arrows still toggle
-//! it. A right click or the menu key asks for a context menu ([`TreeAction::Menu`]).
+//! it. A right click, the Menu key or Shift+F10 asks for a context menu ([`TreeAction::Menu`]).
+//!
+//! A filter ([`Tree::set_filter`]) leaves the nodes some words find, under the nodes that hold
+//! them. Its rows are opened and folded on their own: without it the tree is as it was, but
+//! opened down to the row under the cursor, which stays there.
 
 use super::list::{Look, RowPress, Rows};
 use super::{Host, Input, Reply, Ui};
@@ -18,7 +22,18 @@ use crate::icons::{self, Dir, Icon};
 use crate::metrics::{CHEVRON_BOX, GAP, ICON_SIZE, INDENT, MARK_GAP, PANE_PAD, ROW_MARGIN, SIDE_ROW};
 use crate::text::Face;
 use crate::window::{Key, MouseButton, NamedKey};
+use std::borrow::Cow;
 use std::time::Instant;
+
+mod filter;
+
+use filter::Filter;
+pub use filter::Search;
+
+/// Under this width a row gives its name the room: its padding and the indent of a level are
+/// [`NARROW_PAD`], and it has no icon and no detail, which its tooltip tells.
+const NARROW: f32 = 140.0;
+const NARROW_PAD: f32 = 4.0;
 
 /// A node's children, as far as they are known.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +70,8 @@ pub struct Node {
     pub heading: bool,
     /// Something is wrong with what it says: its icon in the error colour.
     pub warns: bool,
+    /// How a filter takes it.
+    pub search: Search,
 }
 
 impl Node {
@@ -70,6 +87,7 @@ impl Node {
             icon_slot: false,
             heading: false,
             warns: false,
+            search: Search::Name,
         }
     }
 
@@ -77,6 +95,12 @@ impl Node {
     pub fn warning(mut self) -> Node {
         self.warns = true;
         self.with_icon(Icon::Warning)
+    }
+
+    /// A filter takes it as `search` says.
+    pub fn searched(mut self, search: Search) -> Node {
+        self.search = search;
+        self
     }
 
     /// With `icon` before the label.
@@ -95,7 +119,8 @@ impl Node {
     /// A heading over `children`, shown open: a kind of object and how many there are.
     pub fn heading(id: u64, label: &str, icon: Icon, children: Vec<Node>) -> Node {
         let detail = children.len().to_string();
-        Node { children: Children::Loaded(children), expanded: true, heading: true, ..Node::leaf(id, label, &detail).with_icon(icon) }
+        let node = Node::leaf(id, label, &detail).with_icon(icon).searched(Search::Skip);
+        Node { children: Children::Loaded(children), expanded: true, heading: true, ..node }
     }
 
     /// Enter and a double click activate the node rather than toggle it.
@@ -132,7 +157,7 @@ pub enum TreeAction {
     Select(u64),
     /// Enter or a double click on leaf `id` (or on an activating branch).
     Activate(u64),
-    /// A right click or the menu key on node `id`: a context menu at this point.
+    /// A right click, the Menu key or Shift+F10 on node `id`: a context menu at this point.
     Menu(u64, (i32, i32)),
 }
 
@@ -141,8 +166,22 @@ pub enum TreeAction {
 /// (or among the roots), so drawing finds it without searching the tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
-    Node { id: u64, depth: usize, parent: Option<usize>, index: usize },
-    Note { depth: usize, text: String, error: bool, parent: usize },
+    Node {
+        id: u64,
+        depth: usize,
+        parent: Option<usize>,
+        index: usize,
+        /// The rows after it are under it: its own `expanded`, or as the filter has it.
+        open: bool,
+        /// How many of its children the filter leaves.
+        kept: Option<usize>,
+    },
+    Note {
+        depth: usize,
+        text: String,
+        error: bool,
+        parent: usize,
+    },
 }
 
 /// What the cursor is on, named by node rather than by row, so that it can be found again
@@ -156,6 +195,14 @@ enum Mark {
     Under(u64),
 }
 
+impl Mark {
+    fn id(self) -> u64 {
+        match self {
+            Mark::Node(id) | Mark::Under(id) => id,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Tree {
     /// The top level as a node's children are: its nodes once they are here, else whether they
@@ -165,12 +212,15 @@ pub struct Tree {
     rows: Rows,
     flat: Vec<Row>,
     focused: bool,
+    /// The rows whose text the last draw had to cut, for their tooltip ([`Tree::cut_at`]).
+    cut: Vec<usize>,
+    filter: Filter,
 }
 
 /// A tree whose top level was not asked for yet.
 impl Default for Tree {
     fn default() -> Tree {
-        Tree { top: Children::Unloaded, rows: Rows::default(), flat: Vec::new(), focused: false }
+        Tree { top: Children::Unloaded, rows: Rows::default(), flat: Vec::new(), focused: false, cut: Vec::new(), filter: Filter::default() }
     }
 }
 
@@ -206,19 +256,59 @@ fn find_mut(nodes: &mut [Node], id: u64) -> Option<&mut Node> {
     level.get_mut(last)
 }
 
-fn flatten(nodes: &[Node], depth: usize, parent: Option<usize>, out: &mut Vec<Row>) {
+/// Node `n` waits for its children from now on, unless they are here or on their way: the
+/// action that asks for them.
+fn ask(n: &mut Node) -> Option<TreeAction> {
+    if !matches!(n.children, Children::Unloaded | Children::Failed(_)) {
+        return None;
+    }
+    n.children = Children::Loading;
+    Some(TreeAction::Load(n.id))
+}
+
+/// Opens every node over `id`, so that it has a row in the whole tree.
+fn unfold_over(nodes: &mut [Node], id: u64) {
+    let mut path = Vec::new();
+    if find(nodes, id, &mut path).is_none() {
+        return;
+    }
+    path.pop();
+    let mut level = nodes;
+    for i in path {
+        level[i].expanded = true;
+        let Children::Loaded(kids) = &mut level[i].children else { unreachable!("a path goes down through loaded children") };
+        level = kids;
+    }
+}
+
+/// The rows of `nodes` and of what is under those that `opens` says are open.
+fn flatten(nodes: &[Node], depth: usize, parent: Option<usize>, opens: &dyn Fn(&Node) -> bool, out: &mut Vec<Row>) {
     for (index, n) in nodes.iter().enumerate() {
         let me = out.len();
-        out.push(Row::Node { id: n.id, depth, parent, index });
-        if !n.expanded {
-            continue;
+        let open = opens(n);
+        out.push(Row::Node { id: n.id, depth, parent, index, open, kept: None });
+        if open {
+            flatten_under(n, depth, me, opens, out);
         }
-        match &n.children {
-            Children::Loaded(kids) => flatten(kids, depth + 1, Some(me), out),
-            Children::Loading | Children::Unloaded => out.push(Row::Note { depth: depth + 1, text: "Loading…".into(), error: false, parent: me }),
-            Children::Failed(why) => out.push(Row::Note { depth: depth + 1, text: why.clone(), error: true, parent: me }),
-            Children::None => {}
-        }
+    }
+}
+
+/// The rows under `n`, which is on row `me` at `depth`.
+fn flatten_under(n: &Node, depth: usize, me: usize, opens: &dyn Fn(&Node) -> bool, out: &mut Vec<Row>) {
+    match &n.children {
+        Children::Loaded(kids) => flatten(kids, depth + 1, Some(me), opens, out),
+        Children::Loading | Children::Unloaded => out.push(Row::Note { depth: depth + 1, text: "Loading…".into(), error: false, parent: me }),
+        Children::Failed(why) => out.push(Row::Note { depth: depth + 1, text: why.clone(), error: true, parent: me }),
+        Children::None => {}
+    }
+}
+
+/// What a row says at its right: the node's detail, and for a heading the filter took some
+/// nodes from, how many of how many are left.
+fn detail_of(n: &Node, kept: Option<usize>) -> Cow<'_, str> {
+    match (kept, &n.children) {
+        (Some(k), Children::Loaded(kids)) if n.heading && k < kids.len() => format!("{k} of {}", kids.len()).into(),
+        _ => n.detail.as_str().into(),
     }
 }
 
@@ -307,6 +397,93 @@ impl Tree {
         self.roots().is_empty()
     }
 
+    /// The filter's text as typed; empty while there is none.
+    pub fn filter(&self) -> &str {
+        &self.filter.text
+    }
+
+    /// Whether the filter picks what shows; one of spaces alone does not.
+    pub fn filtering(&self) -> bool {
+        self.filter.on()
+    }
+
+    /// Whether the filter looked at a table, say, whose parts are not loaded: they were not
+    /// searched.
+    pub fn parts_unread(&self) -> bool {
+        self.filtering() && self.filter.parts_unread
+    }
+
+    /// Filters by `text`, and puts the cursor on the best of what it finds. An empty one ends
+    /// the filter: the cursor stays on its node, which the nodes over it open for; where the
+    /// filter found nothing it goes back to where it was before.
+    pub fn set_filter(&mut self, text: &str) {
+        let (was, at) = (self.filtering(), self.mark());
+        let before = if was { self.filter.before } else { at };
+        self.filter = Filter::new(text, before);
+        if self.filtering() {
+            self.rows.scroll_top();
+            self.change_top(|_| {});
+        } else if was {
+            self.end_filter(at);
+            self.filter.text = text.to_string();
+        }
+    }
+
+    /// The whole tree shows again, opened down to what `at` names if it is there, with the cursor
+    /// on it.
+    fn end_filter(&mut self, at: Option<Mark>) {
+        let before = std::mem::take(&mut self.filter).before;
+        // The row under a node that loads is gone with the filter: the node stands for it.
+        let at = at.map(|m| Mark::Node(m.id())).filter(|m| self.node(m.id()).is_some());
+        if let (Some(m), Children::Loaded(nodes)) = (at, &mut self.top) {
+            unfold_over(nodes, m.id());
+        }
+        self.rows.cursor = None;
+        self.change_top(|_| {});
+        if let Some(i) = at.or(before).and_then(|m| self.row_of_mark(m)) {
+            self.rows.put(i);
+        }
+    }
+
+    /// Shows node `id` and puts the cursor on it, the nodes over it opened. A filter that hides
+    /// it ends. Whether the node is here.
+    pub fn show(&mut self, id: u64) -> bool {
+        if self.node(id).is_none() {
+            return false;
+        }
+        match self.row_of(id) {
+            Some(i) => {
+                self.filter.seek = false;
+                self.rows.put(i);
+            }
+            None => self.end_filter(Some(Mark::Node(id))),
+        }
+        true
+    }
+
+    /// Scrolls so that what is under node `id` shows with it, as far as it fits, if the cursor is
+    /// on that node still.
+    pub fn show_under(&mut self, id: u64) {
+        let depth = |r: &Row| match r {
+            Row::Node { depth, .. } | Row::Note { depth, .. } => *depth,
+        };
+        if let Some(i) = self.row_of(id).filter(|_| self.selected() == Some(id)) {
+            let under = self.flat[i + 1..].iter().take_while(|r| depth(r) > depth(&self.flat[i])).count();
+            self.rows.put_with(i, under);
+        }
+    }
+
+    /// The nodes the user opened or folded among what the filter found, for the caller to turn
+    /// them again after it made them anew ([`Tree::expand`], [`Tree::collapse`]).
+    pub fn take_turned(&mut self) -> Vec<(u64, bool)> {
+        std::mem::take(&mut self.filter.turned).into_iter().collect()
+    }
+
+    /// The node on the first row.
+    pub fn first(&self) -> Option<u64> {
+        self.id_at(0)
+    }
+
     /// The node under the cursor.
     pub fn selected(&self) -> Option<u64> {
         self.id_at(self.rows.cursor?)
@@ -316,6 +493,20 @@ impl Tree {
     /// hover; `None` off the rows and on a note.
     pub fn node_id_at(&self, x: f64, y: f64) -> Option<u64> {
         self.id_at(self.rows.row_at(x, y)?)
+    }
+
+    /// What the row at (x, y) says in full where the last draw had to cut it: a node's label and
+    /// its detail, or why its children could not be loaded.
+    pub fn cut_at(&self, x: f64, y: f64) -> Option<String> {
+        let row = self.rows.row_at(x, y).filter(|i| self.cut.contains(i))?;
+        match self.flat.get(row)? {
+            Row::Node { kept, .. } => {
+                let n = self.node_at(row)?;
+                let detail = detail_of(n, *kept);
+                Some(if detail.is_empty() { n.label.clone() } else { format!("{}\n{detail}", n.label) })
+            }
+            Row::Note { text, .. } => Some(text.clone()),
+        }
     }
 
     /// The node on row `row`; `None` for a note.
@@ -363,18 +554,27 @@ impl Tree {
     /// through here, so the cursor follows one rule: it stays on the row it was on, found again
     /// by its node ([`Mark`]). The row under a node is its note until the children come, then
     /// the first of them, or the node itself when it has none. Where that row is gone (its
-    /// node went away), the cursor stays at the place it had, within the rows there are.
+    /// node went away), the cursor stays at the place it had, within the rows there are. A filter
+    /// just typed has it on the best of what it finds.
     fn change_top<R>(&mut self, f: impl FnOnce(&mut Children) -> R) -> R {
         let mark = self.mark();
         let out = f(&mut self.top);
         self.flat.clear();
+        let mut best = None;
         if let Children::Loaded(nodes) = &self.top {
-            flatten(nodes, 0, None, &mut self.flat);
+            if self.filter.on() {
+                best = self.filter.rows(nodes, &mut self.flat).filter(|_| self.filter.seek);
+            } else {
+                flatten(nodes, 0, None, &|n| n.expanded, &mut self.flat);
+            }
         }
         if let Some(i) = mark.and_then(|m| self.row_of_mark(m)) {
             self.rows.cursor = Some(i);
         }
         self.rows.set_count(self.flat.len());
+        if let Some(i) = best.and_then(|id| self.row_of(id)) {
+            self.rows.put(i);
+        }
         out
     }
 
@@ -402,32 +602,61 @@ impl Tree {
         }
     }
 
-    /// Expands node `id`; its children are asked for when not loaded yet (the returned action).
+    /// Expands node `id` as it shows; its children are asked for when not loaded yet (the
+    /// returned action). While a filter shows what it found, it is open there only.
     pub fn expand(&mut self, id: u64) -> Option<TreeAction> {
+        if !self.filtering() {
+            return self.unfold(id);
+        }
+        if self.is_open(id) || !self.node(id)?.has_children() {
+            return None;
+        }
+        self.filter.turned.insert(id, true);
+        self.change(|nodes| ask(find_mut(nodes, id)?))
+    }
+
+    /// Expands node `id` in the whole tree, as [`Tree::expand`] without a filter, also while one
+    /// shows something else.
+    pub fn unfold(&mut self, id: u64) -> Option<TreeAction> {
         self.change(|nodes| {
             let n = find_mut(nodes, id)?;
             if !n.has_children() || n.expanded {
                 return None;
             }
             n.expanded = true;
-            let load = matches!(n.children, Children::Unloaded | Children::Failed(_));
-            if load {
-                n.children = Children::Loading;
-            }
-            load.then_some(TreeAction::Load(id))
+            ask(n)
         })
     }
 
-    pub fn collapse(&mut self, id: u64) {
+    /// The caller loads the children of the nodes `ids` though nobody expanded them.
+    pub fn set_loading(&mut self, ids: &[u64]) {
         self.change(|nodes| {
-            if let Some(n) = find_mut(nodes, id) {
+            for &id in ids {
+                find_mut(nodes, id).and_then(ask);
+            }
+        });
+    }
+
+    /// Folds node `id` as it shows ([`Tree::expand`]).
+    pub fn collapse(&mut self, id: u64) {
+        let filtering = self.filtering();
+        if filtering {
+            self.filter.turned.insert(id, false);
+        }
+        self.change(|nodes| {
+            if let Some(n) = find_mut(nodes, id).filter(|_| !filtering) {
                 n.expanded = false;
             }
         });
     }
 
+    /// Whether what is under node `id` shows.
+    fn is_open(&self, id: u64) -> bool {
+        self.flat.iter().any(|r| matches!(r, Row::Node { id: x, open: true, .. } if *x == id))
+    }
+
     fn toggle(&mut self, id: u64) -> Reply<TreeAction> {
-        if self.node(id).is_some_and(|n| n.expanded) {
+        if self.is_open(id) {
             self.collapse(id);
             Reply::Redraw
         } else {
@@ -440,15 +669,21 @@ impl Tree {
         SIDE_ROW.height(ui)
     }
 
-    /// Where the chevron of a row at `depth` starts: a pane's padding from its edge, an indent
-    /// more a level.
-    fn indent(ui: &Ui, depth: usize) -> i32 {
-        ui.px(PANE_PAD) + depth as i32 * ui.px(INDENT)
+    /// Whether a row `w` wide is so narrow that all but its name has to give way ([`NARROW`]).
+    fn narrow(ui: &Ui, w: i32) -> bool {
+        w < ui.px(NARROW)
+    }
+
+    /// Where the chevron of a row `w` wide at `depth` starts: a pane's padding from its edge, an
+    /// indent more a level.
+    fn indent(ui: &Ui, w: i32, depth: usize) -> i32 {
+        let (pad, step) = if Tree::narrow(ui, w) { (NARROW_PAD, NARROW_PAD) } else { (PANE_PAD, INDENT) };
+        ui.px(pad) + depth as i32 * ui.px(step)
     }
 
     /// The chevron's box in row `r` at `depth`; a leaf keeps it empty.
     fn chevron_box(ui: &Ui, r: Rect, depth: usize) -> Rect {
-        Rect::new(r.x + Tree::indent(ui, depth), r.y, ui.px(CHEVRON_BOX), r.h)
+        Rect::new(r.x + Tree::indent(ui, r.w, depth), r.y, ui.px(CHEVRON_BOX), r.h)
     }
 
     pub fn draw(&mut self, c: &mut Canvas, ui: &mut Ui, r: Rect) {
@@ -456,66 +691,69 @@ impl Tree {
         self.rows.layout(ui, r, row_h, self.flat.len());
         let t = ui.theme;
         let look = Look { focused: self.focused, inset: ROW_MARGIN, gap: true, marked: None };
+        let mut cut = Vec::new();
         self.rows.draw_with(c, ui, look, |c, ui, i, rr, lit| {
+            let ink = lit.ink(t);
             match &self.flat[i] {
-                Row::Node { id, depth, .. } => {
+                Row::Node { id, depth, open, kept, .. } => {
                     let Some(n) = self.node_at(i).filter(|n| n.id == *id) else { return };
+                    let detail = detail_of(n, *kept);
                     let cb = Tree::chevron_box(ui, rr, *depth);
                     if n.has_children() {
-                        icons::draw(c, ui, Icon::Chevron(if n.expanded { Dir::Down } else { Dir::Right }), cb, t.fg_faint);
+                        icons::draw(c, ui, Icon::Chevron(if *open { Dir::Down } else { Dir::Right }), cb, ink.faint);
                     }
                     let mut x = cb.right() + ui.px(MARK_GAP);
                     // Icons carry the shape, the text's colour: brighter on the cursor's row.
-                    let ink = if lit.focused { t.fg } else { t.fg_muted };
-                    if let Some(icon) = n.icon {
-                        icons::draw_in(c, ui, icon, rr, x, if n.warns { t.error } else { ink });
+                    let mark = if lit.focused { ink.fg } else { ink.muted };
+                    let narrow = Tree::narrow(ui, rr.w);
+                    if let Some(icon) = n.icon.filter(|_| !narrow) {
+                        icons::draw_in(c, ui, icon, rr, x, if n.warns { ink.error } else { mark });
                     }
-                    if n.icon.is_some() || n.icon_slot {
+                    if (n.icon.is_some() || n.icon_slot) && !narrow {
                         x += ui.px(ICON_SIZE + MARK_GAP);
                     }
-                    let right = rr.right() - ui.px(PANE_PAD);
-                    let (face, color) = if n.heading { (Face::Small, t.fg_muted) } else { (Face::Sans, t.fg) };
+                    let right = rr.right() - ui.px(if narrow { NARROW_PAD } else { PANE_PAD });
+                    let (face, color) = if n.heading { (Face::Small, ink.muted) } else { (Face::Sans, ink.fg) };
                     // The name comes first: the detail gets what the name leaves, and a third of
                     // the row at least, so a long index name is not cut for its columns.
                     let room = right - x;
-                    let dw = if n.detail.is_empty() {
-                        0
-                    } else {
-                        let label_w = ui.text.measure(&n.label, face).ceil() as i32;
-                        let gap = ui.px(GAP);
-                        (ui.text.measure(&n.detail, Face::MonoTiny).ceil() as i32).min((room - label_w - gap).max(room / 3))
-                    };
+                    let label_w = ui.text.measure(&n.label, face).ceil() as i32;
+                    let detail_w = if detail.is_empty() { 0 } else { ui.text.measure(&detail, Face::MonoTiny).ceil() as i32 };
+                    let dw = if detail.is_empty() || narrow { 0 } else { detail_w.min((room - label_w - ui.px(GAP)).max(room / 3)) };
                     let gap = if dw > 0 { ui.px(GAP) } else { 0 };
+                    if label_w > room - dw - gap || detail_w > dw {
+                        cut.push(i);
+                    }
                     ui.text.draw(c, (x, ui.text_y(rr, face)), &n.label, face, color, right - x - dw - gap);
                     if dw > 0 {
-                        ui.text.draw(c, (right - dw, ui.text_y(rr, Face::MonoTiny)), &n.detail, Face::MonoTiny, t.fg_faint, dw);
+                        ui.text.draw(c, (right - dw, ui.text_y(rr, Face::MonoTiny)), &detail, Face::MonoTiny, ink.faint, dw);
                     }
                 }
                 Row::Note { depth, text, error, .. } => {
                     let x = Tree::chevron_box(ui, rr, *depth).right() + ui.px(MARK_GAP);
-                    ui.text.draw(
-                        c,
-                        (x, ui.text_y(rr, Face::Small)),
-                        text,
-                        Face::Small,
-                        if *error { t.error } else { t.fg_muted },
-                        rr.right() - x - ui.px(PANE_PAD),
-                    );
+                    let room = rr.right() - x - ui.px(if Tree::narrow(ui, rr.w) { NARROW_PAD } else { PANE_PAD });
+                    if ui.text.measure(text, Face::Small).ceil() as i32 > room {
+                        cut.push(i);
+                    }
+                    ui.text.draw(c, (x, ui.text_y(rr, Face::Small)), text, Face::Small, if *error { ink.error } else { ink.muted }, room);
                 }
             }
         });
+        self.cut = cut;
     }
 
     pub fn handle(&mut self, ui: &mut Ui, _host: &mut dyn Host, input: &Input) -> Reply<TreeAction> {
         let now = ui.now;
+        if matches!(input, Input::Key(_) | Input::Press { .. }) {
+            self.filter.seek = false;
+        }
         let cur = self.rows.cursor.and_then(|c| self.flat.get(c).cloned());
         if let Input::Key(k) = input {
             match (&k.key, &cur) {
-                (Key::Named(NamedKey::ArrowRight), Some(Row::Node { id, .. })) => {
+                (Key::Named(NamedKey::ArrowRight), Some(Row::Node { id, open, .. })) => {
                     let id = *id;
-                    let n = self.node(id).expect("shown");
-                    let has = n.has_children();
-                    if n.expanded {
+                    let has = self.node(id).expect("shown").has_children();
+                    if *open {
                         // Into the first child, if there is one to go to.
                         let next = self.rows.cursor.expect("on a row") + 1;
                         if matches!(self.flat.get(next), Some(Row::Node { parent: Some(p), .. }) if Some(*p) == self.rows.cursor) {
@@ -527,11 +765,11 @@ impl Tree {
                     return self.expand(id).map_or(Reply::changed(has), Reply::Action);
                 }
                 (Key::Named(NamedKey::ArrowLeft), Some(row)) => {
-                    let (id, parent) = match row {
-                        Row::Node { id, parent, .. } => (Some(*id), *parent),
+                    let (open, parent) = match row {
+                        Row::Node { id, parent, open, .. } => (open.then_some(*id), *parent),
                         Row::Note { parent, .. } => (None, Some(*parent)),
                     };
-                    if let Some(id) = id.filter(|&id| self.node(id).is_some_and(|n| n.expanded)) {
+                    if let Some(id) = open {
                         self.collapse(id);
                         return Reply::Redraw;
                     }
@@ -546,7 +784,7 @@ impl Tree {
                     let toggles = self.node(id).is_some_and(|n| n.has_children() && !n.activates);
                     return if toggles { self.toggle(id) } else { Reply::Action(TreeAction::Activate(id)) };
                 }
-                (Key::Named(NamedKey::ContextMenu), Some(Row::Node { id, depth, .. })) => {
+                (_, Some(Row::Node { id, depth, .. })) if k.asks_for_menu() => {
                     let rr = self.rows.row_rect(self.rows.cursor.expect("on a row"));
                     let x = Tree::chevron_box(ui, rr, *depth).right() + ui.px(16.0);
                     return Reply::Action(TreeAction::Menu(*id, (x, rr.bottom())));
@@ -679,7 +917,7 @@ mod tests {
         tree.set_children(2, vec![Node::leaf(20, "orders", "table")]);
         tree.draw(&mut c, &mut ui, r);
         let row = tree.rows.row_rect(0);
-        let (x, y) = ((row.x + Tree::indent(&ui, 0) + 8) as f64, (row.y + row.h / 2) as f64);
+        let (x, y) = ((row.x + Tree::indent(&ui, row.w, 0) + 8) as f64, (row.y + row.h / 2) as f64);
         tree.handle(&mut ui, &mut host, &Input::Press { x, y, button: MouseButton::Left, clicks: 1, mods: ModifiersState::empty() });
         assert_eq!(tree.shown()[1], (1, "dbo".into()));
         let leaf = tree.shown().iter().position(|(_, l)| l == "orders").unwrap();
@@ -704,6 +942,41 @@ mod tests {
         assert_eq!(r3, Reply::Action(TreeAction::Activate(30)));
         let r4 = tree.handle(&mut ui, &mut host, &Input::Press { x, y, button: MouseButton::Right, clicks: 1, mods: ModifiersState::empty() });
         assert_eq!(r4, Reply::Action(TreeAction::Menu(30, (x as i32, y as i32))));
+        // As do the Menu key and Shift+F10; F10 alone does not.
+        for (key, mods, asks) in [
+            (NamedKey::ContextMenu, ModifiersState::empty(), true),
+            (NamedKey::F10, ModifiersState::SHIFT, true),
+            (NamedKey::F10, ModifiersState::empty(), false),
+        ] {
+            let r = tree.handle(&mut ui, &mut host, &Input::named(key, mods));
+            assert_eq!(matches!(r, Reply::Action(TreeAction::Menu(30, _))), asks, "{key:?} {mods:?}: {r:?}");
+        }
+    }
+
+    /// A row the tree has no room for is told in full: a node with its detail, and why its
+    /// children could not be loaded. One that fits is not.
+    #[test]
+    fn a_cut_row_is_told_in_full() {
+        let (Some(mut text), theme) = (Text::for_test(14.0), Theme::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: false };
+        let mut tree = Tree::new();
+        let long = "customer_orders_archive_2024_with_all_their_lines";
+        tree.set_roots(vec![Node::leaf(1, "orders", "table"), Node::leaf(2, long, "table"), Node::lazy(3, "erp", "")]);
+        tree.expand(3);
+        tree.set_failed(3, "permission denied for the schema this login does not own");
+        let mut draw = |tree: &mut Tree, w: i32| {
+            let mut buf = vec![0u32; 900 * 300];
+            tree.draw(&mut Canvas::new(&mut buf, 900, 300), &mut ui, Rect::new(0, 0, w, 300));
+            (0..4)
+                .map(|i| {
+                    let r = tree.rows.row_rect(i);
+                    tree.cut_at(f64::from(r.x + 60), f64::from(r.y + r.h / 2))
+                })
+                .collect::<Vec<_>>()
+        };
+        let told = draw(&mut tree, 220);
+        assert_eq!(told, [None, Some(format!("{long}\ntable")), None, Some("permission denied for the schema this login does not own".into())]);
+        assert_eq!(draw(&mut tree, 900), [None, None, None, None], "wide enough, nothing is cut");
     }
 
     /// The cursor on the "Loading…" row under a node stays on that row while rows above it come

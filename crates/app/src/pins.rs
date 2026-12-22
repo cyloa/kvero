@@ -127,10 +127,12 @@ pub struct PinForm {
 
 impl PinForm {
     /// The form for pinning the result of `sql` on `connection_name`. Pinning runs `sql` again,
-    /// so the form shows it; SQL that is not a plain read (`read` false) does again what it did,
-    /// and the form says so, naming a production (`protected`) connection, before the button
-    /// runs it.
-    pub fn new(tab: u64, connection: String, connection_name: &str, sql: String, name: &str, read: bool, protected: bool) -> PinForm {
+    /// so the form shows it; SQL that is not a plain read (`writes`, with what the safety question
+    /// says of its statements without a `WHERE`) does again what it did, and the form says so,
+    /// naming a production (`protected`) connection, before the button runs it: this is the
+    /// question of that run.
+    pub fn new(tab: u64, connection: String, connection_name: &str, sql: String, name: &str, writes: Option<Vec<String>>, protected: bool) -> PinForm {
+        let read = writes.is_none();
         let mut f = Form::new();
         let n = f.add_text("Table name", name);
         let trim = f.add_checkbox("Trim trailing spaces", false);
@@ -148,9 +150,10 @@ impl PinForm {
             )),
             Block::Listing(crate::safety::sql_excerpt(&sql)),
         ];
-        if !read {
+        if let Some(no_where) = writes {
             let prod = if protected { format!("{connection_name} is a production connection, and this") } else { "This".to_string() };
             blocks.push(Block::Text(format!("{prod} does more than read: pinning does it again.")));
+            blocks.extend(no_where.into_iter().map(|l| Block::Text(format!("{l}."))));
         }
         blocks.push(Block::Text("Trimming trailing spaces helps padded char keys, which SQLite compares byte by byte.".into()));
         let mut dialog = FormDialog::new("Pin the result into Local", "", f);
@@ -266,7 +269,7 @@ mod tests {
     /// them in any case, and never suggests one.
     #[test]
     fn reserved_names_in_any_case() {
-        let mut form = PinForm::new(1, "a".into(), "A", "SELECT 1".into(), "orders", true, false);
+        let mut form = PinForm::new(1, "a".into(), "A", "SELECT 1".into(), "orders", None, false);
         assert!(form.check());
         for name in ["sqlite_x", "SQLITE_master", "Sqlite_Stat1", "_kvero_x", "_KVERO_pin_tmp_1"] {
             form.set_name(name);

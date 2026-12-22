@@ -1,8 +1,9 @@
 # Export
 
 Press `Ctrl+E` to open the export dialog (titled after the source table when known, such as
-"Export orders"). You can pick a format, output file path (supporting `~` expansion, `Tab`
-completion, and automatic extension if omitted), and row scope.
+"Export orders"). You can pick a format, output file path, and row scope. Choose the file with
+**Browse…** (or `Ctrl+O`) in the system's file dialog, or type its path (supporting `~` expansion,
+`Tab` completion, and automatic extension if omitted).
 
 ## Formats
 
@@ -35,7 +36,8 @@ query is running in the tab) or `Ctrl+E` to cancel it.
 
 Exports write to a temporary file alongside the destination and rename it into place on completion,
 so canceled, failed, or server-truncated exports (such as Azure Monitor's result cap) leave any
-existing target file untouched. Overwriting an existing file prompts for confirmation first.
+existing target file untouched. Overwriting an existing file prompts for confirmation first, unless
+you chose that file in the system's dialog, which asks itself.
 
 For copying results directly to the clipboard in various formats, use the grid context menu (see
 [`keys.md`](keys.md)). For scripted TSV exports from the command line, use `kvero --exec` (see

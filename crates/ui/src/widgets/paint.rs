@@ -106,7 +106,8 @@ pub fn key_hints(c: &mut Canvas, ui: &mut Ui, r: Rect, x: i32, keys: &[(&str, &s
     let face = Face::Small;
     let ty = ui.text_y(r, face);
     for (key, what) in keys {
-        if x >= r.right() {
+        let caps: i32 = key.split(' ').map(|k| keycap_width(ui, k)).sum::<i32>() + ui.px(CHORD_GAP) * key.matches(' ').count() as i32;
+        if x + caps > r.right() {
             break;
         }
         for (i, k) in key.split(' ').enumerate() {
@@ -221,6 +222,21 @@ mod tests {
         }
         let full = draw_marked(&mut c, &mut ui, (0, 0), m, 1000);
         assert_eq!(full, marked_width(&mut ui, &m).ceil() as i32);
+    }
+
+    /// A key that does not fit whole before the right end is left off, with all after it: a
+    /// panel's buttons start there.
+    #[test]
+    fn keys_end_before_the_right() {
+        let (Some(mut text), theme) = (Text::for_test(14.0), Theme::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: false };
+        for w in 0..260 {
+            let mut buf = vec![0u32; 300 * 30];
+            let mut c = Canvas::new(&mut buf, 300, 30);
+            key_hints(&mut c, &mut ui, Rect::new(0, 0, w, 30), 0, &[("Tab", "completes"), ("Ctrl O", "browses"), ("Enter", "opens")]);
+            let past = buf.chunks(300).any(|row| row[w as usize..].iter().any(|&p| p != 0));
+            assert!(!past, "{w} pixels wide");
+        }
     }
 
     /// The marked characters are spans in the face's bold and the mark's ink, each stretch of

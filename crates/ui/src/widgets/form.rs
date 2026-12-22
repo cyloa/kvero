@@ -190,6 +190,8 @@ pub struct Form<B> {
     titles: Vec<(usize, Rect)>,
     /// A choice's options, open.
     menu: Option<(usize, Menu<usize>)>,
+    /// The choice an option was last picked for, until [`Form::take_picked`] asks.
+    picked: Option<usize>,
     canvas: Rect,
     /// Where the fields show, when the container scrolls them; `None` is everywhere.
     view: Option<Rect>,
@@ -222,6 +224,7 @@ impl<B: Copy> Form<B> {
             slots: Vec::new(),
             titles: Vec::new(),
             menu: None,
+            picked: None,
             canvas: Rect::default(),
             view: None,
         }
@@ -427,6 +430,14 @@ impl<B: Copy> Form<B> {
         self.buttons.hit(x, y).and_then(|i| self.buttons.value(i))
     }
 
+    /// The place of the button beside a field that stands for `value`, as of the last draw.
+    pub fn side_rect(&self, value: B) -> Option<Rect>
+    where
+        B: PartialEq,
+    {
+        self.sides.iter().find(|s| s.value == value).map(|s| s.rect)
+    }
+
     /// The label of the button with the focus, if a button has it.
     pub fn focused_button(&self) -> Option<&str> {
         match self.focus {
@@ -476,6 +487,13 @@ impl<B: Copy> Form<B> {
 
     pub fn number(&self, i: usize) -> Option<i64> {
         self.input(i)?.text().parse().ok()
+    }
+
+    /// The choice whose list an option was picked from since this was last asked. Picking the
+    /// option that is set already changes nothing, so it brings no [`FormAction::Changed`]; a
+    /// container that takes a picked option for the user's word asks here.
+    pub fn take_picked(&mut self) -> Option<usize> {
+        self.picked.take()
     }
 
     pub fn choice(&self, i: usize) -> usize {
@@ -944,6 +962,7 @@ impl<B: Copy> Form<B> {
             return match m.handle(ui, host, input) {
                 Reply::Action(MenuAction::Chosen(k)) => {
                     self.menu = None;
+                    self.picked = Some(i);
                     let changed = self.choice(i) != k;
                     self.set_choice(i, k);
                     if changed { Reply::Action(FormAction::Changed(i)) } else { Reply::Redraw }

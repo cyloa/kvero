@@ -2,12 +2,12 @@
 //! row numbers, the sticky header with each column's name, type and sort arrow, and the bars;
 //! and a cell's text as it is shaped, on one line.
 
-use super::{Align, CELL_BYTES, CellKind, Grid, GridSource, Hit, ROW_NUMBER, SelectionMode};
+use super::{Align, CELL_BYTES, CellKind, Grid, GridSource, Hit, ROW_NUMBER, SORT_ROOM, SelectionMode};
 use crate::canvas::{Canvas, Rect};
 use crate::icons::{self, Dir, Icon};
 use crate::metrics::TYPE_GAP;
 use crate::text::{Face, Run, Span, Text};
-use crate::theme::Theme;
+use crate::theme::Ink;
 use crate::widgets::Ui;
 
 /// The paragraph and line separators: bidi treats each as a new paragraph, which a single
@@ -144,6 +144,7 @@ impl Grid {
         let line = theme.grid_line;
         let (sel, ring) = if self.focused { (theme.sel, theme.accent) } else { (theme.sel_blur, theme.fg_faint) };
         let cell_fill = if self.focused { theme.cell_focus } else { theme.sel_blur };
+        let (plain, on_sel, on_cell) = (theme.ink(None), theme.ink(Some(sel)), theme.ink(Some(cell_fill)));
 
         // Rows: stripes, selection, then the cells.
         c.narrow_clip(body);
@@ -156,10 +157,11 @@ impl Grid {
                 let x = col_x(&self.offsets, col, sx);
                 let w = self.widths[col];
                 let cell = Rect::new(x, y, w, rh);
-                if self.is_selected(row, col) {
+                let selected = self.is_selected(row, col);
+                if selected {
                     c.fill(cell, sel);
                 }
-                self.draw_cell(c, text, theme, src, (row, col), cell);
+                self.draw_cell(c, text, if selected { &on_sel } else { &plain }, src, (row, col), cell);
             }
         }
         // Column lines.
@@ -177,7 +179,7 @@ impl Grid {
             if !in_selection && shows {
                 c.fill(frame.inset(1, 1), cell_fill);
                 // The frame leaves the column line out; the value has the cell's whole width.
-                self.draw_cell(c, text, theme, src, (cur.row, cur.col), Rect::new(frame.x, frame.y, frame.w + 1, rh));
+                self.draw_cell(c, text, &on_cell, src, (cur.row, cur.col), Rect::new(frame.x, frame.y, frame.w + 1, rh));
             }
             let t = 1;
             for e in [
@@ -220,15 +222,16 @@ impl Grid {
             if lit {
                 c.fill(Rect::new(rn.x, y, rn.w, rh), sel);
             }
+            let ink = if lit { &on_sel } else { &plain };
             let run = self.rownum_run(text, row);
             let rw = run.width().ceil() as i32;
             let ty = y + (rh - text.metrics(Face::MonoTiny).height) / 2;
-            text.draw_run(c, run, Face::MonoTiny, (rn.right() - pad - rw, ty), if lit { theme.fg } else { theme.fg_faint }, rn.w);
+            text.draw_run(c, run, Face::MonoTiny, (rn.right() - pad - rw, ty), if lit { ink.fg } else { ink.faint }, rn.w);
             // The chevron that opens the row: shown while the row is open or the pointer is on
             // it, brighter over the chevron itself.
             let open = self.is_open(row);
             if open || hover_row == Some(row) {
-                let color = if open || self.hover == Hit::Expander(row) { theme.fg_muted } else { theme.fg_faint };
+                let color = if open || self.hover == Hit::Expander(row) { ink.muted } else { ink.faint };
                 let icon = Icon::Chevron(if open { Dir::Down } else { Dir::Right });
                 icons::draw_scaled(c, self.scale, theme, icon, Rect::new(rn.x + self.px(2.0), y, expander, rh), 10.0, color);
             }
@@ -243,7 +246,6 @@ impl Grid {
         c.fill(head, theme.alt);
         // Only whole columns selected light their headers; a cell's column stays as it is.
         let sel_cols = self.selection().filter(|s| s.mode == SelectionMode::Columns).map(|s| s.cols);
-        let gap = self.px(TYPE_GAP);
         for col in cols.clone() {
             let x = col_x(&self.offsets, col, sx);
             let w = self.widths[col];
@@ -251,33 +253,33 @@ impl Grid {
             if lit {
                 c.fill(Rect::new(x, head.y, w, head.h), sel);
             }
+            let ink = if lit { &on_sel } else { &plain };
             if matches!(self.hover, Hit::Header(h) | Hit::ColumnEdge(h) if h == col) {
                 c.fill_a(Rect::new(x, head.y, w, head.h), theme.fg, 10);
             }
             // A sorted column keeps room for its arrow at the header's right end.
             let sort = src.column_sort(col);
-            let arrow_w = if sort.is_some() { self.px(14.0) } else { 0 };
-            let room = w - 2 * pad - arrow_w;
+            let arrow_w = if sort.is_some() { self.px(SORT_ROOM) } else { 0 };
+            let room = self.header_room(src, col);
             if room > 0 {
                 let inner = c.narrow_clip(Rect::new(x + pad, head.y, room, head.h));
                 let run = &self.headers[col];
-                let right = src.column_align(col) == Align::Right;
+                let right = src.head_align(col) == Align::Right;
                 let nw = run.width().ceil() as i32;
                 // The type, small and faint: after the name, or before it over numbers.
-                let ty = self.types.get(col).filter(|t| !t.is_empty());
-                let tw = ty.map_or(0, |t| gap + t.width().ceil() as i32);
-                let ty = ty.filter(|_| nw + tw <= room);
-                let block = (nw + if ty.is_some() { tw } else { 0 }).min(room);
+                let shown = self.type_shown(col, room);
+                let (ty, tw) = (shown.and_then(|_| self.types.get(col)), shown.unwrap_or(0));
+                let block = (nw + tw).min(room);
                 let start = if right { x + w - pad - arrow_w - block } else { x + pad };
                 let name_y = head.y + (head.h - text.metrics(Face::SmallBold).height) / 2;
                 let type_y = head.y + (head.h - text.metrics(Face::MonoTiny).height) / 2;
                 let (name_x, type_x) = match (right, ty.is_some()) {
                     (true, true) => (start + tw, start),
-                    _ => (start, start + nw + gap),
+                    _ => (start, start + nw + self.px(TYPE_GAP)),
                 };
-                text.draw_run(c, run, Face::SmallBold, (name_x, name_y), theme.fg, room);
+                text.draw_run(c, run, Face::SmallBold, (name_x, name_y), ink.fg, room);
                 if let Some(t) = ty {
-                    text.draw_run(c, t, Face::MonoTiny, (type_x, type_y), theme.fg_faint, tw);
+                    text.draw_run(c, t, Face::MonoTiny, (type_x, type_y), ink.faint, tw);
                 }
                 c.set_clip(inner);
             }
@@ -304,17 +306,18 @@ impl Grid {
 
     /// Draws the value of the cell at `at` (row, column) in `cell`, the padding in from its sides:
     /// numbers and right-aligned columns at its right, the rest at its left, cut at the padding.
-    /// For every cell on screen, and again for the cursor's over its tint.
-    fn draw_cell(&mut self, c: &mut Canvas, text: &mut Text, theme: &Theme, src: &dyn GridSource, at: (u64, usize), cell: Rect) {
+    /// For every cell on screen, and again for the cursor's over its tint; `ink` is what reads on
+    /// the cell's fill.
+    fn draw_cell(&mut self, c: &mut Canvas, text: &mut Text, ink: &Ink, src: &dyn GridSource, at: (u64, usize), cell: Rect) {
         let ((row, col), pad) = (at, self.pad());
         let align = src.column_align(col);
         let grid_face = self.face;
         let (run, kind) = self.run(src, text, row, col);
         let face = Grid::face_of(kind, grid_face);
         let (run, color) = match kind {
-            CellKind::Null => (self.null_run.as_ref().expect("made in sync"), theme.fg_faint),
-            CellKind::Binary => (run, theme.binary),
-            _ => (run, theme.fg),
+            CellKind::Null => (self.null_run.as_ref().expect("made in sync"), ink.faint),
+            CellKind::Binary => (run, ink.binary),
+            _ => (run, ink.fg),
         };
         let room = cell.w - 2 * pad;
         if room > 0 && !run.is_empty() {
@@ -323,7 +326,7 @@ impl Grid {
             let right = kind == CellKind::Number || align == Align::Right;
             let tx = if right { cell.right() - pad - rw } else { cell.x + pad };
             let ty = cell.y + (cell.h - text.metrics(face).height) / 2;
-            text.draw_run_inks(c, run, face, (tx, ty), &[color, theme.fg_faint], room);
+            text.draw_run_inks(c, run, face, (tx, ty), &[color, ink.faint], room);
             c.set_clip(inner);
         }
     }

@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kvero_ssh::testing::ScriptedPrompter;
-use kvero_ssh::{HostKeyDecision, HostKeyError, SshAuth, SshEnv, SshError, SshManager, SshOptions, SshProfile, Stage, Unreached, Via};
+use kvero_ssh::{Cause, HostKeyDecision, HostKeyError, SshAuth, SshEnv, SshError, SshManager, SshOptions, SshProfile, Stage, Unreached, Via};
 use kvero_testkit::{Containers, docker, keygen, known_hosts_line, sshd_image, unique_id, wait_for_banner, wait_listening};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -430,7 +430,8 @@ async fn wrong_target_port_is_a_channel_error() {
     let text = e.to_string();
     assert_eq!(e.stage(), Stage::Channel, "{text}");
     assert!(text.contains(&format!("{TARGET}:{}", ECHO_PORT + 1)), "{text}");
-    assert!(text.contains("Connection refused") && text.contains("check the port"), "{text}");
+    assert!(text.contains("Connection refused"), "{text}");
+    assert_eq!(e.cause(), Some(Cause::Refused), "{text}");
     println!("wrong port error: {text}");
     // The session is still fine for the right port.
     let mut s = m.open_stream(&p, TARGET, ECHO_PORT).await.unwrap();

@@ -17,8 +17,15 @@
 //!
 //! A heading can stand over the query and stays while it is typed ([`Palette::set_heading`]):
 //! what the items are about, and what there is to know of it.
+//!
+//! A palette of things to do ([`Palette::set_commands`]) shows each with its key at the right,
+//! under the titles of its groups while nothing is typed, which makes it the list of the keys.
+//! Its texts are sentences, so typing finds them by the starts of their words, the words other
+//! people use for them ([`PaletteItem::extra`]) or their key. Items that are no such thing but
+//! can be gone to from there (tables) come after them, once something is typed
+//! ([`PaletteItem::tail`]).
 
-use super::list::{ListAction, Look, Rows};
+use super::list::{ListAction, Look, RowLit, Rows};
 use super::textfield::{FieldAction, TextField};
 use super::{Host, Input, Marked, Reply, Ui, chip, chip_width, dot, draw_marked, key_footer, marked_width, panel};
 use crate::canvas::{Canvas, Rect};
@@ -41,8 +48,19 @@ const MARGIN: f32 = 16.0;
 const QUERY_INSET: f32 = 14.0;
 /// Rows shown at most.
 const MAX_ROWS: usize = 10;
+/// Rows shown at most by a list to read through, where the window has the height for them.
+const MAX_ROWS_TALL: usize = 16;
 /// Lines a heading takes at most: the last one is cut.
 const HEADING_LINES: usize = 2;
+/// The room under a group's title in its row, logical pixels.
+const TITLE_PAD: f32 = 5.0;
+/// What finding all of an item's key counts for, over any match of its words.
+const KEY_FOUND: i32 = 10_000;
+/// What a word found in an item's text counts for over one of its extra words.
+const IN_TEXT: i32 = 12;
+/// What a word typed whole counts for over the start of one, wherever it is: "connect" means the
+/// line it is written for, not every "connection".
+const WHOLE_WORD: i32 = 24;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaletteItem {
@@ -52,7 +70,10 @@ pub struct PaletteItem {
     /// Shown quieter than the text, at the right or in a column of its own (a connection's host
     /// and database, the question a ready query answers).
     pub secondary: String,
+    /// A dot before the text, in this colour (a connection's environment).
     pub color: Option<u32>,
+    /// The dot is a ring: a connection no tab has a session on, as in the sidebar.
+    pub hollow: bool,
     /// Matched too but not shown (a connection's group, host and database), so a query can
     /// find an item by more than its text.
     pub extra: String,
@@ -68,6 +89,20 @@ pub struct PaletteItem {
     /// It cannot be used now, and its secondary text says why: drawn faint. It can be chosen
     /// all the same, for the caller to say so.
     pub dim: bool,
+    /// It stands after all the others whatever is typed, also when nothing matches: something
+    /// to do that is none of the things listed (the switcher's new connection). It is the
+    /// highlighted one only where it is the only one.
+    pub last: bool,
+    /// The key that does the same, at the right end ("Ctrl+E"), in a palette of things to do.
+    pub key: String,
+    /// The title it stands under: while nothing is typed, and for a `tail` item always. Items
+    /// of one group are given one after another.
+    pub group: &'static str,
+    /// It only tells what a key does, as choosing it can do nothing: drawn quieter.
+    pub tells: bool,
+    /// Listed only once something is typed, after all the others that match: one of many
+    /// things that could be meant (a table of the schema).
+    pub tail: bool,
 }
 
 impl PaletteItem {
@@ -76,11 +111,17 @@ impl PaletteItem {
             text: text.into(),
             secondary: secondary.into(),
             color: None,
+            hollow: false,
             extra: String::new(),
             tag: None,
             kind: String::new(),
             mark: None,
             dim: false,
+            last: false,
+            key: String::new(),
+            group: "",
+            tells: false,
+            tail: false,
         }
     }
 }
@@ -140,23 +181,23 @@ impl Columns {
 }
 
 /// Draws one result in its row `r` in `cols`: the dot, the text with its `marks`, the tag, the
-/// kind, the secondary text and the mark, the kind and the mark brighter in the cursor's row
-/// (`lit`).
-fn draw_columns(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &[usize], lit: bool, cols: Columns) {
-    let t = ui.theme;
+/// kind, the secondary text and the mark, the kind and the mark brighter in the cursor's row, as
+/// `lit` says.
+fn draw_columns(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &[usize], lit: RowLit, cols: Columns) {
+    let ink = lit.ink(ui.theme);
     let pad = ui.px(ITEM_INSET);
     let (x0, mut right) = (r.x + pad, r.right() - pad);
     if let Some(color) = it.color {
-        dot(c, ui, r, x0, DOT_SIZE, color, true);
+        dot(c, ui, r, x0, DOT_SIZE, color, !it.hollow);
     }
     // The matched characters are bolder, so wider than the column was measured: the text may
     // take half the gap after it.
-    let marked = Marked { text: &it.text, face: Face::Sans, marks, color: if it.dim { t.fg_faint } else { t.fg }, mark: t.accent_text };
+    let marked = Marked { text: &it.text, face: Face::Sans, marks, color: if it.dim { ink.faint } else { ink.fg }, mark: ink.accent };
     draw_marked(c, ui, (x0 + cols.text, ui.text_y(r, Face::Sans)), marked, cols.tag - cols.text - ui.px(DETAIL_GAP / 2.0));
     if let Some((word, swatch)) = &it.tag {
         chip(c, ui, r, x0 + cols.tag, word, Face::Tiny, *swatch);
     }
-    let (kind_color, detail_color) = if lit { (t.fg_muted, t.fg_muted) } else { (t.fg_faint, t.fg_muted) };
+    let (kind_color, detail_color) = (if lit.focused { ink.muted } else { ink.faint }, ink.muted);
     if cols.kind >= 0 && !it.kind.is_empty() {
         let w = cols.detail - cols.kind - ui.px(DETAIL_GAP);
         ui.text.draw(c, (x0 + cols.kind, ui.text_y(r, Face::MonoTiny)), &it.kind, Face::MonoTiny, kind_color, w);
@@ -174,18 +215,18 @@ fn draw_columns(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &
 }
 
 /// Draws one result in its row `r`: the dot, the text with its `marks`, the tag, and the
-/// secondary text at the right, brighter in the cursor's row (`lit`).
-fn draw_item(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &[usize], lit: bool) {
-    let t = ui.theme;
+/// secondary text at the right, brighter in the cursor's row, as `lit` says.
+fn draw_item(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &[usize], lit: RowLit) {
+    let ink = lit.ink(ui.theme);
     let face = Face::Sans;
     let pad = ui.px(ITEM_INSET);
     let mut x = r.x + pad;
     let right = r.right() - pad;
     if let Some(color) = it.color {
-        x = dot(c, ui, r, x, DOT_SIZE, color, true) + ui.px(GAP);
+        x = dot(c, ui, r, x, DOT_SIZE, color, !it.hollow) + ui.px(GAP);
     }
     let ty = ui.text_y(r, face);
-    let marked = Marked { text: &it.text, face, marks, color: if it.dim { t.fg_faint } else { t.fg }, mark: t.accent_text };
+    let marked = Marked { text: &it.text, face, marks, color: if it.dim { ink.faint } else { ink.fg }, mark: ink.accent };
     let text_w = marked_width(ui, &marked).ceil() as i32;
     let tag_w = it.tag.as_ref().map_or(0, |(w, _)| chip_width(ui, w, Face::Tiny) + ui.px(GAP));
     let sec_face = Face::MonoTiny;
@@ -202,8 +243,41 @@ fn draw_item(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &[us
     if sec_room > 0 {
         let sy = ui.text_y(r, sec_face);
         let w = sec_w.min(sec_room);
-        ui.text.draw(c, (right - w, sy), &it.secondary, sec_face, if lit { t.fg_muted } else { t.fg_faint }, sec_room);
+        ui.text.draw(c, (right - w, sy), &it.secondary, sec_face, if lit.focused { ink.muted } else { ink.faint }, sec_room);
     }
+}
+
+/// Draws one thing to do in its row `r`: the text with its `marks`, why it cannot be done now
+/// (or where the thing to go to is) after it, and its key at the right, both brighter in the
+/// cursor's row (`lit`). The text comes first where the row is narrow.
+fn draw_command(c: &mut Canvas, ui: &mut Ui, r: Rect, it: &PaletteItem, marks: &[usize], lit: RowLit) {
+    let ink = lit.ink(ui.theme);
+    let pad = ui.px(ITEM_INSET);
+    let (x, mut right) = (r.x + pad, r.right() - pad);
+    let quiet = if lit.focused { ink.muted } else { ink.faint };
+    if !it.key.is_empty() {
+        let w = ui.text.measure(&it.key, Face::MonoTiny).ceil() as i32;
+        ui.text.draw(c, (right - w, ui.text_y(r, Face::MonoTiny)), &it.key, Face::MonoTiny, quiet, w + 1);
+        right -= w + ui.px(DETAIL_GAP);
+    }
+    let color = match (it.dim, it.tells) {
+        (true, _) => ink.faint,
+        (false, true) => ink.muted,
+        (false, false) => ink.fg,
+    };
+    let marked = Marked { text: &it.text, face: Face::Sans, marks, color, mark: ink.accent };
+    let drawn = draw_marked(c, ui, (x, ui.text_y(r, Face::Sans)), marked, right - x);
+    let after = x + drawn + ui.px(DETAIL_GAP);
+    if !it.secondary.is_empty() && right - after >= ui.px(DETAIL_LEAST).min(ui.text.measure(&it.secondary, Face::Small).ceil() as i32) {
+        ui.text.draw(c, (after, ui.text_y(r, Face::Small)), &it.secondary, Face::Small, quiet, right - after);
+    }
+}
+
+/// Draws the title of a group in its row `r`, close over the group's first item.
+fn draw_title(c: &mut Canvas, ui: &mut Ui, r: Rect, title: &str) {
+    let (x, h) = (r.x + ui.px(ITEM_INSET), ui.line_h(Face::Caps));
+    let line = Rect::new(r.x, r.bottom() - h - ui.px(TITLE_PAD), r.w, h);
+    ui.text.draw(c, (x, ui.text_y(line, Face::Caps)), title, Face::Caps, ui.theme.fg_faint, r.right() - x);
 }
 
 /// The heading over the query ([`Palette::set_heading`]).
@@ -233,6 +307,15 @@ impl Heading {
     }
 }
 
+/// A row of the list: the title of a group, by the first of its items, or a result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line {
+    /// The group of this item (an index into the items).
+    Title(usize),
+    /// A result (an index into the ranked ones).
+    Result(usize),
+}
+
 pub struct Palette {
     /// What stands over the query, if anything.
     heading: Option<Heading>,
@@ -241,7 +324,11 @@ pub struct Palette {
     field: TextField,
     items: Vec<PaletteItem>,
     ranked: Vec<(usize, Vec<usize>)>,
-    /// The results, as a popup's rows: the cursor's row is lit while the field has the keys.
+    /// The items are things to do, with keys ([`Palette::set_commands`]).
+    commands: bool,
+    /// The results with the titles of their groups between them, a row each.
+    lines: Vec<Line>,
+    /// `lines`, as a popup's rows: the cursor's row is lit while the field has the keys.
     rows: Rows,
     /// Shown, dim, when nothing matches.
     empty_text: String,
@@ -267,6 +354,8 @@ impl Palette {
             field,
             items,
             ranked: Vec::new(),
+            commands: false,
+            lines: Vec::new(),
             rows: Rows::default(),
             empty_text: "Nothing matches".into(),
             footer: [("Enter", "open"), ("Ctrl+Enter", "in a new tab"), ("Esc", "close")].iter().map(|(k, w)| (k.to_string(), w.to_string())).collect(),
@@ -301,6 +390,29 @@ impl Palette {
         self.sentences = true;
     }
 
+    /// The items are things to do (see the module): each with its key, found by the starts of
+    /// its words. The list is one to read through as well, so it is taller where there is room.
+    pub fn set_commands(&mut self) {
+        self.commands = true;
+        self.rank();
+    }
+
+    /// The items, for the caller to change how they look while the palette is open (greyed or
+    /// not, and why). They keep their order until the query changes: nothing moves under the
+    /// highlight.
+    pub fn items_mut(&mut self) -> &mut [PaletteItem] {
+        &mut self.items
+    }
+
+    /// The titles shown, each with the text of the first item under it, top to bottom.
+    pub fn titles(&self) -> Vec<(&'static str, &str)> {
+        let of = |l: &Line| match *l {
+            Line::Title(i) => Some((self.items[i].group, self.items[i].text.as_str())),
+            Line::Result(_) => None,
+        };
+        self.lines.iter().filter_map(of).collect()
+    }
+
     /// The items whose whole text, with their extra words, holds the characters of `query` in
     /// order where their line shows only its start (a long statement in the history): the
     /// caller looks through the whole texts, which the palette does not hold, on a thread of its
@@ -313,7 +425,7 @@ impl Palette {
             let keep = self.current();
             self.rank();
             if let Some(k) = keep.and_then(|i| self.ranked.iter().position(|(j, _)| *j == i)) {
-                self.rows.cursor = Some(k);
+                self.rows.cursor = self.row_of(k);
             }
         }
     }
@@ -338,7 +450,20 @@ impl Palette {
         self.rank();
         let at = |same: &dyn Fn(&PaletteItem) -> bool| self.ranked.iter().position(|(i, _)| same(&self.items[*i]));
         if let Some(k) = keep.and_then(|it| at(&|i| *i == it).or_else(|| at(&|i| i.text == it.text))) {
-            self.rows.cursor = Some(k);
+            self.rows.cursor = self.row_of(k);
+        }
+    }
+
+    /// The row of result `k`.
+    fn row_of(&self, k: usize) -> Option<usize> {
+        self.lines.iter().position(|l| *l == Line::Result(k))
+    }
+
+    /// The result on row `row`; none on a title.
+    fn result_at(&self, row: usize) -> Option<usize> {
+        match self.lines.get(row)? {
+            Line::Result(k) => self.ranked.get(*k).map(|(i, _)| *i),
+            Line::Title(_) => None,
         }
     }
 
@@ -353,7 +478,7 @@ impl Palette {
 
     /// The highlighted item's index into the items.
     pub fn current(&self) -> Option<usize> {
-        self.rows.cursor.and_then(|c| self.ranked.get(c)).map(|(i, _)| *i)
+        self.rows.cursor.and_then(|c| self.result_at(c))
     }
 
     /// The items shown, best first, with their matched characters.
@@ -375,8 +500,16 @@ impl Palette {
 
     fn rank(&mut self) {
         let q = self.field.text();
-        self.ranked = if q.trim().is_empty() {
-            (0..self.items.len().min(MAX_RESULTS)).map(|i| (i, Vec::new())).collect()
+        let listed = (0..self.items.len()).filter(|&i| !self.items[i].last);
+        let typed = !q.trim().is_empty();
+        self.ranked = if !typed {
+            let ranked: Vec<_> = listed.filter(|&i| !self.items[i].tail).take(MAX_RESULTS).map(|i| (i, Vec::new())).collect();
+            self.by_line = ranked.len();
+            ranked
+        } else if self.commands {
+            let ranked = self.rank_commands(&q);
+            self.by_line = ranked.len();
+            ranked
         } else {
             let mut m = Matcher::new(&q);
             // The text and the extra words are scored as one; the marks show in the text. One
@@ -392,8 +525,8 @@ impl Palette {
             let mut hay = String::new();
             let mut scored: Vec<(usize, i32)> = Vec::new();
             let mut lined = vec![false; self.items.len()];
-            for (i, it) in self.items.iter().enumerate() {
-                haystack(&mut hay, it);
+            for i in listed {
+                haystack(&mut hay, &self.items[i]);
                 if let Some(s) = m.score(&hay) {
                     scored.push((i, s));
                     lined[i] = true;
@@ -436,14 +569,73 @@ impl Palette {
             ranked.extend(past.into_iter().take(room).map(|i| (i, Vec::new())));
             ranked
         };
-        if q.trim().is_empty() {
-            self.by_line = self.ranked.len();
+        // What stands last is there whatever is typed, its marks where it matches too.
+        let mut m = Matcher::new(&q);
+        for (i, it) in self.items.iter().enumerate().filter(|(_, it)| it.last) {
+            self.ranked.push((i, m.indices(&it.text).map(|(_, marks)| marks).unwrap_or_default()));
         }
-        let n = self.ranked.len();
-        let rows = &mut self.rows;
-        rows.set_count(n);
-        rows.cursor = (n > 0).then_some(0);
-        rows.scroll_top();
+        // The titles: of every group while nothing is typed, then of the tail's only.
+        self.lines.clear();
+        let mut group = "";
+        for (k, (i, _)) in self.ranked.iter().enumerate() {
+            let it = &self.items[*i];
+            if (!typed || it.tail) && it.group != group {
+                self.lines.push(Line::Title(*i));
+                group = it.group;
+            }
+            self.lines.push(Line::Result(k));
+        }
+        self.rows.set_count(self.lines.len());
+        self.rows.cursor = self.row_of(0);
+        self.rows.scroll_top();
+    }
+
+    /// The things to do that `q` finds, best first with the matched characters of their texts:
+    /// those of which every word typed is made of the starts of words, in the text or in the
+    /// extra ones, or names the key, a word typed whole before the start of one. What can be
+    /// done comes before what is greyed, and what matches alike keeps the caller's order. The
+    /// tail comes after them all, matched as names are.
+    fn rank_commands(&self, q: &str) -> Vec<(usize, Vec<usize>)> {
+        // Written with a capital or without: these are words, not names.
+        let q = q.to_lowercase();
+        let mut words: Vec<(&str, Matcher)> = q.split_whitespace().map(|w| (w, Matcher::new(w))).collect();
+        let mut found: Vec<(usize, i32)> = Vec::new();
+        for (i, it) in self.items.iter().enumerate().filter(|(_, it)| !it.last && !it.tail) {
+            let key = it.key.to_lowercase();
+            let score = words.iter_mut().try_fold(0, |sum, (w, m)| {
+                let whole = |text: &str| text.split(|c: char| !c.is_alphanumeric()).any(|x| x.to_lowercase() == *w);
+                let all = if whole(&it.text) || whole(&it.extra) { WHOLE_WORD } else { 0 };
+                // "ctrl+e" and "f4" are looked for whole: every "Ctrl+Shift" has a C and an S.
+                let one = if key == *w || (w.contains('+') && key.contains(*w)) {
+                    KEY_FOUND
+                } else if m.by_starts(&it.text) {
+                    m.score(&it.text)? + IN_TEXT + all
+                } else if m.by_starts(&it.extra) {
+                    m.score(&it.extra)? + all
+                } else {
+                    return None;
+                };
+                Some(sum + one)
+            });
+            found.extend(score.map(|s| (i, s)));
+        }
+        found.sort_by(|a, b| self.items[a.0].dim.cmp(&self.items[b.0].dim).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
+        let marks = |words: &mut [(&str, Matcher)], text: &str| {
+            let mut marks: Vec<usize> =
+                words.iter_mut().filter(|(_, m)| m.by_starts(text)).filter_map(|(_, m)| m.indices(text)).flat_map(|(_, at)| at).collect();
+            marks.sort_unstable();
+            marks.dedup();
+            marks
+        };
+        let mut ranked: Vec<(usize, Vec<usize>)> = found.into_iter().take(MAX_RESULTS).map(|(i, _)| (i, marks(&mut words, &self.items[i].text))).collect();
+        // "order lines" is "order_lines" too.
+        let mut name = Matcher::new(&q.split_whitespace().collect::<String>());
+        let mut names: Vec<(usize, i32)> =
+            self.items.iter().enumerate().filter(|(_, it)| it.tail).filter_map(|(i, it)| Some((i, name.score(&it.text)?))).collect();
+        names.sort_by(|a, b| b.1.cmp(&a.1).then(self.items[a.0].text.len().cmp(&self.items[b.0].text.len())).then(a.0.cmp(&b.0)));
+        let room = MAX_RESULTS - ranked.len();
+        ranked.extend(names.into_iter().take(room).map(|(i, _)| (i, name.indices(&self.items[i].text).map(|(_, at)| at).unwrap_or_default())));
+        ranked
     }
 
     /// Draws the palette over `window`, 64 from its top: the overlay recipe (raised, a
@@ -455,17 +647,17 @@ impl Palette {
         let w = ui.px(SWITCHER_WIDTH).min(window.w - ui.px(2.0 * MARGIN));
         let field_h = QUERY_ROW.height(ui);
         let (inset, row_h, foot_h) = (ui.px(POPUP_PAD), Palette::row_h(ui), ui.px(FOOTER_HEIGHT));
-        let mut shown = self.ranked.len().clamp(1, MAX_ROWS) as i32;
         // The heading, over the text of the query.
         let head_x = ui.px(QUERY_INSET + TEXT_INSET);
         let head = self.heading.as_ref().map_or(Vec::new(), |h| h.lines(ui, w - 2 * head_x));
         let (head_line, head_pad) = (ui.line_h(Face::Small) + ui.px(LINE_GAP), ui.px(PANE_PAD));
         let head_h = if head.is_empty() { 0 } else { head_pad + head.len() as i32 * head_line };
         let around = head_h + field_h + 1 + 2 * inset + foot_h;
-        if head_h > 0 {
-            // It takes its room from the rows where the window is short.
-            shown = shown.min((window.h - around) / row_h).max(1);
-        }
+        // A list to read through is taller, while it stays as far from the window's bottom as
+        // from its top. In a short window what is around the rows takes its room from them.
+        let tall = if self.commands { (window.h - 2 * ui.px(SWITCHER_TOP) - around) / row_h } else { 0 };
+        let most = tall.clamp(MAX_ROWS as i32, MAX_ROWS_TALL as i32).min((window.h - around) / row_h).max(1);
+        let shown = (self.lines.len() as i32).clamp(1, most);
         let h = around + shown * row_h;
         let y = window.y + ui.px(SWITCHER_TOP).min((window.h - h).max(0) / 2);
         let p = Rect::new(window.x + (window.w - w) / 2, y, w, h);
@@ -498,7 +690,9 @@ impl Palette {
     /// Lays the results out in `r` in rows `row_h` tall and draws them, or what shows when there
     /// are none. The cursor's row is lit whole whatever has the focus: the field has the keys.
     fn draw_results(&mut self, c: &mut Canvas, ui: &mut Ui, r: Rect, row_h: i32) {
-        self.rows.layout(ui, r, row_h, self.ranked.len());
+        self.rows.layout(ui, r, row_h, self.lines.len());
+        // A title is not lit under the pointer: there is nothing to choose.
+        self.rows.hover = self.rows.hover.filter(|&i| matches!(self.lines.get(i), Some(Line::Result(_))));
         if self.ranked.is_empty() && !self.empty_text.is_empty() {
             let was = c.narrow_clip(r);
             let row = Rect::new(r.x, r.y, r.w, row_h);
@@ -513,13 +707,18 @@ impl Palette {
             c.set_clip(was);
         }
         let look = Look { focused: true, inset: 0.0, gap: true, marked: None };
-        let cols = Columns::of(ui, &self.items, r.w - 2 * ui.px(ITEM_INSET), self.sentences);
-        let (items, ranked) = (&self.items, &self.ranked);
+        // Things to do have no columns, whose widths would be those of every table.
+        let cols = if self.commands { None } else { Columns::of(ui, &self.items, r.w - 2 * ui.px(ITEM_INSET), self.sentences) };
+        let (items, ranked, lines, commands) = (&self.items, &self.ranked, &self.lines, self.commands);
         self.rows.draw_with(c, ui, look, |c, ui, i, rr, lit| {
-            let (k, marks) = &ranked[i];
+            let (k, marks) = match lines[i] {
+                Line::Title(k) => return draw_title(c, ui, rr, items[k].group),
+                Line::Result(k) => &ranked[k],
+            };
             match cols {
-                Some(cols) => draw_columns(c, ui, rr, &items[*k], marks, lit.focused, cols),
-                None => draw_item(c, ui, rr, &items[*k], marks, lit.focused),
+                Some(cols) => draw_columns(c, ui, rr, &items[*k], marks, lit, cols),
+                None if commands => draw_command(c, ui, rr, &items[*k], marks, lit),
+                None => draw_item(c, ui, rr, &items[*k], marks, lit),
             }
         });
     }
@@ -536,19 +735,32 @@ impl Palette {
                     };
                 }
                 Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::PageUp | NamedKey::PageDown) => {
-                    return match self.rows.key(ui, &k.key) {
-                        Some(true) => Reply::Redraw,
+                    let lines = &self.lines;
+                    return match self.rows.key_in(ui, &k.key, &|i| matches!(lines[i], Line::Result(_))) {
+                        Some(true) => {
+                            // The first of a group shows with its title.
+                            if let Some(above) = self.rows.cursor.and_then(|c| c.checked_sub(1)).filter(|&i| matches!(self.lines[i], Line::Title(_))) {
+                                self.rows.reveal(above, ui.now);
+                            }
+                            Reply::Redraw
+                        }
                         _ => Reply::Handled,
                     };
                 }
                 _ => {}
             },
             Input::Press { x, y, .. } if !self.panel.contains(*x, *y) => return Reply::Action(PaletteAction::Closed),
+            // A title takes no cursor; the scrollbar beside it is the list's.
+            Input::Press { x, y, .. }
+                if !self.rows.scrollbar().is_some_and(|b| b.contains(*x, *y)) && self.rows.row_at(*x, *y).is_some_and(|i| self.result_at(i).is_none()) =>
+            {
+                return Reply::Handled;
+            }
             Input::Press { x, y, .. } | Input::PointerMove { x, y } if self.rows.rect().contains(*x, *y) || matches!(input, Input::PointerMove { .. }) => {
                 if let Some(r) = self.rows.handle(ui, input) {
                     return match r {
-                        Reply::Action(ListAction::Select(i) | ListAction::Activate(i)) if matches!(input, Input::Press { .. }) => match self.ranked.get(i) {
-                            Some((index, _)) => Reply::Action(PaletteAction::Chosen { index: *index, alt: false }),
+                        Reply::Action(ListAction::Select(i) | ListAction::Activate(i)) if matches!(input, Input::Press { .. }) => match self.result_at(i) {
+                            Some(index) => Reply::Action(PaletteAction::Chosen { index, alt: false }),
                             None => Reply::Handled,
                         },
                         other => other.forget(),
@@ -672,6 +884,203 @@ mod tests {
         }
     }
 
+    /// An item that stands last comes after every match, however well it matches itself, and is
+    /// still there, and what Enter takes, when nothing else matches.
+    #[test]
+    fn what_stands_last_stays_last() {
+        let (Some(mut text), theme, mut host) = (Text::for_test(14.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let last = PaletteItem { last: true, ..PaletteItem::new("New connection…", "") };
+        let mut p = Palette::new(vec![last.clone(), PaletteItem::new("the newest connection there is", ""), PaletteItem::new("shop-pg", "")], "");
+        let names = |p: &Palette| p.results().map(|(it, _)| it.text.clone()).collect::<Vec<_>>();
+        let enter = Input::named(NamedKey::Enter, ModifiersState::empty());
+        assert_eq!(names(&p), ["the newest connection there is", "shop-pg", "New connection…"]);
+        p.set_query("new connection");
+        assert_eq!(names(&p), ["the newest connection there is", "New connection…"], "the better match stays last");
+        assert_eq!(p.handle(&mut ui, &mut host, &enter), Reply::Action(PaletteAction::Chosen { index: 1, alt: false }));
+        p.set_query("shop");
+        assert_eq!(names(&p), ["shop-pg", "New connection…"], "it need not match");
+        p.set_query("zzz");
+        assert_eq!(names(&p), ["New connection…"]);
+        assert_eq!(p.handle(&mut ui, &mut host, &enter), Reply::Action(PaletteAction::Chosen { index: 0, alt: false }));
+        // Past the most results a palette keeps, it is still there.
+        let many = (0..MAX_RESULTS + 5).map(|i| PaletteItem::new(&format!("connection {i}"), "")).chain([last]).collect();
+        let mut p = Palette::new(many, "");
+        for query in ["", "connection"] {
+            p.set_query(query);
+            assert_eq!(names(&p).len(), MAX_RESULTS + 1, "{query:?}");
+            assert_eq!(names(&p).last().map(String::as_str), Some("New connection…"), "{query:?}");
+        }
+    }
+
+    /// Things to do in two groups, one greyed and one that only tells, and two tables.
+    fn commands() -> Palette {
+        let item = |group, text: &str, key: &str, extra: &str| PaletteItem { group, key: key.into(), extra: extra.into(), ..PaletteItem::new(text, "") };
+        let table = |name: &str| PaletteItem { group: "Tables", tail: true, ..PaletteItem::new(name, "") };
+        let mut p = Palette::new(
+            vec![
+                PaletteItem { dim: true, ..item("Run", "Cancel the query", "Esc", "stop abort") },
+                item("Run", "Run the statement", "Ctrl+Enter", "execute"),
+                item("Tabs", "New tab", "Ctrl+T", "open"),
+                PaletteItem { tells: true, ..item("Tabs", "Go to the tab", "F4", "") },
+                table("stock"),
+                table("customer_stops"),
+            ],
+            "",
+        );
+        p.set_commands();
+        p
+    }
+
+    /// With nothing typed, things to do stand under their groups' titles, which the keys pass
+    /// over and a click does not choose; the tables are not listed.
+    #[test]
+    fn things_to_do_in_groups() {
+        let (Some(mut text), theme, mut host) = (Text::for_test(14.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: false };
+        let mut p = commands();
+        let mut buf = vec![0u32; 800 * 600];
+        p.draw(&mut Canvas::new(&mut buf, 800, 600), &mut ui, Rect::new(0, 0, 800, 600));
+        let names = p.results().map(|(it, _)| it.text.clone()).collect::<Vec<_>>();
+        assert_eq!(names, ["Cancel the query", "Run the statement", "New tab", "Go to the tab"], "the caller's order, greyed or not");
+        assert_eq!(p.titles(), [("Run", "Cancel the query"), ("Tabs", "New tab")]);
+        let mut seen = vec![p.current()];
+        for _ in 0..3 {
+            p.handle(&mut ui, &mut host, &Input::named(NamedKey::ArrowDown, ModifiersState::empty()));
+            seen.push(p.current());
+        }
+        assert_eq!(seen, [Some(0), Some(1), Some(2), Some(3)], "past the title between them");
+        let click = |r: Rect| Input::Press { x: (r.x + 30) as f64, y: (r.y + 5) as f64, button: MouseButton::Left, clicks: 1, mods: ModifiersState::empty() };
+        let (title, under) = (p.rows.row_rect(3), p.rows.row_rect(4));
+        assert_eq!(p.handle(&mut ui, &mut host, &click(title)), Reply::Handled);
+        assert_eq!(p.handle(&mut ui, &mut host, &click(under)), Reply::Action(PaletteAction::Chosen { index: 2, alt: false }));
+    }
+
+    /// The scrollbar beside a title is the scrollbar still: its thumb drags, and a press on its
+    /// track turns a page.
+    #[test]
+    fn the_scrollbar_beside_a_title() {
+        let (Some(mut text), theme, mut host) = (Text::for_test(14.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: false };
+        // A title before every item.
+        const GROUPS: [&str; 2] = ["Run", "Tabs"];
+        let items = (0..60).map(|i| PaletteItem { group: GROUPS[i % 2], ..PaletteItem::new(&format!("thing {i}"), "") }).collect();
+        let mut p = Palette::new(items, "");
+        p.set_commands();
+        let mut buf = vec![0u32; 800 * 600];
+        p.draw(&mut Canvas::new(&mut buf, 800, 600), &mut ui, Rect::new(0, 0, 800, 600));
+        let bar = p.rows.scrollbar().expect("more rows than fit");
+        let x = bar.thumb.x as f64 + 1.0;
+        let press = |y: f64| Input::Press { x, y, button: MouseButton::Left, clicks: 1, mods: ModifiersState::empty() };
+        let beside_title = |p: &Palette, y: f64| p.rows.row_at(x, y).is_some_and(|i| p.result_at(i).is_none());
+
+        let y = bar.thumb.y as f64 + 3.0;
+        assert!(beside_title(&p, y) && bar.on_thumb(x, y));
+        p.handle(&mut ui, &mut host, &press(y));
+        assert!(p.rows.dragging());
+        p.handle(&mut ui, &mut host, &Input::PointerMove { x, y: y + 40.0 });
+        let dragged = p.rows.offset();
+        assert!(dragged > 0);
+        p.handle(&mut ui, &mut host, &Input::Release { x, y: y + 40.0, button: MouseButton::Left });
+
+        let bar = p.rows.scrollbar().expect("still");
+        let y = (bar.thumb.bottom() + 2..bar.track.bottom()).map(f64::from).find(|&y| beside_title(&p, y)).expect("a title beside the track");
+        p.handle(&mut ui, &mut host, &press(y));
+        assert!(p.rows.offset() > dragged, "a page down");
+    }
+
+    /// Typing finds what to do by the starts of its words, by the words that do not show and by
+    /// its key; what can be done now first; the tables after them all, under their title.
+    #[test]
+    fn things_to_do_as_typed() {
+        let mut p = commands();
+        let mut found = |q: &str| {
+            p.set_query(q);
+            (p.results().map(|(it, _)| it.text.clone()).collect::<Vec<_>>(), p.titles().iter().map(|(t, _)| *t).collect::<Vec<_>>())
+        };
+        assert_eq!(found("execute").0, ["Run the statement"]);
+        assert_eq!(found("nt").0, ["New tab"]);
+        assert_eq!(found("tab NEW").0, ["New tab"], "in any order, written anyhow");
+        assert_eq!(found("un").0, Vec::<String>::new(), "a letter in the middle of a word is no word");
+        assert_eq!(found("f4").0, ["Go to the tab"]);
+        assert_eq!(found("ctrl+").0, ["Run the statement", "New tab"]);
+        assert_eq!(found("customer stops").0, ["customer_stops"]);
+        assert_eq!(found("the").0, ["Run the statement", "Go to the tab", "Cancel the query"], "the greyed one last");
+        assert_eq!(found("sto"), (vec!["Cancel the query".to_string(), "stock".into(), "customer_stops".into()], vec!["Tables"]));
+    }
+
+    /// A word typed whole goes before one that it only starts, wherever the two stand.
+    #[test]
+    fn a_whole_word_goes_first() {
+        let item = |text: &str, extra: &str| PaletteItem { extra: extra.into(), ..PaletteItem::new(text, "") };
+        let mut p = Palette::new(vec![item("Edit connections.toml", ""), item("Switch to another server", "connect change")], "");
+        p.set_commands();
+        p.set_query("connect");
+        assert_eq!(p.results().map(|(it, _)| it.text.as_str()).collect::<Vec<_>>(), ["Switch to another server", "Edit connections.toml"]);
+        p.set_query("connecti");
+        assert_eq!(p.results().map(|(it, _)| it.text.as_str()).collect::<Vec<_>>(), ["Edit connections.toml"]);
+    }
+
+    /// The caller greys and frees items while the palette is open: the order and the highlight
+    /// stay.
+    #[test]
+    fn greying_moves_nothing() {
+        let mut p = commands();
+        p.set_query("the");
+        let before = p.results().map(|(it, _)| it.text.clone()).collect::<Vec<_>>();
+        let current = p.current();
+        for it in p.items_mut() {
+            it.dim = !it.dim;
+        }
+        assert_eq!((p.results().map(|(it, _)| it.text.clone()).collect::<Vec<_>>(), p.current()), (before, current));
+    }
+
+    /// In a window too short for ten rows the palette stays inside it; things to do, a list to
+    /// read, take more rows where the window is tall.
+    #[test]
+    fn the_rows_follow_the_window() {
+        let (Some(mut text), theme) = (Text::for_test(14.0), Theme::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let mut height = |tall: bool, h: i32| {
+            let items = (0..40).map(|i| PaletteItem::new(&format!("item {i}"), "")).collect();
+            let mut p = Palette::new(items, "");
+            if tall {
+                p.set_commands();
+            }
+            let win = Rect::new(0, 0, 800, h);
+            let mut buf = vec![0u32; 800 * h as usize];
+            p.draw(&mut Canvas::new(&mut buf, 800, h), &mut ui, win);
+            assert!(p.panel.y >= 0 && p.panel.bottom() <= h, "{:?} in {h}", p.panel);
+            p.panel.h
+        };
+        let ten = height(false, 1000);
+        assert!(height(false, 300) < ten);
+        assert!(height(true, 300) < ten);
+        assert!(height(true, 1000) > ten);
+        assert_eq!(height(true, 500), height(false, 500));
+    }
+
+    /// The dot of an item is filled, or a ring where the caller says so, in both layouts.
+    #[test]
+    fn a_hollow_dot_is_a_ring() {
+        let (Some(mut text), theme) = (Text::for_test(14.0), Theme::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        for kind in ["", "PostgreSQL"] {
+            let item = |hollow| PaletteItem { color: Some(0x12_34_56), hollow, kind: kind.into(), ..PaletteItem::new("shop", "") };
+            let mut p = Palette::new(vec![item(false), item(true)], "");
+            let (w, h) = (800, 400);
+            let mut buf = vec![0u32; w * h];
+            p.draw(&mut Canvas::new(&mut buf, w as i32, h as i32), &mut ui, Rect::new(0, 0, w as i32, h as i32));
+            let middle = |i: usize| {
+                let r = p.rows.row_rect(i);
+                let x = r.x + ui.px(ITEM_INSET) + ui.px(DOT_SIZE) / 2;
+                buf[(r.y + r.h / 2) as usize * w + x as usize] & 0xff_ff_ff
+            };
+            assert_eq!(middle(0), 0x12_34_56, "filled, kind {kind:?}");
+            assert_ne!(middle(1), 0x12_34_56, "a ring, kind {kind:?}");
+        }
+    }
+
     /// Extra words find an item without showing; marks stay inside the shown text.
     #[test]
     fn extra_words_match() {
@@ -734,7 +1143,15 @@ mod tests {
         let (w, h) = (560usize, 32usize);
         let mut draw = |it: &PaletteItem| {
             let mut buf = vec![0u32; w * h];
-            draw_columns(&mut Canvas::new(&mut buf, w as i32, h as i32), &mut ui, Rect::new(0, 0, w as i32, h as i32), it, &[], false, cols);
+            draw_columns(
+                &mut Canvas::new(&mut buf, w as i32, h as i32),
+                &mut ui,
+                Rect::new(0, 0, w as i32, h as i32),
+                it,
+                &[],
+                RowLit { focused: false, under: None },
+                cols,
+            );
             buf
         };
         let (with, without) = (draw(&items[0]), draw(&PaletteItem { mark: None, ..items[0].clone() }));

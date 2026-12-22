@@ -10,6 +10,7 @@ use kvero_engine::{Command, JobEnd, LOCAL_CONNECTION_ID, PinInfo, PinStage, Refr
 use kvero_ui::widgets::{ButtonKind, Host};
 
 use crate::pins::{PinForm, Pinning, suggest_name};
+use crate::safety::no_where_in;
 use crate::tab::{NoRerun, RunText};
 
 use super::modal::confirmation;
@@ -158,8 +159,8 @@ impl AppState {
         };
         let taken: Vec<String> = self.pins.list().iter().map(|p| p.name.clone()).collect();
         let name = suggest_name(t.engine(), &r.sql, &taken);
-        let read = is_plain_read(t.engine(), &sql);
-        let mut form = PinForm::new(t.id(), t.connection().id.clone(), &t.connection().name, sql, &name, read, t.is_protected());
+        let writes = (!is_plain_read(t.engine(), &sql)).then(|| no_where_in(t.engine(), &sql));
+        let mut form = PinForm::new(t.id(), t.connection().id.clone(), &t.connection().name, sql, &name, writes, t.is_protected());
         form.range = r.range;
         self.push_modal(host, Modal::Pin(Box::new(form)));
         if let Some(Modal::Pin(p)) = self.modals.last_mut() {
@@ -168,7 +169,9 @@ impl AppState {
     }
 
     /// Re-runs pins from their sources; refreshing all from a Local tab runs its query after.
-    /// A pin whose SQL does more than read does that again: it is asked about first.
+    /// A pin whose SQL does more than read does that again: it is asked about first. So is the
+    /// tab's query when it would ask on its own ([`AppState::safety_question`]), here where the
+    /// user is and not when the refresh is over: one question for both, and none after it.
     pub(super) fn refresh_pins(&mut self, host: &mut dyn Host, names: Vec<String>, now: Instant) {
         // A watch is no query to run again.
         if self.pins.list().iter().all(|p| p.watch.is_some()) {
@@ -189,16 +192,26 @@ impl AppState {
             .iter()
             .filter(|p| p.watch.is_none() && (names.is_empty() || names.contains(&p.name)))
             .filter(|p| self.conns.get(&p.connection).is_some_and(|c| !is_plain_read(c.engine, &p.sql)))
-            .map(|p| format!("{} (from {}): {}", p.name, p.connection_name, crate::safety::sql_excerpt(&p.sql).lines().next().unwrap_or("")))
+            .map(|p| {
+                let mut line = format!("{} (from {}): {}", p.name, p.connection_name, crate::safety::sql_excerpt(&p.sql).lines().next().unwrap_or(""));
+                let engine = self.conns.get(&p.connection).map(|c| c.engine);
+                for l in engine.map(|e| no_where_in(e, &p.sql)).unwrap_or_default() {
+                    line.push_str(&format!("\n{l}."));
+                }
+                line
+            })
             .collect();
+        let after = then.as_ref().and_then(|then| self.safety_question(t, &then.text.sql, Some(("Refresh the pins", "Refresh")), now));
         if !writes.is_empty() {
-            let dialog = confirmation(
-                "Refresh by running these again?",
-                &format!("Refreshing runs each pin's SQL again on its connection, and these do more than read:\n\n{}", writes.join("\n")),
-                "Run them again",
-                ButtonKind::Destructive,
-            );
+            let mut message = format!("Refreshing runs each pin's SQL again on its connection, and these do more than read:\n\n{}", writes.join("\n"));
+            if let Some(card) = after {
+                message.push_str(&format!("\n\nThen this tab's query runs. {}.", card.warnings.join(". ")));
+            }
+            let dialog = confirmation("Refresh by running these again?", &message, "Run them again", ButtonKind::Destructive);
             return self.ask(host, dialog, Confirm::RefreshPins { names, then });
+        }
+        if let Some(card) = after {
+            return self.push_modal(host, Modal::Safety { card: Box::new(card), what: Confirm::RefreshPins { names, then } });
         }
         self.send_refresh(names, then);
     }

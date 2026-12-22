@@ -344,13 +344,16 @@ impl<T: Clone> Menu<T> {
             let full = *r;
             // The label's row; a why's lines go under it.
             let r = &Rect::new(full.x, full.y, full.w, item_h);
-            if self.hover == Some(i) {
-                c.round_rect(full, ROW_RADIUS * ui.scale, t.sel);
+            let under = (self.hover == Some(i)).then_some(t.sel);
+            if let Some(fill) = under {
+                c.round_rect(full, ROW_RADIUS * ui.scale, fill);
             }
-            let (fg, dim) = match (it.enabled, it.danger) {
-                (false, _) => (t.fg_faint, t.fg_faint),
-                (true, true) => (t.error, t.fg_faint),
-                (true, false) => (t.fg, t.fg_faint),
+            let ink = t.ink(under);
+            let dim = ink.faint;
+            let fg = match (it.enabled, it.danger) {
+                (false, _) => ink.faint,
+                (true, true) => ink.error,
+                (true, false) => ink.fg,
             };
             let ty = ui.text_y(*r, Face::Sans);
             let mut right = r.right() - pad;
@@ -363,14 +366,14 @@ impl<T: Clone> Menu<T> {
             if it.checked == Some(true) {
                 // Where a checkbox would sit, a little left of the label's inset.
                 let s = ui.px(CHECKBOX_SIZE);
-                icons::draw(c, ui, Icon::Check, Rect::new(r.x + pad - ui.px(3.0), r.y + (r.h - s) / 2, s, s), if it.enabled { t.accent } else { t.fg_faint });
+                icons::draw(c, ui, Icon::Check, Rect::new(r.x + pad - ui.px(3.0), r.y + (r.h - s) / 2, s, s), if it.enabled { t.accent } else { dim });
             }
             ui.text.draw(c, (r.x + pad + check, ty), &it.label, Face::Sans, fg, right - r.x - pad - check);
             // The why, close under the label, in the row's lower room.
             let why_line = ui.line_h(Face::Small);
             let mut wy = r.y + (r.h + ui.line_h(Face::Sans)) / 2;
             for l in self.whys.get(i).into_iter().flatten() {
-                ui.text.draw(c, (r.x + pad + check, wy), &it.why[l.clone()], Face::Small, t.fg_faint, full.w - 2 * pad - check);
+                ui.text.draw(c, (r.x + pad + check, wy), &it.why[l.clone()], Face::Small, dim, full.w - 2 * pad - check);
                 wy += why_line;
             }
         }

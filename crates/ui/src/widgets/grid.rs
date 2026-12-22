@@ -56,6 +56,9 @@ use std::time::Instant;
 /// cell, and shaping it would stall a frame.
 pub const CELL_BYTES: usize = 512;
 
+/// The room a sorted column's header keeps for its arrow, logical pixels.
+const SORT_ROOM: f32 = 14.0;
+
 /// How a column's values sit in their cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align {
@@ -81,6 +84,11 @@ pub trait GridSource {
     fn column_count(&self) -> usize;
     fn column_name(&self, col: usize) -> &str;
     fn column_align(&self, col: usize) -> Align;
+    /// The side the column's head is at: its values', also where the cells take their side one
+    /// by one, each for being a number, as in a column without a type.
+    fn head_align(&self, col: usize) -> Align {
+        self.column_align(col)
+    }
     /// The column's type as the database names it ("numeric(10,2)"), shown after its name;
     /// empty for none.
     fn column_type(&self, _col: usize) -> &str {
@@ -564,10 +572,31 @@ impl Grid {
         if full + pad <= (base + pad) * TYPE_GROWTH { full } else { base }
     }
 
-    /// The header's text for a tooltip: the name, and the full type after it.
+    /// The room column `col`'s header has for its name and type: what its padding leaves, and
+    /// the arrow of a sorted column.
+    fn header_room(&self, src: &dyn GridSource, col: usize) -> i32 {
+        let arrow = if src.column_sort(col).is_some() { self.px(SORT_ROOM) } else { 0 };
+        self.widths[col] - 2 * self.pad() - arrow
+    }
+
+    /// The width of column `col`'s type in its header with the gap before it, where the type
+    /// shows there: it has one, and `room` holds it with the whole name.
+    fn type_shown(&self, col: usize, room: i32) -> Option<i32> {
+        let ty = self.types.get(col).filter(|t| !t.is_empty())?;
+        let w = self.px(TYPE_GAP) + ty.width().ceil() as i32;
+        (self.headers[col].width().ceil() as i32 + w <= room).then_some(w)
+    }
+
+    /// The whole header under (x, y), for its tooltip, where the column has no room for it: the
+    /// name, and the full type after it.
     pub fn header_tip(&self, src: &dyn GridSource, x: f64, y: f64) -> Option<String> {
         let Hit::Header(col) = self.hit(x, y) else { return None };
-        if col >= src.column_count() {
+        if col >= src.column_count() || col >= self.headers.len() {
+            return None;
+        }
+        let room = self.header_room(src, col);
+        let whole = if src.column_type(col).is_empty() { self.headers[col].width().ceil() as i32 <= room } else { self.type_shown(col, room).is_some() };
+        if whole {
             return None;
         }
         let (name, ty) = (src.column_name(col), src.column_type(col));

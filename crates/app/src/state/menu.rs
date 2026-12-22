@@ -17,6 +17,7 @@ use kvero_ui::widgets::menu::{Entry, Menu, MenuAction, MenuItem};
 use kvero_ui::widgets::{Host, Input, Reply, Ui};
 use kvero_ui::window::{Key, NamedKey};
 
+use crate::keymap::Focus;
 use crate::results::details::{self, At};
 use crate::results::{Messages, ResultKey, stale_note};
 use kvero_core::config::azure::{AzField, AzScope, AzValue, is_built};
@@ -83,7 +84,8 @@ pub(super) enum MenuCmd {
     ShowScriptOutput(String),
     /// Asks before deleting.
     DeleteConnection(String),
-    NewConnection,
+    /// A new connection's form, for one in this group.
+    NewConnection(Option<String>),
     LocalTab,
     /// Refreshes these pins; all of them when none is named.
     RefreshPins(Vec<String>),
@@ -237,6 +239,19 @@ pub(super) enum MenuCmd {
     StoreRange(Span),
     /// A starter query from the editor's menu, by its text.
     InsertStarter(&'static str),
+    /// The editor's menu: its statement or all of it run, one of the editor's own keys, and on
+    /// to the tab's menu.
+    RunEditor {
+        all: bool,
+    },
+    EditorKey(&'static str),
+    TabMenu,
+    /// "Pin into Local…" on the grid.
+    PinResult,
+    /// The transaction of the tab, from the status bar.
+    EndTransaction {
+        commit: bool,
+    },
     /// What the menus of the Query Store's page offer beyond the store's own items.
     Page(super::store_page::PageCmd),
 }
@@ -303,7 +318,9 @@ fn between_menus(menu: &Menu<Scoped>, input: &Input) -> Option<Scoped> {
     });
     let found = match &k.key {
         Key::Named(NamedKey::Escape | NamedKey::ArrowLeft) => items.find(|(_, (_, cmd))| matches!(cmd, MenuCmd::AzureBack { .. })),
-        Key::Named(NamedKey::ArrowRight) => items.find(|(i, (_, cmd))| menu.hovered() == Some(*i) && matches!(cmd, MenuCmd::AzureChoose { .. })),
+        Key::Named(NamedKey::ArrowRight) => {
+            items.find(|(i, (_, cmd))| menu.hovered() == Some(*i) && matches!(cmd, MenuCmd::AzureChoose { .. } | MenuCmd::TabMenu))
+        }
         _ => None,
     };
     found.map(|(_, chosen)| chosen.clone())
@@ -380,7 +397,7 @@ impl AppState {
                 v.extend([
                     item("Edit…", "F2", MenuCmd::EditConnection(id.clone())),
                     item("Duplicate", "Ctrl+D", MenuCmd::DuplicateConnection(id.clone())),
-                    item("New connection…", "Ctrl+N", MenuCmd::NewConnection),
+                    item("New connection…", "Ctrl+N", MenuCmd::NewConnection(None)),
                     Entry::Separator,
                     Entry::Item(MenuItem::new("Delete…", "Delete").danger(), MenuCmd::DeleteConnection(id)),
                 ]);
@@ -394,10 +411,15 @@ impl AppState {
                 }
                 v
             }
-            Row::Group(Group::Named(group)) => McpAccess::ALL
-                .iter()
-                .map(|a| item(&format!("MCP for the group: {}", a.key()), "", MenuCmd::GroupMcp { group: group.clone(), level: *a }))
-                .collect(),
+            // Ctrl+N asks for one in no group: the item that starts in this one has no key.
+            Row::Group(Group::Named(group)) => {
+                let mut v = vec![item("New connection…", "", MenuCmd::NewConnection(Some(group.clone()))), Entry::Separator];
+                v.extend(
+                    McpAccess::ALL.iter().map(|a| item(&format!("MCP for the group: {}", a.key()), "", MenuCmd::GroupMcp { group: group.clone(), level: *a })),
+                );
+                v
+            }
+            Row::Section(Section::Connections) | Row::Group(Group::Local) => vec![item("New connection…", "Ctrl+N", MenuCmd::NewConnection(None))],
             Row::History(id) => vec![
                 item("Insert at the caret", "Enter", MenuCmd::FromHistory { id, new_tab: false }),
                 item("Open in a new tab", "Ctrl+Enter", MenuCmd::FromHistory { id, new_tab: true }),
@@ -592,7 +614,7 @@ impl AppState {
     }
 
     /// Whether the active tab takes an upload: a tab of the user's on a server connection.
-    fn takes_upload(&self) -> bool {
+    pub(super) fn takes_upload(&self) -> bool {
         let t = self.tabs.active();
         !t.is_mcp()
             && t.connection().id != kvero_engine::LOCAL_CONNECTION_ID
@@ -659,6 +681,11 @@ impl AppState {
         if let Some(r) = self.tabs.active().current_result().filter(|r| r.has_times()) {
             let local = r.local_time();
             entries.push(Entry::Item(MenuItem::new("Times in local time", "").checked(local), MenuCmd::Chart(ChartCmd::LocalTime(!local))));
+        }
+        // A server's result goes to Local, to be joined with others there.
+        let t = self.tabs.active();
+        if t.connection().id != kvero_engine::LOCAL_CONNECTION_ID && !t.is_mcp() {
+            entries.push(item("Pin into Local…", "Ctrl+Shift+P", MenuCmd::PinResult));
         }
         entries.push(item("Export…", "Ctrl+E", MenuCmd::Export));
         self.menu = Some(Menu::new(on_result(tab, key, entries), at));
@@ -809,13 +836,17 @@ impl AppState {
     /// separator after it, while tab `t`'s last KQL error named a table or a column in the
     /// other naming and its text is still the one that ran ([`QueryTab::rewrite_offered`]).
     pub(super) fn rewrite_item(t: &QueryTab) -> Option<[Entry<MenuCmd>; 2]> {
-        let naming = t.rewrite_offered()?;
-        let label = format!("Rewrite the block in this {}'s names", crate::tab::target_words(naming));
-        Some([item(&label, "", MenuCmd::RewriteNames), Entry::Separator])
+        Some([item(&Self::rewrite_label(t)?, "", MenuCmd::RewriteNames), Entry::Separator])
     }
 
-    /// Does `cmd`, whose scope still shows ([`AppState::menu_input`] checked it).
-    fn menu_chosen(&mut self, host: &mut dyn Host, cmd: MenuCmd, now: Instant) {
+    /// What that item is called, while it is offered.
+    pub(super) fn rewrite_label(t: &QueryTab) -> Option<String> {
+        Some(format!("Rewrite the block in this {}'s names", crate::tab::target_words(t.rewrite_offered()?)))
+    }
+
+    /// Does `cmd`, whose scope still shows ([`AppState::menu_input`] checked it, or the palette
+    /// of actions made it for what shows).
+    pub(super) fn menu_chosen(&mut self, host: &mut dyn Host, cmd: MenuCmd, now: Instant) {
         let tab = self.tabs.active().id();
         match cmd {
             MenuCmd::OpenConnection { id, new_tab } => self.open_connection(host, &id, new_tab),
@@ -824,7 +855,7 @@ impl AppState {
             MenuCmd::RunScript { connection, script } => self.run_script_now(&connection, &script, now),
             MenuCmd::ShowScriptOutput(script) => self.show_script_output(host, &script),
             MenuCmd::DeleteConnection(id) => self.confirm_delete(host, &id),
-            MenuCmd::NewConnection => self.new_connection(host, now),
+            MenuCmd::NewConnection(group) => self.new_connection(host, group, now),
             MenuCmd::LocalTab => {
                 self.local_tab(host);
             }
@@ -915,6 +946,11 @@ impl AppState {
             MenuCmd::StoreRange(span) => self.pick_store_range(host, span, now),
             MenuCmd::Page(cmd) => self.page_command(host, cmd, now),
             MenuCmd::InsertStarter(text) => self.insert_starter(host, text),
+            MenuCmd::RunEditor { all } => self.run(host, all, now),
+            MenuCmd::EditorKey(key) => self.press_key(host, Focus::Editor, key, now),
+            MenuCmd::TabMenu => self.tab_menu_from_keys(),
+            MenuCmd::PinResult => self.open_pin(host, now),
+            MenuCmd::EndTransaction { commit } => self.end_transaction(host, commit, now),
         }
     }
 

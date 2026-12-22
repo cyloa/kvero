@@ -8,19 +8,21 @@ use kvero_ui::window::MouseButton;
 
 use crate::activity::ActivityBar;
 use crate::keymap::Focus;
-use crate::sidebar::View;
+use crate::sidebar::{SideTip, View};
 
 use super::AppState;
 use super::pointer::Capture;
 
 impl AppState {
-    /// What a row of the Azure view under (x, y) says (why it is greyed, or what failed), or a
-    /// button of its header.
-    pub(super) fn side_tip(&self, x: f64, y: f64) -> Option<String> {
-        if self.panes.side_folded || self.sidebar.view() != View::Azure {
+    /// What the sidebar's list says at (x, y) ([`crate::sidebar::Sidebar::tip`]).
+    pub(super) fn side_tip(&mut self, x: f64, y: f64) -> Option<String> {
+        if self.panes.side_folded {
             return None;
         }
-        self.sidebar.tip(x, y)
+        match self.sidebar.tip(x, y)? {
+            SideTip::Text(text) => Some(text),
+            SideTip::Statement(id) => self.statement_tip(id),
+        }
     }
 
     /// The views the activity bar offers ([`ActivityBar::views`]).
