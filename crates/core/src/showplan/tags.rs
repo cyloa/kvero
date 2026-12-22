@@ -28,10 +28,15 @@ impl Tag<'_> {
         self.attr(key).and_then(|v| v.trim().parse().ok())
     }
 
-    /// Whether attribute `key` says yes: `1` or `true`, as showplan writes either.
+    /// Whether attribute `key` says yes ([`says_yes`]).
     pub fn yes(&self, key: &str) -> bool {
-        matches!(self.attr(key), Some("1" | "true"))
+        self.attr(key).is_some_and(says_yes)
     }
+}
+
+/// Whether an attribute's value says yes: `1` or `true`, as showplan writes either.
+pub(super) fn says_yes(value: &str) -> bool {
+    matches!(value, "1" | "true")
 }
 
 /// The tags of `xml`, in order.
@@ -85,6 +90,10 @@ pub(super) fn tags(xml: &str) -> Vec<Tag<'_>> {
     out
 }
 
+/// The most bytes before the `;` of an entity, its `&` among them: the longest that names a
+/// character, `&#x10FFFF;`, has nine.
+const ENTITY: usize = 10;
+
 /// An attribute's value with its entities read: the five named ones, and characters by number
 /// (`&#xA;`, `&#13;`), which showplan writes for line breaks in a statement's text.
 fn unescape(s: &str) -> String {
@@ -96,7 +105,8 @@ fn unescape(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let entity = rest.find(';').filter(|&semi| semi <= 10).map(|semi| (&rest[1..semi], semi));
+        // An entity is short, so its `;` is near: a value may hold many `&` and no `;` at all.
+        let entity = rest.bytes().take(ENTITY + 1).position(|b| b == b';').map(|semi| (&rest[1..semi], semi));
         let read = entity.and_then(|(name, semi)| {
             let c = match name {
                 "quot" => Some('"'),

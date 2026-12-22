@@ -10,8 +10,14 @@
 //! grouping, and its warnings. Names are written short: `orders.amount` for
 //! `[shop].[dbo].[orders].[amount]`, with brackets only where a name needs them. Everything else
 //! a plan holds (output lists, statistics, set options, hashes) is left out.
+//!
+//! Any cell may hold text that begins as a plan does and goes on as it likes, and one of 1 MB is
+//! read while the window waits. So the reading takes time in proportion to the text, whatever it
+//! holds.
 
 mod tags;
+
+use std::collections::{HashMap, HashSet};
 
 use tags::{Tag, tags};
 
@@ -226,7 +232,8 @@ impl Plan {
                 if t.empty {
                     r.ended(t.name, r.path.len());
                 } else {
-                    r.path.push(t.name.to_string());
+                    r.path.push(t.name);
+                    *r.names.entry(t.name).or_default() += 1;
                 }
             }
         }
@@ -234,6 +241,8 @@ impl Plan {
         for s in &mut plan.statements {
             own_costs(&mut s.steps);
             s.waits.sort_by_key(|w| std::cmp::Reverse(w.ms));
+            once(&mut s.warnings);
+            s.steps.iter_mut().for_each(|p| once(&mut p.warnings));
         }
         Some(plan)
     }
@@ -278,6 +287,14 @@ fn own_costs(steps: &mut [Step]) {
     }
 }
 
+/// Leaves each warning where it stands first, once: a plan repeats one per thread or operator.
+fn once(warnings: &mut Vec<String>) {
+    if warnings.len() > 1 {
+        let mut seen = HashSet::with_capacity(warnings.len());
+        warnings.retain(|w| seen.insert(w.clone()));
+    }
+}
+
 /// Where a warning goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
@@ -306,14 +323,20 @@ struct Keys {
 }
 
 #[derive(Default)]
-struct Reader {
+struct Reader<'a> {
     statements: Vec<Statement>,
     /// The names of the elements open around the tag being read.
-    path: Vec<String>,
+    path: Vec<&'a str>,
+    /// How many elements of each name `path` holds, so that a closing tag without one is known
+    /// without a look through all of it.
+    names: HashMap<&'a str, usize>,
     /// The statements open, and where in `path` each is.
     open_statements: Vec<(usize, usize)>,
     /// The steps open, innermost last: the statement, the step and where in `path` it is.
     open_steps: Vec<(usize, usize, usize)>,
+    /// The steps that have an order or a grouping, and where among their details it is.
+    order_by: Lists,
+    group_by: Lists,
     /// The warnings element open, and whose it is.
     warnings: Option<(Owner, usize)>,
     /// The columns of a `ColumnsWithNoStatistics` being read.
@@ -330,9 +353,9 @@ struct Reader {
     usage: Option<String>,
 }
 
-impl Reader {
-    fn parent(&self) -> &str {
-        self.path.last().map_or("", String::as_str)
+impl<'a> Reader<'a> {
+    fn parent(&self) -> &'a str {
+        self.path.last().copied().unwrap_or("")
     }
 
     fn statement(&mut self) -> Option<&mut Statement> {
@@ -368,7 +391,7 @@ impl Reader {
             "RelOp" => return self.open_step(t),
             _ => {}
         }
-        let parent = self.parent().to_string();
+        let parent = self.parent();
         // What belongs to the statement: the plan's own elements.
         if name == "QueryPlan" {
             if let Some(s) = self.statement() {
@@ -402,7 +425,7 @@ impl Reader {
             }
             return;
         }
-        match (parent.as_str(), name) {
+        match (parent, name) {
             ("WaitStats", "Wait") => {
                 if let (Some(kind), Some(s)) = (t.attr("WaitType").map(str::to_string), self.statement()) {
                     s.waits.push(Wait { kind, ms: t.count("WaitTimeMs").unwrap_or(0) });
@@ -462,7 +485,7 @@ impl Reader {
             self.no_statistics.push(column(t));
             return;
         }
-        self.open_in_step(t, &parent);
+        self.open_in_step(t, parent);
     }
 
     /// A tag inside a step, other than a step.
@@ -520,13 +543,13 @@ impl Reader {
             (3, "ColumnReference") if parent == "OrderByColumn" => {
                 let dir = if ascending == Some(false) { " DESC" } else { "" };
                 let text = format!("{}{dir}", column(t));
-                push_list(step, DetailKind::OrderBy, text);
+                push_list(&mut self.order_by, (s, p), step, DetailKind::OrderBy, text);
             }
-            (2, "ColumnReference") if parent == "GroupBy" => push_list(step, DetailKind::GroupBy, column(t)),
+            (2, "ColumnReference") if parent == "GroupBy" => push_list(&mut self.group_by, (s, p), step, DetailKind::GroupBy, column(t)),
             (2, "ColumnReference") if matches!(parent, "HashKeysBuild" | "HashKeysProbe" | "InnerSideJoinColumns" | "OuterSideJoinColumns") => {
-                let aggregate = step.logical.contains("Aggregate") || step.logical == "Flow Distinct";
+                let aggregate = step.logical.ends_with("Aggregate") || step.logical == "Flow Distinct";
                 if aggregate && parent == "HashKeysBuild" {
-                    push_list(step, DetailKind::GroupBy, column(t));
+                    push_list(&mut self.group_by, (s, p), step, DetailKind::GroupBy, column(t));
                 } else if let Some((keys, _)) = self.keys.as_mut() {
                     let side = if matches!(parent, "HashKeysBuild" | "OuterSideJoinColumns") { &mut keys.left } else { &mut keys.right };
                     side.push(column(t));
@@ -588,8 +611,8 @@ impl Reader {
 
     /// Warnings written as attributes of a `Warnings` element.
     fn flag_warnings(&mut self, t: &Tag<'_>, owner: Owner) {
-        for (key, _) in &t.attrs {
-            if t.yes(key) {
+        for (key, value) in &t.attrs {
+            if tags::says_yes(value) {
                 let w = match *key {
                     "NoJoinPredicate" => "No join predicate: every row is joined with every row".to_string(),
                     "UnmatchedIndexes" => "A filtered index could not be used, as the statement has parameters".to_string(),
@@ -602,24 +625,31 @@ impl Reader {
         }
     }
 
+    /// Adds a warning, which may be there already: [`once`] takes the repeated ones out at the
+    /// end.
     fn add_warning(&mut self, owner: Owner, w: String) {
         let target = match owner {
             Owner::Statement => self.statement().map(|s| &mut s.warnings),
             Owner::Step => self.step().map(|(p, _)| &mut p.warnings),
         };
-        if let Some(list) = target
-            && !list.contains(&w)
-        {
+        if let Some(list) = target {
             list.push(w);
         }
     }
 
     /// The end of element `name`, and of every element open inside it that was not closed.
     fn close(&mut self, name: &str) {
-        let Some(at) = self.path.iter().rposition(|n| n == name) else { return };
-        while self.path.len() > at {
-            let n = self.path.pop().unwrap_or_default();
-            self.ended(&n, self.path.len());
+        if self.names.get(name).is_none_or(|&open| open == 0) {
+            return;
+        }
+        while let Some(n) = self.path.pop() {
+            if let Some(open) = self.names.get_mut(n) {
+                *open -= 1;
+            }
+            self.ended(n, self.path.len());
+            if n == name {
+                break;
+            }
         }
     }
 
@@ -657,8 +687,8 @@ impl Reader {
                         Some("IS NOT") | Some("ISNOT") => "IS NOT",
                         _ => "?",
                     };
-                    let pairs: Vec<String> = seek.columns.iter().zip(seek.values.iter()).map(|(c, v)| format!("{c} {op} {v}")).collect();
-                    seek.parts.extend(pairs);
+                    let (columns, values) = (std::mem::take(&mut seek.columns), std::mem::take(&mut seek.values));
+                    seek.parts.extend(columns.iter().zip(&values).map(|(c, v)| format!("{c} {op} {v}")));
                 }
             }
             "SeekPredicateNew" | "SeekPredicate" => {
@@ -705,15 +735,21 @@ impl Reader {
     }
 }
 
-/// Adds `text` to the step's list of `kind`, which is one detail with its items separated by
-/// commas.
-fn push_list(step: &mut Step, kind: DetailKind, text: String) {
-    match step.details.iter_mut().find(|d| d.kind == kind) {
+/// Where a step, by its statement and its number, has a list among its details.
+type Lists = HashMap<(usize, usize), usize>;
+
+/// Adds `text` to the list of `kind` of step `at`, which is one detail with its items separated
+/// by commas; `lists` knows where each step has it.
+fn push_list(lists: &mut Lists, at: (usize, usize), step: &mut Step, kind: DetailKind, text: String) {
+    match lists.get(&at).and_then(|&i| step.details.get_mut(i)) {
         Some(d) => {
             d.text.push_str(", ");
             d.text.push_str(&text);
         }
-        None => step.details.push(Detail { kind, text }),
+        None => {
+            lists.insert(at, step.details.len());
+            step.details.push(Detail { kind, text });
+        }
     }
 }
 
