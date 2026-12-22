@@ -114,6 +114,10 @@ pub enum Icon {
     Warning,
     /// Stop what runs: a square.
     Stop,
+    /// The overview of every key, in the activity bar: a keyboard, its keys and the space bar.
+    Keyboard,
+    /// The settings, in the activity bar: a gear.
+    Gear,
 }
 
 /// How an icon is drawn.
@@ -303,6 +307,27 @@ impl Icon {
                 Fill(5.4, 8.4, 1.2, 1.2),
             ],
             Icon::Stop => &[Fill(2.0, 2.0, 8.0, 8.0)],
+            Icon::Keyboard => &[
+                Ring(0.0, 2.0, 12.0, 8.0, 1.5),
+                Fill(2.0, 4.0, 1.2, 1.2),
+                Fill(4.3, 4.0, 1.2, 1.2),
+                Fill(6.6, 4.0, 1.2, 1.2),
+                Fill(8.8, 4.0, 1.2, 1.2),
+                Fill(3.5, 6.8, 5.0, 1.2),
+            ],
+            // Eight teeth on a ring, and the hole in its middle.
+            Icon::Gear => &[
+                Arc(6.0, 6.0, 3.4, 3.4, 0.0, 360.0),
+                Arc(6.0, 6.0, 1.3, 1.3, 0.0, 360.0),
+                Line(10.3, 6.0, 10.9, 6.0, 1.6),
+                Line(1.7, 6.0, 1.1, 6.0, 1.6),
+                Line(6.0, 10.3, 6.0, 10.9, 1.6),
+                Line(6.0, 1.7, 6.0, 1.1, 1.6),
+                Line(9.04, 9.04, 9.46, 9.46, 1.6),
+                Line(2.96, 2.96, 2.54, 2.54, 1.6),
+                Line(9.04, 2.96, 9.46, 2.54, 1.6),
+                Line(2.96, 9.04, 2.54, 9.46, 1.6),
+            ],
             Icon::Close | Icon::Plus | Icon::NewTab | Icon::Check | Icon::Chevron(_) => &[],
         }
     }

@@ -240,6 +240,7 @@ pub fn options(settings: Settings, secrets: Arc<Secrets>, theme: Theme, problems
         recent: Some(kvero_platform::paths::state_dir().join("recent-connections")),
         ssh_config: Some(kvero_platform::paths::ssh_dir().join("config")),
         settings,
+        settings_file: Settings::default_path(),
         secrets,
         theme,
         problems,

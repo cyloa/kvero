@@ -1,6 +1,7 @@
 # Keys, editor, and results
 
 - [Keyboard shortcuts](#keyboard-shortcuts)
+- [Shortcut overview](#shortcut-overview)
 - [Every action: the command palette](#every-action-the-command-palette)
 - [Choosing files](#choosing-files)
 - [Sidebar and tabs](#sidebar-and-tabs)
@@ -16,6 +17,8 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 | Key | Action |
 | --- | --- |
 | `F1` | [Every action and its key](#every-action-the-command-palette), found by typing what it does; also goes to a table. `F1` again or `Esc` closes it |
+| `Shift+F1` | [Overview of all shortcuts](#shortcut-overview). `Shift+F1` again or `Esc` closes it |
+| `Ctrl+,` | [Settings](configuration.md#settingstoml) |
 | `Ctrl+P` / `Ctrl+K` | Connection switcher (fuzzy match on name, group, host, database; recent first). `Enter` opens in the current tab, `Ctrl+Enter` in a new tab. The last line is **New connection…**, also when nothing matches |
 | `Ctrl+Enter` | Run the selection, or the statement under the cursor (in the sidebar, opens the selected connection in a new tab instead). In KQL tabs (Azure Monitor Logs), a query is a block separated by blank lines: runs the block under the cursor (including its `let` statements), or each block in the selection in order |
 | `Ctrl+Shift+Enter` | Run the entire editor (each block in order in KQL tabs) |
@@ -59,9 +62,9 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 ## Choosing files
 
 Every field that takes a file (open, save as, export, a chart's picture, a SQLite file, CA
-certificates, an SSH key, a script's command) has a **Browse…** button beside it, which opens the
-system's file dialog. `Ctrl+O` in the form does the same. The dialog starts at the file or folder
-the field names, and Kvero stays usable while it is open.
+certificates, an SSH key, a script's command, the Azure CLI in the settings) has a **Browse…**
+button beside it, which opens the system's file dialog. `Ctrl+O` in the form does the same. The
+dialog starts at the file or folder the field names, and Kvero stays usable while it is open.
 
 - Choosing a file to open opens it at once; choosing where to save a tab or a picture saves at
   once. The system's dialog asks before replacing a file, so Kvero does not ask again for that
@@ -79,6 +82,18 @@ the field names, and Kvero stays usable while it is open.
 
 On a system without a file dialog there is no **Browse…** button (see
 [Known limits](limits.md)).
+
+## Shortcut overview
+
+`Shift+F1` shows all keyboard shortcuts, grouped by where they apply. You can also open the overview
+with the keyboard icon at the bottom of the activity bar, from the
+[command palette](#every-action-the-command-palette), or with **every key** in the status bar when
+the results grid has focus.
+
+- Type to filter by action (`cancel`), by a related word (`abort`) or by key (`ctrl+e`).
+- Scroll with the mouse wheel, `↑` / `↓` or `PageUp` / `PageDown`.
+- The overview is for reference only. To run an action, press `F1` to switch to the command palette;
+  `Shift+F1` switches back.
 
 ## Every action: the command palette
 
@@ -100,7 +115,9 @@ press `Enter` or click a line. It does what the key does, from where the keyboar
 ## Sidebar and tabs
 
 The activity bar left of the sidebar switches its upper part between Connections and the
-[Azure view](azure.md); clicking the view already up folds the sidebar away, as `Ctrl+B` does.
+[Azure view](azure.md); clicking the view already up folds the sidebar away, as `Ctrl+B` does. The
+icons at the bottom open the [shortcut overview](#shortcut-overview) and the
+[settings](configuration.md#settingstoml).
 `F6` reaches the sidebar whichever view is up. In the Azure view, typing on a row filters the
 tree and selects the best match, `Ctrl+V` pastes into the filter and `Esc` empties it; on a
 resource or database row, `Enter`, `Ctrl+Enter`, `Left`, `Right` and the Menu key work as on a

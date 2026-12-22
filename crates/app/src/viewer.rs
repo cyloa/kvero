@@ -314,8 +314,8 @@ pub struct CellViewer {
     /// Whether a plan's XML shows as XML: the switch's state, for every cell until it is
     /// switched back.
     plans_as_xml: bool,
-    /// The text width and size a hex dump was last laid out for.
-    laid_for: Option<(i32, u32)>,
+    /// The text width and the fonts and sizes a hex dump was last laid out for.
+    laid_for: Option<(i32, u64)>,
     view: TextView,
     /// The value being made ready on the viewer's thread, and the thread.
     background: Latest<background::Job, Ready>,
@@ -599,13 +599,13 @@ impl CellViewer {
     }
 
     /// A hex dump takes as many bytes a line as fit the text's width `w`, so its lines do not
-    /// wrap: laid out again when the width or the text size changes.
+    /// wrap: laid out again when the width, the font or its size changes.
     fn lay_out_hex(&mut self, ui: &mut Ui, w: i32) {
-        let px = ui.text.px_of(Face::Mono).to_bits();
-        if self.laid_for == Some((w, px)) {
+        let key = (w, ui.text.generation());
+        if self.laid_for == Some(key) {
             return;
         }
-        self.laid_for = Some((w, px));
+        self.laid_for = Some(key);
         let ascii = ui.text.measure("0", Face::Mono).max(1.0);
         let Some(s) = &mut self.shown else { return };
         let Body::Hex(b) = &s.body else { return };

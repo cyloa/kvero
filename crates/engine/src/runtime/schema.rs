@@ -114,7 +114,9 @@ impl SchemaSession {
             s.limit_waits().await;
             self.session = Some(s);
         }
-        let result = job(self.session.as_mut().expect("just opened")).await;
+        let s = self.session.as_mut().expect("just opened");
+        s.set_limits(core.session_limits()).await;
+        let result = job(s).await;
         if lost(&result) {
             self.session = None;
         }

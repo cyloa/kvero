@@ -305,6 +305,7 @@ impl Core {
             asking.ask(&core, &connection, 0, columns, SchemaSource::serves_pin, move |found| drop(tx.send(found))).then_some(rx)
         });
         s.set_timespan(pin.range.and_then(|r| r.sent));
+        s.set_limits(self.session_limits()).await;
         let mut summary = rerun(s, &pin.sql, &mut sink, &job.ticket).await;
         // A cancel that came too late to stop the query still keeps the old table.
         summary.cancelled |= job.ticket.cancelled();

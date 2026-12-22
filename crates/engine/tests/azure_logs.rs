@@ -574,6 +574,35 @@ fn the_memory_budget_caps_the_answer_as_it_arrives() {
     );
 }
 
+/// The memory budget of a tab that is open follows the settings, up and down, from its next run;
+/// so does that of the connection's metadata, read on the schema session.
+#[test]
+fn an_open_tab_takes_a_changed_memory_budget() {
+    let padded = |name: &str| [vec![b' '; 17 << 20], std::fs::read(a1(name)).unwrap()].concat();
+    let (result, metadata) = (padded("print-la.json"), padded("meta-la-cut.json"));
+    let fake = FakeHttps::start(move |req| Answer::json(200, if query_of(req).is_some() { result.clone() } else { metadata.clone() }).chunked());
+    let mut a = azure(fake, FakeAz::numbered(3600), Target::Workspace, |_| {});
+    let conn = profile(&a.fake, Target::Workspace);
+    let budget = |a: &Azure, mb: u64| {
+        let settings = kvero_core::config::Settings { azure_cli: Some(a.az.path()), memory_budget_mb: mb, ..Default::default() };
+        a.h.send(Command::SetConfig { connections: vec![conn.clone()], ssh: vec![], scripts: vec![], settings, script_scopes: vec![] });
+    };
+    let tables = |a: &mut Azure| {
+        a.h.send(Command::LoadSchema { connection: "logs".into(), request: SchemaRequest::Schemas { database: None } });
+        let Event::Schema { result, .. } = a.h.wait_for(T, |e| matches!(e, Event::Schema { .. })) else { unreachable!() };
+        result.map(drop).map_err(|e| e.to_string())
+    };
+    // The first opens both sessions.
+    for (mb, reads) in [(16, false), (64, true), (16, false)] {
+        budget(&a, mb);
+        let o = run(&mut a, "print 1");
+        assert_eq!(o.summary.error.is_none(), reads, "at {mb} MB: {:?}", o.summary.error);
+        assert!(reads || error_of(&o).contains("larger than 16 MB"), "{}", error_of(&o));
+        assert_eq!(tables(&mut a).is_ok(), reads, "the metadata at {mb} MB");
+    }
+    assert!(!a.h.seen.iter().any(|e| matches!(e, Event::Tab { event: kvero_engine::TabEvent::SessionReplaced, .. })), "the tab kept its session");
+}
+
 /// An endpoint that names a host other than the query API's or this computer's gets no token:
 /// the profile's check refuses it, and a connection that reached the engine all the same fails
 /// before `az` runs.

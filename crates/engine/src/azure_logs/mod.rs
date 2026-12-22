@@ -61,7 +61,7 @@ use crate::delivery::deliver;
 use crate::driver::{Driver, Shell, Tally};
 use crate::entra::{Entra, Resource, Token, TokenFor};
 use crate::http::{Body, Client, Request, Response};
-use crate::session::{self, ConnectCtx, SessionInfo, TxState};
+use crate::session::{self, ConnectCtx, SessionInfo, SessionLimits, TxState};
 
 /// The query a connection test proves the target with.
 const PROBE: &str = "print 1";
@@ -193,7 +193,7 @@ pub(crate) async fn connect(ctx: &ConnectCtx, conn: &Connection, progress: &mut 
         token,
         wait: conn.wait(),
         timespan: None,
-        budget: ctx.memory_budget,
+        budget: ctx.limits.memory_budget,
         cancel,
         shell,
         metadata: MetadataCache::Unread,
@@ -569,6 +569,10 @@ impl Driver for AzureLogsSession {
     /// "set in query").
     fn set_timespan(&mut self, timespan: Option<AbsoluteRange>) {
         self.timespan = timespan;
+    }
+
+    async fn set_limits(&mut self, limits: SessionLimits) {
+        self.budget = limits.memory_budget;
     }
 
     /// The answer is read whole before it is parsed, and its `PartialError` comes after all its

@@ -397,6 +397,9 @@ struct RunState {
     paused_set: Option<u32>,
     /// "Load the rest": every page of the paused result is fetched, not only near the end.
     load_all: bool,
+    /// The memory its results may take, in MB: the setting as the run started, which a change of
+    /// it since does not reach.
+    memory_budget_mb: u64,
     /// Its SQL as it was sent.
     text: Option<RunText>,
     /// The batch being executed: its range in the run's SQL.
@@ -904,6 +907,15 @@ impl QueryTab {
     /// A page of the paused result was asked for and has not come yet.
     pub fn fetch_pending(&self) -> bool {
         self.run.fetch_pending
+    }
+
+    /// The memory the run's results may take, in MB, as the run that starts now has it.
+    pub fn set_memory_budget_mb(&mut self, mb: u64) {
+        self.run.memory_budget_mb = mb;
+    }
+
+    pub fn memory_budget_mb(&self) -> u64 {
+        self.run.memory_budget_mb
     }
 
     /// "Load the rest" was chosen: every page of the paused result is fetched.

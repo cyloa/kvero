@@ -44,6 +44,10 @@ pub enum Action {
     /// F1: every action, found by typing what it does, and with nothing typed the list of the
     /// keys.
     Commands,
+    /// Shift+F1: every key at a glance, to read.
+    Keys,
+    /// Ctrl+,: the settings, as most programs have it.
+    Settings,
     /// Ctrl+P / Ctrl+K: the connection switcher.
     Switcher,
     /// Ctrl+Enter: the selection, or the statement under the cursor.
@@ -157,7 +161,7 @@ pub fn action(k: &KeyInput, focus: Focus) -> Option<Action> {
         Key::Named(NamedKey::Space) if ctrl && !shift && focus == Focus::Editor => Some(Action::Completion),
         Key::Named(NamedKey::F6) if !ctrl => Some(Action::Focus { back: shift }),
         Key::Named(NamedKey::F2) if !ctrl && !shift && focus != Focus::Sidebar => Some(Action::RenameTab),
-        Key::Named(NamedKey::F1) if !ctrl && !shift => Some(Action::Commands),
+        Key::Named(NamedKey::F1) if !ctrl => Some(if shift { Action::Keys } else { Action::Commands }),
         Key::Named(NamedKey::F10 | NamedKey::ContextMenu) if k.asks_for_menu() && !ctrl => match focus {
             Focus::Sidebar => None,
             Focus::Editor => Some(Action::EditorMenu),
@@ -193,6 +197,7 @@ pub fn action(k: &KeyInput, focus: Focus) -> Option<Action> {
                 "=" | "+" => Some(Action::FontBigger),
                 "-" | "_" => Some(Action::FontSmaller),
                 "0" if !shift => Some(Action::FontReset),
+                "," if !shift => Some(Action::Settings),
                 "9" if !shift => Some(Action::LastTab),
                 d if !shift && d.len() == 1 && ("1"..="8").contains(&d) => Some(Action::Tab(d.parse::<usize>().unwrap_or(1) - 1)),
                 _ => None,
@@ -283,6 +288,11 @@ mod tests {
             (Input::named(NamedKey::F1, M::empty()), Focus::Sidebar, Some(Action::Commands)),
             (Input::named(NamedKey::F1, M::empty()), Focus::Viewer, Some(Action::Commands)),
             (Input::named(NamedKey::F1, M::empty()), Focus::Find, Some(Action::Commands)),
+            (Input::named(NamedKey::F1, M::SHIFT), e, Some(Action::Keys)),
+            (Input::named(NamedKey::F1, M::SHIFT), Focus::Sidebar, Some(Action::Keys)),
+            (Input::named(NamedKey::F1, ctrl), e, None),
+            (Input::chord(",", ctrl), e, Some(Action::Settings)),
+            (Input::chord(",", ctrl), Focus::Sidebar, Some(Action::Settings)),
             (Input::named(NamedKey::F10, M::SHIFT), e, Some(Action::EditorMenu)),
             (Input::named(NamedKey::ContextMenu, M::empty()), e, Some(Action::EditorMenu)),
             (Input::named(NamedKey::F10, M::SHIFT), Focus::Results, Some(Action::TabMenu)),

@@ -80,7 +80,7 @@ use crate::cancel::{Run, Runs, SendCancel};
 use crate::delivery::ResultWriter;
 use crate::driver::{self, Driver, Shell, Tally};
 use crate::login::{self, LOGIN_TIMEOUT, Login, Refusal};
-use crate::session::{ConnectCtx, Route, SessionInfo, TxState, open_transport, route};
+use crate::session::{ConnectCtx, Route, SessionInfo, SessionLimits, TxState, open_transport, route};
 use crate::watch::{Watch, watch};
 
 /// `ER_ACCESS_DENIED_ERROR`.
@@ -100,6 +100,17 @@ const UNSUPPORTED_PS: i64 = 1295;
 
 /// The largest `net_write_timeout` the servers take, in seconds (a year).
 const NET_WRITE_TIMEOUT_MAX: u64 = 31_536_000;
+
+/// The `net_write_timeout` of a session whose results stay paused for `paused_timeout` at most
+/// (`None`: for good), in seconds: a minute more, so the engine ends a paused result, not the
+/// server.
+fn write_timeout(paused_timeout: Option<Duration>) -> u64 {
+    paused_timeout.map_or(NET_WRITE_TIMEOUT_MAX, |t| t.as_secs().saturating_add(60).min(NET_WRITE_TIMEOUT_MAX))
+}
+
+fn set_write_timeout(seconds: u64) -> String {
+    format!("SET SESSION net_write_timeout = {seconds}")
+}
 
 // ---------------------------------------------------------------------------------------------
 // The way to the server
@@ -457,6 +468,8 @@ pub struct MysqlSession {
     collation_names: HashMap<String, TextRules>,
     /// The names the session's temporary tables may have, from the statements it ran.
     temporary: Arc<Temporaries>,
+    /// The `net_write_timeout` the server was last asked for, in seconds ([`write_timeout`]).
+    write_timeout: u64,
 }
 
 /// The way to the server and how to log in: each login attempt's, a loopback port piped to the
@@ -557,7 +570,7 @@ pub(crate) async fn connect(ctx: &ConnectCtx, conn: &Connection, progress: &mut 
     let mut login = MyLogin { conn: conn.clone(), route, host, port, user: user.clone(), tls: conn.tls() != TlsMode::Off };
     let ((c, ep), password) = login::log_in(ctx, conn, &user, &mut login, &mut *progress).await?;
     let mut s = MysqlSession::start(c, ep, login, password);
-    s.load_info(ctx.paused_timeout).await;
+    s.load_info(ctx.limits.paused_timeout).await;
     progress(Stage::Login);
     Ok(s)
 }
@@ -583,6 +596,7 @@ impl MysqlSession {
             collations: Arc::default(),
             collation_names: HashMap::new(),
             temporary: Arc::default(),
+            write_timeout: 0,
         }
     }
 
@@ -595,8 +609,8 @@ impl MysqlSession {
     /// The session's is set beyond the time the engine keeps a result paused; a server that
     /// refuses keeps its own.
     async fn load_info(&mut self, paused_timeout: Option<Duration>) {
-        let wait = paused_timeout.map_or(NET_WRITE_TIMEOUT_MAX, |t| (t.as_secs() + 60).min(NET_WRITE_TIMEOUT_MAX));
-        let _ = self.conn.query_drop(format!("SET SESSION net_write_timeout = {wait}")).await;
+        self.write_timeout = write_timeout(paused_timeout);
+        let _ = self.conn.query_drop(set_write_timeout(self.write_timeout)).await;
         if let Ok(Some(row)) = self.conn.query_first::<mysql_async::Row, _>("SELECT DATABASE(), VERSION()").await {
             self.database = text_of(row.as_ref(0));
             if let Some(v) = text_of(row.as_ref(1)) {
@@ -826,6 +840,21 @@ impl Driver for MysqlSession {
 
     fn read_only_tx(&self) -> Option<(&'static str, &'static str)> {
         Some(("START TRANSACTION READ ONLY", "ROLLBACK"))
+    }
+
+    /// Sends the `net_write_timeout` that outlasts a paused result, only when it is another one
+    /// than before: a run costs no second round trip. A server that refuses it is not asked
+    /// again for the same one; after a cancel or a lost connection the next run asks again.
+    async fn set_limits(&mut self, limits: SessionLimits) {
+        let wait = write_timeout(limits.paused_timeout);
+        if wait == self.write_timeout {
+            return;
+        }
+        let answer = driver::quiet(self, &set_write_timeout(wait)).await;
+        // An error with a code is the server's refusal; any other means it may not have answered.
+        if answer.is_ok() || answer.is_err_and(|e| e.code.is_some()) {
+            self.write_timeout = wait;
+        }
     }
 
     /// MySQL's and MariaDB's names for the statement time differ; each ignores the other's.

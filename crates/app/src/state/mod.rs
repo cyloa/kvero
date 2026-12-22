@@ -56,6 +56,7 @@ mod draw;
 mod export;
 mod files;
 mod focus;
+mod key_sheet;
 mod keys;
 pub mod mcp;
 mod menu;
@@ -73,6 +74,7 @@ mod results;
 mod schema;
 mod scripts;
 pub use scripts::OUTPUT_LINES as SCRIPT_OUTPUT_LINES;
+mod settings;
 mod sidebar;
 mod starters;
 mod store_page;
@@ -124,6 +126,8 @@ pub struct Options {
     /// `~/.ssh/config`, for its host aliases.
     pub ssh_config: Option<std::path::PathBuf>,
     pub settings: Settings,
+    /// `settings.toml`, which `settings` were read from and the settings form writes.
+    pub settings_file: PathBuf,
     /// Shared with the engine.
     pub secrets: Arc<Secrets>,
     pub theme: Theme,
@@ -175,6 +179,11 @@ pub struct AppState {
     theme: Theme,
     scale: f32,
     settings: Settings,
+    /// `settings.toml`.
+    settings_file: PathBuf,
+    /// The SSH keepalive and whether the process may dump core, as Kvero started with them: it
+    /// goes by those until it starts again.
+    started_with: (u64, bool),
     font_step: f32,
     link: Box<dyn EngineLink>,
     conns: Connections,
@@ -300,7 +309,9 @@ impl AppState {
             text,
             theme: opts.theme,
             scale: 1.0,
+            started_with: (opts.settings.keepalive_secs, opts.settings.crash_dumps),
             settings: opts.settings,
+            settings_file: opts.settings_file,
             font_step: 0.0,
             link,
             conns,
@@ -716,6 +727,8 @@ impl AppState {
         }
         match a {
             Action::Commands => self.open_commands(host),
+            Action::Keys => self.open_key_sheet(host),
+            Action::Settings => self.open_settings(host, now),
             Action::Switcher => self.open_switcher(host, now),
             Action::RunCurrent => self.run(host, false, now),
             Action::RunAll => self.run(host, true, now),

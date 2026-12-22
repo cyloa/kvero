@@ -15,6 +15,7 @@ use kvero_ssh::{SshEnv, SshManager, SshOptions};
 use super::*;
 use crate::prompt::{HubPrompter, PromptHub};
 use crate::secret_queue::SecretQueue;
+use crate::session::SessionLimits;
 
 /// A script `name` that runs `sh -c code` with `args` after it (`$0`, `$1`, …).
 fn script(name: &str, code: &str, args: &[&Path]) -> Script {
@@ -371,8 +372,7 @@ pub(crate) fn asking(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> 
         secrets,
         prompts,
         purpose: ConnectFor::Tab,
-        paused_timeout: None,
-        memory_budget: 1 << 20,
+        limits: SessionLimits { paused_timeout: None, memory_budget: 1 << 20 },
         entra: crate::entra::Entra {
             tokens: Arc::default(),
             cli: crate::entra::AzCli::new(Some(&crate::runtime::no_azure_cli(dir)), dir.join("state").join("azure-cli"), trust),

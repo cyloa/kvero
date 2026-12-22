@@ -6,7 +6,7 @@ use std::time::Instant;
 use kvero_ui::widgets::{Host, Input, Ui};
 use kvero_ui::window::MouseButton;
 
-use crate::activity::ActivityBar;
+use crate::activity::{ActivityBar, Button};
 use crate::keymap::Focus;
 use crate::sidebar::{SideTip, View};
 
@@ -87,13 +87,13 @@ impl AppState {
         }
     }
 
-    /// A click on the activity bar's button of `view`: another view shows, the one that shows
-    /// folds the sidebar away or brings it back.
-    pub(super) fn activity_click(&mut self, host: &mut dyn Host, view: View, now: Instant) {
-        if view == self.sidebar.view() {
-            self.toggle_sidebar(host, now);
-        } else {
-            self.show_view(host, view, false);
+    /// A click on the activity bar's `button`: another view shows, the one that shows folds the
+    /// sidebar away or brings it back, and one at the bar's foot does what its key does.
+    pub(super) fn activity_click(&mut self, host: &mut dyn Host, button: Button, now: Instant) {
+        match button {
+            Button::View(view) if view == self.sidebar.view() => self.toggle_sidebar(host, now),
+            Button::View(view) => self.show_view(host, view, false),
+            Button::Does(action) => self.act(host, action, now),
         }
     }
 }

@@ -6,7 +6,8 @@
 //!
 //! The lines are in [`lines`], each with what it does ([`Do`]). A new [`Action`] cannot be left
 //! out: [`AppState::why_not_action`] names every one, and a test presses every key there is and
-//! looks for the line of what it does.
+//! looks for the line of what it does. The overview of the keys (`state::key_sheet`) is made of
+//! the same lines.
 //!
 //! Nothing here runs a write by a way of its own: Run is the editor's, and Commit and Roll back
 //! run as the user's own statements do, with the same question on a protected connection.
@@ -76,14 +77,27 @@ enum Do {
 }
 
 /// A line of the palette.
-struct Line {
-    group: &'static str,
+pub(super) struct Line {
+    pub(super) group: &'static str,
     /// What it does, in plain words.
-    text: String,
-    key: String,
+    pub(super) text: String,
+    pub(super) key: String,
     /// Other words people use for it, which find it and do not show.
-    also: &'static str,
+    pub(super) also: &'static str,
     does: Do,
+}
+
+impl Line {
+    /// Whether what stands at its right is a key or a gesture: a line may have none, or name
+    /// the file it is about.
+    pub(super) fn has_key(&self) -> bool {
+        !self.key.is_empty() && !matches!(self.does, Do::TellFile(..))
+    }
+
+    /// Whether it inserts a starter query.
+    pub(super) fn is_starter(&self) -> bool {
+        matches!(self.does, Do::Starter(_))
+    }
 }
 
 /// The palette while it is open: its lines, and the tables typing finds after them.
@@ -97,10 +111,10 @@ pub struct CommandList {
 
 const CANCEL: &str = "Cancel the query";
 const TAB_BY_NUMBER: &str = "Go to tab 1 to 8";
-const THIS_LIST: &str = "Every action and its key: this list";
+pub(super) const THIS_LIST: &str = "Every action and its key: this list";
 
 const RUN: &str = "Run";
-const EDITOR: &str = "Editor";
+pub(super) const EDITOR: &str = "Editor";
 const RESULTS: &str = "Results";
 const CHART: &str = "Chart";
 const TABS: &str = "Tabs and files";
@@ -109,26 +123,31 @@ const WINDOW: &str = "Window";
 const TABLES: &str = "Tables and views";
 const PAGE: &str = "Query Store page";
 
+/// The keys of a Query Store page.
+pub(super) fn page_lines() -> Vec<Line> {
+    let line = |text: &str, key: &str, also: &'static str, does: Do| Line { group: PAGE, text: text.to_string(), key: key.to_string(), also, does };
+    let pick = Do::Tell("Press Space on the chart, then Shift+Right or Shift+Left for more hours");
+    vec![
+        line("Choose the measure…", "Alt+M", "cpu duration reads executions metric", Do::OnPage),
+        line("Sort the list…", "Alt+S", "order", Do::OnPage),
+        line("Show the query's history", "Alt+1", "tab over time", Do::OnPage),
+        line("Show its plans", "Alt+2", "tab execution force", Do::OnPage),
+        line("Show its waits", "Alt+3", "tab locks blocking", Do::OnPage),
+        line("Show who runs it", "Alt+4", "tab sessions procedures watch", Do::OnPage),
+        line("Show its text", "Alt+5", "tab sql statement", Do::OnPage),
+        line("Pick hours on the chart", "Space", "select range", pick),
+    ]
+}
+
 /// Every line in the order it is read with nothing typed: the groups, and in each the most used
 /// first. On a Query Store page its own keys come before the others.
-fn lines(s: &AppState) -> Vec<Line> {
+pub(super) fn lines(s: &AppState) -> Vec<Line> {
     use Do::{Act, Item, Press, Tell, TellOf};
     let t = s.tabs.active();
-    let mut out: Vec<Line> = Vec::new();
+    let mut out: Vec<Line> = if t.page().is_some() { page_lines() } else { Vec::new() };
     let mut line = |group: &'static str, text: &str, key: &str, also: &'static str, does: Do| {
         out.push(Line { group, text: text.to_string(), key: key.to_string(), also, does });
     };
-
-    if t.page().is_some() {
-        line(PAGE, "Choose the measure…", "Alt+M", "cpu duration reads executions metric", Do::OnPage);
-        line(PAGE, "Sort the list…", "Alt+S", "order", Do::OnPage);
-        line(PAGE, "Show the query's history", "Alt+1", "tab over time", Do::OnPage);
-        line(PAGE, "Show its plans", "Alt+2", "tab execution force", Do::OnPage);
-        line(PAGE, "Show its waits", "Alt+3", "tab locks blocking", Do::OnPage);
-        line(PAGE, "Show who runs it", "Alt+4", "tab sessions procedures watch", Do::OnPage);
-        line(PAGE, "Show its text", "Alt+5", "tab sql statement", Do::OnPage);
-        line(PAGE, "Pick hours on the chart", "Space", "select range", Tell("Press Space on the chart, then Shift+Right or Shift+Left for more hours"));
-    }
 
     // What a blank line ends in KQL is a query, as the empty editor calls it.
     let one = if t.engine().language() == Language::Sql { "statement" } else { "query" };
@@ -256,8 +275,9 @@ fn lines(s: &AppState) -> Vec<Line> {
     line(WINDOW, "Larger text", "Ctrl+=", "bigger increase zoom in font size", Act(Action::FontBigger));
     line(WINDOW, "Smaller text", "Ctrl+-", "decrease zoom out font size", Act(Action::FontSmaller));
     line(WINDOW, "Text size as it was", "Ctrl+0", "reset default zoom font", Act(Action::FontReset));
-    line(WINDOW, "Settings", "settings.toml", "preferences options configuration font memory limits", Do::TellFile("settings.toml", "read when Kvero starts"));
+    line(WINDOW, "Settings…", "Ctrl+,", "preferences options configuration font memory limits settings.toml", Act(Action::Settings));
     line(WINDOW, "Colors, dark or light", "colors.toml", "theme settings appearance colours mode", Do::TellFile("colors.toml", "read as it changes"));
+    line(WINDOW, "Keyboard shortcuts", "Shift+F1", "help keys keybindings bindings hotkeys overview cheat sheet", Act(Action::Keys));
     line(WINDOW, THIS_LIST, "F1", "help commands shortcuts keyboard palette", Tell("Type what an action does, or its key; F1 closes the list"));
     out
 }
@@ -402,7 +422,7 @@ fn local_time(s: &AppState) -> MenuCmd {
 const NOT_ON_PAGE: &str = "Not on a Query Store page";
 const MCP: &str = "Not in an MCP client's tab";
 const RUNNING: &str = "A query is running";
-const SWITCHED_OFF: &str = "Switched off in settings.toml";
+const SWITCHED_OFF: &str = "Switched off in the settings";
 const NO_RANGE: &str = "This tab has no time range";
 
 impl CommandList {
@@ -543,6 +563,8 @@ impl AppState {
             Action::QueryStore => (t.page().is_none() && (local || t.engine() != Engine::Mssql)).then_some("Only SQL Server keeps one"),
             Action::ShowView(v) => (!self.views().contains(&v)).then_some(SWITCHED_OFF),
             Action::Commands
+            | Action::Keys
+            | Action::Settings
             | Action::Switcher
             | Action::Escape
             | Action::NewTab

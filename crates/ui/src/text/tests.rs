@@ -383,6 +383,23 @@ fn carets_and_hits_map_to_bytes() {
     assert!((tabbed.width() - 5.0 * space).abs() < 0.5);
 }
 
+/// Other fonts while the window is open: the sizes stay, runs shaped before are told to be
+/// invalid, and fonts that cannot be read change nothing.
+#[test]
+fn other_fonts_keep_the_sizes() {
+    let Some(mut t) = text() else { return };
+    t.set_sizes([20.0, 15.0, 12.0]);
+    let (g, sizes, sans) = (t.generation(), [Face::Sans, Face::Mono].map(|f| t.px_of(f)), t.family(Face::Sans).to_string());
+    assert!(!t.set_fonts(&UiFonts::default()), "no file to read");
+    assert_eq!((t.generation(), t.family(Face::Sans)), (g, sans.as_str()));
+    let fonts = kvero_platform::fonts::ui_fonts();
+    // The monospace face for both, which is another family than the sans one.
+    assert!(t.set_fonts(&UiFonts { sans: fonts.mono.clone(), sans_bold: fonts.mono_bold.clone(), ..fonts }));
+    assert!(t.generation() > g);
+    assert_eq!([Face::Sans, Face::Mono].map(|f| t.px_of(f)), sizes);
+    assert_eq!(t.family(Face::Sans), t.family(Face::Mono));
+}
+
 /// A new size invalidates runs and gives taller lines.
 #[test]
 fn size_changes_bump_the_generation() {

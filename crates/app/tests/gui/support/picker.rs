@@ -9,6 +9,7 @@ use std::rc::Rc;
 use kvero::connections::{ConnForm, FormButton, ScriptButton, ScriptForm, SshButton, SshForm};
 use kvero::export::{ExportButton, ExportForm};
 use kvero::files::{PathButton, PathPrompt};
+use kvero::settings_form::{SettingsButton, SettingsForm};
 use kvero::state::FilePicker;
 use kvero_platform::picker::{Answer, Request};
 use kvero_ui::canvas::Rect;
@@ -126,4 +127,5 @@ browses! {
     ConnForm: FormButton::Browse,
     SshForm: SshButton::Browse,
     ScriptForm: ScriptButton::Browse,
+    SettingsForm: SettingsButton::Browse,
 }

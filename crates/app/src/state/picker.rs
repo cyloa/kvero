@@ -59,6 +59,8 @@ enum PickFor {
     Key,
     /// The script's program.
     Program,
+    /// The settings' Azure CLI.
+    AzureCli,
 }
 
 impl PickFor {
@@ -70,6 +72,7 @@ impl PickFor {
             Modal::Conn(f) => f.file_field().map(PickFor::Conn),
             Modal::Ssh(_) => Some(PickFor::Key),
             Modal::Script(_) => Some(PickFor::Program),
+            Modal::Settings(_) => Some(PickFor::AzureCli),
             _ => None,
         }
     }
@@ -84,6 +87,7 @@ impl Modal {
             Modal::Conn(f) => f.offer_browse(),
             Modal::Ssh(f) => f.offer_browse(),
             Modal::Script(f) => f.offer_browse(),
+            Modal::Settings(f) => f.offer_browse(),
             _ => {}
         }
     }
@@ -96,6 +100,7 @@ impl Modal {
             Modal::Conn(f) => f.say_at_file(text, error),
             Modal::Ssh(f) => f.say_at_key(text, error),
             Modal::Script(f) => f.say_at_program(text, error),
+            Modal::Settings(f) => f.say_at_cli(text, error),
             _ => {}
         }
     }
@@ -137,6 +142,7 @@ impl AppState {
             // The keys lie beside `~/.ssh/config`.
             Some(Modal::Ssh(f)) => Some(f.key_request(self.conns.ssh_config.as_deref().and_then(|c| c.parent()).unwrap_or(&folder))),
             Some(Modal::Script(f)) => Some(f.program_request(&folder)),
+            Some(Modal::Settings(f)) => Some(f.cli_request(&folder)),
             _ => None,
         };
         let Some(request) = request else { return };
@@ -199,6 +205,7 @@ impl AppState {
                     Modal::Conn(f) => f.choose_file(host, &text),
                     Modal::Ssh(f) => f.choose_key(host, &text),
                     Modal::Script(f) => f.choose_program(host, &text),
+                    Modal::Settings(f) => f.choose_cli(host, &text),
                     _ => {}
                 }
                 if p.field != PickFor::Key {

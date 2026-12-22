@@ -29,7 +29,7 @@
 //! [`Host`] is what a widget may ask of the window: the input method and the clipboard. The
 //! window's [`Context`] is one; [`MemoryHost`] is another for tests, which records what was asked.
 //!
-//! The panels over the whole window (palette, form dialog, and the application's own, such as
+//! The panels over the whole window (palette, key sheet, form dialog, and the application's own, such as
 //! its request card) are [`Overlay`]s, so the application stacks them and focuses, draws and
 //! animates each alike. The modal ones are drawn in one [`frame`], and their controls are a
 //! [`form::Form`]: the fields, the button row of [`buttons`], the Tab order and the default
@@ -55,6 +55,7 @@ pub mod form;
 pub mod form_dialog;
 pub mod frame;
 pub mod grid;
+pub mod key_sheet;
 pub mod list;
 pub mod menu;
 pub mod overlay;

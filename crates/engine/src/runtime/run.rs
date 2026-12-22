@@ -313,6 +313,7 @@ impl Core {
                     // Each block sets its own range ([`statements_of`]); a run without one sends
                     // none, whatever the session's last run sent.
                     s.set_timespan(None);
+                    s.set_limits(self.session_limits()).await;
                     // A grid asks the schema for its columns' orders and type names; `--exec` only writes rows.
                     let schema = (!matches!(plan.kind, Kind::User { delivery: Delivery::Stream })).then(|| self.clone());
                     let mut sink = GridSink::new(tab.clone(), plan.run, ticket.clone(), self.limits(tab, &plan.kind), schema);

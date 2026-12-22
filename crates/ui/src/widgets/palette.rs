@@ -280,6 +280,14 @@ fn draw_title(c: &mut Canvas, ui: &mut Ui, r: Rect, title: &str) {
     ui.text.draw(c, (x, ui.text_y(line, Face::Caps)), title, Face::Caps, ui.theme.fg_faint, r.right() - x);
 }
 
+/// The characters of `text` that `words` found by the starts of its words, in their order.
+pub(super) fn word_marks(words: &mut [(&str, Matcher)], text: &str) -> Vec<usize> {
+    let mut marks: Vec<usize> = words.iter_mut().filter(|(_, m)| m.by_starts(text)).filter_map(|(_, m)| m.indices(text)).flat_map(|(_, at)| at).collect();
+    marks.sort_unstable();
+    marks.dedup();
+    marks
+}
+
 /// The heading over the query ([`Palette::set_heading`]).
 struct Heading {
     title: String,
@@ -620,14 +628,7 @@ impl Palette {
             found.extend(score.map(|s| (i, s)));
         }
         found.sort_by(|a, b| self.items[a.0].dim.cmp(&self.items[b.0].dim).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
-        let marks = |words: &mut [(&str, Matcher)], text: &str| {
-            let mut marks: Vec<usize> =
-                words.iter_mut().filter(|(_, m)| m.by_starts(text)).filter_map(|(_, m)| m.indices(text)).flat_map(|(_, at)| at).collect();
-            marks.sort_unstable();
-            marks.dedup();
-            marks
-        };
-        let mut ranked: Vec<(usize, Vec<usize>)> = found.into_iter().take(MAX_RESULTS).map(|(i, _)| (i, marks(&mut words, &self.items[i].text))).collect();
+        let mut ranked: Vec<(usize, Vec<usize>)> = found.into_iter().take(MAX_RESULTS).map(|(i, _)| (i, word_marks(&mut words, &self.items[i].text))).collect();
         // "order lines" is "order_lines" too.
         let mut name = Matcher::new(&q.split_whitespace().collect::<String>());
         let mut names: Vec<(usize, i32)> =

@@ -1,10 +1,12 @@
 //! The activity bar (PLAN-AZURE-VIEW section 3): its views switch the sidebar's upper zone, a
-//! click on the view that shows folds the sidebar away, its keys, its tooltip, the session, and
-//! the setting that hides the Azure view.
+//! click on the view that shows folds the sidebar away, its keys, its tooltip, the session, the
+//! setting that hides the Azure view, and the two buttons at its foot.
 
 use super::*;
+use kvero::settings_form::SettingsForm;
 use kvero::sidebar::View;
 use kvero_ui::canvas::Rect;
+use kvero_ui::widgets::key_sheet::KeySheet;
 
 /// The middle of the activity bar's button `i`, top down.
 fn button(r: &Rig, i: i32) -> (i32, i32) {
@@ -78,6 +80,33 @@ fn a_button_says_its_view_and_key() {
     assert_eq!(r.rest_on(x, y).as_deref(), Some("Azure (Ctrl+Shift+M)"));
     let (x, y) = button(&r, 0);
     assert_eq!(r.rest_on(x, y).as_deref(), Some("Connections (Ctrl+Shift+B)"));
+}
+
+/// At its foot are the keys and the settings, apart from the views: a click opens each, and
+/// resting on one names it and its key. A window too short for them has only the views.
+#[test]
+fn the_keys_and_the_settings_are_at_its_foot() {
+    let Some(mut r) = Rig::builder().scripted() else { return };
+    let a = r.layout().activity;
+    let foot = |up: i32| (a.x + a.w / 2, a.bottom() - a.w * up + a.w / 2);
+    let ((kx, ky), (sx, sy)) = (foot(2), foot(1));
+    assert_eq!(r.rest_on(kx, ky).as_deref(), Some("Keyboard shortcuts (Shift+F1)"));
+    assert_eq!(r.rest_on(sx, sy).as_deref(), Some("Settings (Ctrl+,)"));
+    r.click(kx, ky, MouseButton::Left);
+    assert!(r.top::<KeySheet>().is_some());
+    r.key(NamedKey::Escape, NONE);
+    r.click(sx, sy, MouseButton::Left);
+    assert!(r.top::<SettingsForm>().is_some());
+    r.key(NamedKey::Escape, NONE);
+    assert!(r.no_modal() && r.layout().sidebar.w > 0, "neither folds the sidebar");
+    // Between the views and the foot is nothing.
+    let (x, y) = foot(4);
+    assert_eq!(r.rest_on(x, y), None);
+    r.resize(900, 150);
+    let a = r.layout().activity;
+    assert!(a.h < 4 * a.w, "{a:?}");
+    r.click(a.x + a.w / 2, a.bottom() - a.w / 2, MouseButton::Left);
+    assert!(r.no_modal());
 }
 
 /// The view that shows and a folded sidebar come back with the session.

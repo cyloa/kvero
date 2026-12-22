@@ -447,7 +447,8 @@ fn error_while_rows_stream(o: Other) {
 
 /// The server gives up writing to a client that does not read after `net_write_timeout`; the
 /// session's is set beyond the paused timeout, so a result paused longer than the server's
-/// default goes on. The default is made 5 s here so the test need not wait over a minute.
+/// default goes on. The default is made 5 s here so the test need not wait over a minute. A
+/// session that is open takes a changed paused timeout from its next run.
 fn pause_outlasts_net_write_timeout(o: Other) {
     let rig = Rig::start_with(&[], &[o]);
     let t = Target::mysql(&rig, o);
@@ -465,6 +466,29 @@ fn pause_outlasts_net_write_timeout(o: Other) {
     assert!(all.summary.error.is_none() && !all.summary.cancelled, "{:?}", all.summary);
     assert_eq!(all.sets[0].rows(), 500_000);
     assert_eq!(all.sets[0].state(), ResultState::Complete);
+
+    // The open session follows the setting from its next run, inside a transaction too, and is
+    // left alone while the setting stays as it is.
+    let set_minutes = |h: &Harness, minutes: u64| {
+        let settings = kvero_core::config::Settings { paused_timeout_minutes: minutes, ..h.default_settings() };
+        h.send(Command::SetConfig { connections: vec![rig.other_connection("my1", o)], ssh: vec![], scripts: vec![], settings, script_scopes: vec![] });
+    };
+    let now = |h: &mut Harness| {
+        let r = h.run(1, "SELECT CONNECTION_ID(), @@SESSION.net_write_timeout", false);
+        assert!(r.summary.error.is_none(), "{:?}", r.summary.error);
+        (r.text(0, 0, 0), r.text(0, 0, 1))
+    };
+    let (session, _) = now(&mut h);
+    assert!(h.run(1, "START TRANSACTION", false).summary.error.is_none());
+    set_minutes(&h, 30);
+    assert_eq!(now(&mut h), (session.clone(), "1860".into()));
+    assert_eq!(last_tx(&h, 1), TxState::Open);
+    assert!(h.run(1, "ROLLBACK; SET SESSION net_write_timeout = 700", false).summary.error.is_none());
+    assert_eq!(now(&mut h), (session.clone(), "700".into()), "the user's own value stays");
+    set_minutes(&h, 0);
+    assert_eq!(now(&mut h), (session.clone(), "31536000".into()), "paused for good");
+    set_minutes(&h, 10);
+    assert_eq!(now(&mut h), (session, "660".into()));
 }
 
 /// The last transaction state the engine told for `tab`, among the events seen.

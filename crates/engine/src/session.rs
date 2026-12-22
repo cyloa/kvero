@@ -94,6 +94,20 @@ pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 pub(crate) type Transport = Box<dyn Stream>;
 
+/// The limits of the settings that a session has to know itself. The settings can change while
+/// it is open, so every job that runs a query of the user's hands it the current ones first
+/// ([`DriverSession::set_limits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionLimits {
+    /// How long the engine keeps a result paused (`None`: for good), for servers that would end
+    /// a connection blocked that long themselves (MySQL's `net_write_timeout`).
+    pub paused_timeout: Option<Duration>,
+    /// The memory a result may take (the setting `memory_budget_mb`), for drivers that read an
+    /// answer whole before its rows (Azure Monitor Logs): what it leaves is the most the answer
+    /// may inflate to once decompressed.
+    pub memory_budget: u64,
+}
+
 /// Everything a driver needs to connect.
 #[derive(Clone)]
 pub(crate) struct ConnectCtx {
@@ -103,13 +117,9 @@ pub(crate) struct ConnectCtx {
     pub prompts: Arc<PromptHub>,
     /// What the connect is for: a tab, an MCP tab or a connection test.
     pub purpose: ConnectFor,
-    /// How long the engine keeps a result paused (`None`: for good), for servers that would end
-    /// a connection blocked that long themselves (MySQL's `net_write_timeout`).
-    pub paused_timeout: Option<Duration>,
-    /// The memory a result may take (the setting `memory_budget_mb`), for drivers that read an
-    /// answer whole before its rows (Azure Monitor Logs): what it leaves is the most the answer
-    /// may inflate to once decompressed.
-    pub memory_budget: u64,
+    /// The limits the session starts with; a later run hands it the current ones
+    /// ([`DriverSession::set_limits`]).
+    pub limits: SessionLimits,
     /// How Entra ID logins get their tokens: the tokens kept for the engine's connections, and
     /// the Azure CLI that gives new ones (the setting `[azure] cli`).
     pub entra: crate::entra::Entra,
@@ -408,6 +418,11 @@ impl DriverSession {
     /// (see [`Driver::set_timespan`]).
     pub fn set_timespan(&mut self, timespan: Option<AbsoluteRange>) {
         dispatch!(self, s => s.set_timespan(timespan))
+    }
+
+    /// The limits the session's next runs keep to (see [`Driver::set_limits`]).
+    pub async fn set_limits(&mut self, limits: SessionLimits) {
+        dispatch!(self, s => s.set_limits(limits).await)
     }
 
     /// Whether a batch's answer says only at its end whether it is complete, and costs nothing

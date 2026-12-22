@@ -6,15 +6,49 @@
 //! shows folds the sidebar away, and another click brings it back. With one view only, the bar
 //! is not drawn at all.
 //!
+//! At its foot, apart from the views, are two buttons for the window as a whole: every key at a
+//! glance, and the settings. A bar too short for them under the views leaves them out.
+//!
 //! The bar takes no keyboard focus: its views have keys of their own (Ctrl+Shift+B,
-//! Ctrl+Shift+M), as does folding (Ctrl+B).
+//! Ctrl+Shift+M), as do folding (Ctrl+B) and the two at the foot (Shift+F1, Ctrl+,).
 
 use kvero_ui::canvas::{Canvas, Rect};
 use kvero_ui::icons::{self, Icon};
 use kvero_ui::metrics::{ACCENT_LINE, ACTIVITY_ICON, ACTIVITY_WIDTH, ROW_RADIUS};
 use kvero_ui::widgets::Ui;
 
+use crate::keymap::Action;
 use crate::sidebar::View;
+
+/// The buttons at the bar's foot, top down: each does what its key does.
+const FOOT: [Button; 2] = [Button::Does(Action::Keys), Button::Does(Action::Settings)];
+
+/// What a button of the bar is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    View(View),
+    /// It does what the action's key does.
+    Does(Action),
+}
+
+impl Button {
+    fn icon(self) -> Icon {
+        match self {
+            Button::View(v) => v.icon(),
+            Button::Does(Action::Keys) => Icon::Keyboard,
+            Button::Does(_) => Icon::Gear,
+        }
+    }
+
+    /// Its name and its key, as its tooltip says them.
+    fn tip(self) -> String {
+        match self {
+            Button::View(v) => format!("{} ({})", v.label(), v.shortcut()),
+            Button::Does(Action::Keys) => "Keyboard shortcuts (Shift+F1)".into(),
+            Button::Does(_) => "Settings (Ctrl+,)".into(),
+        }
+    }
+}
 
 impl View {
     /// The view's icon in the bar.
@@ -34,12 +68,11 @@ impl View {
     }
 }
 
-/// The bar as the last frame drew it: where each view's button is, and which the pointer is
-/// over.
+/// The bar as the last frame drew it: where each button is, and which the pointer is over.
 #[derive(Clone, Debug, Default)]
 pub struct ActivityBar {
-    buttons: Vec<(View, Rect)>,
-    hover: Option<View>,
+    buttons: Vec<(Button, Rect)>,
+    hover: Option<Button>,
 }
 
 impl ActivityBar {
@@ -66,26 +99,35 @@ impl ActivityBar {
         // The line between the bar and the sidebar, as between two panes.
         c.fill(Rect::new(r.right() - 1, r.y, 1, r.h), t.line);
         let side = ui.px(ACTIVITY_WIDTH).min(r.w);
-        for (i, &v) in views.iter().enumerate() {
-            let b = Rect::new(r.x, r.y + i as i32 * side, side, side);
-            let active = v == shown && !folded;
-            if self.hover == Some(v) {
+        let at = |y: i32| Rect::new(r.x, y, side, side);
+        let views_end = r.y + views.len() as i32 * side;
+        let foot = r.bottom() - FOOT.len() as i32 * side;
+        let top = views.iter().enumerate().map(|(i, &v)| (Button::View(v), at(r.y + i as i32 * side)));
+        let bottom = FOOT.into_iter().enumerate().filter(|_| foot >= views_end).map(|(i, b)| (b, at(foot + i as i32 * side)));
+        for (what, b) in top.chain(bottom) {
+            let active = what == Button::View(shown) && !folded;
+            if self.hover == Some(what) {
                 let inset = ui.px(4.0);
                 c.round_rect(b.inset(inset, inset), ROW_RADIUS * ui.scale, t.hover);
             }
             if active {
                 c.fill(Rect::new(b.x, b.y, ui.px(ACCENT_LINE), b.h), t.accent);
             }
-            let ink = if active || self.hover == Some(v) { t.fg } else { t.fg_faint };
-            icons::draw_sized(c, ui, v.icon(), b, ACTIVITY_ICON, ink);
-            self.buttons.push((v, b));
+            let ink = if active || self.hover == Some(what) { t.fg } else { t.fg_faint };
+            icons::draw_sized(c, ui, what.icon(), b, ACTIVITY_ICON, ink);
+            self.buttons.push((what, b));
         }
         c.set_clip(was);
     }
 
-    /// The view whose button is at (x, y), as last drawn.
-    pub fn hit(&self, x: f64, y: f64) -> Option<View> {
-        self.buttons.iter().find(|(_, b)| b.contains(x, y)).map(|(v, _)| *v)
+    /// The button at (x, y), as last drawn.
+    pub fn hit(&self, x: f64, y: f64) -> Option<Button> {
+        self.buttons.iter().find(|(_, r)| r.contains(x, y)).map(|(b, _)| *b)
+    }
+
+    /// Where `button` was last drawn, for tests.
+    pub fn rect(&self, button: Button) -> Option<Rect> {
+        self.buttons.iter().find(|(b, _)| *b == button).map(|(_, r)| *r)
     }
 
     /// The pointer moved to (x, y): the button under it lights. Whether that changed.
@@ -94,8 +136,8 @@ impl ActivityBar {
         std::mem::replace(&mut self.hover, h) != h
     }
 
-    /// What the button at (x, y) shows once the pointer rests on it: the view's name and key.
+    /// What the button at (x, y) shows once the pointer rests on it: its name and key.
     pub fn tip(&self, x: f64, y: f64) -> Option<String> {
-        self.hit(x, y).map(|v| format!("{} ({})", v.label(), v.shortcut()))
+        self.hit(x, y).map(Button::tip)
     }
 }

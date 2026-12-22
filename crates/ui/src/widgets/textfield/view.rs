@@ -242,15 +242,40 @@ impl TextField {
 
     /// Lays the field out in `frame` (its box), with the text in `area` and drawn within `clip`,
     /// whose right edge the scrollbar lies along.
-    pub(crate) fn layout(&mut self, ui: &Ui, frame: Rect, clip: Rect, area: Rect, line_h: i32) {
+    pub(crate) fn layout(&mut self, ui: &mut Ui, frame: Rect, clip: Rect, area: Rect, line_h: i32) {
         self.scale = ui.scale;
         self.frame = frame;
         self.clip = clip;
-        self.line_h = line_h.max(1);
+        let line_h_was = std::mem::replace(&mut self.line_h, line_h.max(1));
+        let with = (ui.text.generation(), ui.text.space_width(self.face));
+        if let Some(was) = self.laid_with.replace(with).filter(|was| was.0 != with.0) {
+            self.follow_font(area, with.1 / was.1.max(1.0), line_h_was);
+        }
         // A smaller text or a larger view: the offsets come back within their limits.
         let content = self.content();
         self.scroll.layout(area, clip, content, ui.scale);
         self.scroll.set_glide(ui.glide);
+    }
+
+    /// After the font or its size changed: the offsets are pixels of the old one, so they are
+    /// scaled (`across` is how much wider the characters are now) and the view stays on the text
+    /// it showed. A caret that was in it is in it still, also where it no longer would fit; one
+    /// the user scrolled away from is left where it is.
+    fn follow_font(&mut self, area: Rect, across: f32, line_h_was: i32) {
+        let (x, y) = self.scroll.goal();
+        self.widest *= across;
+        let content = self.content();
+        self.scroll.set_geometry(area, self.clip, content, self.scale);
+        self.scroll.scroll_to((x as f64 * across as f64).round() as i64, y * self.line_h as i64 / line_h_was as i64);
+        self.reveal_pending |= self.caret_shown;
+    }
+
+    /// Whether the view shows a caret at `x` in its line, once a glide under way has ended.
+    fn shows_caret(&self, x: f32) -> bool {
+        let (gx, gy) = self.scroll.goal();
+        let (x, y, lh) = (x.round() as i64 - gx, self.cursor.line as i64 * self.line_h as i64 - gy, self.line_h as i64);
+        let area = self.area();
+        (0..=area.w as i64).contains(&x) && y + lh > 0 && y < area.h as i64
     }
 
     /// Draws the field into `r`: a box with the text, and the caret while it has the focus. The
@@ -377,8 +402,9 @@ impl TextField {
                 wavy(c, ui, x_at(x0), x_at(x1), y + ty + metrics.ascent + ui.px(UNDERLINE_DROP), color);
             }
         }
+        let x = self.caret_x(ui.text);
+        self.caret_shown = self.shows_caret(x);
         if self.focused {
-            let x = self.caret_x(ui.text);
             let r = self.caret_rect_at(x);
             c.fill(Rect::new(r.x, r.y + ty, caret_w, metrics.height), t.accent);
         }

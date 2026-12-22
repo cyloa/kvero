@@ -31,6 +31,7 @@ pub mod results;
 pub mod safety;
 pub mod schema;
 pub mod session;
+pub mod settings_form;
 pub mod sidebar;
 pub mod starters;
 pub mod state;

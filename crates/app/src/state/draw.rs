@@ -255,7 +255,7 @@ impl AppState {
                 segs.push(Segment::right("opens the row").key("Space").spare());
             }
             segs.push(Segment::right("the whole value").key("F3").spare());
-            segs.push(Segment::right("every key").key("F1").spare());
+            segs.push(Segment::right("every key").key("Shift+F1").spare().acts(StatusCmd::Keys));
         }
         let waiting = self.mcp.waiting();
         if waiting > 0 {
@@ -685,8 +685,8 @@ fn draw_keymap(c: &mut Canvas, ui: &mut Ui, editor: Rect, top: i32, title: &str,
     let text_x = x0 + key_col + ui.px(KEYMAP_GAP);
     ui.text.draw(c, (text_x, y), title, Face::Bold, t.fg, editor.right() - text_x);
     y += ui.line_h(Face::Bold) + ui.px(KEYMAP_TITLE_GAP);
-    // The last line leads to all the others.
-    let all: [(&[&str], &str); 1] = [(&["F1"], "every action and its key")];
+    // The last lines lead to all the others.
+    let all: [(&[&str], &str); 2] = [(&["Shift+F1"], "all keyboard shortcuts"), (&["F1"], "every action, found by typing what it does")];
     for (keys, what) in lines.iter().chain(of_server).chain(&all) {
         let r = Rect::new(x0, y, key_col, row_h - ui.px(KEYMAP_ROW_PAD));
         let w: i32 = keys.iter().map(|k| keycap_width(ui, k)).sum::<i32>() + ui.px(KEYMAP_KEY_GAP) * (keys.len() as i32 - 1);

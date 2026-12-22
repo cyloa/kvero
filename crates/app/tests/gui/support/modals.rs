@@ -8,11 +8,13 @@ use kvero::files::PathPrompt;
 use kvero::history::HistoryView;
 use kvero::pins::PinForm;
 use kvero::prompts::PromptDialog;
+use kvero::settings_form::SettingsForm;
 use kvero::state::mcp::RequestCard;
 use kvero::state::{Choice, CommandList, Confirm, LogsList, Modal, StoreList, TabFinder};
 use kvero::time_range::RangeForm;
 use kvero::upload::{UploadForm, UploadPick};
 use kvero_ui::widgets::form_dialog::FormDialog;
+use kvero_ui::widgets::key_sheet::KeySheet;
 use kvero_ui::widgets::palette::Palette;
 use kvero_ui::widgets::tabs::NameEdit;
 use kvero_ui::window::NamedKey;
@@ -143,6 +145,8 @@ modal_kinds! {
     StoreList: Modal::StoreList(x) => x,
     LogsList: Modal::LogsList(x) => x,
     CommandList: Modal::Commands(x) => x,
+    KeySheet: Modal::Keys(x) => x,
+    SettingsForm: Modal::Settings(x) => x,
     TargetFinder: Modal::FindTarget(x) => x,
 }
 
@@ -194,6 +198,12 @@ impl Buttons for RangeForm {
     }
 }
 
+impl Buttons for SettingsForm {
+    fn focused_button(&self) -> Option<&str> {
+        self.dialog().form.focused_button()
+    }
+}
+
 impl Buttons for UploadForm {
     fn focused_button(&self) -> Option<&str> {
         UploadForm::focused_button(self)
@@ -230,6 +240,8 @@ fn kind_name(m: &Modal) -> &'static str {
         Modal::StoreList(_) => "the list over a Query Store",
         Modal::LogsList(_) => "the connections to look for a query on",
         Modal::Commands(_) => "the palette of actions",
+        Modal::Keys(_) => "the sheet of the keys",
+        Modal::Settings(_) => "the settings",
         Modal::FindTarget(_) => "the list of Azure Monitor Logs targets",
     }
 }
