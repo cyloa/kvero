@@ -79,9 +79,30 @@ fn family_of_cell(cell: Cell<'_>) -> Family {
 /// and `date = text` has no operator. The column's own type where the result names it as a cast
 /// takes it back (`mood`, `_int4`, `bpchar(4)`, `numeric(10,2)`): an enum, an array or `inet`
 /// compares with nothing else, and `bpchar` ignores trailing spaces where `text` does not.
+///
+/// The server sends the name and the user runs the copy, on another server as a rule. So only a
+/// whole type name is taken over, never text that could end the cast and go on with SQL of its
+/// own; any other name (one in quotes or with its schema, `numeric(5,-1)`) takes the cast of its
+/// family.
 fn pg_type(c: &Column) -> Option<String> {
-    let plain = c.type_name.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '(' | ')' | ','));
-    (plain && c.type_name.starts_with(|ch: char| ch.is_ascii_lowercase() || ch == '_')).then(|| c.type_name.clone())
+    is_type_name(&c.type_name).then(|| c.type_name.clone())
+}
+
+/// Whether `t` is a plain name with at most a length, or a precision and a scale, after it:
+/// `_int4`, `timestamp(3)`, `numeric(10,2)`.
+fn is_type_name(t: &str) -> bool {
+    let (name, modifier) = match t.split_once('(') {
+        Some((name, rest)) => (name, Some(rest)),
+        None => (t, None),
+    };
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let numbers = |list: &str| match list.split_once(',') {
+        Some((precision, scale)) => number(precision) && number(scale.trim_start_matches(' ')),
+        None => number(list),
+    };
+    name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && modifier.is_none_or(|m| m.strip_suffix(')').is_some_and(numbers))
 }
 
 /// [`pg_type`] for a column whose type the result does not name, by the family it is written as.

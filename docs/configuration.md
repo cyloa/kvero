@@ -425,7 +425,9 @@ platforms.
 | Runtime (Local scratch DB, MCP control socket) | `$XDG_RUNTIME_DIR/kvero/` (fallback `~/.cache/kvero/run/`) | `%LOCALAPPDATA%\kvero\run\` |
 
 State files:
-- `history.db`: query history (retained for 180 days, up to 64 MB)
+- `history.db`: query history (retained for 180 days, up to 64 MB). Passwords, keys, and tokens in
+  a statement, its comments, and its error are replaced by `'***'`. Where Kvero cannot tell which
+  value is the password, it hides every string of the statement.
 - `session`: open tabs (SQL text, connection, cursor position, file path), last export settings, and
   the paths of the last 20 files opened or saved (the **Open** dialog lists the latest eight that
   are still there)

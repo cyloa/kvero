@@ -69,6 +69,9 @@ the field names, and Kvero stays usable while it is open.
 - In the export dialog and the connection forms, the file chosen goes into the field, and nothing
   happens until you press the form's own button. In a script's command, the program is replaced
   and the arguments stay.
+- Saving to a symbolic link replaces the file it leads to, and the link stays. A link that another
+  user made in a folder others can write to, such as `/tmp`, is refused: it could lead to any file
+  of yours.
 - Paths can always be typed, with `~` for the home folder. `Tab` completes what is typed, and goes
   on to the next control once there is nothing to complete.
 - **Open** lists the files opened or saved last until you type: `↓` and `Enter`, or a click, opens
@@ -220,7 +223,8 @@ A `DELETE` or `UPDATE` without a `WHERE` asks before it runs, on every connectio
 question names the table and says that every row of it goes or changes; where something else may
 limit the statement (a join, `USING`, `TOP`, `LIMIT`), it says only that there is no `WHERE`. In a
 batch, it gives the statement's number and marks its lines. A `WHERE` inside a subquery does not
-count, and a selection that leaves the `WHERE` out asks too.
+count, nor does one in a MySQL version comment (`/*!80000 WHERE … */`), which an older server skips.
+A selection that leaves the `WHERE` out asks too.
 
 On a connection with `env = "prod"`, everything but a plain read asks. The steps around a careful
 change do not, as they change nothing: `BEGIN` (`START TRANSACTION`, `BEGIN TRAN`), `SAVEPOINT`

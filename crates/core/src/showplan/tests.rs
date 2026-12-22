@@ -308,3 +308,83 @@ fn server_names_in_words() {
     assert_eq!(serial_reason("SomeNewReason"), "some new reason");
     assert_eq!(words("NoParallelDOPReason"), "No parallel DOP reason");
 }
+
+/// Warnings that a plan repeats are told once, where they first stand.
+#[test]
+fn a_repeated_warning_is_told_once() {
+    let p = plan(concat!(
+        r#"<ShowPlanXML><StmtSimple><QueryPlan><Warnings NoJoinPredicate="1" UnmatchedIndexes="true" SpatialGuess="0"/>"#,
+        r#"<RelOp PhysicalOp="Sort"><Warnings NoJoinPredicate="true"><SpillToTempDb SpillLevel="1"/><SpillOccurred/>"#,
+        r#"<SpillToTempDb SpillLevel="1"/></Warnings></RelOp></QueryPlan></StmtSimple></ShowPlanXML>"#
+    ));
+    let join = "No join predicate: every row is joined with every row";
+    assert_eq!(p.statements[0].warnings, [join, "A filtered index could not be used, as the statement has parameters"]);
+    assert_eq!(p.statements[0].steps[0].warnings, [join, "Spilled to tempdb, level 1", "Spilled to tempdb"]);
+}
+
+/// A closing tag ends the elements open inside its own; one that none is open for ends nothing.
+#[test]
+fn closing_tags_that_do_not_fit() {
+    let p = plan(concat!(
+        r#"<ShowPlanXML><StmtSimple StatementText="a"><QueryPlan></x></StmtCond><RelOp PhysicalOp="Sort"><Sort></RelOp></RelOp>"#,
+        r#"<RelOp PhysicalOp="Top"/></StmtSimple></QueryPlan><StmtSimple StatementText="b"/></ShowPlanXML>"#
+    ));
+    let steps: Vec<(u32, &str)> = p.statements[0].steps.iter().map(|s| (s.depth, s.physical.as_str())).collect();
+    assert_eq!((steps, p.statements.len()), (vec![(0, "Sort"), (0, "Top")], 2));
+}
+
+/// Text that only begins as a plan does takes time in proportion to its length, whatever goes
+/// on repeating in it: the window waits for a cell of up to 1 MB. Looking again through what was
+/// read, once for each part, most of these took seconds to minutes, and the nested ranges more
+/// memory than a machine has. The bound is generous for a slow machine and a debug build.
+#[test]
+fn a_text_like_a_plan_costs_its_length() {
+    const LEN: usize = 1 << 20;
+    // `part` as often as fits into `LEN`, `#` in it a number of its own each time.
+    let many = |part: &str, len: usize| {
+        let mut out = String::with_capacity(len + 64);
+        let mut n = 0;
+        while out.len() < len {
+            out.push_str(&part.replace('#', &n.to_string()));
+            n += 1;
+        }
+        out
+    };
+    let long = "x".repeat(LEN / 2);
+    let step = r#"<ShowPlanXML><StmtSimple><QueryPlan><RelOp PhysicalOp="Sort">"#;
+    let texts = [
+        ("entities without an end", format!(r#"<ShowPlanXML a="{}"/>"#, "&".repeat(LEN))),
+        ("attributes that say yes", format!(r#"{step}<Warnings {}/>"#, many(r#"a#="1" "#, LEN))),
+        ("warnings", format!("{step}<Warnings>{}", many(r#"<PlanAffectingConvert Expression="e#"/>"#, LEN))),
+        ("closing tags that none is open for", format!("<ShowPlanXML>{}{}", "<a>".repeat(LEN / 6), "</b>".repeat(LEN / 8))),
+        ("elements in one of a long name", format!("<ShowPlanXML><{long}>{}", "<b/>".repeat(LEN / 8))),
+        (
+            "keys of nested ranges",
+            format!(
+                "{step}<Sort><SeekPredicates>{}<RangeColumns>{}</RangeColumns><RangeExpressions>{}</RangeExpressions>{}",
+                "<Prefix>".repeat(LEN / 48),
+                "<ColumnReference/>".repeat(LEN / 72),
+                "<ScalarOperator/>".repeat(LEN / 72),
+                "</Prefix>".repeat(LEN / 48),
+            ),
+        ),
+        (
+            "keys of a step with a long name",
+            format!(r#"<ShowPlanXML><StmtSimple><QueryPlan><RelOp LogicalOp="{long}"><Hash><HashKeysBuild>{}"#, "<ColumnReference/>".repeat(LEN / 36)),
+        ),
+        (
+            "lists after many details",
+            format!(
+                "{step}<Sort>{}<GroupBy>{}",
+                many("<Predicate><ScalarOperator ScalarString='#'/></Predicate>", LEN / 2),
+                "<ColumnReference/>".repeat(LEN / 36)
+            ),
+        ),
+    ];
+    for (what, text) in texts {
+        let started = std::time::Instant::now();
+        assert!(Plan::read(&text).is_some(), "{what}");
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{what}: 1 MB took {took:?}");
+    }
+}

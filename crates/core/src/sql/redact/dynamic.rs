@@ -57,20 +57,21 @@ impl Redactor<'_> {
     /// secret are returned.
     fn take_sql(&mut self, k: usize, inner: Scan, declared: &HashSet<String>) -> HashSet<String> {
         let mut found = HashSet::new();
-        for carrier in inner.carriers {
+        for carrier in &inner.carriers {
             match carrier {
-                Carrier::Variable(v) if declared.contains(&v) => {
-                    found.insert(v);
+                Carrier::Variable(v) if declared.contains(v) => {
+                    found.insert(v.clone());
                 }
                 c @ (Carrier::Variable(_) | Carrier::Setting(_)) => {
-                    self.carriers.insert(c);
+                    self.carriers.insert(c.clone());
                 }
                 _ => {}
             }
         }
-        if inner.changed {
+        if !inner.edits.is_empty() {
+            let text = inner.text(&string_text(self.src, &self.code[k]));
             self.inner.extend(inner.secrets);
-            match rewrite_string(self.src, &self.code[k], &inner.text) {
+            match rewrite_string(self.src, &self.code[k], &text) {
                 Some(text) => {
                     self.replaced.insert(k, text);
                 }
@@ -96,7 +97,7 @@ impl Redactor<'_> {
                 continue;
             }
             if let Some(inner) = self.read_sql(k, &Context::default()) {
-                secretive |= inner.secretive || inner.changed;
+                secretive |= inner.secretive || inner.changed();
                 self.take_sql(k, inner, &HashSet::new());
             }
         }
@@ -159,7 +160,7 @@ impl Redactor<'_> {
             if self.masked[k] {
                 secretive = true;
             } else if let Some(inner) = self.read_sql(k, &Context::default()) {
-                secretive |= inner.secretive || inner.changed;
+                secretive |= inner.secretive || inner.changed();
                 pieces.push((k, inner));
             }
         }
@@ -169,8 +170,8 @@ impl Redactor<'_> {
             }
             return false;
         }
-        let sql: HashSet<usize> = pieces.iter().filter(|(_, inner)| inner.secretive || inner.changed).map(|(k, _)| *k).collect();
-        let every = Context { declared: HashSet::new(), every_literal: true };
+        let sql: HashSet<usize> = pieces.iter().filter(|(_, inner)| inner.secretive || inner.changed()).map(|(k, _)| *k).collect();
+        let every = Context { every_literal: true, ..Context::default() };
         for j in range {
             let k = st.at() + j;
             match toks[j].kind {
@@ -257,8 +258,8 @@ impl Redactor<'_> {
         let text = &toks[value.start];
         if value.len() == 1 && text.kind == TokenKind::String {
             let k = st.at() + value.start;
-            let Some(inner) = self.read_sql(k, &Context { declared: set.clone(), every_literal: false }) else { return false };
-            let hands_on = inner.secretive || inner.changed;
+            let Some(inner) = self.read_sql(k, &Context { declared: set.clone(), ..Context::default() }) else { return false };
+            let hands_on = inner.secretive || inner.changed();
             let found = self.take_sql(k, inner, &set);
             self.mask_arguments(st, &declared, &args, &found, false, hands_on);
             hands_on
@@ -279,14 +280,14 @@ impl Redactor<'_> {
     /// so when one of them hands something on, every argument is masked.
     pub(super) fn mask_execute_sql_text(&mut self, statements: &[Stmt], execute: ExecuteSql) {
         let set: HashSet<String> = execute.declared.iter().cloned().collect();
-        let cx = Context { declared: set.clone(), every_literal: false };
+        let cx = Context { declared: set.clone(), ..Context::default() };
         let (mut found, mut hands_on, mut whole) = (HashSet::new(), false, true);
         for st in statements {
             let (literals, one) = self.assigned_literals(st, &execute.var);
             whole &= one;
             for k in literals {
                 if let Some(inner) = self.read_sql(k, &cx) {
-                    hands_on |= inner.secretive || inner.changed;
+                    hands_on |= inner.secretive || inner.changed();
                     found.extend(self.take_sql(k, inner, &set));
                 }
             }
@@ -343,6 +344,12 @@ impl Redactor<'_> {
 /// Whether `t` names SQL Server's `sp_executesql`, quoted or not; a qualified name ends in it.
 fn is_execute_sql(src: &str, t: &Token) -> bool {
     matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent) && ident_text(src, t).eq_ignore_ascii_case("sp_executesql")
+}
+
+/// Where the values are that the procedure call whose first argument is at index `from` of `toks`
+/// passes.
+pub(super) fn argument_values(src: &str, toks: &[Token], from: usize) -> impl Iterator<Item = Range<usize>> {
+    arguments(src, toks, from).into_iter().map(|a| a.value)
 }
 
 /// The arguments of the procedure call whose first argument is at index `from` of `toks`, by
