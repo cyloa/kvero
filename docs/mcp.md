@@ -114,7 +114,7 @@ the approval card, which shows:
 - The requesting client's project directory
 - The target connection (in its environment color)
 - Syntax-highlighted SQL with numbered statements (`1–2` beside a line that starts two)
-- The client's note, plus the query planner estimate for `run`
+- The client's note
 
 The SQL comes first. Long SQL and a long note show a few rows each and say how many there are; `↑`,
 `↓` and the mouse wheel scroll through them. In a small window the card itself scrolls and opens on
@@ -177,8 +177,10 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
   to your grid, or by giving `explain` the statement without it, which returns a reduced plan to the
   client. Neither runs the statement (`ANALYZE` is refused), but planning can call functions:
   PostgreSQL calls those declared `IMMUTABLE`, and `STABLE` ones for its estimates; MySQL and MariaDB
-  run some subqueries. No function of the list is called that way. One of your own can be, also for
-  the estimate on a request card, which is planned before you approve the request.
+  run some subqueries. No function of the list is called that way, but one of your own can be.
+- On PostgreSQL and MySQL, the messages of a run you approved on its card show the planner's
+  estimate of its rows and cost. It is asked for once the run has started: nothing of a request is
+  planned before you approve it. The client is not told the estimate.
 - On engines that support it (PostgreSQL and MySQL), each statement is verified as a single
   statement via server-side prepare.
 - Queries execute inside a read-only transaction that is always rolled back.

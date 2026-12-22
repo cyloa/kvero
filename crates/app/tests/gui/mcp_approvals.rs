@@ -698,3 +698,106 @@ fn what_is_under_way_ends_as_a_listing_moves_its_connection() {
     a.cancelled(&mut r, &[]);
     assert_eq!((r.sent_mcp_runs(tab).len(), [first, second, waits].map(|c| r.answers_to(c))), (1, [1, 1, 1]));
 }
+
+// The planner's estimate ----------------------------------------------------------------------
+
+/// The estimates asked of the engine, each with its job and the SQL planned.
+fn planned(r: &Rig) -> Vec<(u64, String)> {
+    let cmds = r.rec.0.lock().unwrap();
+    cmds.iter()
+        .filter_map(|c| match c {
+            Command::ForClient { command, .. } => match &**command {
+                Command::Estimate { job, sql, .. } => Some((*job, sql.clone())),
+                _ => None,
+            },
+            Command::Estimate { .. } => panic!("in nobody's name: {c:?}"),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Planning can call functions, so nothing of a request is planned before the user approved it,
+/// whatever they or the client do with its card.
+#[test]
+fn a_request_nobody_approved_is_not_planned() {
+    let Some(mut r) = rig(&keys("")) else { return };
+    let first = r.request(run(SQL));
+    r.open_card();
+    r.key(NamedKey::Tab, NONE);
+    r.key(NamedKey::Space, NONE);
+    // The client takes it back, so the card shows the next one by itself.
+    let second = r.request(run("SELECT 2 AS b"));
+    r.request(Request::Cancel { call: first });
+    assert_eq!(r.card().map(|c| c.call.call), Some(second));
+    r.key(NamedKey::Tab, NONE);
+    on_card(&mut r, "Reject");
+    r.request(run("SELECT 3 AS c"));
+    on_card(&mut r, "Edit");
+    assert_eq!(planned(&r), []);
+}
+
+/// Once an approved run has started its estimate is asked for, of the SQL that runs, and shows in
+/// the run's messages. The client hears nothing of it.
+#[test]
+fn an_approved_run_shows_its_estimate() {
+    let Some(mut r) = rig(&keys("")) else { return };
+    let c = r.request(run(SQL));
+    on_card(&mut r, "Run");
+    assert_eq!(planned(&r), [], "the engine may still refuse the run");
+    let tab = r.mcp_tab("dev");
+    let a = r.start(tab);
+    let [(job, sql)] = &planned(&r)[..] else { panic!("one estimate: {:?}", planned(&r)) };
+    assert_eq!(sql, SQL);
+    r.event(Event::Estimated { job: *job, result: Ok(Some(kvero_engine::Estimate { rows: Some(1200.0), cost: Some(35.4) })) });
+    let said = |r: &Rig| r.tabs().iter().find(|t| t.id() == tab).unwrap().messages().lines.iter().filter(|l| l.text.contains("estimate")).count();
+    assert!(r.tabs().iter().find(|t| t.id() == tab).unwrap().messages().lines.iter().any(|l| l.text == "The planner's estimate: about 1,200 rows · cost 35"));
+    one_row(&mut r, &a);
+    let v = r.answer_to(c).expect("answered");
+    assert!(!v.to_string().contains("1200") && !v.to_string().contains("estimate"), "{v}");
+    assert_eq!(v["statements"][0]["messages"], 0, "nor that there was a message: {v}");
+
+    // One that comes when the next run shows is of no run on screen.
+    r.request(run("SELECT 2 AS b"));
+    on_card(&mut r, "Run");
+    let b = r.start(tab);
+    let late = planned(&r)[1].0;
+    one_row(&mut r, &b);
+    r.request(run("SELECT 3 AS c"));
+    on_card(&mut r, "Run");
+    r.start(tab);
+    r.event(Event::Estimated { job: late, result: Ok(Some(kvero_engine::Estimate { rows: Some(7.0), cost: None })) });
+    assert_eq!(said(&r), 0);
+}
+
+/// An edited request is planned as edited. What a grant runs and what only gets its plan are not
+/// planned for an estimate: nobody looks at the one, and the other is a plan.
+#[test]
+fn only_runs_the_user_approved_one_by_one_are_estimated() {
+    let Some(mut r) = rig(&keys("")) else { return };
+    r.request(run(SQL));
+    on_card(&mut r, "Edit");
+    let tab = r.mcp_tab("dev");
+    let i = r.tabs().iter().position(|t| t.id() == tab).unwrap();
+    r.editor_mut(i).set_text("SELECT 5 AS edited");
+    r.key(NamedKey::Enter, M::CONTROL);
+    let a = r.start(tab);
+    assert_eq!(planned(&r).iter().map(|(_, sql)| sql.as_str()).collect::<Vec<_>>(), ["SELECT 5 AS edited"]);
+    one_row(&mut r, &a);
+
+    r.request(Request::Explain { connection: "Shop dev".into(), sql: SQL.into(), note: String::new() });
+    on_card(&mut r, "Get plan");
+    let a = r.start(tab);
+    a.done(&mut r);
+    r.request(run(SQL));
+    r.open_card();
+    r.key(NamedKey::Tab, NONE);
+    r.key(NamedKey::Space, NONE);
+    on_card(&mut r, "Run");
+    let a = r.start(tab);
+    one_row(&mut r, &a);
+    assert_eq!(planned(&r).len(), 2, "the run the grant was given with had a card");
+    r.request(run("SELECT 6 AS covered"));
+    let a = r.start(tab);
+    one_row(&mut r, &a);
+    assert_eq!((planned(&r).len(), r.mcp_waiting()), (2, 0), "covered by the grant");
+}

@@ -13,7 +13,7 @@ mod lane;
 mod queue;
 mod run;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use kvero_core::assist::check::Purpose;
@@ -120,8 +120,8 @@ pub enum Job {
         target: u64,
         scope: DescribeScope,
     },
-    /// The planner's estimate of a waiting run, for its card.
-    Estimate { call: CallRef },
+    /// The planner's estimate of run `run` of tab `tab`, which answers `call`, for the user.
+    Estimate { call: CallRef, tab: TabId, run: RunId },
 }
 
 /// A request on KQL that waits for the target's tables before it is checked further: the
@@ -195,11 +195,6 @@ pub struct Hub {
     next_job: u64,
     /// The MCP tabs, each with the connection it is for and what it does for the clients.
     lanes: HashMap<TabId, McpLane>,
-    /// The planner's estimates of waiting runs, for their cards; never sent to the client. A
-    /// call is in `estimating` from the moment its estimate is asked for, and in `estimates`
-    /// once it came; both forget a request once it no longer waits ([`Hub::estimated`]).
-    estimates: HashMap<CallRef, kvero_engine::Estimate>,
-    estimating: HashSet<CallRef>,
     /// Connections whose last MCP run the engine refused for the login's rights (a SQL Server
     /// login that can write), with why: the profile form says so. The engine asks anew before
     /// each run, so it holds until a run there passes the check, or the profile connects
@@ -219,8 +214,6 @@ impl Default for Hub {
             jobs: HashMap::new(),
             next_job: 1,
             lanes: HashMap::new(),
-            estimates: HashMap::new(),
-            estimating: HashSet::new(),
             refused: HashMap::new(),
             parked: Vec::new(),
         }
@@ -325,20 +318,9 @@ impl Hub {
         self.queue.clear()
     }
 
-    /// Whether the planner's estimate of waiting request `call` is to be asked for now: it was
-    /// not yet. From now on it counts as asked.
-    pub fn want_estimate(&mut self, call: CallRef) -> bool {
-        !self.estimates.contains_key(&call) && self.estimating.insert(call)
-    }
-
-    /// The planner's estimate of waiting request `call`, once it came.
-    pub fn estimate(&self, call: CallRef) -> Option<&kvero_engine::Estimate> {
-        self.estimates.get(&call)
-    }
-
-    /// The waiting requests whose estimate was asked for.
-    pub fn estimating(&self) -> impl Iterator<Item = &CallRef> {
-        self.estimating.iter()
+    /// What run `run` of tab `tab` answers, while it runs and its answer is still to come.
+    pub fn running(&self, tab: TabId, run: RunId) -> Option<&RunSpec> {
+        self.lanes.get(&tab)?.active.as_ref().filter(|a| a.spec.run == run && matches!(a.phase, Phase::Running)).map(|a| &a.spec)
     }
 
     /// Why the engine refused the last MCP run on connection `id` for its login's rights, if it
@@ -469,10 +451,8 @@ impl Hub {
         self.parked.retain(|p| p.call.bridge != bridge);
         let stops = self.lanes.iter_mut().filter_map(|(&tab, lane)| lane.bridge_gone(bridge).map(|run| Stop { tab, run })).collect();
         self.jobs.retain(|_, j| match j {
-            Job::Check { call, .. } | Job::Describe { call, .. } | Job::Estimate { call } => call.bridge != bridge,
+            Job::Check { call, .. } | Job::Describe { call, .. } | Job::Estimate { call, .. } => call.bridge != bridge,
         });
-        self.estimates.retain(|c, _| c.bridge != bridge);
-        self.estimating.retain(|c| c.bridge != bridge);
         stops
     }
 
@@ -656,21 +636,11 @@ impl Hub {
         self.answer(call, &r);
     }
 
-    /// The planner's estimate of a waiting run came. The call it is for, when it still waits:
-    /// its open card shows the estimate.
-    pub fn estimated(&mut self, job: u64, result: &Result<Option<kvero_engine::Estimate>, DbError>) -> Option<CallRef> {
-        let Some(Job::Estimate { call }) = self.jobs.remove(&job) else { return None };
-        // Those of requests answered since go.
-        let queue = &self.queue;
-        self.estimates.retain(|c, _| queue.position(*c).is_some());
-        self.estimating.retain(|c| queue.position(*c).is_some());
-        if let Ok(Some(e)) = result
-            && self.queue.position(call).is_some()
-        {
-            self.estimates.insert(call, *e);
-            return Some(call);
-        }
-        None
+    /// The answer to the estimate `job` came: the tab and the run it is of. It is for the user,
+    /// and never sent to the client.
+    pub fn estimated(&mut self, job: u64) -> Option<(TabId, RunId)> {
+        let Some(Job::Estimate { tab, run, .. }) = self.jobs.remove(&job) else { return None };
+        Some((tab, run))
     }
 
     /// The engine did not start run `run` of tab `tab`. On an MCP tab the request it answers is
@@ -920,7 +890,7 @@ mod tests {
         hub.queue.push(pending(1, 2));
         hub.lane(5, "dev").sent(active(3, 13), approved(1, 3, HistorySource::McpApproved));
         hub.lane(6, "dev2").approved(approved(1, 4, HistorySource::McpApproved));
-        let check = hub.job(Job::Estimate { call: CallRef { bridge: 1, call: 2 } });
+        let check = hub.job(Job::Estimate { call: CallRef { bridge: 1, call: 3 }, tab: 5, run: 13 });
         assert_eq!(hub.bridge_gone(1), [Stop { tab: 5, run: 13 }]);
         assert!(hub.queue.is_empty() && !hub.has_waiting(6) && !hub.jobs.contains_key(&check) && hub.bridges.is_empty());
         assert!(told.take().is_empty(), "nobody to tell");

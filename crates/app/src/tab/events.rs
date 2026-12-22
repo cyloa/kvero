@@ -282,6 +282,11 @@ impl QueryTab {
         }
     }
 
+    /// Adds `text`, which the app says of the run that shows, to the run's messages.
+    pub fn run_note(&mut self, text: String) {
+        self.output.messages.push(MessageLevel::Info, text);
+    }
+
     /// Adds `lines`, which are about no run, to the messages, where they stay through the next
     /// run: they show unless there is a result to look at.
     pub fn notes(&mut self, lines: impl IntoIterator<Item = crate::results::MessageLine>) {

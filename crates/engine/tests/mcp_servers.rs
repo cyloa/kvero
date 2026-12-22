@@ -186,7 +186,8 @@ fn postgres() {
     let v = sent.add(&Response::Checked(shape::columns(&cols, &SchemaLimit::of(&limited))));
     assert_eq!(v["columns"][0]["type"], "tier");
 
-    // The card's estimate: the planner's rows and cost; nothing runs, also not a write function.
+    // The estimate of an approved run: the planner's rows and cost; nothing runs, also not a write
+    // function.
     let e = estimate(&mut h, 5, "pg", "SELECT * FROM crm.orders; SELECT * FROM crm.orders WHERE id = 1").unwrap().unwrap();
     assert_eq!(e.rows, Some(401.0), "{e:?}");
     assert!(e.cost.is_some_and(|c| c > 0.0));
@@ -331,10 +332,11 @@ fn postgres_functions() {
         let r = mcp_run(&mut h, 5, &sql.replace('#', &k.to_string()), true);
         assert!(r.refused.is_none() && r.plans.len() == 1 && r.plans[0].is_ok(), "{sql}");
         assert_eq!(held(k), called, "explain of {sql}");
-        // As the estimate on the request's card, which nobody has approved yet.
+        // As the estimate of an approved run, on the schema session: what its planning locked is
+        // given back, or the run, on a session of its own, would wait for it.
         k += 1;
         assert!(estimate(&mut h, k, "pg", &sql.replace('#', &k.to_string())).unwrap().is_some(), "{sql}");
-        assert_eq!(held(k), called, "the estimate of {sql}");
+        assert!(!held(k), "the estimate of {sql}");
         // Preparing plans nothing.
         k += 1;
         check(&mut h, k, "pg", &sql.replace('#', &k.to_string())).unwrap();
@@ -460,7 +462,7 @@ fn mysql_like(o: Other) {
     let v = describe(&mut h, &mut sent, 12, &my, None);
     assert!(v["tables"].as_array().unwrap().iter().any(|t| t["name"] == "orders" && t["estimated_rows"].is_u64()), "{v}");
 
-    // The card's estimate.
+    // The estimate of an approved run.
     let e = estimate(&mut h, 5, "my", "SELECT * FROM orders o JOIN customers c ON c.id = o.cust").unwrap().unwrap();
     assert!(e.cost.is_some(), "{e:?}");
     // A prepare the server refuses inside the estimate's read-only transaction ends it cleanly:
@@ -518,7 +520,7 @@ fn mysql_like(o: Other) {
     assert!(r.refused.is_none() && r.plans.len() == 1, "{:?}", r.o.summary.error);
     assert!(held("b"), "as the statement of explain");
     assert!(estimate(&mut h, 30, "my", &planned("holds('c')")).unwrap().is_some());
-    assert!(held("c"), "as the estimate on the request's card");
+    assert!(!held("c"), "the estimate of an approved run gives back what its planning locked");
     check(&mut h, 31, "my", &planned("GET_LOCK('d', 0)")).unwrap();
     assert!(!held("d"), "preparing calls nothing");
     assert!(estimate(&mut h, 32, "my", &planned("GET_LOCK('d', 0)")).unwrap().is_none());
@@ -1201,7 +1203,7 @@ fn rewriting_proxy(target: u16) -> (u16, Rules) {
     (port, rules)
 }
 
-/// R3: when the `BEGIN READ ONLY` of the card's estimate fails after it opened the transaction,
+/// R3: when the `BEGIN READ ONLY` of a run's estimate fails after it opened the transaction,
 /// the estimate rolls it back, and when the ROLLBACK fails too, gives the schema session up. The
 /// estimate is an error either way, and the schema session's next work does not run in the
 /// failed transaction.

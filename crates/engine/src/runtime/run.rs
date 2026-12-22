@@ -486,9 +486,8 @@ async fn statement(ctx: Ctx<'_>, s: &mut DriverSession, plan: &RunPlan, text: &s
 /// the read-only transaction that is rolled back ([`DriverSession::read_only`]).
 ///
 /// This is where the rule holds that everything sent for a statement of the client's runs inside
-/// the read-only transaction, its prepare included. Nobody may have approved the statement yet
-/// (the request card's estimate is made before the user decides), and preparing or planning it
-/// can evaluate functions. A refused prepare ends the transaction as any error does. The one
+/// the read-only transaction, its prepare included, as planning it can evaluate functions, for a
+/// run and for its estimate alike. A refused prepare ends the transaction as any error does. The one
 /// thing sent outside is `check_sql`'s prepare ([`DriverSession::check`]): it only describes the
 /// result, and is also asked for the writes the client proposes for the user to run.
 ///

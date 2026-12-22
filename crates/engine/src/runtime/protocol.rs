@@ -471,8 +471,8 @@ pub enum Command {
     /// `engine` is the connection's, which the SQL was checked in: the connection may be gone
     /// by the time the user answers.
     RecordRejected { connection: String, engine: Engine, sql: String },
-    /// The planner's estimate of what the client's `sql` would read, for its request card: on the
-    /// schema session, each statement proven single by the server first, nothing run. Only
+    /// The planner's estimate of what the client's `sql` reads, for the messages of its run once
+    /// the user approved it (planning can call functions): on the schema session, each statement proven single by the server first, nothing run. Only
     /// where planning is cheap (PostgreSQL, MySQL); [`Event::Estimated`] says `None` elsewhere.
     Estimate { job: u64, connection: String, sql: String },
     /// Copies the rows of `source` into the scratch file and measures them, for the dialog of an

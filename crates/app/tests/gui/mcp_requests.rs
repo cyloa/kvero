@@ -122,9 +122,7 @@ fn runs_wait_for_the_card_and_answer_shapes() {
     assert_eq!(r.mcp_waiting(), 1);
     assert!(r.answer_to(c).is_none(), "it waits for the user");
     assert!(r.status().iter().any(|s| s.contains("MCP request")));
-    assert!(r.mcp_estimating().is_empty(), "nothing is planned for a request nobody looked at");
     r.open_card();
-    assert_eq!(r.mcp_estimating().len(), 1, "the open card asks for its estimate");
     assert!(r.card().unwrap().card.toggle_labels().is_empty(), "no grants on prod");
     // Enter before the card is armed does nothing.
     r.press("Run");
@@ -260,28 +258,6 @@ fn a_cancelled_run_that_waited_for_its_tab_never_runs() {
     let h = history(r.dir.path());
     assert!(h.iter().all(|(sql, _)| !sql.contains("cancelled-run")), "it never ran: {h:?}");
     assert!(h.iter().any(|(sql, _)| sql == "SELECT 2 AS two"), "{h:?}");
-}
-
-/// A card left open shows the next request when the client takes back the one it showed. That
-/// was the client's doing, so nothing is planned for the new one until the user touches the card.
-#[test]
-fn a_card_the_client_brought_up_plans_nothing_by_itself() {
-    let Some(mut r) = shop_rig() else { return };
-    let run = |sql: &str| Request::Run { connection: "Shop prod".into(), sql: sql.into(), note: String::new(), timespan: None };
-    let planned = |r: &Rig, call: u64| r.mcp_estimating().contains(&call);
-    let first = r.request(run("SELECT 1"));
-    r.open_card();
-    assert!(planned(&r, first));
-    let second = r.request(run("SELECT 2"));
-    r.request(Request::Cancel { call: first });
-    assert_eq!(r.card().map(|c| c.call.call), Some(second), "the card moved on");
-    assert!(!planned(&r, second), "the client's cancel plans nothing");
-    let third = r.request(run("SELECT 3"));
-    r.request(Request::Cancel { call: second });
-    assert_eq!(r.card().map(|c| c.call.call), Some(third));
-    assert!(!planned(&r, third));
-    r.key(NamedKey::Tab, NONE);
-    assert!(planned(&r, third), "the user is at the card");
 }
 
 /// A request waiting on a connection that is closed to runs meanwhile is answered so, and does

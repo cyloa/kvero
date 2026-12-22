@@ -140,11 +140,6 @@ impl Rig {
         self.app.mcp().queued().iter().map(|p| p.call.call).collect()
     }
 
-    /// The call numbers of the requests whose estimate was asked for.
-    pub fn mcp_estimating(&self) -> Vec<u64> {
-        self.app.mcp().estimating().map(|c| c.call).collect()
-    }
-
     /// Why MCP runs on connection `id` were refused for its login, while that holds.
     pub fn mcp_refused(&self, id: &str) -> Option<&'static str> {
         self.app.mcp().refusal(id)

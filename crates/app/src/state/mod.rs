@@ -565,9 +565,7 @@ impl AppState {
             } else if s.setup.is_some() && s.modals.is_empty() {
                 s.setup_input(input, now)
             } else if !s.modals.is_empty() {
-                let redraw = s.modal_input(host, input, now);
-                s.card_touched(input);
-                redraw
+                s.modal_input(host, input, now)
             } else {
                 match input {
                     Input::Key(k) => s.key(host, k, now),
@@ -619,6 +617,9 @@ impl AppState {
                 }
                 self.mcp.run_event(*tab, *run, event, now, &self.conns, &self.schemas);
                 let redraw = self.tab_event(host, *tab, *session, tab_ev, now);
+                if matches!(event, RunEvent::Started) {
+                    self.mcp_estimate(*tab, *run);
+                }
                 if matches!(event, RunEvent::Done { .. } | RunEvent::ResultState { state: ResultState::Paused, .. }) && self.mcp.has_waiting(*tab) {
                     self.mcp_next(*tab);
                 }
@@ -694,8 +695,8 @@ impl AppState {
                 false
             }
             Event::Estimated { job, result } => {
-                if let Some(call) = self.mcp.estimated(*job, result) {
-                    self.card_estimate(call);
+                if let (Some((tab, run)), Ok(Some(e))) = (self.mcp.estimated(*job), result) {
+                    self.mcp_estimated(tab, run, e);
                 }
                 true
             }

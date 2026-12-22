@@ -12,12 +12,12 @@ use kvero_core::config::azure::fingerprint;
 use kvero_core::config::{Connection, Env};
 use kvero_core::driver::{Language, TimeRange};
 use kvero_core::query::outline;
-use kvero_engine::{Command, Estimate, HistorySource};
+use kvero_engine::{Command, HistorySource};
 use kvero_ui::theme::Theme;
-use kvero_ui::widgets::{ButtonKind, Host, Input};
+use kvero_ui::widgets::{ButtonKind, Host};
 
 use crate::card::{Card, CardAction, Fact};
-use crate::mcp_hub::{Approved, Ask, CallRef, GRANT_MINUTES, GRANT_RATE, GrantFor, Job, Limits, Pending, Terms, grants_allowed};
+use crate::mcp_hub::{Approved, Ask, CallRef, GRANT_MINUTES, GRANT_RATE, GrantFor, Limits, Pending, Terms, grants_allowed};
 use crate::state::{AppState, Modal};
 
 /// How long a card's answering buttons wait after it appears or the window comes back.
@@ -66,51 +66,6 @@ impl AppState {
         if let Some(card) = self.build_card(0, now) {
             self.push_modal(host, Modal::Card(Box::new(card)));
         }
-        self.ask_estimate();
-    }
-
-    /// The user did something on the open card (a key, a click, the wheel): its estimate is asked
-    /// for now, if it was not yet. That is the case for a card that came up by itself, because
-    /// the client took back the request the card showed.
-    pub(in crate::state) fn card_touched(&mut self, input: &Input) {
-        let acted = matches!(input, Input::Key(_) | Input::Press { .. } | Input::WheelLines { .. } | Input::WheelPixels { .. });
-        if acted && matches!(self.modals.last(), Some(Modal::Card(_))) {
-            self.ask_estimate();
-        }
-    }
-
-    /// Asks the engine what the run on the open card would read, once per request: a full scan
-    /// of a large table shows before it runs. Only after something the user did (opened the card,
-    /// answered the request before, touched the card): planning touches the server, and a client
-    /// that could start it by asking would have a probe without approval. For the user only.
-    fn ask_estimate(&mut self) {
-        let Some(call) = self.modals.iter().find_map(|m| match m {
-            Modal::Card(c) => Some(c.call),
-            _ => None,
-        }) else {
-            return;
-        };
-        let Some(p) = self.mcp.queued().iter().find(|p| p.call == call).filter(|p| p.ask == Ask::Run) else { return };
-        let (connection, sql) = (p.connection.clone(), p.sql.clone());
-        if !self.mcp.want_estimate(call) {
-            return;
-        }
-        let job = self.mcp.job(Job::Estimate { call });
-        self.send_for(call, Command::Estimate { job, connection, sql });
-    }
-
-    /// An estimate came for a waiting request: its open card shows it.
-    pub(in crate::state) fn card_estimate(&mut self, call: CallRef) {
-        let fact = self.mcp.estimate(call).map(estimate_fact);
-        for m in &mut self.modals {
-            if let Modal::Card(c) = m
-                && c.call == call
-                && let Some(f) = &fact
-                && !c.card.facts.iter().any(|x| x.label == f.label)
-            {
-                c.card.facts.push(f.clone());
-            }
-        }
     }
 
     /// The card for request `i` of the queue ([`request_card`]), as the profile of its
@@ -121,7 +76,7 @@ impl AppState {
         let says = self.conns.get(&p.connection)?.env;
         let fingerprint = fingerprint(&conn, self.conns.file.ssh_profiles());
         let on = On { conn, says, fingerprint };
-        Some(request_card(p, on, self.mcp.estimate(p.call), (i, self.mcp.waiting()), &self.theme, now))
+        Some(request_card(p, on, (i, self.mcp.waiting()), &self.theme, now))
     }
 
     /// The open card's place in the queue, after requests joined it without the window's doing
@@ -177,18 +132,9 @@ impl AppState {
                 self.modals.replace(host, at, Modal::Card(Box::new(fresh)));
             }
         }
-        // No estimate is asked for here: what changed the queue was the client's doing (a new
-        // request, a cancel, its bridge gone), and with a card left open it could have one
-        // request after another planned by sending it and taking back the one before.
     }
 
     pub(in crate::state) fn card_action(&mut self, host: &mut dyn Host, a: CardAction<CardCmd>, now: Instant) {
-        self.card_acted(host, a, now);
-        // Whichever request shows now.
-        self.ask_estimate();
-    }
-
-    fn card_acted(&mut self, host: &mut dyn Host, a: CardAction<CardCmd>, now: Instant) {
         let Some(Modal::Card(rc)) = self.modals.last() else { return };
         let call = rc.call;
         let at = self.mcp.queued().position(call);
@@ -290,10 +236,11 @@ struct On {
     fingerprint: u64,
 }
 
-/// The card of request `p`, which runs `on` a connection. `estimate` is the planner's, if one
-/// came; `place` is the request's index among those waiting, and how many wait. Its buttons wait
-/// a moment from `now` ([`ARM_DELAY`]).
-fn request_card(p: &Pending, on: On, estimate: Option<&Estimate>, place: (usize, usize), theme: &Theme, now: Instant) -> RequestCard {
+/// The card of request `p`, which runs `on` a connection. `place` is the request's index among
+/// those waiting, and how many wait. Its buttons wait a moment from `now` ([`ARM_DELAY`]). It
+/// shows no estimate of the planner's: planning can call functions, which nobody approved yet
+/// ([`AppState::mcp_estimate`]).
+fn request_card(p: &Pending, on: On, place: (usize, usize), theme: &Theme, now: Instant) -> RequestCard {
     let On { conn, says, fingerprint } = on;
     let (i, waiting) = place;
     let dialect = conn.engine;
@@ -315,9 +262,6 @@ fn request_card(p: &Pending, on: On, estimate: Option<&Estimate>, place: (usize,
         let e = says.map_or("no environment", |e| e.key());
         let value = format!("{} · {env} (its MCP session was opened there; the profile says {e} now)", conn.name);
         card.facts.push(Fact { label: "On".into(), value, pill: None });
-    }
-    if let Some(e) = estimate {
-        card.facts.push(estimate_fact(e));
     }
     // The rows a KQL query reads depend on its time range as much as on its text. The tab's
     // gives way to a query that filters on its own time, which then runs set in query. A
@@ -383,19 +327,6 @@ pub(super) fn asked_by(client: Option<&str>, project: &str) -> String {
     }
 }
 
-/// The planner's estimate as the card shows it.
-fn estimate_fact(e: &Estimate) -> Fact {
-    let mut parts = Vec::new();
-    if let Some(r) = e.rows {
-        parts.push(format!("about {} rows", crate::fmt::thousands(r.round().max(0.0) as u64)));
-    }
-    if let Some(c) = e.cost {
-        parts.push(format!("cost {}", crate::fmt::thousands(c.round().max(0.0) as u64)));
-    }
-    let value = if parts.is_empty() { "the planner gives none".to_string() } else { parts.join(" · ") };
-    Fact { label: "Estimate".into(), value, pill: None }
-}
-
 #[cfg(test)]
 mod tests {
     use kvero_core::config::McpAccess;
@@ -429,20 +360,18 @@ mod tests {
         }
     }
 
-    /// A run on dev, the second of three waiting, with an estimate: what runs where, who asks,
-    /// the grants offered with their limit, every answer, and buttons that wait a moment.
+    /// A run on dev, the second of three waiting: what runs where, who asks, the grants offered
+    /// with their limit, every answer, and buttons that wait a moment.
     #[test]
     fn a_card_says_what_runs_where_and_what_a_grant_allows() {
         let now = Instant::now();
         let p = asked(Ask::Run, now);
-        let estimate = Estimate { rows: Some(1200.0), cost: None };
-        let rc = request_card(&p, shop(Env::Dev, Env::Dev), Some(&estimate), (1, 3), &Theme::default(), now);
+        let rc = request_card(&p, shop(Env::Dev, Env::Dev), (1, 3), &Theme::default(), now);
         let c = &rc.card;
         assert_eq!(c.title, "An MCP client asks to run SQL on Shop dev");
         assert_eq!(c.subtitle, "Claude Code via MCP · ~/shop");
         assert_eq!(c.tag, None);
-        let facts: Vec<(&str, &str)> = c.facts.iter().map(|f| (f.label.as_str(), f.value.as_str())).collect();
-        assert_eq!(facts, [("Estimate", "about 1,200 rows")]);
+        assert!(c.facts.is_empty(), "nothing to say beside the title: {:?}", c.facts);
         assert_eq!(c.verdict.as_ref().map(|v| v.detail.as_str()), Some("SELECT, 1 statement, read-only, rolled back"));
         assert_eq!(c.note.as_deref(), Some("Counts the customers"));
         let timed = format!("Also allow read-only runs on Shop dev for {GRANT_MINUTES} minutes");
@@ -460,7 +389,7 @@ mod tests {
     #[test]
     fn a_plan_on_a_session_opened_on_prod_offers_no_grant() {
         let now = Instant::now();
-        let rc = request_card(&asked(Ask::Explain, now), shop(Env::Prod, Env::Dev), None, (0, 1), &Theme::default(), now);
+        let rc = request_card(&asked(Ask::Explain, now), shop(Env::Prod, Env::Dev), (0, 1), &Theme::default(), now);
         let c = &rc.card;
         assert_eq!(c.title, "An MCP client asks for the plan of a statement on Shop dev");
         assert_eq!(c.tag.as_deref(), Some("plan only"));

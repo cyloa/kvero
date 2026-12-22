@@ -16,7 +16,7 @@ use kvero_core::driver::{DbError, Engine, Language, TimeRange};
 use kvero_core::kql;
 use kvero_core::schema::{SchemaPart, SchemaRequest};
 use kvero_core::sql::Batch;
-use kvero_engine::{Command, HistorySource, TabId};
+use kvero_engine::{Command, Estimate, HistorySource, RunId, TabId};
 use kvero_ui::widgets::Host;
 
 use crate::control::ControlLink;
@@ -492,6 +492,30 @@ impl AppState {
         }
     }
 
+    /// Run `run` of MCP tab `tab` started: what the planner expects it to read is asked for, for
+    /// its messages, so that a full scan of a large table shows while it can still be stopped.
+    /// Planning can call functions (PostgreSQL's `IMMUTABLE` and `STABLE` ones, MySQL's in some
+    /// subqueries), so this comes after the user approved the run and never for the card. Runs a
+    /// grant covers are left out, as nobody looks at them one by one.
+    pub(in crate::state) fn mcp_estimate(&mut self, tab: TabId, run: RunId) {
+        let Some(a) = self.mcp.running(tab, run).filter(|s| s.ask == Ask::Run && s.source != HistorySource::McpGranted && s.dialect.plans_cheaply()) else {
+            return;
+        };
+        let (call, connection, sql) = (a.call, a.connection.clone(), a.sql.clone());
+        let job = self.mcp.job(Job::Estimate { call, tab, run });
+        self.send_for(call, Command::Estimate { job, connection, sql });
+    }
+
+    /// The estimate of run `run` in tab `tab` came: its messages say it, if it still shows. For the
+    /// user only.
+    pub(in crate::state) fn mcp_estimated(&mut self, tab: TabId, run: RunId, e: &Estimate) {
+        if let Some(t) = self.tabs.get_mut(tab).filter(|t| t.run_id() == Some(run))
+            && let Some(text) = estimate_text(e)
+        {
+            t.run_note(text);
+        }
+    }
+
     /// Whether a run in MCP tab `tab` goes where approved request `a` may go. Both the profile and
     /// the tab have to say so: the tab follows the profile a little later while the Azure view
     /// lists, and the engine may connect by either then.
@@ -645,4 +669,11 @@ impl AppState {
         }
         self.mcp.editing(t.id()).map(|e| (e.pending.project.clone(), e.send_back))
     }
+}
+
+/// The planner's estimate as a run's messages say it, unless the planner gave none.
+fn estimate_text(e: &Estimate) -> Option<String> {
+    let number = |n: f64| crate::fmt::thousands(n.round().max(0.0) as u64);
+    let parts: Vec<String> = e.rows.map(|r| format!("about {} rows", number(r))).into_iter().chain(e.cost.map(|c| format!("cost {}", number(c)))).collect();
+    (!parts.is_empty()).then(|| format!("The planner's estimate: {}", parts.join(" · ")))
 }
