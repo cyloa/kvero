@@ -68,6 +68,38 @@ fn a_question_two_jumps_deep_shows_the_whole_chain() {
     assert!(r.question().contains("acme-bastion"), "the question still names the profile: {}", r.question());
 }
 
+/// A host that known_hosts has under another key type is not asked about as a new one: the
+/// title says its recorded key is not the one presented, in the look of a changed key, and the
+/// way to it is still shown. Cancel has the focus, so Enter does not trust the key.
+#[test]
+fn a_host_known_by_another_key_type_is_a_warning() {
+    let Some(mut r) = Rig::builder().scripted() else { return };
+    let rec = r.rec.clone();
+    let key = UnknownHostKey {
+        host: "db1.acme.internal".into(),
+        port: 22,
+        key_type: "ssh-ed25519".into(),
+        fingerprint: "SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM".into(),
+        other_known_types: vec!["ssh-rsa".into()],
+        certificate_set_aside: None,
+        chain: two_jumps(2),
+    };
+    r.event(Event::Prompt { prompt: 7, kind: PromptKind::HostKey(key) });
+    r.snap("ssh-chain-hostkey-other-type");
+    assert_eq!(r.question(), "The SSH host db1.acme.internal is known by another key");
+    let d = r.modal::<PromptDialog>();
+    let body = d.body_text();
+    assert!(body.starts_with("db1.acme.internal:22 is on record with another key (ssh-rsa), which the server did not present."), "{body}");
+    assert!(body.contains("intercepts the connection"), "{body}");
+    let asking: Vec<&str> = d.hops().iter().filter(|h| h.state == HopState::Asking).map(|h| h.caption.as_str()).collect();
+    assert_eq!((d.hops().len(), asking), (5, vec!["SSH host · another key"]));
+    assert_eq!(d.focused_button(), Some("Cancel"));
+    r.key(NamedKey::Enter, NONE);
+    assert!(r.no_modal());
+    let answered = rec.0.lock().unwrap().iter().any(|c| matches!(c, Command::Answer { prompt: 7, answer: Answer::HostKey(HostKeyDecision::Reject) }));
+    assert!(answered, "Enter rejects the key");
+}
+
 /// The changed-key dialog shows "added" and the day next to the trusted fingerprint when the
 /// engine's record says when Kvero trusted it, and only "Trusted" when it does not (a key
 /// trusted outside Kvero). There is still no way past the dialog but Close.

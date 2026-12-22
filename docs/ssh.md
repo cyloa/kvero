@@ -62,6 +62,10 @@ matching hosts. You can also override the system files with `KVERO_GLOBAL_KNOWN_
 - **Unknown host:** Displays the key fingerprint with three choices: **Cancel** (default, so an
   accidental Enter does not trust the host), **Trust once**, or **Trust and save** (writes to your
   user `known_hosts` file, never the system file).
+- **Host known by another key:** If `known_hosts` lists the host, but only with keys of other types
+  than the one it presents, the same question becomes a warning. Kvero asks the server for the
+  recorded types first, so the recorded key is gone: the server was reinstalled, its key type was
+  replaced, or someone is intercepting the connection.
 - **Revoked key:** Keys marked `@revoked` in any user or system file, or listed in
   `RevokedHostKeys` (plain public keys or an `ssh-keygen -k` KRL matching keys, hashes, or
   certificates by serial or key ID), are rejected. If a configured `RevokedHostKeys` file cannot be

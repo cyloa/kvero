@@ -840,6 +840,22 @@ mod tests {
         assert_eq!(answers.host_keys()[0].certificate_set_aside.as_deref(), Some("it is for Cert-Host, not for cert-host"));
     }
 
+    /// A server that has lost the key on record and presents one of another type is asked about
+    /// with the types on record, which it was asked for first: the question can say that the
+    /// recorded key is missing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_key_of_another_type_comes_with_the_types_on_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path());
+        std::fs::write(&env.known_hosts, "test-server ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQC7\n").unwrap();
+        let hop = Hop { known_hosts: HostKeyFiles::single(env.known_hosts.clone()), ..test_hop(stored_password("right")) };
+        let answers = Answers::host_key(HostKeyDecision::Reject);
+        assert!(connect_to(TestServer::default(), &env, &hop, answers.clone()).await.is_err());
+        let asked = answers.host_keys();
+        assert_eq!(asked.len(), 1);
+        assert_eq!((asked[0].key_type.as_str(), asked[0].other_known_types.as_slice()), ("ssh-ed25519", &["ssh-rsa".to_owned()][..]));
+    }
+
     /// A channel the server opens is refused, whatever its kind, and the session goes on: the
     /// channels this side opens work as before. Before, russh accepted every one of them.
     #[tokio::test(flavor = "current_thread")]

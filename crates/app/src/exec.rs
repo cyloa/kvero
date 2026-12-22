@@ -60,13 +60,7 @@ fn hidden(prompt: &str, remember: bool) -> Answer {
 fn ask(kind: &PromptKind) -> Answer {
     match kind {
         PromptKind::HostKey(k) => {
-            eprintln!("The SSH host {}:{} is not known. Its {} key has the fingerprint\n  {}", k.host, k.port, k.key_type, k.fingerprint);
-            if let Some(why) = &k.certificate_set_aside {
-                eprintln!("{}", crate::prompts::host_certificate_line(why));
-            }
-            if !k.other_known_types.is_empty() {
-                eprintln!("Other key types on record for it: {}", k.other_known_types.join(", "));
-            }
+            eprintln!("{}", crate::prompts::host_key_text(k));
             match terminal::read_line("Trust it? [y]es and save / [o]nce / [N]o: ") {
                 Ok(a) if a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes") => Answer::HostKey(HostKeyDecision::AcceptAndSave),
                 Ok(a) if a.eq_ignore_ascii_case("o") || a.eq_ignore_ascii_case("once") => Answer::HostKey(HostKeyDecision::AcceptOnce),
