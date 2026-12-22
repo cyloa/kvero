@@ -14,7 +14,7 @@
 use std::io::{self, BufWriter, Read, Write};
 use std::sync::Arc;
 
-use kvero_core::config::{Connection, ConnectionsFile, Settings};
+use kvero_core::config::{Connection, ConnectionsFile, DbAuth, Settings};
 use kvero_core::driver::{DbError, Engine as Kind, Flow, MessageLevel, Sink};
 use kvero_core::export::{ExportSink, RowFormat, TsvOptions};
 use kvero_core::result::ResultState;
@@ -103,9 +103,12 @@ fn ask(kind: &PromptKind) -> Answer {
             }
             hidden(&format!("Password for {user} on {name} ({}): ", place.target.address()), false)
         }
-        PromptKind::EntraToken { name, again, .. } => {
+        PromptKind::EntraToken { name, again, place, .. } => {
             if *again {
                 eprintln!("The token pasted before ran out or was not accepted.");
+            }
+            if let Some(says) = crate::prompts::handed_over(DbAuth::EntraToken, place) {
+                eprintln!("{says}");
             }
             hidden(&format!("Entra ID access token for {name} (kept until it runs out, never stored): "), false)
         }
@@ -130,6 +133,17 @@ fn ask(kind: &PromptKind) -> Answer {
                 eprintln!("The connection is not saved: the answer is not kept.");
             }
             match terminal::read_line("Run it? [y/N]: ") {
+                Ok(a) if a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes") => Answer::Allow { remember: false },
+                _ => Answer::Cancel,
+            }
+        }
+        // As for a script.
+        PromptKind::HandOver { name, auth, place, .. } => {
+            if let Some(says) = crate::prompts::handed_over(*auth, place) {
+                eprintln!("{says}");
+            }
+            let what = if *auth == DbAuth::Windows { "Sign in as your Windows user" } else { "Send your Entra ID token" };
+            match terminal::read_line(&format!("{what} to {} for {name}? [y/N]: ", place.target.address())) {
                 Ok(a) if a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes") => Answer::Allow { remember: false },
                 _ => Answer::Cancel,
             }

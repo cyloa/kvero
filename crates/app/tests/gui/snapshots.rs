@@ -372,7 +372,7 @@ SELECT * FROM kinds;"));
                 name: "ACME ERP prod".into(),
                 user: "report".into(),
                 retry: true,
-                place: Box::default(),
+                place: moved_logins::place(None),
             },
         });
         r.snap(&format!("13-db-password-{variant}"));

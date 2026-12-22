@@ -26,7 +26,7 @@ pub fn safe_error(engine: Engine, e: &DbError, sql: &str) -> SafeError {
         return SafeError { code, message: k.1, position: None, ident: None };
     }
     if e.obstacle == Some(Obstacle::GivenElsewhere) {
-        let message = "the connection failed: it goes to another server than its login was given for; the user has to open the connection in Kvero";
+        let message = "the connection failed: the user has not let its login go to this server yet; they have to open the connection in Kvero";
         return SafeError { code, message, position: None, ident: None };
     }
     if let Some(m) = stage_message(e.stage) {
@@ -534,7 +534,7 @@ mod tests {
     fn a_login_given_for_another_server_says_what_to_do() {
         let e = DbError::new(Stage::Login, "It was given for old.acme.example").with_obstacle(Some(Obstacle::GivenElsewhere));
         let s = safe_error(Engine::Postgres, &e, "SELECT 1");
-        assert_eq!(s.message, "the connection failed: it goes to another server than its login was given for; the user has to open the connection in Kvero");
+        assert_eq!(s.message, "the connection failed: the user has not let its login go to this server yet; they have to open the connection in Kvero");
         assert!(s.code.is_none() && s.position.is_none() && s.ident.is_none());
     }
 

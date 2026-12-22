@@ -175,6 +175,7 @@ impl Harness {
                         PromptKind::LegacyTls { connection, .. } => format!("legacy tls {}", connection.as_deref().unwrap_or("(none)")),
                         PromptKind::EntraToken { connection, again, .. } => format!("entra token {} again={again}", connection.as_deref().unwrap_or("(none)")),
                         PromptKind::RunScript { name, script, .. } => format!("run script {script} for {name}"),
+                        PromptKind::HandOver { name, auth, place, .. } => format!("{} login of {name} at {}", auth.key(), place.target.address()),
                     });
                     let a = (self.answer)(&kind);
                     self.send(Command::Answer { prompt, answer: a });
@@ -733,11 +734,11 @@ pub fn hold_core(h: &mut Harness, tab: TabId) {
 }
 
 /// Answers host keys with "trust once", database passwords and pasted Entra ID tokens with
-/// `password`, and lets every script before connecting run.
+/// `password`, lets every script before connecting run, and every login go where it goes.
 pub fn answers(password: &'static str) -> Answerer {
     Box::new(move |k| match k {
         PromptKind::HostKey(_) => Answer::HostKey(HostKeyDecision::AcceptOnce),
-        PromptKind::RunScript { .. } => Answer::Allow { remember: false },
+        PromptKind::RunScript { .. } | PromptKind::HandOver { .. } => Answer::Allow { remember: false },
         PromptKind::DatabasePassword { .. } | PromptKind::EntraToken { .. } => {
             Answer::Secret { secret: kvero_core::secrets::Secret::new(password), remember: false }
         }

@@ -5,7 +5,7 @@
 
 use kvero_core::config::{Connection, SshProfile};
 use kvero_core::secrets::{Lookup, Secret};
-use kvero_core::targets::Target;
+use kvero_core::targets::{Credential, Moved, Place, Target};
 
 use super::*;
 
@@ -78,4 +78,33 @@ fn a_form_takes_the_kept_passwords_along_and_the_file_does_not() {
     r.key(NamedKey::Enter, NONE);
     assert_eq!(r.conns().file.ssh_profiles()[0].user.as_deref(), Some("other"));
     wait_fits(&mut r, &secrets, (true, false), "the user moved the profile");
+}
+
+/// A Windows login has no password and is recorded all the same: one saved, duplicated or moved
+/// in our own forms goes where they say without a question, one the file moved does not. (Its
+/// question is `kvero_engine`'s, tested in its `handover.rs`.)
+#[test]
+fn a_windows_login_is_recorded_as_the_forms_make_it() {
+    let secrets = Arc::new(Secrets::memory_keyring());
+    let erp = "[[connection]]\nid = \"erp\"\nname = \"ERP\"\nengine = \"mssql\"\nhost = \"sql01\"\nauth = \"windows\"\n";
+    let Some(mut r) = Rig::builder().connections(erp).secrets(secrets.clone()).start() else { return };
+    let given = |id: &str| secrets.record().get(&Credential::Windows(id.into())).map(|t| t.host);
+    assert_eq!(given("erp").as_deref(), Some("sql01"), "as it was at the first start");
+
+    r.sidebar_select(Row::Conn { id: "erp".into(), grouped: false });
+    r.chord("d", M::CONTROL);
+    let copy = r.modal::<ConnForm>().draft.id.clone();
+    r.pump_until("the copy's record", |_| given(&copy).as_deref() == Some("sql01"));
+    r.key(NamedKey::Escape, NONE);
+
+    let text = std::fs::read_to_string(connections_path(r.dir.path())).unwrap();
+    r.rewrite_config(&text.replace("sql01", "elsewhere.example"));
+    r.settle(Duration::from_millis(100));
+    assert_eq!((given("erp").as_deref(), given(&copy).as_deref()), (Some("sql01"), Some("sql01")), "the file's word is not the user's");
+}
+
+/// Where the login of a question in a test goes, and where the kept one was given for.
+pub fn place(from: Option<&str>) -> Box<Place> {
+    let at = |host: &str| Target { host: host.into(), port: Some(1433), user: Some("report".into()), ..Target::default() };
+    Box::new(Place { target: at("sql.acme.example"), moved: from.map(|f| Moved { from: Some(at(f)) }) })
 }

@@ -27,8 +27,9 @@ Exit codes:
 `DELETE` or `UPDATE` without a `WHERE`, as the window does.
 
 Interactive prompts (passwords, SSH passphrases, pasted Entra ID tokens, unknown SSH host keys,
-legacy TLS confirmation, and unapproved pre-connect scripts) are asked on the terminal. Without a
-terminal, prompts are declined and the run fails. Press `Ctrl+C` to cancel a prompt.
+legacy TLS confirmation, unapproved pre-connect scripts, and logins that go to
+[another server](configuration.md#when-a-login-goes-to-another-server)) are asked on the terminal.
+Without a terminal, prompts are declined and the run fails. Press `Ctrl+C` to cancel a prompt.
 
 `kvero --exec` refuses to run inside Claude Code (when `CLAUDECODE` is set, exiting with `2`) so
 query results cannot leak into the model's context; AI assistants should use the MCP server instead

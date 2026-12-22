@@ -149,7 +149,7 @@ async fn first_password(ctx: &ConnectCtx, conn: &Connection) -> First {
         first.password = Some(p.clone());
     } else if let Some(id) = ctx.kept_id(conn).filter(|_| conn.uses_password()) {
         // What is kept for the saved connection goes with a test of the form opened from it.
-        let given = ctx.saved_target.clone().unwrap_or_else(|| target.clone());
+        let given = ctx.saved_target.as_ref().map_or_else(|| target.clone(), |(_, saved)| saved.clone());
         match lookup_secret(&ctx.secrets, SecretKey::database(id), given).await {
             Lookup::Fits(p) => (first.password, first.stored) = (Some(p), true),
             Lookup::Moved(m) => first.place.moved = Some(m),

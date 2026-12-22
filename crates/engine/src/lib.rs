@@ -19,6 +19,7 @@ mod catalog;
 mod delivery;
 mod driver;
 mod entra;
+mod handover;
 mod history;
 // The HTTPS client, which Azure Monitor Logs speaks.
 mod http;

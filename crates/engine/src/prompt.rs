@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use kvero_core::config::DbAuth;
 use kvero_core::secrets::{Secret, SecretKey};
 use kvero_core::targets::{Place, Target};
 use kvero_ssh::{HostKeyDecision, KeyboardInteractive, LoginTarget, PromptFuture, Prompter, UnknownHostKey};
@@ -55,8 +56,9 @@ pub enum PromptKind {
     /// with [`Answer::Secret`]; `remember` is ignored: the engine keeps the token in memory
     /// until it runs out (until the app closes when the token does not say), never in the
     /// keyring. `again` says that the token pasted before ran out or was refused. `connection`
-    /// as for [`PromptKind::DatabasePassword`].
-    EntraToken { connection: Option<String>, name: String, again: bool },
+    /// as for [`PromptKind::DatabasePassword`]. `place` is where the token goes, and that one
+    /// pasted before, still good, was for another server.
+    EntraToken { connection: Option<String>, name: String, again: bool, place: Box<Place> },
     /// A SQL Server refused the TLS handshake (`reason`, the error as it came), as one does that
     /// knows only TLS 1.0 or 1.1 or old ciphers: may the connection try again with those
     /// allowed (`tls_legacy`)? Answer with [`Answer::Allow`]. "Remember" is the UI's to keep, in
@@ -87,6 +89,12 @@ pub enum PromptKind {
         command: String,
         kept: bool,
     },
+    /// May the login of the connection `name` go to the server of `place`: a SQL Server Windows
+    /// login (`auth`) that has not gone there before, or the Entra ID token of an `entra-cli`
+    /// login, to a host that is not one of Azure SQL's own? Answer with [`Answer::Allow`] to go
+    /// on; anything else does not, and the connect fails. `kept` says whether the engine records
+    /// the answer, as for [`PromptKind::RunScript`].
+    HandOver { name: String, auth: DbAuth, place: Box<Place>, kept: bool },
 }
 
 /// The user's answer to a [`PromptKind`].
@@ -98,8 +106,9 @@ pub enum Answer {
         remember: bool,
     },
     Secrets(Vec<Secret>),
-    /// Go on as [`PromptKind::LegacyTls`] or [`PromptKind::RunScript`] asks; `remember` asks the
-    /// UI to save outdated TLS in the profile (the engine records a script's answer itself).
+    /// Go on as [`PromptKind::LegacyTls`], [`PromptKind::RunScript`] or [`PromptKind::HandOver`]
+    /// asks; `remember` asks the UI to save outdated TLS in the profile (the engine records the
+    /// other answers itself).
     Allow {
         remember: bool,
     },

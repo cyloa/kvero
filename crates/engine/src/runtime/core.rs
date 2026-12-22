@@ -484,7 +484,7 @@ impl Core {
             // to be one only if the engine has it. A typed password is the test's alone: the
             // drivers keep neither it nor one asked for when it is refused.
             let saved = self.connections.borrow().iter().find(|c| c.id == conn.id && !conn.id.is_empty()).cloned();
-            ctx.saved_target = saved.as_ref().map(|c| Target::of(c, &self.ssh_profiles.borrow()));
+            ctx.saved_target = saved.as_ref().map(|c| (c.auth(), Target::of(c, &self.ssh_profiles.borrow())));
             let saved = saved.map(|c| c.id);
             ctx.purpose = ConnectFor::Test { saved, password };
             session::connect(&ctx, &conn, &mut progress).await

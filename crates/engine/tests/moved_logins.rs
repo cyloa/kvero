@@ -13,12 +13,12 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::ssh_server::{Login, Server, Spec};
 use common::{Harness, options};
 use kvero_core::assist::check::Purpose;
-use kvero_core::config::{Connection, McpAccess, SshAuth, SshProfile, TlsMode};
+use kvero_core::config::{Connection, DbAuth, McpAccess, SshAuth, SshProfile, TlsMode};
 use kvero_core::driver::{DbError, Engine as Kind, Obstacle, Stage};
 use kvero_core::secrets::{Secret, SecretKey, Secrets};
 use kvero_engine::{Answer, Command, Event, HistorySource, HostKeyDecision, PromptKind, ssh_place};
@@ -326,4 +326,60 @@ fn a_kept_ssh_password_goes_only_to_the_host_it_was_given_for() {
     secrets.forget_session(&jump);
     let (said, e) = start(new.port).connect_mcp("jump");
     assert_eq!((said, e.stage), (Vec::new(), Stage::Channel), "remembered for the new host: {}", e.message);
+}
+
+/// An Entra ID token for a server that is not one of Azure SQL's own: neither does the Azure CLI
+/// run nor does anything go to the server before the user said yes, and an MCP tab is refused.
+/// "Yes" holds for the next start too. (A Windows login's question is in `src/handover.rs`: the
+/// login itself is made on Windows only.)
+#[cfg(unix)]
+#[test]
+fn an_entra_token_goes_to_another_server_only_with_the_users_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let called = || server.accept().is_ok();
+    let (az, runs) = (dir.path().join("az"), dir.path().join("az-runs"));
+    let script = format!("#!/bin/sh\necho run >> '{}'\necho '{{\"accessToken\": \"a.b.c\", \"tokenType\": \"Bearer\"}}'\n", runs.display());
+    std::fs::write(&az, script).unwrap();
+    kvero_platform::process::make_executable(&az).unwrap();
+    let mut c = Connection::new(Kind::Mssql);
+    (c.id, c.name, c.host, c.port) = ("erp".into(), "ERP".into(), Some("localhost".into()), Some(server.local_addr().unwrap().port()));
+    (c.auth, c.mcp) = (DbAuth::EntraCli, McpAccess::Run);
+    let start = |allow: bool| {
+        let mut o = options(dir.path(), vec![c.clone()], Vec::new());
+        o.settings.azure_cli = Some(az.display().to_string());
+        let answers = move |kind: &PromptKind| match kind {
+            PromptKind::HandOver { .. } if allow => Answer::Allow { remember: false },
+            _ => Answer::Cancel,
+        };
+        Harness::start(o, Box::new(answers))
+    };
+    let asked = |h: &Harness| h.asked.iter().filter(|a| *a == "entra-cli login of ERP at localhost").count();
+
+    let mut h = start(false);
+    h.open(1, "erp");
+    let e = h.run(1, "SELECT 1", false).summary.error.expect("not allowed");
+    assert_eq!((e.stage, e.message.as_str(), asked(&h)), (Stage::Token, "the login was not allowed to go to localhost", 1));
+    let run = h.run_id();
+    h.send(Command::OpenMcp { tab: 7, session: 0, connection: "erp".into() });
+    h.send(Command::McpRun { tab: 7, run, sql: "SELECT 1".into(), purpose: Purpose::Run, source: HistorySource::McpApproved, range: None });
+    let e = h.collect(7, false, T).summary.error.expect("not allowed");
+    assert_eq!((e.stage, e.obstacle, asked(&h)), (Stage::Token, Some(Obstacle::GivenElsewhere), 1), "{}", e.message);
+    assert!(!runs.exists() && !called(), "no token was asked for, and nobody called");
+    drop(h);
+
+    for questions in [1, 0] {
+        let mut h = start(true);
+        h.open(1, "erp");
+        // The server here never answers: given up once it was called.
+        h.send_run(1, "SELECT 1");
+        let deadline = Instant::now() + T;
+        while !called() {
+            assert!(Instant::now() < deadline, "the login goes on");
+            h.next(Duration::from_millis(10));
+        }
+        assert_eq!((runs.exists(), asked(&h)), (true, questions));
+        std::fs::remove_file(&runs).unwrap();
+    }
 }

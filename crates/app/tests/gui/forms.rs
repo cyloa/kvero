@@ -937,10 +937,14 @@ fn dialog_snapshots() {
                 name: "ACME ERP prod".into(),
                 user: "report".into(),
                 retry: true,
-                place: Box::default(),
+                place: moved_logins::place(Some("old.acme.example")),
             },
         });
         r.snap(&format!("d13-db-password-{variant}"));
+        r.key(NamedKey::Escape, NONE);
+        let place = moved_logins::place(Some("old.acme.example"));
+        r.event(Event::Prompt { prompt: 5, kind: PromptKind::HandOver { name: "ACME ERP prod".into(), auth: DbAuth::EntraCli, place, kept: true } });
+        r.snap(&format!("d13-hand-over-{variant}"));
         r.key(NamedKey::Escape, NONE);
         let tab = r.tabs()[0].id();
         let changed = HostKeyFailure::Changed {

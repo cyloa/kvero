@@ -8,7 +8,7 @@
 //! The record holds the database and SSH passwords of the keyring, by the same names, and two
 //! logins that need no secret of Kvero's: a Windows login, which signs the user in to whatever
 //! server is named, and an Entra ID sign-in at a host that is not Azure SQL's
-//! ([`is_azure_sql`]), whose token opens every database of the account. The passphrase of a key
+//! ([`Target::is_azure_sql`]), whose token opens every database of the account. The passphrase of a key
 //! file is not in it: it opens the file here and never leaves this machine.
 //!
 //! One line of JSON per credential; a target has no secret in it, only what the connection file
@@ -106,6 +106,25 @@ impl Target {
         let mut hops = hops(profiles, name).into_iter();
         let SshHop { host, port, user } = hops.next().unwrap_or_default();
         Target { host, port, user, ssh: hops.collect(), ..Target::default() }
+    }
+
+    /// Where the Entra ID token of `conn` goes: a server that proves its name with a certificate,
+    /// so nothing on the way counts.
+    pub fn entra(conn: &Connection) -> Target {
+        let host = host(conn.host.as_deref().unwrap_or_default());
+        Target { host, tls: Some(TlsMode::Verify), ca: text(conn.tls_ca.as_deref()), ..Target::default() }
+    }
+
+    /// Whether a token sent here ([`Target::entra`]) reaches one of Azure SQL's own servers: a
+    /// host under one of its domains, whole labels compared, whose certificate this computer's
+    /// CAs check. The token opens every database the account may open, so it goes to other hosts
+    /// only with the user's word. A profile that names CA certificates of its own is not sure to
+    /// reach Azure, as whoever wrote the file could have made them.
+    pub fn is_azure_sql(&self) -> bool {
+        const GOVERNMENT: &str = "database.usgovcloudapi.net";
+        let under =
+            |domain: &str| self.host.strip_suffix(domain).and_then(|h| h.strip_suffix('.')).is_some_and(|h| h.split('.').all(|label| !label.is_empty()));
+        self.ca.is_none() && [sql_domain(Cloud::Global), sql_domain(Cloud::China), GOVERNMENT].into_iter().any(under)
     }
 
     /// Whether what was given for this target may go to `now`: the same server, user and way
@@ -266,18 +285,6 @@ fn port(v: &Value) -> Option<Option<u16>> {
         None => Some(None),
         Some(p) => p.as_u64().and_then(|p| u16::try_from(p).ok()).map(Some),
     }
-}
-
-/// Whether `conn` signs in at one of Azure SQL's own servers, whose certificate this computer's
-/// CAs check: a host under one of its domains, whole labels compared. The token for Azure SQL
-/// opens every database the account may open, so it goes to other hosts only with the user's
-/// word. A profile that names CA certificates of its own is not sure to reach Azure, as whoever
-/// wrote the file could have made them.
-pub fn is_azure_sql(conn: &Connection) -> bool {
-    const GOVERNMENT: &str = "database.usgovcloudapi.net";
-    let host = host(conn.host.as_deref().unwrap_or_default());
-    let under = |domain: &str| host.strip_suffix(domain).and_then(|h| h.strip_suffix('.')).is_some_and(|h| h.split('.').all(|label| !label.is_empty()));
-    text(conn.tls_ca.as_deref()).is_none() && [sql_domain(Cloud::Global), sql_domain(Cloud::China), GOVERNMENT].into_iter().any(under)
 }
 
 /// That a kept credential is not used where the login goes now: it was given for `from`, or

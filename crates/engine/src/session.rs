@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kvero_core::assist::shape::PlanStep;
-use kvero_core::config::{self, Connection, JumpError, SshAuth as ConfigAuth};
+use kvero_core::config::{self, Connection, DbAuth, JumpError, SshAuth as ConfigAuth};
 use kvero_core::driver::{AbsoluteRange, Blocked, CancelHandle, Column, DbError, Engine, HostKeyFailure, Obstacle, Sink, Stage, Summary};
 use kvero_core::schema::{ColumnInfo, SchemaPart, SchemaPath, SchemaRequest, TableDetails, TableInfo};
 use kvero_core::secrets::{Lookup, Secret, SecretKey, Secrets};
@@ -125,9 +125,10 @@ pub(crate) struct ConnectCtx {
     /// What keeps the engine's requests to Azure Resource Graph within the account's quota,
     /// shared by "Find…" and the Azure view.
     pub graph: Arc<crate::azure_logs::graph::Limiter>,
-    /// For a connection test, where the connection its form was opened from goes as it is saved:
-    /// what is kept for that goes with the test too, to the server the user typed in the form.
-    pub saved_target: Option<Target>,
+    /// For a connection test, how the connection its form was opened from logs in and where it
+    /// goes, as it is saved: what is kept for that goes with the test too, to the server the user
+    /// typed in the form.
+    pub saved_target: Option<(DbAuth, Target)>,
 }
 
 impl ConnectCtx {

@@ -31,11 +31,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kvero_core::config::{AzureTargetKind, Cloud, Connection, DbAuth, valid_guid, valid_tenant};
 use kvero_core::driver::{DbError, Stage};
 use kvero_core::secrets::Secret;
+use kvero_core::targets::{Moved, Place, Target};
 use serde_json::Value;
 use zeroize::Zeroize;
 
 use crate::prompt::{Answer, PromptKind};
-use crate::session::ConnectCtx;
+use crate::session::{ConnectCtx, given_elsewhere};
 
 /// What a token is asked for: the service it is for (`az account get-access-token --resource`),
 /// and the Azure cloud `az` has to be set to for that.
@@ -548,16 +549,29 @@ pub(crate) struct Tokens {
     refused: Mutex<HashMap<String, u64>>,
     /// The key of those hashes, random for each start of the app.
     hasher: RandomState,
-    /// The tokens pasted for `entra-token` connections, by the connection's id; `None` where
-    /// the one pasted ran out or was refused, so the next question can say so.
-    pasted: Mutex<HashMap<String, Option<Token>>>,
+    /// The tokens pasted for `entra-token` connections, by the connection's id, with the server
+    /// each was pasted for; `None` where the one pasted ran out or was refused, so the next
+    /// question can say so.
+    pasted: Mutex<HashMap<String, (Option<Token>, Target)>>,
+}
+
+/// What is there of a token pasted for a connection ([`Tokens::pasted`]).
+#[derive(Default)]
+struct Pasted {
+    /// The token, when it is good and may go where the login goes.
+    token: Option<Token>,
+    /// One was pasted before that ran out or was refused.
+    again: bool,
+    /// One that is good was pasted for another server.
+    moved: Option<Moved>,
 }
 
 impl Entra {
     /// The token an Entra login to Azure SQL starts with (PLAN-ENTRA.md): for an `entra-cli`
     /// connection the Azure CLI's for the cloud of its host, kept unless `ctx` asks for a fresh
     /// one; for an `entra-token` connection the token a connection test was given, else the one
-    /// pasted for the connection while it is good, else one the user is asked to paste now,
+    /// pasted for the connection while it is good, at Azure SQL's own servers and the one it was
+    /// pasted for, else one the user is asked to paste now,
     /// which is kept for the connection ([`ConnectCtx::kept_id`]; a test that keeps nothing
     /// does not keep it).
     pub(crate) async fn login_token(ctx: &ConnectCtx, conn: &Connection) -> Result<Token, DbError> {
@@ -572,15 +586,20 @@ impl Entra {
                     return if trimmed.is_empty() { Err(token_error("no token was given")) } else { Ok(Token::new(Secret::new(trimmed), None, None)) };
                 }
                 let kept_id = ctx.kept_id(conn);
-                let (kept, had) = entra.tokens.pasted(kept_id);
-                if let Some(t) = kept {
+                let to = Target::entra(conn);
+                let Pasted { token, again, moved } = entra.tokens.pasted(kept_id, &to);
+                if let Some(t) = token {
                     return Ok(t);
                 }
-                let kind = PromptKind::EntraToken { connection: kept_id.map(str::to_string), name: conn.name.clone(), again: had };
+                let place = Place { target: to.clone(), moved };
+                if place.moved.is_some() && !ctx.purpose.asks_moved() {
+                    return Err(given_elsewhere(Stage::Token, &place, "pasted token"));
+                }
+                let kind = PromptKind::EntraToken { connection: kept_id.map(str::to_string), name: conn.name.clone(), again, place: Box::new(place) };
                 match ctx.prompts.ask(kind).await {
                     Answer::Secret { secret, .. } if !secret.expose().trim().is_empty() => {
                         let t = Token::new(Secret::new(secret.expose().trim()), None, None);
-                        entra.tokens.keep_pasted(kept_id, t.clone());
+                        entra.tokens.keep_pasted(kept_id, t.clone(), to);
                         Ok(t)
                     }
                     _ => Err(token_error("no token was given")),
@@ -764,34 +783,35 @@ impl Tokens {
         self.kept.lock().unwrap().get(key).filter(|t| t.good_at(now()) && account.is_none_or(|a| t.is_for(a))).cloned()
     }
 
-    /// The token pasted for connection `id`, while it is good: until shortly before its expiry,
-    /// or for as long as the app runs when it does not say. One that ran out is dropped. The
-    /// second value says whether one was pasted before (good, run out, or refused). With no id
-    /// (a connection test that keeps nothing, or a connection without one) none is looked up.
-    fn pasted(&self, id: Option<&str>) -> (Option<Token>, bool) {
-        let Some(id) = id else { return (None, false) };
+    /// The token pasted for connection `id`, whose login goes to `to` now, while it is good:
+    /// until shortly before its expiry, or for as long as the app runs when it does not say. One
+    /// that ran out is dropped. One pasted for another server is handed out only where `to` is
+    /// one of Azure SQL's own. With no id (a connection test that keeps nothing, or a connection
+    /// without one) none is looked up.
+    fn pasted(&self, id: Option<&str>, to: &Target) -> Pasted {
         let mut pasted = self.pasted.lock().unwrap();
-        let Some(entry) = pasted.get_mut(id) else { return (None, false) };
-        if let Some(t) = entry
-            && t.expires.is_none_or(|e| e > now().saturating_add(PASTED_MARGIN_SECS))
-        {
-            return (Some(t.clone()), true);
+        let Some((entry, given)) = id.and_then(|id| pasted.get_mut(id)) else { return Pasted::default() };
+        match entry.as_ref().filter(|t| t.expires.is_none_or(|e| e > now().saturating_add(PASTED_MARGIN_SECS))) {
+            Some(t) if to.is_azure_sql() || given.fits(to) => Pasted { token: Some(t.clone()), ..Pasted::default() },
+            Some(_) => Pasted { moved: Some(Moved { from: Some(given.clone()) }), ..Pasted::default() },
+            None => {
+                *entry = None;
+                Pasted { again: true, ..Pasted::default() }
+            }
         }
-        *entry = None;
-        (None, true)
     }
 
-    /// Keeps `token`, pasted for connection `id`; with none (a connection test that keeps
-    /// nothing) it is not kept.
-    fn keep_pasted(&self, id: Option<&str>, token: Token) {
+    /// Keeps `token`, pasted for connection `id` and the server `to`; with none (a connection
+    /// test that keeps nothing) it is not kept.
+    fn keep_pasted(&self, id: Option<&str>, token: Token, to: Target) {
         if let Some(id) = id {
-            self.pasted.lock().unwrap().insert(id.to_string(), Some(token));
+            self.pasted.lock().unwrap().insert(id.to_string(), (Some(token), to));
         }
     }
 
     /// Forgets the token pasted for connection `id`: the server refused it.
     fn forget_pasted(&self, id: &str) {
-        if let Some(entry) = self.pasted.lock().unwrap().get_mut(id) {
+        if let Some((entry, _)) = self.pasted.lock().unwrap().get_mut(id) {
             *entry = None;
         }
     }

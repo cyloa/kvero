@@ -103,20 +103,49 @@ fn aadsts_codes_are_found() {
 #[test]
 fn pasted_tokens_are_kept_until_they_run_out() {
     let tokens = Tokens::default();
-    assert!(matches!(tokens.pasted(None), (None, false)));
-    assert!(matches!(tokens.pasted(Some("erp")), (None, false)));
+    let sql = at("shop.database.windows.net");
+    let pasted = |id: Option<&str>| {
+        let p = tokens.pasted(id, &sql);
+        assert!(p.moved.is_none());
+        (p.token.is_some(), p.again)
+    };
+    assert_eq!(pasted(None), (false, false));
+    assert_eq!(pasted(Some("erp")), (false, false));
     let soon = |secs: u64| Token::new(Secret::new(jwt(&format!(r#"{{"exp":{}}}"#, now() + secs))), None, None);
-    tokens.keep_pasted(Some("erp"), soon(3600));
-    assert!(matches!(tokens.pasted(Some("erp")), (Some(_), true)));
+    tokens.keep_pasted(Some("erp"), soon(3600), sql.clone());
+    assert_eq!(pasted(Some("erp")), (true, false));
     tokens.forget_pasted("erp");
-    assert!(matches!(tokens.pasted(Some("erp")), (None, true)), "refused: gone, and said");
-    tokens.keep_pasted(Some("erp"), soon(10));
-    assert!(matches!(tokens.pasted(Some("erp")), (None, true)), "about to run out");
-    tokens.keep_pasted(Some("erp"), Token::new(Secret::new("opaque"), None, None));
-    assert!(matches!(tokens.pasted(Some("erp")), (Some(_), true)), "no expiry known: kept");
-    tokens.keep_pasted(None, soon(3600));
+    assert_eq!(pasted(Some("erp")), (false, true), "refused: gone, and said");
+    tokens.keep_pasted(Some("erp"), soon(10), sql.clone());
+    assert_eq!(pasted(Some("erp")), (false, true), "about to run out");
+    tokens.keep_pasted(Some("erp"), Token::new(Secret::new("opaque"), None, None), sql.clone());
+    assert_eq!(pasted(Some("erp")), (true, false), "no expiry known: kept");
+    tokens.keep_pasted(None, soon(3600), sql.clone());
     assert_eq!(tokens.pasted.lock().unwrap().len(), 1, "a connection test's is not kept");
-    assert!(matches!(tokens.pasted(None), (None, false)));
+    assert_eq!(pasted(None), (false, false));
+}
+
+/// A pasted token goes to the server it was pasted for and to Azure SQL's own, not to another
+/// one that the connection names since; there the question can say so. It is kept meanwhile, for
+/// a connection that goes back.
+#[test]
+fn a_pasted_token_does_not_follow_the_connection_elsewhere() {
+    let tokens = Tokens::default();
+    tokens.keep_pasted(Some("erp"), Token::new(Secret::new("opaque"), None, None), at("sql.acme.example"));
+    let (own, elsewhere) = (at("sql.acme.example"), at("elsewhere.example"));
+    assert!(tokens.pasted(Some("erp"), &own).token.is_some());
+    let p = tokens.pasted(Some("erp"), &elsewhere);
+    assert!(p.token.is_none() && !p.again);
+    assert_eq!(p.moved, Some(Moved { from: Some(own.clone()) }));
+    assert!(tokens.pasted(Some("erp"), &at("shop.database.windows.net")).token.is_some());
+    assert!(tokens.pasted(Some("erp"), &own).token.is_some());
+    tokens.forget_pasted("erp");
+    assert_eq!(tokens.pasted(Some("erp"), &elsewhere).moved, None, "a token that is gone is none to ask about");
+}
+
+/// Where a token for the server named `host` goes.
+fn at(host: &str) -> Target {
+    Target::entra(&Connection { host: Some(host.into()), ..Connection::new(kvero_core::driver::Engine::Mssql) })
 }
 
 /// SQL's resource follows the cloud of the server's name: Azure Government's and Azure China's
@@ -803,11 +832,13 @@ echo "{{\"accessToken\": \"x.$claims.$n\", \"expires_on\": {}}}""#,
 
         let mut pasted = conn(None, None);
         pasted.auth = DbAuth::EntraToken;
-        tokens.keep_pasted(Some("erp"), Token::new(Secret::new("pasted"), None, None));
+        let sql = at("shop.database.windows.net");
+        tokens.keep_pasted(Some("erp"), Token::new(Secret::new("pasted"), None, None), sql.clone());
         assert!(retry(|| rt.block_on(fake.entra(&tokens).renew(&pasted, None))).unwrap().is_none());
-        assert!(matches!(tokens.pasted(Some("erp")), (Some(_), true)), "a test's typed token leaves the kept one alone");
+        assert!(tokens.pasted(Some("erp"), &sql).token.is_some(), "a test's typed token leaves the kept one alone");
         assert!(retry(|| rt.block_on(fake.entra(&tokens).renew(&pasted, Some("erp")))).unwrap().is_none());
-        assert!(matches!(tokens.pasted(Some("erp")), (None, true)), "forgotten, and the next question says there was one");
+        let p = tokens.pasted(Some("erp"), &sql);
+        assert!(p.token.is_none() && p.again, "forgotten, and the next question says there was one");
         assert_eq!(fake.runs().len(), 2, "a pasted token never runs az");
     }
 

@@ -319,16 +319,16 @@ fn only_the_end_of_a_long_output_is_kept() {
 
 /// The test's answers to the questions whether a script may run, and the questions asked.
 #[derive(Clone, Default)]
-struct Asked {
+pub(crate) struct Asked {
     questions: Arc<Mutex<Vec<PromptKind>>>,
     /// "Don't run" instead of "Run".
-    refuse: Arc<AtomicBool>,
+    pub(crate) refuse: Arc<AtomicBool>,
     /// How long the answer takes.
     delay: Arc<Mutex<Duration>>,
 }
 
 impl Asked {
-    fn questions(&self) -> Vec<PromptKind> {
+    pub(crate) fn questions(&self) -> Vec<PromptKind> {
         self.questions.lock().unwrap().clone()
     }
 }
@@ -341,7 +341,7 @@ pub(crate) fn ctx(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> Con
 
 /// [`ctx`] with its answers to the questions whether a script may run, which the test can
 /// change, and the questions asked. The scripts' trust is recorded in `dir`.
-fn asking(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> (ConnectCtx, Asked) {
+pub(crate) fn asking(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> (ConnectCtx, Asked) {
     let (tx, rx) = mpsc::channel();
     let secrets = Arc::new(Secrets::session_only("tests"));
     let (queue, _writer) = SecretQueue::new(secrets.clone(), EventTx::to(tx.clone()));

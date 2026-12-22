@@ -231,6 +231,7 @@ impl AppState {
             Err(EditError::Refused(problems)) => return self.connection_refused(&problems, now),
             Err(EditError::Unsaved(e)) => return self.note(e, true, now),
         };
+        self.follow_targets(None);
         self.config_changed(host, now);
         self.sidebar.select(&Row::Conn { id: new_id.clone(), grouped: self.conns.file.connection(&new_id).is_some_and(|c| c.group.is_some()) });
         // The copy opens with the cursor in its name: the usual change is the name and the

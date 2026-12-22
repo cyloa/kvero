@@ -144,7 +144,7 @@ fn a_moved_password_says_from_where_to_where() {
 /// certificate the profile's own CA checks.
 #[test]
 fn azure_sql_is_told_by_whole_labels() {
-    let azure = |host: &str| is_azure_sql(&conn("c", host));
+    let azure = |host: &str| Target::entra(&conn("c", host)).is_azure_sql();
     for host in [
         "shop.database.windows.net",
         "Shop.Database.Windows.NET.",
@@ -169,7 +169,7 @@ fn azure_sql_is_told_by_whole_labels() {
     ] {
         assert!(!azure(host), "{host}");
     }
-    assert!(!is_azure_sql(&Connection { tls_ca: Some("/synced/ca.pem".into()), ..conn("c", "shop.database.windows.net") }));
+    assert!(!Target::entra(&Connection { tls_ca: Some("/synced/ca.pem".into()), ..conn("c", "shop.database.windows.net") }).is_azure_sql());
 }
 
 /// The record says of each credential what it was given for, survives a restart, holds no more
