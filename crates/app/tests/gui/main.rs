@@ -48,7 +48,8 @@
 //! one), `mcp` (MCP runs
 //! paired with their requests), `mcp_card` (the request card in windows of every size, with long
 //! SQL and long notes), `mcp_opening` (a `connections.toml` changed outside Kvero that would let
-//! an MCP client do more) and `mcp_requests` (the MCP client's requests on a real engine).
+//! an MCP client do more), `mcp_questions` (questions of a connect the MCP client caused) and
+//! `mcp_requests` (the MCP client's requests on a real engine).
 //! The rig, built with `Rig::builder()`, and the helpers the modules share are in `support`.
 //!
 //! No password is ever printed: secrets are compared, and the messages say which one differed.
@@ -131,6 +132,7 @@ mod legacy_tls;
 mod mcp;
 mod mcp_card;
 mod mcp_opening;
+mod mcp_questions;
 mod mcp_requests;
 mod menus;
 mod named_instance;

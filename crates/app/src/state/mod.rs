@@ -635,6 +635,11 @@ impl AppState {
                 self.push_modal(host, Modal::Prompt(Box::new(d)));
                 true
             }
+            Event::ClientPrompt { client, prompt, kind } => {
+                let d = PromptDialog::new(*prompt, kind.clone(), &self.secrets.status()).raised_by(client);
+                self.push_modal(host, Modal::Prompt(Box::new(d)));
+                true
+            }
             Event::Pins(v) => {
                 self.pins_changed(v);
                 true

@@ -73,6 +73,13 @@ form (next to the environment selector) or from a group's context menu:
 | `schema` | `list_connections`, `describe` (tables, columns, keys, indexes, row estimates), `check_sql` (prepares a single statement without running it), `propose` (opens SQL in a background tab with the client's note at the top, marked unread until opened) |
 | `run` | Everything in `schema`, plus `explain` and `run` (both require user approval) |
 
+`describe` and `check_sql` need no approval, but they may have to connect first: they use the
+connection's schema session, as the schema tree does. Such a connect can ask you what any connect can:
+a password or passphrase, an unknown SSH host key, outdated TLS, or whether a
+[script](scripts.md#trust-prompts-and-mcp) may run. The dialog then starts with "Raised by a request
+of an MCP client, not by you", followed by the client's name and project as on the approval card.
+Cancel it if you did not expect it: the request then fails.
+
 ### When `connections.toml` changes outside Kvero
 
 Any program that can write to `connections.toml` could raise a connection's `mcp` level, so Kvero does

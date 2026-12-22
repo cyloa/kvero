@@ -143,17 +143,30 @@ impl Keep {
     }
 }
 
-/// The open questions and the way to the UI.
+/// The questions not answered yet, by their id: who waits for the answer, and what the engine
+/// keeps of it.
+type Pending = HashMap<u64, (oneshot::Sender<Answer>, Keep)>;
+
+/// The open questions and the way to the UI. Clones share the questions.
+#[derive(Clone)]
 pub(crate) struct PromptHub {
-    next: AtomicU64,
-    pending: Mutex<HashMap<u64, (oneshot::Sender<Answer>, Keep)>>,
+    next: Arc<AtomicU64>,
+    pending: Arc<Mutex<Pending>>,
     events: EventTx,
     secrets: Arc<SecretQueue>,
+    /// The MCP client whose request the questions asked here come from, for the UI to say.
+    client: Option<String>,
 }
 
 impl PromptHub {
     pub fn new(events: EventTx, secrets: Arc<SecretQueue>) -> PromptHub {
-        PromptHub { next: AtomicU64::new(1), pending: Mutex::new(HashMap::new()), events, secrets }
+        PromptHub { next: Arc::new(AtomicU64::new(1)), pending: Arc::default(), events, secrets, client: None }
+    }
+
+    /// The same hub, for a connect that a request of the MCP client `client` opens: every
+    /// question asked through it says so ([`Event::ClientPrompt`]).
+    pub fn for_client(&self, client: &str) -> PromptHub {
+        PromptHub { client: Some(client.to_string()), ..self.clone() }
     }
 
     /// Asks the UI and waits for the answer; [`Answer::Cancel`] when the engine stops first.
@@ -161,7 +174,10 @@ impl PromptHub {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (tx, Keep::of(&kind)));
-        self.events.send(Event::Prompt { prompt: id, kind });
+        self.events.send(match self.client.clone() {
+            None => Event::Prompt { prompt: id, kind },
+            Some(client) => Event::ClientPrompt { client, prompt: id, kind },
+        });
         rx.await.unwrap_or(Answer::Cancel)
     }
 

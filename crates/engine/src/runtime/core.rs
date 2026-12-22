@@ -192,13 +192,29 @@ impl Core {
     }
 
     pub(super) async fn open_session(&self, conn: &Connection, progress: &mut (dyn FnMut(Stage) + Send)) -> Result<DriverSession, DbError> {
+        self.open_session_for(None, conn, progress).await
+    }
+
+    /// [`Core::open_session`], for a request of the MCP client `client` if one is named: the
+    /// questions of the connect, the SSH hosts' too, say so.
+    pub(super) async fn open_session_for(
+        &self,
+        client: Option<&str>,
+        conn: &Connection,
+        progress: &mut (dyn FnMut(Stage) + Send),
+    ) -> Result<DriverSession, DbError> {
         if is_local(&conn.id) {
             let path = self.local()?.path().to_path_buf();
             let s = session::open_local(path).await?;
             progress(Stage::File);
             return Ok(s);
         }
-        session::connect(&self.ctx(), conn, progress).await
+        let mut ctx = self.ctx();
+        if let Some(client) = client {
+            ctx.prompts = Arc::new(self.prompts.for_client(client));
+            ctx.ssh = self.ssh.asking(Arc::new(HubPrompter::new(ctx.prompts.clone(), self.kept.clone())));
+        }
+        session::connect(&ctx, conn, progress).await
     }
 
     /// A session for an MCP tab: read-only on the server. Local is the app's own scratch
@@ -316,10 +332,16 @@ impl Core {
                     t.fetch_more();
                 }
             }
-            Command::LoadSchema { connection, request } => self.schema_job(connection, SchemaJob::Load(request)),
-            Command::Check { job, connection, sql } => self.schema_job(connection, SchemaJob::Check { job, sql }),
-            Command::Estimate { job, connection, sql } => self.schema_job(connection, SchemaJob::Estimate { job, sql }),
-            Command::Describe { job, connection, filter, page } => self.schema_job(connection, SchemaJob::Describe { job, filter, page }),
+            cmd @ (Command::LoadSchema { .. } | Command::Check { .. } | Command::Estimate { .. } | Command::Describe { .. }) => {
+                if let Some((connection, job)) = SchemaJob::of(cmd) {
+                    self.schema_job(connection, job);
+                }
+            }
+            Command::ForClient { client, command } => {
+                if let Some((connection, job)) = SchemaJob::of(*command) {
+                    self.schema_job(connection, SchemaJob::ForClient { client, job: Box::new(job) });
+                }
+            }
             Command::RecordRejected { connection, engine, sql } => self.history.borrow_mut().rejected(connection, engine, &sql),
             Command::Pin { pin, tab } => self.pin(pin, tab),
             Command::CancelPin { name } => self.cancel_pin(&name),

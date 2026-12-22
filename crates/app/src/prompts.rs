@@ -379,6 +379,16 @@ impl PromptDialog {
         PromptDialog { prompt, kind, dialog, question: heading.question, esc, secrets, remember }
     }
 
+    /// The question as one that a request of an MCP client raised, which it says first: the user
+    /// may be busy with something else and did not open this connection. `client` is who asked,
+    /// as the request card says it.
+    pub fn raised_by(mut self, client: &str) -> PromptDialog {
+        let raised = format!("Raised by a request of an MCP client, not by you: {client}");
+        let message = &mut self.dialog.message;
+        *message = if message.is_empty() { raised } else { format!("{raised}\n{message}") };
+        self
+    }
+
     /// Whether the secret should go into the keyring.
     pub fn remember(&self) -> bool {
         self.remember.is_some_and(|i| self.dialog.form.checked(i))
