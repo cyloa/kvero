@@ -71,9 +71,13 @@ impl SchemaLimit {
         SchemaLimit { schemas, details: self.details && other.details }
     }
 
-    /// Whether both let the client see the same schemas, whatever they say of the details.
+    /// Whether both let the client see the same schemas, whatever they say of the details, and in
+    /// whatever order and how often they name them. No list is not the same as an empty one.
     pub fn same_schemas(&self, other: &SchemaLimit) -> bool {
-        self.schemas == other.schemas
+        match (&self.schemas, &other.schemas) {
+            (Some(a), Some(b)) => a.iter().all(|s| b.contains(s)) && b.iter().all(|s| a.contains(s)),
+            (a, b) => a.is_none() && b.is_none(),
+        }
     }
 
     /// Whether the client may see schema `name` (a MySQL database).
@@ -539,6 +543,26 @@ mod tests {
         assert_eq!(all.and(&both), both);
         assert_eq!(crm.and(&limit(Some(&["hr"]), true)), none, "lists with nothing in common hide every schema");
         assert!(crm.same_schemas(&limit(Some(&["crm"]), false)) && !crm.same_schemas(&all) && !none.same_schemas(&all));
+    }
+
+    /// Two limits show the same schemas whatever order they name them in and however often; the
+    /// names count exactly as written, and "every schema" and "none" are not the same.
+    #[test]
+    fn limits_compare_by_the_schemas_they_show() {
+        let limit = |schemas: &[&str]| SchemaLimit { schemas: Some(schemas.iter().map(|s| s.to_string()).collect()), details: false };
+        let same = |a: &SchemaLimit, b: &SchemaLimit| {
+            assert_eq!(a.same_schemas(b), b.same_schemas(a), "either way round");
+            a.same_schemas(b)
+        };
+        let crm_hr = limit(&["crm", "hr"]);
+        assert!(same(&crm_hr, &limit(&["hr", "crm"])), "another order");
+        assert!(same(&crm_hr, &limit(&["crm", "hr", "crm"])), "one named twice");
+        assert!(same(&crm_hr, &limit(&["hr", "crm", "ops"]).and(&crm_hr)), "two limits together");
+        assert!(!same(&crm_hr, &limit(&["crm"])), "one less");
+        assert!(!same(&crm_hr, &limit(&["CRM", "hr"])), "another schema by its case");
+        let (all, none) = (SchemaLimit::default(), limit(&[]));
+        assert!(!same(&all, &none) && !same(&crm_hr, &all) && !same(&crm_hr, &none));
+        assert!(same(&all, &SchemaLimit::default()) && same(&none, &limit(&[])));
     }
 
     fn orders() -> DescribedTable {

@@ -529,6 +529,41 @@ fn answers_on_their_way_follow_a_changed_profile() {
     assert!(!r.answer_lines().join("\n").contains("finance"));
 }
 
+/// Two runs approved one by one for the shop, the profile then pointed at an empty database
+/// before either ran: neither runs there, nor is answered from there. A request approved after
+/// it is, and finds no table.
+#[test]
+fn an_approved_run_never_reaches_another_database() {
+    let Some(mut r) = shop_rig() else { return };
+    std::fs::write(r.dir.path().join("empty.sqlite"), b"").unwrap();
+    let run = |r: &mut Rig, sql: &str| r.request(Request::Run { connection: "Shop dev".into(), sql: sql.into(), note: String::new(), timespan: None });
+    let first = run(&mut r, "SELECT name AS first_run FROM customers");
+    let second = run(&mut r, "SELECT name AS second_run FROM customers");
+    r.open_card();
+    // The engine stands still, or the runs could be over before the profile moves.
+    let held = r.hold_engine();
+    for _ in 0..2 {
+        r.wait_armed();
+        r.press("Run");
+    }
+    edit_profile(&mut r, "dev", |t| t.replacen("shop.sqlite\"", "empty.sqlite\"", 1));
+    drop(held);
+    for call in [first, second] {
+        assert_eq!(r.answer(call)["refused"], kvero::mcp_hub::PROFILE_CHANGED);
+    }
+    r.settle(Duration::from_millis(300));
+    let h = history(r.dir.path());
+    assert!(h.iter().all(|(sql, _)| !sql.contains("first_run") && !sql.contains("second_run")), "neither ran: {h:?}");
+
+    let c = run(&mut r, "SELECT name FROM customers");
+    r.open_card();
+    r.wait_armed();
+    r.press("Run");
+    let v = r.answer(c);
+    assert_eq!(v["statements"][0]["outcome"]["error"]["message"], "table does not exist", "{v}");
+    assert_eq!((r.answers_to(first), r.answers_to(second)), (1, 1));
+}
+
 /// R6: the prod profile moves (another path to the file) and says dev while its MCP tab keeps a
 /// paused result. The tab still works on the session opened on prod, so until that session is
 /// replaced a grant covers nothing there, the card offers none and says prod. Afterwards, on
@@ -560,8 +595,8 @@ fn a_session_opened_on_prod_gets_no_grants() {
     let on = card.facts.iter().find(|f| f.label == "On").unwrap();
     assert!(on.value.starts_with("Shop prod · prod"), "{}", on.value);
 
-    // Approved, it ends the paused result and runs on the old session; then the tab connects as
-    // the profile is now, on dev, and the grant counts.
+    // Approved, it ends the paused result, the tab connects as the profile is now, on dev, and
+    // the run goes there; from then on the grant counts.
     r.wait_armed();
     r.press("Run");
     assert_eq!(r.answer(c)["statements"][0]["outcome"], "ok");

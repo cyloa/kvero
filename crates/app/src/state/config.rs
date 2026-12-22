@@ -128,6 +128,9 @@ impl AppState {
     /// moved to a subscription set otherwise. Returns what to add to the notice about it.
     pub(super) fn config_changed(&mut self, host: &mut dyn Host, now: Instant) -> Option<String> {
         self.rebuild_azure();
+        // Before the engine knows of it: a run it has not started would connect as the profile
+        // is now.
+        self.mcp_end_outdated();
         let old = std::mem::replace(&mut self.seen, SeenProfiles::of(&self.conns));
         self.send_config();
         self.rebuild_sidebar();

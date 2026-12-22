@@ -49,8 +49,9 @@
 //! time range of a tab on Azure Monitor Logs: its bar, its list, custom times, the history and
 //! the session), `upload` (a Local result into a server tab's temporary table, and a pin into
 //! one), `mcp` (MCP runs
-//! paired with their requests), `mcp_card` (the request card in windows of every size, with long
-//! SQL and long notes), `mcp_opening` (a `connections.toml` changed outside Kvero that would let
+//! paired with their requests), `mcp_approvals` (what an approval and a grant fix, and what is
+//! left of them when the profile changes before the answer), `mcp_card` (the request card in
+//! windows of every size, with long SQL and long notes), `mcp_opening` (a `connections.toml` changed outside Kvero that would let
 //! an MCP client do more), `mcp_questions` (questions of a connect the MCP client caused) and
 //! `mcp_requests` (the MCP client's requests on a real engine).
 //! The rig, built with `Rig::builder()`, and the helpers the modules share are in `support`.
@@ -135,6 +136,7 @@ mod kql_tabs;
 mod kql_tree;
 mod legacy_tls;
 mod mcp;
+mod mcp_approvals;
 mod mcp_card;
 mod mcp_opening;
 mod mcp_questions;

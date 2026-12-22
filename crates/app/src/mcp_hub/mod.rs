@@ -33,10 +33,11 @@ use crate::tab::Activity;
 pub use grants::{Bridge, GRANT_MINUTES, GRANT_RATE, GrantFor, grants_allowed};
 pub use lane::{Approved, Cancelled, Editing, McpLane, Stop};
 pub use queue::{Pending, QUEUE_LIMIT, Queue};
-pub use run::{Active, Limits, Phase, RunSpec, Settled};
+pub use run::{Active, Limits, Phase, RunSpec, Settled, Terms};
 
-/// The refusal of a `check_sql` or `describe` whose connection was changed while the engine
-/// worked on it, so that what came no longer fits the profile.
+/// The refusal of a request whose connection was changed while it was under way: it now goes
+/// elsewhere than the request was approved for or was asked at, or a `describe` would show other
+/// schemas than it looked at.
 pub const PROFILE_CHANGED: &str = "the connection's profile was changed while this request was on its way; call it again";
 
 /// The connection whose profile is `conn` now, if it is open to MCP runs; else why a request on
@@ -50,17 +51,24 @@ pub fn open_for_runs(conn: Option<&Connection>) -> Result<&Connection, &'static 
     }
 }
 
-/// The profile that the answer to a `check_sql` or `describe` on connection `id` goes out by, as
-/// it is in `conns` now; else why there is none. The connection has to be open to MCP still, and
-/// to connect where it did when the request came (`target`, its [`fingerprint`] then, as grants
-/// go by it): the engine may have asked the server of before, and the profile's limits are now
-/// for another one.
-fn answers_by<'a>(conns: &'a Connections, id: &str, target: u64) -> Result<&'a Connection, &'static str> {
-    let conn = conns.find(id).filter(|c| c.mcp != McpAccess::Off).ok_or(refusal::NOT_OPEN_TO_MCP)?;
-    if fingerprint(conn, conns.file.ssh_profiles()) != target {
-        return Err(PROFILE_CHANGED);
-    }
-    Ok(conn)
+/// The profile that a `check_sql`, a `describe` or a request waiting for its tables on connection
+/// `id` goes on by, as it is in `conns` now; else why it does not. The connection has to be open
+/// to MCP still, and to connect where it did when the request came (`target`, its [`fingerprint`]
+/// then, as grants go by it): the engine may have asked the server of before, and the profile's
+/// limits are now for another one.
+pub fn answers_by<'a>(conns: &'a Connections, id: &str, target: u64) -> Result<&'a Connection, &'static str> {
+    at_target(conns, conns.find(id).filter(|c| c.mcp != McpAccess::Off).ok_or(refusal::NOT_OPEN_TO_MCP)?, target)
+}
+
+/// As [`answers_by`], for a run or a plan approved for `target`: the connection has to be open to
+/// runs still ([`open_for_runs`]).
+pub fn runs_by<'a>(conns: &'a Connections, id: &str, target: u64) -> Result<&'a Connection, &'static str> {
+    at_target(conns, open_for_runs(conns.find(id))?, target)
+}
+
+/// Connection `conn` of `conns`, if it goes to `target` ([`fingerprint`]).
+fn at_target<'a>(conns: &'a Connections, conn: &'a Connection, target: u64) -> Result<&'a Connection, &'static str> {
+    if fingerprint(conn, conns.file.ssh_profiles()) == target { Ok(conn) } else { Err(PROFILE_CHANGED) }
 }
 
 /// A call of a bridge: what an answer goes to.
@@ -127,6 +135,9 @@ pub struct Parked {
     pub call: CallRef,
     /// The connection's id.
     pub connection: String,
+    /// Where the connection went when the request came ([`fingerprint`]): the tables on their way
+    /// are of there.
+    pub target: u64,
     pub what: ParkedAsk,
     /// Its text as the gate took it when it came, which the check of its tables goes on from
     /// when it is taken up again: the text is the same, so it is not read again.
@@ -246,9 +257,10 @@ impl Hub {
         self.bridges.entry(bridge).or_default()
     }
 
-    /// Whether a grant of bridge `bridge` covers a run on `conn` now (and counts it).
-    pub fn covers(&mut self, bridge: BridgeId, conn: &Connection, ssh: &[SshProfile], now: Instant) -> bool {
-        self.bridges.get_mut(&bridge).is_some_and(|b| b.covers(conn, ssh, now))
+    /// The terms a run on `conn` runs under now, if a grant of bridge `bridge` covers it (and
+    /// counts it).
+    pub fn covers(&mut self, bridge: BridgeId, conn: &Connection, ssh: &[SshProfile], now: Instant) -> Option<Terms> {
+        self.bridges.get_mut(&bridge)?.covers(conn, ssh, now)
     }
 
     /// The connections any bridge has a grant on.
@@ -385,6 +397,13 @@ impl Hub {
         self.lanes.get_mut(&tab).and_then(McpLane::take_next)
     }
 
+    /// MCP tab `tab` connects anew before its next request: the run whose paused result the engine
+    /// is to end for that, the first time this is asked ([`McpLane::end_paused`]).
+    pub fn end_paused(&mut self, tab: TabId) -> Option<Stop> {
+        let run = self.lanes.get_mut(&tab)?.end_paused()?;
+        Some(Stop { tab, run })
+    }
+
     /// The request the editor of MCP tab `tab` answers, if it holds one.
     pub fn editing(&self, tab: TabId) -> Option<&Editing> {
         self.lanes.get(&tab).and_then(|l| l.editing.as_ref())
@@ -418,10 +437,11 @@ impl Hub {
     }
 
     /// Edit: request `p` goes into the editor of its connection's MCP tab `tab`, to be answered
-    /// from there. The request edited there before waits for the user again.
-    pub fn edit(&mut self, tab: TabId, p: Pending) {
+    /// from there, from a card that stood for `terms`. The request edited there before waits for
+    /// the user again.
+    pub fn edit(&mut self, tab: TabId, p: Pending, terms: Terms) {
         let id = p.connection.clone();
-        if let Some(before) = self.lane(tab, &id).edit(p) {
+        if let Some(before) = self.lane(tab, &id).edit(p, terms) {
             self.queue.put_back(before);
         }
     }
@@ -481,6 +501,55 @@ impl Hub {
             }
         }
         ids
+    }
+
+    /// The profiles are now as `conns` has them. What is under way and may not go on by them ends
+    /// here, whatever the engine or the server still makes of it, and the client is told why: the
+    /// connection goes elsewhere than it did when the request was approved, or came, or it was
+    /// closed. That is a run approved for the tab, sent, going on or paused before its answer; a
+    /// `check_sql` or `describe` with the engine; a request waiting for the old place's tables.
+    /// The runs the engine is to stop.
+    ///
+    /// Two kinds of request go on when their connection moves, as nothing was approved for them
+    /// alone. One that waits for the user's card stays there, and its card shows the place as it
+    /// is now. One that a grant covered and that has not started joins it, as the grant ended
+    /// with the place it was for.
+    pub fn end_outdated(&mut self, conns: &Connections) -> Vec<Stop> {
+        let run_ends = |id: &str, target: u64| runs_by(conns, id, target).err();
+        let ends = |id: &str, target: u64| answers_by(conns, id, target).err();
+        let (mut stops, mut unapproved, mut ended) = (Vec::new(), Vec::new(), Vec::new());
+        for (&tab, lane) in &mut self.lanes {
+            let mut end = |a: &Approved, why: &'static str| match a.source {
+                HistorySource::McpGranted if why == PROFILE_CHANGED => unapproved.push(a.pending.clone()),
+                _ => ended.push((a.pending.call, why)),
+            };
+            for a in lane.take_waiting(|a| run_ends(&a.pending.connection, a.terms.target).is_some()) {
+                end(&a, run_ends(&a.pending.connection, a.terms.target).unwrap_or(PROFILE_CHANGED));
+            }
+            let Some(a) = lane.active.as_ref().filter(|a| !a.is_answered()) else { continue };
+            let Some(why) = run_ends(&a.spec.connection, a.spec.terms.target) else { continue };
+            match a.unstarted() {
+                Some(a) => end(a, why),
+                None => ended.push((a.spec.call, why)),
+            }
+            stops.extend(lane.stop().map(|run| Stop { tab, run }));
+        }
+        self.jobs.retain(|_, j| {
+            let (Job::Check { call, connection, target, .. } | Job::Describe { call, connection, target, .. }) = j else { return true };
+            let why = ends(connection, *target);
+            ended.extend(why.map(|why| (*call, why)));
+            why.is_none()
+        });
+        for p in self.unpark_where(|p| ends(&p.connection, p.target).is_some()) {
+            ended.push((p.call, ends(&p.connection, p.target).unwrap_or(PROFILE_CHANGED)));
+        }
+        for p in unapproved {
+            self.queue.put_back(p);
+        }
+        for (call, why) in ended {
+            self.answer(call, &Response::Refused(why));
+        }
+        stops
     }
 
     /// The profiles changed, and `standing` says what they say now of each connection
@@ -652,7 +721,7 @@ impl Hub {
             RunEvent::Message(_) => a.message(),
             RunEvent::ResultState { state, .. } => {
                 let settled = a.result_state(*state, now);
-                if let Some(r) = a.answer(settled, conns.find(&a.spec.connection)) {
+                if let Some(r) = a.answer(settled, runs_by(conns, &a.spec.connection, a.spec.terms.target)) {
                     a.set_answered();
                     let call = a.spec.call;
                     self.answer(call, &r);
@@ -662,7 +731,7 @@ impl Hub {
             RunEvent::Done { summary, .. } => {
                 let Some(mut a) = lane.active.take() else { return };
                 let settled = a.run_done(summary);
-                if let Some(r) = a.answer(settled, conns.find(&a.spec.connection)) {
+                if let Some(r) = a.answer(settled, runs_by(conns, &a.spec.connection, a.spec.terms.target)) {
                     self.answer(a.spec.call, &r);
                 }
             }
@@ -724,13 +793,18 @@ mod tests {
             batches,
             send_back,
             source: HistorySource::McpApproved,
-            limits: Limits { counts, schema: SchemaLimit::default() },
+            terms: Terms { limits: Limits { counts, schema: SchemaLimit::default() }, target: 0 },
         }
+    }
+
+    /// The terms of an approval for "dev" that shows everything.
+    pub(super) fn terms() -> Terms {
+        Terms::of(&conn("dev", None), &[])
     }
 
     /// Call `call` of bridge `bridge` on "dev", approved as `source` says.
     pub(super) fn approved(bridge: BridgeId, call: u64, source: HistorySource) -> Approved {
-        Approved { pending: pending(bridge, call), source, sql: "select 1".into(), send_back: true }
+        Approved { pending: pending(bridge, call), source, sql: "select 1".into(), send_back: true, terms: terms() }
     }
 
     /// Run `run` on "dev", sent to answer call `call` of bridge 1.
@@ -771,7 +845,7 @@ mod tests {
         let lane = hub.lane(5, "dev");
         lane.sent(active(1, 11), approved(1, 1, HistorySource::McpApproved));
         lane.approved(approved(1, 3, HistorySource::McpApproved));
-        hub.edit(5, pending(1, 4));
+        hub.edit(5, pending(1, 4), terms());
         assert_eq!(hub.tab_of("dev"), Some(5));
         for call in [1, 2, 3, 4] {
             assert!(hub.call_in_use(CallRef { bridge: 1, call }), "{call}");
@@ -860,6 +934,7 @@ mod tests {
         let parked = |bridge: BridgeId, call: u64, connection: &str| Parked {
             call: CallRef { bridge, call },
             connection: connection.into(),
+            target: 0,
             what: ParkedAsk::Check { sql: "T | take 1".into() },
             read: kql::gate("T | take 1").unwrap(),
         };
@@ -948,7 +1023,12 @@ mod tests {
         }
 
         fn target(&self) -> u64 {
-            fingerprint(&self.dev(), self.conns.file.ssh_profiles())
+            self.terms().target
+        }
+
+        /// The terms of an approval as the profile is now.
+        fn terms(&self) -> Terms {
+            Terms::of(&self.dev(), self.conns.file.ssh_profiles())
         }
     }
 
@@ -1124,6 +1204,7 @@ mod tests {
         a.sql = "select one from t; select two from t".into();
         a.pending.sql = if kept { "select one from t".into() } else { a.sql.clone() };
         a.send_back = !kept;
+        a.terms = p.terms();
         let run = Active::new(RunSpec::new(&a, 11, &p.dev(), vec![0..17, 19..36]));
         hub.lane(5, "dev").sent(run, a);
         let (now, schemas) = (Instant::now(), Schemas::default());
@@ -1237,6 +1318,112 @@ mod tests {
         }
     }
 
+    /// So does one whose connection was pointed at another server or login: what it found is of
+    /// the old one, and the profile's limits are for the new one.
+    #[test]
+    fn a_run_on_a_moved_connection_tells_nothing() {
+        for (was, then) in [("host = \"db\"", "host = \"other\""), ("host = \"db\"", "host = \"db\"\nuser = \"somebody\"")] {
+            for end in ENDS {
+                assert_eq!(run_answer("", &DEV.replace(was, then), end, false).0, Response::Refused(PROFILE_CHANGED), "{then}, {end:?}");
+            }
+        }
+    }
+
+    /// Everything under way on "dev" as it moves: what was approved for the old place, runs there
+    /// or asks something of it is refused, once, and its run stopped. What waits for the user's
+    /// card stays there, and what only a grant covered and has not started joins it. A result
+    /// answered before stays the user's to read.
+    #[test]
+    fn what_is_under_way_ends_as_its_connection_moves() {
+        let old = Profiles::new("").terms();
+        let parked = |call: u64, target: u64| Parked {
+            call: CallRef { bridge: 1, call },
+            connection: "dev".into(),
+            target,
+            what: ParkedAsk::Check { sql: "T | take 1".into() },
+            read: kql::gate("T | take 1").unwrap(),
+        };
+        // The lane of "dev" with run 11 for call 1, in `phase`, and what else is under way.
+        let busy = |source: HistorySource, phase: Option<Phase>| {
+            let (mut hub, told) = hub();
+            hub.queue.push(pending(1, 2));
+            let own = |call: u64, source: HistorySource| Approved { terms: old.clone(), ..approved(1, call, source) };
+            let mut run = active(1, 11);
+            run.spec.terms = old.clone();
+            let lane = hub.lane(5, "dev");
+            lane.sent(run, own(1, source));
+            if let Some(phase) = phase {
+                lane.active.as_mut().unwrap().phase = phase;
+            }
+            lane.approved(own(3, HistorySource::McpApproved));
+            lane.approved(own(4, HistorySource::McpGranted));
+            let (connection, target) = ("dev".to_string(), old.target);
+            let asked = String::from("select 1");
+            hub.job(Job::Check { call: CallRef { bridge: 1, call: 5 }, connection: connection.clone(), target, dialect: Engine::Postgres, asked, start: 0 });
+            let scope = DescribeScope::new(&conn("dev", None), None, 0);
+            hub.job(Job::Describe { call: CallRef { bridge: 1, call: 6 }, connection, target, scope });
+            assert!(hub.park(parked(7, target)));
+            (hub, told)
+        };
+        let refused = |told: &Told| {
+            let mut calls: Vec<u64> =
+                told.take().into_iter().map(|(call, r)| (r == Response::Refused(PROFILE_CHANGED), call)).map(|(ok, call)| call * u64::from(ok)).collect();
+            calls.sort();
+            calls
+        };
+        let queued = |hub: &Hub| {
+            let mut calls: Vec<u64> = hub.queue.iter().map(|p| p.call.call).collect();
+            calls.sort();
+            calls
+        };
+        let mut p = Profiles::new("");
+
+        // Only what the profile is called or shows: nothing ends.
+        p.set(&format!("{}env = \"prod\"\nmcp_counts = false\n", DEV.replace("\"Dev\"", "\"Shop\"")));
+        let (mut hub, told) = busy(HistorySource::McpApproved, None);
+        assert_eq!(hub.end_outdated(&p.conns), []);
+        assert!(told.take().is_empty() && queued(&hub) == [2] && hub.jobs.len() == 2 && hub.parked.len() == 1);
+
+        p.set(&DEV.replace("host = \"db\"", "host = \"other\""));
+        let stop = [Stop { tab: 5, run: 11 }];
+        // Its run approved and not started, or started under either kind of approval.
+        for (source, phase) in
+            [(HistorySource::McpApproved, None), (HistorySource::McpApproved, Some(Phase::Running)), (HistorySource::McpGranted, Some(Phase::Running))]
+        {
+            let (mut hub, told) = busy(source, phase.clone());
+            assert_eq!(hub.end_outdated(&p.conns), stop, "{source:?}, {phase:?}");
+            assert_eq!(refused(&told), [1, 3, 5, 6, 7], "{source:?}, {phase:?}");
+            assert_eq!(queued(&hub), [2, 4], "{source:?}, {phase:?}");
+            assert!(hub.jobs.is_empty() && hub.parked.is_empty() && !hub.has_waiting(5));
+            assert_eq!(hub.end_outdated(&p.conns), [], "ended once");
+            assert!(told.take().is_empty());
+        }
+        // A grant covered it, and it has not started: nobody approved it for the new place.
+        let (mut hub, told) = busy(HistorySource::McpGranted, None);
+        assert_eq!(hub.end_outdated(&p.conns), stop);
+        assert_eq!((refused(&told), queued(&hub)), (vec![3, 5, 6, 7], vec![1, 2, 4]));
+        // Closed to runs in the same edit: no card could be shown for the granted ones either. A
+        // check may go on where only runs may not, but not elsewhere.
+        let elsewhere = DEV.replace("host = \"db\"", "host = \"other\"");
+        for (level, run, check) in [("schema", refusal::NEEDS_RUN, PROFILE_CHANGED), ("off", refusal::NOT_OPEN_TO_MCP, refusal::NOT_OPEN_TO_MCP)] {
+            let mut p = Profiles::new("");
+            p.set(&elsewhere.replace("\"run\"", &format!("\"{level}\"")));
+            for source in [HistorySource::McpApproved, HistorySource::McpGranted] {
+                let (mut hub, told) = busy(source, None);
+                assert_eq!(hub.end_outdated(&p.conns), stop, "{level}, {source:?}");
+                let mut said = told.take();
+                said.sort_by_key(|(call, _)| *call);
+                let expected = [(1, run), (3, run), (4, run), (5, check), (6, check), (7, check)].map(|(call, why)| (call, Response::Refused(why)));
+                assert_eq!(said, expected, "{level}, {source:?}");
+                assert_eq!(queued(&hub), [2], "the one on the card is `follow_profiles`' to end");
+            }
+        }
+        // Answered: its paused result is left alone.
+        let (mut hub, told) = busy(HistorySource::McpApproved, Some(Phase::Answered));
+        assert_eq!(hub.end_outdated(&p.conns), []);
+        assert_eq!(refused(&told), [3, 5, 6, 7]);
+    }
+
     /// A plan goes by the stricter of the profile when it was asked for and now, and by none
     /// once the connection is closed to runs. So does the error of a plan that failed.
     #[test]
@@ -1247,6 +1434,7 @@ mod tests {
             let mut p = Profiles::new(keys);
             let mut a = approved(1, 1, HistorySource::McpApproved);
             a.pending.ask = Ask::Explain;
+            a.terms = p.terms();
             let run = Active::new(RunSpec::new(&a, 11, &p.dev(), std::iter::once(0..8).collect()));
             hub.lane(5, "dev").sent(run, a);
             let (now, schemas) = (Instant::now(), Schemas::default());

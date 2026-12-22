@@ -8,13 +8,14 @@ use std::time::Instant;
 
 use kvero_core::assist::shape::{self, LoadedTables, PlanStep, SchemaLimit};
 use kvero_core::assist::{ClientNames, ColumnShape, DurationStep, Ident, KqlNames, Outcome, Response, RunShape, SafeError, SetShape, StatementShape, UserText};
-use kvero_core::config::Connection;
+use kvero_core::config::azure::fingerprint;
+use kvero_core::config::{Connection, SshProfile};
 use kvero_core::driver::{Column, DbError, Engine, Language, RunRange, Summary};
 use kvero_core::result::ResultState;
 use kvero_core::schema::SchemaCache;
 use kvero_engine::{HistorySource, RunId};
 
-use super::{Approved, Ask, CallRef, open_for_runs};
+use super::{Approved, Ask, CallRef};
 
 /// What a profile lets the client see of a run's answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +34,30 @@ impl Limits {
     /// The stricter of the two, setting by setting.
     fn and(&self, other: &Limits) -> Limits {
         Limits { counts: self.counts && other.counts, schema: self.schema.and(&other.schema) }
+    }
+}
+
+/// What the user agreed to with an approval on the card or with a grant. It goes with the
+/// request until its answer, however long it waits: the client sees no more than `limits` let it,
+/// whatever the profile shows by then, and the run goes to `target` or nowhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Terms {
+    pub limits: Limits,
+    /// Where the connection went, and as which login ([`fingerprint`]). Its environment is no
+    /// part of that: it only says what the place is called.
+    pub target: u64,
+}
+
+impl Terms {
+    /// The terms of an approval given while the profile is `conn` and the file's SSH profiles are
+    /// `ssh`.
+    pub fn of(conn: &Connection, ssh: &[SshProfile]) -> Terms {
+        Terms { limits: Limits::of(conn), target: fingerprint(conn, ssh) }
+    }
+
+    /// These terms, with nothing shown that the profile `conn` hides.
+    pub fn within(&self, conn: &Connection) -> Terms {
+        Terms { limits: self.limits.and(&Limits::of(conn)), target: self.target }
     }
 }
 
@@ -55,8 +80,8 @@ struct StatementSoFar {
 
 impl StatementSoFar {
     /// The statement as it stands, ended or paused, after `duration` and with `outcome`.
-    fn ran(&self, duration: DurationStep, outcome: Outcome) -> StatementRan {
-        StatementRan { sets: self.sets.clone(), messages: self.messages, duration, outcome }
+    fn ran(self, duration: DurationStep, outcome: Outcome) -> StatementRan {
+        StatementRan { sets: self.sets, messages: self.messages, duration, outcome }
     }
 }
 
@@ -90,9 +115,9 @@ pub struct RunSpec {
     /// The user's edit goes back to the client with the answer.
     pub send_back: bool,
     pub source: HistorySource,
-    /// What the profile let the client see when the run was sent. The answer goes by this and by
-    /// the profile as it is then ([`Active::answer`]).
-    pub limits: Limits,
+    /// What the request was approved for, with nothing shown that the profile hid when the run
+    /// was sent. The answer goes by this and by the profile as it is then ([`Active::answer`]).
+    pub terms: Terms,
 }
 
 /// Where a run that answers a request is, from the moment it is sent to its answer.
@@ -110,6 +135,10 @@ pub enum Phase {
     /// Answered (at the last statement's pause, at its end, or stopped): later events change
     /// nothing.
     Answered,
+    /// Answered, and the paused result left of it is being ended, for the tab to connect anew
+    /// before its next request ([`super::McpLane::end_paused`]). It keeps the tab until its end
+    /// comes.
+    Ending,
 }
 
 /// A run in an MCP tab, from the request it answers to its answer.
@@ -156,28 +185,35 @@ impl Active {
         self.phase = match &self.phase {
             Phase::Sent(_) | Phase::Running => Phase::Running,
             Phase::StoppedUnstarted | Phase::Answered => Phase::Answered,
+            Phase::Ending => Phase::Ending,
         };
     }
 
     /// The request is answered, by the run or because the run is not wanted any more. A run
-    /// not started yet stays unstarted until the engine starts or refuses it.
+    /// not started yet stays unstarted until the engine starts or refuses it. What was kept of
+    /// its results was for the answer, and goes: the user may read on in the grid for long.
     pub fn set_answered(&mut self) {
         self.phase = match &self.phase {
             Phase::Sent(_) | Phase::StoppedUnstarted => Phase::StoppedUnstarted,
             Phase::Running | Phase::Answered => Phase::Answered,
+            Phase::Ending => Phase::Ending,
         };
+        self.done = Vec::new();
+        self.current = None;
+        self.plan = None;
+        self.kql_names = None;
     }
 
     /// Whether the request is answered: later events of the run change nothing.
     pub fn is_answered(&self) -> bool {
-        matches!(self.phase, Phase::StoppedUnstarted | Phase::Answered)
+        matches!(self.phase, Phase::StoppedUnstarted | Phase::Answered | Phase::Ending)
     }
 
     /// The request as approved, while the run is sent and not yet started or stopped.
     pub fn unstarted(&self) -> Option<&Approved> {
         match &self.phase {
             Phase::Sent(a) => Some(a.as_ref()),
-            Phase::Running | Phase::StoppedUnstarted | Phase::Answered => None,
+            Phase::Running | Phase::StoppedUnstarted | Phase::Answered | Phase::Ending => None,
         }
     }
 
@@ -237,7 +273,8 @@ impl Active {
     }
 
     /// A result set's state changed. A pause of the last statement's result is where the answer
-    /// goes: the user reads on in the grid, the client has the shape.
+    /// goes: the user reads on in the grid, the client has the shape. What was kept of the
+    /// results goes with it.
     pub fn result_state(&mut self, state: ResultState, now: Instant) -> Settled {
         if let Some(s) = self.current.as_mut().and_then(|c| c.sets.last_mut())
             && matches!(state, ResultState::Paused | ResultState::Truncated)
@@ -245,9 +282,10 @@ impl Active {
             s.more = true;
         }
         if state == ResultState::Paused && self.spec.ask == Ask::Run && self.is_last(self.index) && !self.is_answered() {
-            let mut ran = self.done.clone();
-            if let Some(c) = &self.current {
-                ran.push(c.ran(DurationStep::of(now.saturating_duration_since(c.started)), Outcome::Ok));
+            let mut ran = std::mem::take(&mut self.done);
+            if let Some(c) = self.current.take() {
+                let duration = DurationStep::of(now.saturating_duration_since(c.started));
+                ran.push(c.ran(duration, Outcome::Ok));
             }
             return Settled::Ran(ran);
         }
@@ -305,17 +343,19 @@ impl Active {
     }
 
     /// The answer to the client for what the run's events came to, by `conn`, the connection's
-    /// profile as it is when the answer goes out; `None` while there is nothing to answer.
+    /// profile as it is when the answer goes out, or why it tells nothing ([`super::runs_by`]);
+    /// `None` while there is nothing to answer.
     ///
     /// Every answer that tells something of a run is made here, of what was kept as the engine
     /// told it: a profile that hides more than it did when the run was sent hides it in the whole
     /// answer, also in the results that came before the change. One that shows more by now does
     /// not: the run was approved, or a grant covered it, as the profile was then, so each setting
-    /// counts as the stricter of the two. A connection that is gone or closed to runs is answered
-    /// so ([`super::Hub::follow_profiles`] does that as the profiles change, and nothing of the
-    /// run goes out should an event come first).
-    pub fn answer(&self, settled: Settled, conn: Option<&Connection>) -> Option<Response> {
-        let limits = open_for_runs(conn).map(|c| self.spec.limits.and(&Limits::of(c)));
+    /// counts as the strictest of the approval, the sending and now. A connection that is gone,
+    /// closed to runs or goes elsewhere is answered so ([`super::Hub::follow_profiles`] and
+    /// [`super::Hub::end_outdated`] do that as the profiles change, and nothing of the run goes out
+    /// should an event come first).
+    pub fn answer(&self, settled: Settled, conn: Result<&Connection, &'static str>) -> Option<Response> {
+        let limits = conn.map(|c| self.spec.terms.within(c).limits);
         Some(match (settled, limits) {
             (Settled::Waiting, _) => return None,
             (_, Err(why)) => Response::Refused(why),
@@ -371,7 +411,7 @@ impl Active {
                 return Settled::Cancelled;
             }
         }
-        Settled::Ran(self.done.clone())
+        Settled::Ran(std::mem::take(&mut self.done))
     }
 }
 
@@ -391,7 +431,7 @@ impl RunSpec {
             batches,
             send_back: a.send_back,
             source: a.source,
-            limits: Limits::of(conn),
+            terms: a.terms.within(conn),
         }
     }
 }
@@ -405,7 +445,7 @@ mod tests {
 
     /// The shape `a` answers with for `settled`, its connection's profile showing everything.
     fn shape_of(a: &Active, settled: Settled) -> RunShape {
-        match a.answer(settled, Some(&conn("dev", None))) {
+        match a.answer(settled, Ok(&conn("dev", None))) {
             Some(Response::Ran(shape)) => shape,
             other => panic!("no shape: {other:?}"),
         }
@@ -516,5 +556,38 @@ mod tests {
         let Outcome::Error(se) = &shape.statements[0].outcome else { panic!() };
         assert_eq!((se.message, se.ident.as_ref(), se.position), ("column does not exist", None, None));
         assert!(shape.edited && shape.sql_ran.is_none());
+    }
+
+    /// What the engine told of a run's results is kept for the answer alone: once it went at a
+    /// pause, or the run was stopped, nothing of it is left while the user reads on in the grid.
+    #[test]
+    fn an_answered_run_keeps_nothing_of_its_results() {
+        let t0 = Instant::now();
+        let kept = |a: &Active| (a.done.len(), a.current.is_some(), a.kql_names.is_some());
+        for dialect in [Engine::Postgres, Engine::AzureLogs] {
+            let going = || {
+                let mut s = spec("select 1; select x from t", "select 1; select x from t", vec![0..8, 10..25], true, true);
+                s.dialect = dialect;
+                let mut a = Active::new(s);
+                a.statement_started(0, t0);
+                a.columns(&[col("one")], None);
+                a.rows(1);
+                a.statement_done(&Summary::default());
+                a.statement_started(1, t0);
+                a.columns(&[col("x")], None);
+                a.rows(2);
+                a
+            };
+            let mut a = going();
+            let settled = a.result_state(ResultState::Paused, t0);
+            let shape = shape_of(&a, settled);
+            assert_eq!(shape.statements.iter().map(|s| s.sets[0].rows).collect::<Vec<_>>(), [Some(1), Some(2)], "the answer has both");
+            a.set_answered();
+            assert_eq!(kept(&a), (0, false, false), "{dialect:?}, answered at a pause");
+
+            let mut a = going();
+            a.set_answered();
+            assert_eq!(kept(&a), (0, false, false), "{dialect:?}, stopped");
+        }
     }
 }

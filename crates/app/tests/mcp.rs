@@ -3,17 +3,27 @@
 //! and answers pass through; progress while a call waits; the MCP client's cancel reaches the app
 //! and is not answered; the app going away ends the calls that wait.
 //!
+//! And in a session against the app itself, on a real engine and an SQLite file: what the user
+//! approves on the card, once or as a grant, as the MCP client hears of it.
+//!
 //! The bridge runs in the environment of `kvero_testkit::isolated` (folders of its own, nothing
 //! of the caller's environment), so it reaches the fake socket and nothing of the user's.
+
+#[allow(dead_code, unused_imports)]
+#[path = "gui/support/mod.rs"]
+mod support;
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use kvero::control::ControlEvent;
 use kvero_core::assist::{Request, Response, wire};
 use kvero_platform::control::{ControlListener, ControlStream};
+use kvero_ui::window::NamedKey;
 use serde_json::{Value, json};
+use support::{NONE, Rig};
 
 const T: Duration = Duration::from_secs(10);
 
@@ -22,13 +32,18 @@ struct Bridge {
     /// Dropped to end the bridge's input.
     stdin: Option<ChildStdin>,
     out: Receiver<Value>,
-    _dir: tempfile::TempDir,
+    dir: std::rc::Rc<tempfile::TempDir>,
     socket: std::path::PathBuf,
 }
 
 impl Bridge {
+    /// A bridge in folders of its own.
     fn start() -> Bridge {
-        let dir = tempfile::tempdir().unwrap();
+        Bridge::start_in(std::rc::Rc::new(tempfile::tempdir().unwrap()))
+    }
+
+    /// A bridge in the folders `dir`: of the same user as another one there.
+    fn start_in(dir: std::rc::Rc<tempfile::TempDir>) -> Bridge {
         let p = dir.path();
         let run = p.join("run");
         let mut bridge = Command::new(env!("CARGO_BIN_EXE_kvero"));
@@ -54,7 +69,7 @@ impl Bridge {
             }
         });
         let socket = run.join("kvero").join("control.sock");
-        Bridge { child, stdin: Some(stdin), out, _dir: dir, socket }
+        Bridge { child, stdin: Some(stdin), out, dir, socket }
     }
 
     fn send(&mut self, v: Value) {
@@ -214,4 +229,140 @@ fn a_session_through_the_bridge() {
     // The end of the input ends the bridge.
     b.stdin = None;
     assert!(b.child.wait().unwrap().success());
+}
+
+/// The app on an engine of its own with a shop of three orders, and the control socket the
+/// bridges of this test reach it by.
+struct App {
+    rig: Rig,
+    events: Receiver<ControlEvent>,
+}
+
+impl App {
+    /// The app listens at `socket`. `None` on a machine without fonts, as the rig says.
+    fn start(socket: &std::path::Path) -> Option<App> {
+        const ORDERS: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, state TEXT);
+            INSERT INTO orders VALUES (1, 'CANARY-1'), (2, 'CANARY-2'), (3, 'CANARY-3');";
+        let mut rig = Rig::builder()
+            .connections(&profile(false))
+            .prepare(|dir, engine, events| {
+                use kvero_engine::{Command, Delivery, RunEvent, Split};
+                std::fs::write(dir.join("shop.sqlite"), b"").unwrap();
+                let (delivery, split) = (Delivery::Grid, Split::Batches);
+                engine.send(Command::Open { tab: 999, session: 0, connection: "dev".into(), connect: false });
+                engine.send(Command::Run { tab: 999, run: 1, sql: ORDERS.into(), delivery, split, range: None, history: false });
+                while !matches!(events.recv_timeout(T).expect("the shop is made").run(), Some((999, _, RunEvent::Done { .. }))) {}
+                engine.send(Command::Close { tab: 999 });
+            })
+            .start()?;
+        let events = rig.listen(socket);
+        Some(App { rig, events })
+    }
+
+    /// Hands over what the bridges and the engine sent until `done` gives something.
+    fn until<T>(&mut self, what: &str, mut done: impl FnMut(&mut Rig) -> Option<T>) -> T {
+        let started = Instant::now();
+        loop {
+            while let Ok(ev) = self.events.try_recv() {
+                self.rig.control(ev);
+            }
+            self.rig.settle(Duration::from_millis(10));
+            if let Some(t) = done(&mut self.rig) {
+                return t;
+            }
+            assert!(started.elapsed() < support::T, "timed out waiting for {what}");
+        }
+    }
+
+    /// The bridge's answer to request `id`.
+    fn answer(&mut self, b: &Bridge, id: u64) -> Value {
+        self.until(&format!("the answer to request {id}"), |_| b.out.try_iter().find(|v| v.get("id") == Some(&json!(id))))
+    }
+
+    /// A `run` the client sends as request `id`, which waits for a card.
+    fn asks(&mut self, b: &mut Bridge, id: u64) {
+        b.tool(id, "run", json!({ "conn": "Shop dev", "sql": "SELECT id, state FROM orders" }), None);
+        self.until("a card", |r| (r.mcp_waiting() == 1).then_some(()));
+    }
+
+    /// Run on the card, with the grant for the session ticked if `grant`.
+    fn approve(&mut self, grant: bool) {
+        self.rig.open_card();
+        if grant {
+            self.rig.key(NamedKey::Tab, NONE);
+            self.rig.key(NamedKey::Space, NONE);
+        }
+        self.rig.wait_armed();
+        self.rig.press("Run");
+    }
+
+    /// The profile with counts shown to the client, or not.
+    fn show_counts(&mut self, on: bool) {
+        self.rig.rewrite_config(&profile(on));
+    }
+}
+
+fn profile(counts: bool) -> String {
+    format!(
+        "[[connection]]\nid = \"dev\"\nname = \"Shop dev\"\nengine = \"sqlite\"\nenv = \"dev\"\n\
+         database = \"$DIR/shop.sqlite\"\nmcp = \"run\"\nmcp_counts = {counts}\n"
+    )
+}
+
+/// The result set of the answer `v` to a run that went well.
+fn set_of(v: &Value) -> Value {
+    let statement = &v["result"]["structuredContent"]["statements"][0];
+    assert_eq!(statement["outcome"], "ok", "{v}");
+    assert!(!v.to_string().contains("CANARY"), "a value reached the client: {v}");
+    statement["result_sets"][0].clone()
+}
+
+fn hello(b: &mut Bridge) {
+    b.call(1, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }));
+    b.answer(1);
+    b.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+}
+
+/// What the user approves on the card, told through the bridge, the socket, the app and its
+/// engine: Run answers the one request on it, and the next one of the same text waits for a card
+/// of its own; a grant answers the later ones of its own client without. Neither tells the counts
+/// the profile hid when the user approved, though it shows them by the time of the answer.
+#[test]
+fn one_approval_and_a_grant_through_the_bridge() {
+    let mut b = Bridge::start();
+    let Some(mut app) = App::start(&b.socket) else { return };
+    hello(&mut b);
+
+    // One approval, and the counts shown before the run it approved is taken up.
+    app.asks(&mut b, 2);
+    let held = app.rig.hold_engine();
+    app.approve(false);
+    app.show_counts(true);
+    drop(held);
+    let set = set_of(&app.answer(&b, 2));
+    assert_eq!(set["columns"][0]["name"], "id");
+    assert!(set.get("rows").is_none() && set.get("more_rows").is_none(), "approved without counts: {set}");
+    // It was for that request alone. The next is approved with the counts shown.
+    app.asks(&mut b, 3);
+    app.approve(false);
+    let set = set_of(&app.answer(&b, 3));
+    assert_eq!((&set["rows"], &set["more_rows"]), (&json!(3), &json!(false)));
+
+    // A grant given with the counts hidden.
+    app.show_counts(false);
+    app.asks(&mut b, 4);
+    app.approve(true);
+    set_of(&app.answer(&b, 4));
+    app.show_counts(true);
+    b.tool(5, "run", json!({ "conn": "Shop dev", "sql": "SELECT id FROM orders" }), None);
+    let set = set_of(&app.answer(&b, 5));
+    assert_eq!(app.rig.mcp_waiting(), 0, "the grant covered it: no card");
+    assert!(set.get("rows").is_none() && set.get("more_rows").is_none(), "granted without counts: {set}");
+
+    // Another client of the same user has no part in the grant.
+    let mut other = Bridge::start_in(b.dir.clone());
+    hello(&mut other);
+    app.asks(&mut other, 2);
+    app.approve(false);
+    assert_eq!(set_of(&app.answer(&other, 2))["rows"], 3, "approved with the counts shown");
 }

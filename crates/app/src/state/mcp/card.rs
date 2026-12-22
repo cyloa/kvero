@@ -17,7 +17,7 @@ use kvero_ui::theme::Theme;
 use kvero_ui::widgets::{ButtonKind, Host, Input};
 
 use crate::card::{Card, CardAction, Fact};
-use crate::mcp_hub::{Approved, Ask, CallRef, GRANT_MINUTES, GRANT_RATE, GrantFor, Job, Pending, grants_allowed};
+use crate::mcp_hub::{Approved, Ask, CallRef, GRANT_MINUTES, GRANT_RATE, GrantFor, Job, Limits, Pending, Terms, grants_allowed};
 use crate::state::{AppState, Modal};
 
 /// How long a card's answering buttons wait after it appears or the window comes back.
@@ -33,6 +33,14 @@ pub struct RequestCard {
     fingerprint: u64,
     session: Option<usize>,
     timed: Option<usize>,
+}
+
+impl RequestCard {
+    /// What the user agrees to by answering this card: the profile and the place it stands for,
+    /// not what they have become since without it showing.
+    fn terms(&self) -> Terms {
+        Terms { limits: Limits::of(&self.profile), target: self.fingerprint }
+    }
 }
 
 /// What a button of the request card does.
@@ -203,6 +211,7 @@ impl AppState {
             CardAction::Pressed(cmd) => {
                 let Some(Modal::Card(rc)) = self.modals.last() else { return };
                 let reason = rc.card.field_text();
+                let (profile, terms) = (rc.profile.clone(), rc.terms());
                 let grant = match (rc.session.map(|i| rc.card.toggle(i)), rc.timed.map(|i| rc.card.toggle(i))) {
                     (Some(true), _) => Some(GrantFor::Session),
                     (_, Some(true)) => Some(GrantFor::Duration(Duration::from_secs(GRANT_MINUTES * 60))),
@@ -225,15 +234,13 @@ impl AppState {
                         let reason = reason.trim();
                         self.mcp_reject(&p, (!reason.is_empty()).then(|| UserText::typed_for_client(reason)));
                     }
-                    CardCmd::Edit => return self.mcp_edit(host, p, now),
+                    CardCmd::Edit => return self.mcp_edit(host, p, terms, now),
                     CardCmd::Run => {
-                        if let Some(how) = grant
-                            && let Some(conn) = self.mcp_profile(&p.connection)
-                        {
-                            self.mcp.grant(p.call.bridge, &conn, self.conns.file.ssh_profiles(), how, now);
+                        if let Some(how) = grant {
+                            self.mcp.grant(p.call.bridge, &profile, self.conns.file.ssh_profiles(), how, now);
                         }
                         let sql = p.sql.clone();
-                        self.mcp_approved(host, Approved { pending: p, source: HistorySource::McpApproved, sql, send_back: true }, true);
+                        self.mcp_approved(host, Approved { pending: p, source: HistorySource::McpApproved, sql, send_back: true, terms }, true);
                     }
                     // Answered above: every request went.
                     CardCmd::RejectAll => {}
@@ -255,8 +262,8 @@ impl AppState {
     }
 
     /// Edit: the SQL goes into the connection's MCP tab; Ctrl+Enter there answers the request
-    /// with the whole text.
-    fn mcp_edit(&mut self, host: &mut dyn Host, p: Pending, now: Instant) {
+    /// with the whole text. `terms` are those of the card.
+    fn mcp_edit(&mut self, host: &mut dyn Host, p: Pending, terms: Terms, now: Instant) {
         let Some(conn) = self.conns.get(&p.connection) else {
             return self.mcp.answer(p.call, &Response::Refused(refusal::NOT_OPEN_TO_MCP));
         };
@@ -268,7 +275,7 @@ impl AppState {
             t.set_time_range(r);
         }
         // One request is edited at a time per tab: the earlier one waits again.
-        self.mcp.edit(tab, p);
+        self.mcp.edit(tab, p, terms);
         self.show_editor(host, tab);
         self.note("Edit the client's SQL; Ctrl+Enter runs the whole text for the client", false, now);
     }

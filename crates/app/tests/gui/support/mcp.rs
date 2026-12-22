@@ -30,6 +30,16 @@ impl ControlLink for Answers {
 }
 
 impl Rig {
+    /// Puts the app on a control socket of its own at `path`, as the binary does, in place of the
+    /// recorder of [`Answers`]: the answers go to the bridges that connect there. What they send
+    /// is the test's to hand on ([`Rig::control`]). For `tests/mcp.rs`, which has bridges.
+    #[allow(dead_code)]
+    pub fn listen(&mut self, path: &std::path::Path) -> std::sync::mpsc::Receiver<ControlEvent> {
+        let (server, events) = kvero::control::ControlServer::start(path, || {}).expect("the control socket opens");
+        self.app.set_control(Box::new(server));
+        events
+    }
+
     /// Hands the app what came on the control socket, and draws.
     pub fn control(&mut self, ev: ControlEvent) {
         self.control_undrawn(ev);

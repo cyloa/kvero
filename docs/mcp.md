@@ -103,7 +103,8 @@ hosts of its tables). The first start of a version that keeps this record takes 
 as they are.
 
 Only the level and the environment are checked this way. A changed target or account of a connection
-is taken over without a question; it ends the grants you gave for that connection.
+is taken over without a question; it ends the grants you gave for that connection, and what you
+approved there does not run at the new one (see [Approval workflow](#approval-workflow)).
 
 ## Approval workflow
 
@@ -140,6 +141,20 @@ A grant is for the connection as it was when you gave it. It ends, and later run
 when the profile's target, account or an SSH host on the way changes, when its environment is no
 longer `dev` or `staging`, or when its MCP level is no longer `run`. Changing the profile back does
 not restore it.
+
+An approval, like a grant, fixes two things:
+- **What the client may see**: the connection's `mcp_counts` and `mcp_schemas` as they were when you
+  answered the card. What you tighten later applies at once, also to a request you approved before.
+  What you loosen counts for the requests you approve after that; a grant keeps the settings it was
+  given with until it ends. For a request you edited, the settings on its card and those when you
+  press `Ctrl+Enter` both count, the stricter of each.
+- **Where it runs**: the connection's target, account and SSH hosts. When one of them changes,
+  nothing you approved before runs at the new place. A request you approved that waits for its tab,
+  and any that runs, is refused, its run is stopped, and the client is told to call again; so is a
+  `check_sql`, a `describe` or a KQL request waiting for its tables. A request still waiting for you
+  stays, and its card says that the target changed; one that only a grant covered and that has not
+  started joins it. A new name or environment alone changes nothing here: a run you approved
+  individually still runs, that once.
 
 ## Execution and data isolation
 
@@ -190,13 +205,13 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
 You see the full result rows in the grid, while the MCP client receives only:
 - Column names and types
 - Row counts (unless `mcp_counts = false`)
-- Whether more rows exist
+- Whether more rows exist (unless `mcp_counts = false`)
 - Coarse execution duration
 - Outcome status
 
 An answer follows the connection's MCP settings as they are when it is sent: what you tighten while
 a request is under way applies to its whole answer, and what you loosen adds nothing to a run or
-plan already started.
+plan you had approved before.
 
 Errors return only the server error code, error position, and Kvero's own message, not raw server
 error text. Server messages are returned only as a count. Query history tags MCP runs and records
