@@ -25,6 +25,9 @@ url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/
 [policy.cosmic-text]
 audit-as-crates-io = true
 
+[policy.mysql_async]
+audit-as-crates-io = true
+
 [policy.russh]
 audit-as-crates-io = true
 

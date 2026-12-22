@@ -44,6 +44,17 @@ impl<'a> MoneyText<'a> {
     }
 }
 
+/// The most decimals of a locale: PostgreSQL takes `frac_digits` beyond it for none given, and
+/// writes two.
+const MAX_DECIMALS: usize = 10;
+
+/// The most digits of an amount, which is an int8 of the smallest unit.
+const MAX_DIGITS: usize = 19;
+
+/// The longest sample a format is learnt from, in bytes: many times what a locale's currency
+/// symbol, sign and separators around 17 digits take.
+const MAX_SAMPLE: usize = 200;
+
 /// Whether `runs` with `seps` between them are an amount the server writes without decimals:
 /// no leading zero, and the same separator after every group of one to six digits from the
 /// right (PostgreSQL uses the first group size of `mon_grouping`, three if it has none).
@@ -75,11 +86,16 @@ pub(super) struct MoneyFormat {
 
 impl MoneyFormat {
     /// The format that writes 1234567 whole units as `positive` and minus that as `negative`,
-    /// or None when these texts do not have the shape the server gives money.
+    /// or None when these texts do not have the shape the server gives money. The texts are what
+    /// the other side sent, so their size and number of decimals are checked before anything is
+    /// written by them.
     pub(super) fn learn(positive: &str, negative: &str) -> Option<MoneyFormat> {
+        if positive.len() > MAX_SAMPLE || negative.len() > MAX_SAMPLE {
+            return None;
+        }
         let p = MoneyText::split(positive)?;
         let n = MoneyText::split(negative)?;
-        let digits = p.digits().len().checked_sub(7)?;
+        let digits = p.digits().len().checked_sub(7).filter(|&d| d <= MAX_DECIMALS)?;
         // The runs of the whole units, and the thousands separators between them.
         let whole = p.runs.len().checked_sub(usize::from(digits > 0)).filter(|&w| w > 1)?;
         let point = if digits > 0 { p.seps.last()?.to_string() } else { ".".to_string() };
@@ -122,7 +138,7 @@ impl MoneyFormat {
     pub(super) fn wrote(&self, text: &str) -> bool {
         let Some(t) = MoneyText::split(text) else { return false };
         let units = t.digits();
-        self.write(&units, t.negative()) == text
+        units.len() <= MAX_DIGITS && self.write(&units, t.negative()) == text
     }
 }
 
@@ -142,7 +158,7 @@ impl MoneyFormat {
 pub(super) fn money_number(text: &str, known: Option<&MoneyFormat>) -> Option<String> {
     let t = MoneyText::split(text)?;
     let last = t.runs.last()?.len();
-    let with_point = !t.seps.is_empty() && last <= 10 && grouped(&t.runs[..t.runs.len() - 1], &t.seps[..t.seps.len() - 1]);
+    let with_point = !t.seps.is_empty() && last <= MAX_DECIMALS && grouped(&t.runs[..t.runs.len() - 1], &t.seps[..t.seps.len() - 1]);
     let without = grouped(&t.runs, &t.seps);
     let digits = match (with_point, without) {
         (true, false) => last,
@@ -243,5 +259,25 @@ mod tests {
         assert_eq!(MoneyFormat::learn("$1234567.00", "-$1234567.00"), None, "no grouping to learn");
         assert_eq!(MoneyFormat::learn("money", "money"), None);
         assert_eq!(MoneyFormat::learn("$123456700", "-$123456700"), None);
+    }
+
+    /// A sample no PostgreSQL writes teaches nothing, however many decimals it has or however
+    /// long its symbol and separators are, and an amount of more digits than an int8 has is none
+    /// of the format's. Ten decimals, the most a locale has, are learnt.
+    #[test]
+    fn samples_no_locale_writes_teach_nothing() {
+        let sample = |decimals: usize| format!("$1,234,567.{}", "0".repeat(decimals));
+        let learn = |s: &str| MoneyFormat::learn(s, &format!("-{s}"));
+        assert_eq!(learn(&sample(10)).map(|f| f.digits), Some(10));
+        for decimals in [11, 100, 65_535, 70_000] {
+            assert_eq!(learn(&sample(decimals)), None, "{decimals} decimals");
+        }
+        let long = "x".repeat(100_000);
+        assert_eq!(learn(&format!("{long}1,234,567.00")), None);
+        assert_eq!(learn(&format!("$1{long}234{long}567.00")), None);
+        let us = learn(&sample(2)).unwrap();
+        assert!(us.wrote("$92,233,720,368,547,758.07"));
+        let many = format!("$123{}.00", ",456".repeat(30_000));
+        assert!(!us.wrote(&many));
     }
 }

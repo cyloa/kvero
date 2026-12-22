@@ -33,6 +33,8 @@
     without a drawing.
   - Named instances behind SSH require an explicit port because SSH does not forward UDP for the
     SQL Server Browser service.
+- **MariaDB:** Accounts that log in with the `ed25519` or `parsec` plugin are not supported; the login
+  fails with an error that names the plugin. Use an account with `mysql_native_password`.
 - **Azure Monitor Logs (Application Insights and Log Analytics):**
   - Azure truncates results at 500,000 rows or 64 MB of data, whichever comes first. Kvero displays
     the returned rows and logs a warning suggesting `project`, `summarize`, or a shorter time

@@ -67,8 +67,10 @@ openssl = { version = "0.10", optional = true }
 # For OpenSSL's `SSL_OP_LEGACY_SERVER_CONNECT`, which `openssl` has no name for.
 openssl-sys = { version = "0.9", optional = true }
 tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
-# MySQL and MariaDB: rustls with aws-lc-rs, the pure-Rust deflate backend, no derive macros.
-mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
+# MySQL and MariaDB: rustls with aws-lc-rs, the pure-Rust deflate backend, no derive macros. The
+# version is that of the patched copy in vendor/mysql_async, as with softbuffer (see the root's
+# Cargo.toml).
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
 # Not used by us: chooses the Unicode tables behind `idna`, which mysql_async reaches through
 # `url` (for `Opts::from_url`, which we never call). 1.1 takes them from `unicode-bidi` and
 # `unicode-normalization`, already here through tokio-postgres; the newest version brings ICU4X,

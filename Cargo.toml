@@ -217,7 +217,10 @@ whoami = { opt-level = "s" }
 # cosmic-text with upstream's unreleased fix for a right-to-left line that starts with text of
 # the other direction ("26 שלום"), whose first run was dropped, and with fontdb 0.24, as on
 # upstream's main (see its Cargo.toml).
+# mysql_async with an error for each answer of a server's that it or mysql_common panics on, which
+# would end the app (see its Cargo.toml).
 [patch.crates-io]
 softbuffer = { path = "vendor/softbuffer" }
 russh = { path = "vendor/russh" }
 cosmic-text = { path = "vendor/cosmic-text" }
+mysql_async = { path = "vendor/mysql_async" }

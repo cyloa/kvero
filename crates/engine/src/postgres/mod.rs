@@ -198,7 +198,7 @@ fn text_rules_of(type_name: &str) -> TextRules {
 /// area, `jsonb` as `jsonb` orders, an array element by element, a range and a multirange by
 /// their bounds, each element as its type orders. None for every other type. The types of the
 /// database's own (an enum, a composite type, a range, a domain or an array over one) are read
-/// from the catalog ([`order_by_id`]).
+/// from the catalog ([`catalog::orders_of`]).
 fn order_of(t: &Type) -> Option<Order> {
     match t.kind() {
         Kind::Array(element) => Some(Order::array(element_order(element))),

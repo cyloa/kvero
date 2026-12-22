@@ -75,6 +75,42 @@ pub(super) fn enums_get_their_order(o: Other) {
     assert_eq!(h.run(1, "SELECT count(*) FROM moods", false).text(0, 0, 0), "3");
 }
 
+/// The names of a result's tables reach the server as parameters. Under `NO_BACKSLASH_ESCAPES` a
+/// backslash before a quote does not keep a string open, so a table's name written into the text
+/// that way ends it: the rest of the name would run as statements of its own. The enum's order
+/// comes back, and the question is the one statement the schema session runs for it.
+pub(super) fn quoted_table_names(o: Other) {
+    use common::orders_of;
+    use std::cmp::Ordering;
+    let rig = Rig::start_with(&[], &[o]);
+    let table = "`m')); DROP TABLE victim; -- x`";
+    rig.mysql(
+        o,
+        &format!(
+            r"USE app;
+              SET GLOBAL sql_mode = CONCAT(@@GLOBAL.sql_mode, ',NO_BACKSLASH_ESCAPES');
+              CREATE TABLE victim (id int);
+              CREATE TABLE {table} (id int, v enum('sad', 'it''s ok', 'happy'));
+              INSERT INTO {table} VALUES (1, 'happy'), (2, 'sad'), (3, 'it''s ok');
+              SET GLOBAL log_output = 'TABLE';
+              SET GLOBAL general_log = ON;"
+        ),
+    );
+    let mut h = engine(&rig, vec![rig.other_direct("my", o)], |e| e.secrets = stored(&[("my", MY_PASSWORD)]));
+    h.open(1, "my");
+    assert!(h.run(1, "SELECT @@sql_mode", false).text(0, 0, 0).contains("NO_BACKSLASH_ESCAPES"));
+    let r = h.run(1, &format!("SELECT id, v FROM {table} ORDER BY v"), true);
+    assert!(r.summary.error.is_none(), "{:?}", r.summary.error);
+    let run = h.last_run[&1];
+    let order = orders_of(&mut h, 1, run, 0)[1].clone().expect("the enum's order");
+    assert_eq!((order.compare("sad", "it's ok"), order.compare("it's ok", "happy")), (Ordering::Less, Ordering::Less));
+    assert_eq!(rig.mysql(o, "SELECT count(*) FROM information_schema.TABLES WHERE TABLE_NAME = 'victim'").trim(), "1", "the rest of the name ran");
+    // `Execute` holds the text with the parameters filled in, as the server quotes them.
+    let asked = "SELECT count(*) FROM mysql.general_log WHERE command_type IN ('Query', 'Execute') AND user_host LIKE '%tester%' AND";
+    assert_eq!(rig.mysql(o, &format!("{asked} argument LIKE '%information_schema.COLUMNS%'")).trim(), "1");
+    assert_eq!(rig.mysql(o, &format!("{asked} argument LIKE 'DROP%'")).trim(), "0");
+}
+
 /// A pin's text columns compare by the collation of the table column each comes from, which the
 /// connection's schema session reads from `information_schema.COLUMNS` in the same query as an
 /// enum's order: the result reports the connection's collation for every text column. Pinned
