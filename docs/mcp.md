@@ -61,6 +61,11 @@ the approval card, which shows:
 - Syntax-highlighted SQL with numbered statements
 - The client's note, plus the query planner estimate for `run`
 
+The SQL comes first. Long SQL and a long note show a few rows each and say how many there are; `↑`,
+`↓` and the mouse wheel scroll through them. In a small window the card itself scrolls and opens on
+the SQL, the reason field and the switches. A note may have 1000 characters: a request with a longer
+one, or with invisible or reordering characters in its note, is refused.
+
 From the card you can:
 - **Run** the request as written
 - **Edit** it in the connection's MCP tab (pressing `Ctrl+Enter` submits the entire editor; a bar
@@ -70,7 +75,8 @@ From the card you can:
 The approval card never pops open automatically, and its buttons stay disabled for 1 second after
 appearing or regaining window focus to prevent accidental confirmation. Use `Tab` to move through
 the reason field, switches, and buttons, `PageUp`/`PageDown` to cycle through queued requests, and
-`Esc` to close the card while leaving the request pending.
+`Esc` to close the card while leaving the request pending. A switch that is scrolled out of view does
+not react to a key: the key brings it into view first.
 
 On `dev` and `staging` connections, the card offers an option to allow read-only runs for the
 remainder of the client session or for 15 minutes (rate-limited to 60 runs per minute). On `prod`

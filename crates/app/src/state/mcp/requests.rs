@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use kvero_core::assist::check::{self, Purpose};
 use kvero_core::assist::shape::{self, DescribeScope, LoadedTables, SchemaLimit};
-use kvero_core::assist::{Request, Response, refusal};
+use kvero_core::assist::{NOTE_CHARS, Request, Response, refusal};
 use kvero_core::config::azure::fingerprint;
 use kvero_core::config::{Connection, Env, McpAccess};
 use kvero_core::driver::{DbError, Engine, Language, TimeRange};
@@ -26,6 +26,15 @@ use crate::tab::{QueryTab, RunText, TabKind};
 
 /// The refusal of a request whose call number an earlier request still uses.
 pub const CALL_IN_USE: &str = "this call number belongs to a request that is not answered yet; give each call a number of its own";
+
+/// Whether a request's note is one to show beside its SQL: a few sentences, in characters that
+/// read as they are.
+fn fit_note(note: &str) -> Result<(), &'static str> {
+    if note.chars().count() > NOTE_CHARS {
+        return Err(refusal::NOTE_TOO_LONG);
+    }
+    check::plain_text(note)
+}
 
 impl AppState {
     /// Where answers to bridges go: the control socket's server.
@@ -135,7 +144,7 @@ impl AppState {
     ///
     /// 1. the checks of its kind that come before its text is read as a query: a `propose`
     ///    holds text, plain enough to read as it runs; a `run` or `explain` needs a connection
-    ///    open to MCP runs;
+    ///    open to MCP runs; the note of either is short and reads as it is written;
     /// 2. for KQL, the same for every kind: the gate, which reads the text once
     ///    ([`check::check_kql`]; `read` is that reading, kept while the request waited for its
     ///    tables), then the names it reads tables by, which have to be the target's tables as
@@ -154,9 +163,10 @@ impl AppState {
             ParkedAsk::Propose { sql, .. } if sql.trim().is_empty() => Err(refusal::EMPTY),
             // The user reads it in the editor and runs it there, with the login's full rights:
             // it has to read as it runs, the note (comment lines above it) too.
-            ParkedAsk::Propose { sql, note, .. } => check::plain_text(sql).and_then(|()| check::plain_text(note)),
+            ParkedAsk::Propose { sql, note, .. } => check::plain_text(sql).and_then(|()| fit_note(note)),
             ParkedAsk::Ask(_) if conn.mcp != McpAccess::Run => Err(refusal::NEEDS_RUN),
-            ParkedAsk::Ask(_) => Ok(()),
+            // Its SQL's check comes with the statements'.
+            ParkedAsk::Ask(p) => fit_note(&p.note),
         };
         if let Err(why) = checked {
             return self.mcp_refuse(call, why);

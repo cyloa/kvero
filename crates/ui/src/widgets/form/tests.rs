@@ -264,6 +264,60 @@ fn the_focus_span_and_fields_out_of_view() {
     assert_eq!(f.focused_field(), Some(ssh), "everywhere without a view");
 }
 
+/// A switch, a choice and a button beside a field take no key while the container's view does not
+/// show them whole: the key only asks for a new frame, in which the container scrolls them into
+/// view. In view they act, what is typed goes into a text field anywhere, and Tab moves on.
+#[test]
+fn a_key_sets_nothing_out_of_view() {
+    let (Some(mut text), theme, mut host) = (Text::for_test(14.0), Theme::default(), MemoryHost::default()) else { return };
+    let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+    let mut f: Form<char> = Form::new();
+    let name = f.add_text("Name", "");
+    let allow = f.add_checkbox("Allow", false);
+    let kind = f.add_choice("Kind", &["one", "two", "three"], 0);
+    f.add_side_button(kind, "More…", 'm');
+    f.add_button("Save", ButtonKind::Primary, 's');
+    f.set_focused(&mut host, true);
+    let mut buf = vec![0u32; 400 * 400];
+    let mut c = Canvas::new(&mut buf, 400, 400);
+    f.draw_fields(&mut c, &mut ui, Rect::new(10, 10, 300, 380));
+    let key = |k| Input::named(k, NONE);
+    let (switch, choice, side) = (f.slots[allow].control, f.slots[kind].control, f.sides[0].rect);
+
+    // The view starts a pixel under the top of the control.
+    let cut = |r: Rect| Some(Rect::new(0, r.y + 1, 400, r.h + 20));
+    f.set_view(cut(switch));
+    f.handle(&mut ui, &mut host, &Input::typed("x"));
+    assert_eq!(f.value(name), "x", "typed text goes in, and shows as the field comes into view");
+    f.handle(&mut ui, &mut host, &key(NamedKey::Tab));
+    assert_eq!(f.handle(&mut ui, &mut host, &key(NamedKey::Space)), Reply::Redraw);
+    assert!(!f.checked(allow));
+    f.set_view(Some(switch));
+    assert_eq!(f.handle(&mut ui, &mut host, &key(NamedKey::Space)), Reply::Action(FormAction::Changed(allow)));
+    assert!(f.checked(allow));
+
+    f.handle(&mut ui, &mut host, &key(NamedKey::Tab));
+    f.set_view(cut(choice));
+    for k in [NamedKey::ArrowRight, NamedKey::ArrowDown, NamedKey::ArrowLeft, NamedKey::ArrowUp, NamedKey::Space] {
+        assert_eq!(f.handle(&mut ui, &mut host, &key(k)), Reply::Redraw, "{k:?}");
+    }
+    assert!(f.choice(kind) == 0 && !f.choice_open());
+    f.set_view(Some(choice));
+    assert_eq!(f.handle(&mut ui, &mut host, &key(NamedKey::ArrowRight)), Reply::Action(FormAction::Changed(kind)));
+
+    f.handle(&mut ui, &mut host, &key(NamedKey::Tab));
+    f.set_view(cut(side));
+    for k in [NamedKey::Enter, NamedKey::Space] {
+        assert_eq!(f.handle(&mut ui, &mut host, &key(k)), Reply::Redraw, "{k:?}");
+    }
+    // A view lower than the button shows as much of it as there can be.
+    f.set_view(Some(Rect::new(0, side.y + 2, 400, side.h / 2)));
+    assert_eq!(f.handle(&mut ui, &mut host, &key(NamedKey::Enter)), Reply::Action(FormAction::Pressed('m')));
+    // The footer's buttons are never in the view, and always show.
+    f.handle(&mut ui, &mut host, &key(NamedKey::Tab));
+    assert_eq!(f.handle(&mut ui, &mut host, &key(NamedKey::Enter)), Reply::Action(FormAction::Pressed('s')));
+}
+
 /// A form that arms: until it is armed a button that waits presses nothing (Enter, Space or a
 /// click), the run key presses nothing whichever button it would, and a button that does not
 /// wait acts at once; a click on a button leaves the focus where it was. Drawn waiting, it asks

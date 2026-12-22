@@ -26,7 +26,10 @@
 //! A container that scrolls the fields says where they show ([`Form::set_view`]): a field
 //! scrolled out of it takes no press and no hover, so one under the footer cannot take a press
 //! meant for a button there. It asks where the keyboard is ([`Form::focus_span`]) to scroll that
-//! into view.
+//! into view, which it does with every key: a switch, a choice or a button beside a field that
+//! does not show whole takes no key, so the first one only brings it into view and nobody sets
+//! what they do not see. What is typed goes into a text field at once, which shows it as it
+//! comes into view.
 //!
 //! Tab and Shift+Tab go through the fields and then the buttons. Enter presses the focused
 //! button, or in a field the default one ([`ButtonRow::default_button`]); the run key, Ctrl+
@@ -614,6 +617,30 @@ impl<B: Copy> Form<B> {
         }
     }
 
+    /// Whether `k` would set the switch, step the choice or press the button beside a field that
+    /// has the keyboard while it does not show whole, as of the last layout (see the module's
+    /// header).
+    fn acts_unseen(&self, k: &KeyInput) -> bool {
+        let (r, acts) = match self.focus {
+            Focus::Field(i) => match (self.fields.get(i).map(|f| &f.control), self.slots.get(i)) {
+                (Some(Control::Checkbox(_)), Some(s)) => (s.control, matches!(k.key, Key::Named(NamedKey::Space))),
+                (Some(Control::Choice { .. }), Some(s)) => {
+                    let steps = [NamedKey::Space, NamedKey::ArrowLeft, NamedKey::ArrowRight, NamedKey::ArrowUp, NamedKey::ArrowDown];
+                    (s.control, matches!(&k.key, Key::Named(n) if steps.contains(n)))
+                }
+                _ => return false,
+            },
+            Focus::Side(b) => match self.sides.get(b) {
+                Some(s) => (s.rect, matches!(k.key, Key::Named(NamedKey::Enter | NamedKey::Space)) && !k.mods.control_key()),
+                None => return false,
+            },
+            Focus::Outer(_) | Focus::Button(_) => return false,
+        };
+        // In a view lower than the control, what fits of it is all there is to see.
+        let whole = |v: Rect| v.h > 0 && v.intersect(&r).h >= r.h.min(v.h);
+        acts && !self.view.is_none_or(whole)
+    }
+
     /// Where the fields show, for a container that scrolls them (see the module's header).
     pub fn set_view(&mut self, view: Option<Rect>) {
         self.view = view;
@@ -848,7 +875,10 @@ impl<B: Copy> Form<B> {
                     }
                     checkbox(c, ui, b, *on, if hovered { t.accent } else { t.line_strong });
                     let lx = b.right() + ui.px(GAP);
-                    ui.text.draw(c, (lx, ui.text_y(control, Face::Sans)), &f.label, Face::Sans, t.fg, (control.right() - lx).max(0));
+                    // Cut in its middle where it is too long: two switches often differ at the end.
+                    let room = (control.right() - lx).max(0);
+                    let label = ui.text.fit_middle(&f.label, Face::Sans, room).into_owned();
+                    ui.text.draw(c, (lx, ui.text_y(control, Face::Sans)), &label, Face::Sans, t.fg, room);
                 }
             }
             let (mx, mut my) = slot.message_at;
@@ -975,6 +1005,7 @@ impl<B: Copy> Form<B> {
             };
         }
         match input {
+            Input::Key(k) if self.acts_unseen(k) => Reply::Redraw,
             Input::Key(k) => {
                 // The focused field first: a text field leaves Tab, Esc and Enter to the form
                 // unless the input method composes.

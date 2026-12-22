@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kvero_core::assist::Request;
 use kvero_core::assist::wire::{self, Tool};
+use kvero_core::assist::{NOTE_CHARS, Request};
 use kvero_platform::control::ControlStream;
 use serde_json::{Value, json};
 
@@ -87,7 +87,11 @@ pub fn tools() -> Value {
 fn definition(t: Tool) -> Value {
     let conn = json!({ "type": "string", "description": "The connection's name, as list_connections shows it" });
     let sql = |what: &str| json!({ "type": "string", "description": what });
-    let note = json!({ "type": "string", "description": "What the SQL is for, shown to the user next to it" });
+    let note = json!({
+        "type": "string",
+        "maxLength": NOTE_CHARS,
+        "description": "What the SQL is for, in a sentence or two, shown to the user next to it",
+    });
     let timespan = json!({
         "type": "string",
         "description": "Azure Monitor Logs only: the time range the query reads, as an ISO 8601 duration back from now \
