@@ -366,9 +366,12 @@ mod tests {
             (Engine::Mysql, "SELECT * FROM performance_schema.replication_asynchronous_connection_failover, performance_schema.innodb_redo_log_files", Run, ok),
             (Engine::Sqlite, "SELECT * FROM pragma_table_info('t')", Run, ok),
             (Engine::Sqlite, "SELECT * FROM pragma_integrity_check, pragma_journal_mode", Run, ok),
-            // The name counts wherever it stands, as that of every function of the list does, so
-            // a column called just that is refused. Around it, and in a string, it is no match.
-            (Engine::Postgres, "SELECT crosstab FROM t", Run, no(refusal::NOT_A_READ)),
+            // `crosstab` counts where it is called; the other names of the list wherever they
+            // stand. Around a name, and in a string, there is no match.
+            (Engine::Postgres, "SELECT crosstab FROM t", Run, ok),
+            (Engine::Mssql, "SELECT crosstab_id FROM dbo.crosstab_2024", Run, ok),
+            (Engine::Sqlite, "SELECT * FROM t WHERE name = 'pragma_optimize'", Run, ok),
+            (Engine::Sqlite, "SELECT * FROM t, 'pragma_optimize'", Run, no(refusal::NOT_A_READ)),
             (Engine::Postgres, "SELECT t.is_crosstab, \"cross tab\", ts_stats, query_to_xml_at FROM my_crosstab t", Run, ok),
             (Engine::Postgres, "SELECT 'crosstab', 'query_to_xml' FROM t WHERE kind = 'ts_stat'", Run, ok),
             (Engine::Mysql, "SELECT service, service_id, service_locks FROM services", Run, ok),

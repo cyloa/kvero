@@ -148,6 +148,22 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
 - Sessions open read-only on the server.
 - Only plain read-only statements are permitted (no writes, `ANALYZE`, `SHOW`, `INTO`, or variable
   assignments).
+- Functions known to have side effects are refused as well (`nextval`, `dblink`, `query_to_xml`,
+  `GET_LOCK` and others of the servers and their extensions and plugins). That is a list of names,
+  so it cannot judge a function of your own: one that does something the read-only transaction does
+  not stop or undo, such as taking a lock, does it here too. Give the connection a login that may
+  not call such functions.
+- The clients of a connection share its MCP tab, and so its session, which the rollback does not
+  reset. Refused is a function that leaves a lock there, reaches another connection or the
+  outside, or changes how a later statement is checked, limited or resolved (`set_config`).
+  Allowed is one that leaves only a number for a later call of the same kind (`setseed`,
+  `LAST_INSERT_ID(5)`), so do not rely on `random()` being random there.
+- `EXPLAIN` can be sent in two ways: as the text of `run`, which returns the server's plan as rows
+  to your grid, or by giving `explain` the statement without it, which returns a reduced plan to the
+  client. Neither runs the statement (`ANALYZE` is refused), but planning can call functions:
+  PostgreSQL calls those declared `IMMUTABLE`, and `STABLE` ones for its estimates; MySQL and MariaDB
+  run some subqueries. No function of the list is called that way. One of your own can be, also for
+  the estimate on a request card, which is planned before you approve the request.
 - On engines that support it (PostgreSQL and MySQL), each statement is verified as a single
   statement via server-side prepare.
 - Queries execute inside a read-only transaction that is always rolled back.

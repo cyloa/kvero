@@ -269,6 +269,155 @@ fn postgres() {
     sent.canary();
 }
 
+/// What the statement check takes for granted of PostgreSQL's functions, asked of the server
+/// itself with harmless ones: which its planner calls, what `EXPLAIN` evaluates besides, how a
+/// function is called without a parenthesis, and what stays in the session after the rollback.
+#[test]
+#[ignore = "needs Docker; see the file header"]
+fn postgres_functions() {
+    use kvero_core::assist::refusal::NOT_A_READ;
+    let rig = Rig::start(&[PgTls::Off]);
+    let extensions = rig.psql(
+        0,
+        "DO $$ DECLARE e text; BEGIN
+           FOR e IN SELECT name FROM pg_available_extensions LOOP
+             BEGIN EXECUTE format('CREATE EXTENSION IF NOT EXISTS %I CASCADE', e); EXCEPTION WHEN OTHERS THEN NULL; END;
+           END LOOP; END $$;
+         SELECT string_agg(extname, ' ') FROM pg_extension;",
+    );
+    for e in ["dblink", "isn", "pg_buffercache", "pg_prewarm", "pg_stat_statements", "pg_surgery", "pg_trgm", "pg_visibility", "tablefunc", "xml2"] {
+        assert!(extensions.split_whitespace().any(|x| x == e), "{e} is not here to ask about: {extensions}");
+    }
+    let read = |sql: &str| kvero_core::assist::check::check(Engine::Postgres, sql, Purpose::Run).map(drop);
+
+    // The planner may call a function that is not VOLATILE and returns no set. The check lets it
+    // plan none that it refuses to run, but for the overload of `ts_rewrite` without SQL.
+    let foldable = rig.psql(0, "SELECT DISTINCT proname FROM pg_proc WHERE provolatile <> 'v' AND NOT proretset AND prokind = 'f'");
+    assert!(foldable.lines().any(|f| f == "isn_weak"), "PostgreSQL 17 has it IMMUTABLE");
+    let planned: Vec<&str> =
+        foldable.lines().filter(|f| read(&format!("SELECT \"{f}\"(1)")).is_err() && read(&format!("EXPLAIN SELECT \"{f}\"(1)")).is_ok()).collect();
+    assert_eq!(planned, ["ts_rewrite"], "refused to run, but run by EXPLAIN");
+    let rewrites = "SELECT provolatile, pronargs FROM pg_proc WHERE proname = 'ts_rewrite' ORDER BY pronargs";
+    assert_eq!(rig.psql(0, rewrites).trim(), "v|2\ni|3", "the one with SQL is VOLATILE");
+
+    // The same by what happens: functions that take a lock which outlasts the rollback.
+    rig.psql(
+        0,
+        "CREATE TABLE t (id int PRIMARY KEY, q text); INSERT INTO t SELECT g, 'SELECT 1, 2, 3' FROM generate_series(1, 100) g; ANALYZE t;
+         CREATE SEQUENCE s; CREATE TYPE mood AS ENUM ('ok');
+         CREATE FUNCTION immutable(k int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN PERFORM pg_advisory_lock(k); RETURN k; END';
+         CREATE FUNCTION stable(k int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN PERFORM pg_advisory_lock(k); RETURN k; END';
+         CREATE FUNCTION volatile(k int) RETURNS int LANGUAGE plpgsql VOLATILE AS 'BEGIN PERFORM pg_advisory_lock(k); RETURN k; END';",
+    );
+    let mut h = harness(&rig, vec![opened(rig.connection("pg", 0), false)], &[("pg", PG_PASSWORD)]);
+    h.send(Command::OpenMcp { tab: 5, session: 0, connection: "pg".into() });
+    let held = |k: u64| rig.psql(0, &format!("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = {k}")).trim() == "1";
+    let mut k = 1000;
+    for (sql, called) in [
+        ("SELECT immutable(#)", true),
+        ("SELECT id FROM t WHERE id = immutable(#)", true),
+        ("SELECT stable(#)", false),
+        ("SELECT id FROM t WHERE id = stable(#)", true),
+        ("SELECT volatile(#)", false),
+        ("SELECT id FROM t WHERE id = volatile(#)", false),
+    ] {
+        // As the text of a run.
+        k += 1;
+        let r = mcp_run(&mut h, 5, &format!("EXPLAIN {}", sql.replace('#', &k.to_string())), false);
+        assert_eq!((r.refused, r.o.summary.error), (None, None), "{sql}");
+        assert_eq!(held(k), called, "a run of EXPLAIN {sql}");
+        // As the statement the `explain` tool is given.
+        k += 1;
+        let r = mcp_run(&mut h, 5, &sql.replace('#', &k.to_string()), true);
+        assert!(r.refused.is_none() && r.plans.len() == 1 && r.plans[0].is_ok(), "{sql}");
+        assert_eq!(held(k), called, "explain of {sql}");
+        // As the estimate on the request's card, which nobody has approved yet.
+        k += 1;
+        assert!(estimate(&mut h, k, "pg", &sql.replace('#', &k.to_string())).unwrap().is_some(), "{sql}");
+        assert_eq!(held(k), called, "the estimate of {sql}");
+        // Preparing plans nothing.
+        k += 1;
+        check(&mut h, k, "pg", &sql.replace('#', &k.to_string())).unwrap();
+        assert!(!held(k), "check_sql of {sql}");
+    }
+    // Functions of the list: planned they do not run, and `explain` refuses their statements.
+    for sql in [
+        "SELECT pg_advisory_lock(#)",
+        "SELECT id FROM t WHERE id = length(pg_advisory_lock(#)::text)",
+        "SELECT query_to_xml('SELECT pg_advisory_lock(#)', true, false, '')",
+        "SELECT * FROM crosstab2('SELECT pg_advisory_lock(#)::text, 1::text, 2::text')",
+        "SELECT * FROM xpath_table('id', 'q', '(SELECT 1 AS id, pg_advisory_lock(#)::text AS q) x', '/a', 'true') AS x(id int, a text)",
+        "SELECT * FROM connectby('(SELECT pg_advisory_lock(#)::text AS id, 1::text AS up) c', 'id', 'up', '1', 0) AS c(id text, up text, level int)",
+    ] {
+        k += 1;
+        let sql = sql.replace('#', &k.to_string());
+        let r = mcp_run(&mut h, 5, &format!("EXPLAIN {sql}"), false);
+        assert_eq!((r.refused, r.o.summary.error), (None, None), "{sql}");
+        assert!(!held(k), "EXPLAIN {sql}");
+        assert_eq!(mcp_run(&mut h, 5, &sql, true).refused, Some(NOT_A_READ), "{sql}");
+    }
+
+    // EXPLAIN evaluates what a prepared statement is given, and a session has some: the app's
+    // own, which read the types of a result.
+    let r = mcp_run(&mut h, 5, "SELECT 'ok'::mood", false);
+    assert!(r.o.summary.error.is_none(), "{:?}", r.o.summary.error);
+    let r = mcp_run(&mut h, 5, "SELECT name FROM pg_prepared_statements WHERE parameter_types::text = '{oid}' LIMIT 1", false);
+    let sql = format!("EXPLAIN EXECUTE {}(pg_try_advisory_lock(77)::int::oid)", r.o.rows(0)[0][0]);
+    let r = mcp_run(&mut h, 5, &sql, false);
+    assert!(!held(77), "{sql}");
+    assert_eq!(r.refused, Some(NOT_A_READ), "{sql}");
+    let next = || rig.psql(0, "SELECT nextval('s')").trim().parse::<i64>().unwrap();
+    for sql in ["EXPLAIN EXECUTE p(nextval('s'))", "EXPLAIN CREATE TABLE u AS EXECUTE p(nextval('s'))"] {
+        let before = next();
+        rig.psql(0, &format!("PREPARE p(bigint) AS SELECT $1; {sql}"));
+        assert_eq!(next() - before, 2, "the server calls nextval: {sql}");
+        assert_eq!(read(sql), Err(NOT_A_READ), "{sql}");
+    }
+
+    // A function is called by a name after a dot too, wherever the check says so.
+    let inner = "'SELECT nextval(''s'')::text, 1::text, 2::text'";
+    for (sql, calls) in [
+        ("SELECT (#).crosstab2", true),
+        ("SELECT (#::text).crosstab", true),
+        ("SELECT (ARRAY[#])[1].\"crosstab2\"", true),
+        ("SELECT (SELECT #::text).crosstab2", true),
+        ("SELECT x.crosstab2 FROM unnest(ARRAY[#]) x", true),
+        ("SELECT x.crosstab2 FROM t, LATERAL unnest(ARRAY[#]) AS x(a) WHERE id = 1", true),
+        ("SELECT x.crosstab2 FROM ROWS FROM (unnest(ARRAY[#])) x", true),
+        ("SELECT unnest.crosstab2 FROM unnest(ARRAY[#])", true),
+        ("SELECT btrim.crosstab2 FROM TRIM(#) WHERE btrim IS DISTINCT FROM 'x'", true),
+        ("SELECT text.crosstab2 FROM CAST(# AS text)", true),
+        ("SELECT * FROM crosstab2(#)", true),
+        // The rows of a subquery, of a common table expression and of a table are no value.
+        ("SELECT x.crosstab2 FROM (SELECT #::text) x", false),
+        ("WITH x AS (SELECT #::text) SELECT x.crosstab2 FROM x", false),
+        ("SELECT t.crosstab2 FROM t", false),
+        ("SELECT public.t.crosstab2 FROM t", false),
+        ("SELECT t.q.crosstab2 FROM t", false),
+    ] {
+        let sql = sql.replace('#', inner);
+        let before = next();
+        rig.psql(0, &format!("DO $do$ BEGIN EXECUTE $q${sql}$q$; EXCEPTION WHEN OTHERS THEN NULL; END $do$"));
+        assert_eq!(next() - before > 1, calls, "on the server: {sql}");
+        assert_eq!(read(&sql).is_err(), calls, "the check: {sql}");
+    }
+
+    // What an allowed function leaves in the session: runs share it, the rollback does not take
+    // it back, and it is worth no more than the same random numbers twice.
+    let mut seeded = || {
+        assert!(mcp_run(&mut h, 5, "SELECT setseed(0.5)", false).o.summary.error.is_none());
+        mcp_run(&mut h, 5, "SELECT random()", false).o.rows(0)[0][0].clone()
+    };
+    assert_eq!(seeded(), seeded());
+    // One that sets what later statements accept is refused, planned too.
+    let isbn = "SELECT '978-0-11-000533-0'::isbn13";
+    for sql in ["SELECT isn_weak(true)", "SELECT (true).isn_weak", "EXPLAIN SELECT isn_weak(true)", "SELECT set_limit(0.9)"] {
+        assert_eq!(mcp_run(&mut h, 5, sql, false).refused, Some(NOT_A_READ), "{sql}");
+    }
+    let e = mcp_run(&mut h, 5, isbn, false).o.summary.error.expect("a wrong check digit");
+    assert_eq!(e.server_code().as_deref(), Some("22P02"), "{e:?}");
+}
+
 fn mysql_like(o: Other) {
     let rig = Rig::start_with(&[], &[o]);
     rig.mysql(
@@ -356,6 +505,31 @@ fn mysql_like(o: Other) {
     let steps = r.plans.into_iter().next().unwrap().unwrap_or_else(|e| panic!("{e:?}"));
     assert!(steps.iter().any(|s| s.relation.is_some()), "{steps:?}");
     sent.add(&Response::Plan(shape::plan(&my, "SELECT * FROM orders o JOIN customers c ON c.id = o.cust", false, &steps)));
+
+    // The server runs subqueries while it plans, so an EXPLAIN calls what they call: a function
+    // of somebody's own, which the check cannot know, takes its lock. GET_LOCK itself is refused.
+    rig.mysql(o, "DELIMITER //\nCREATE FUNCTION holds(l varchar(20)) RETURNS int NOT DETERMINISTIC NO SQL BEGIN RETURN GET_LOCK(l, 0); END//\nDELIMITER ;");
+    let held = |l: &str| rig.mysql(o, &format!("SELECT IS_USED_LOCK('{l}') IS NOT NULL")).trim() == "1";
+    let planned = |call: &str| format!("SELECT 1 FROM dual WHERE 1 = (SELECT 1 FROM dual WHERE {call})");
+    let r = mcp_run(&mut h, 5, &format!("EXPLAIN {}", planned("holds('a')")), false);
+    assert_eq!((r.refused, r.o.summary.error), (None, None));
+    assert!(held("a"), "as the text of a run");
+    let r = mcp_run(&mut h, 5, &planned("holds('b')"), true);
+    assert!(r.refused.is_none() && r.plans.len() == 1, "{:?}", r.o.summary.error);
+    assert!(held("b"), "as the statement of explain");
+    assert!(estimate(&mut h, 30, "my", &planned("holds('c')")).unwrap().is_some());
+    assert!(held("c"), "as the estimate on the request's card");
+    check(&mut h, 31, "my", &planned("GET_LOCK('d', 0)")).unwrap();
+    assert!(!held("d"), "preparing calls nothing");
+    assert!(estimate(&mut h, 32, "my", &planned("GET_LOCK('d', 0)")).unwrap().is_none());
+    for (sql, explain) in [(format!("EXPLAIN {}", planned("GET_LOCK('d', 0)")), false), (planned("GET_LOCK('d', 0)"), true)] {
+        assert_eq!(mcp_run(&mut h, 5, &sql, explain).refused, Some(kvero_core::assist::refusal::NOT_A_READ), "{sql}");
+    }
+    assert!(!held("d"));
+    // What an allowed function leaves in the session, which runs share: a number for the next
+    // call of it.
+    assert!(mcp_run(&mut h, 5, "SELECT LAST_INSERT_ID(42)", false).o.summary.error.is_none());
+    assert_eq!(mcp_run(&mut h, 5, "SELECT LAST_INSERT_ID()", false).o.rows(0), [["42"]]);
 
     // The locking service's locks belong to the session, so the rollback would keep them:
     // preparing takes none, and the client's run is refused before it can.
