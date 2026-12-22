@@ -165,16 +165,26 @@ impl Core {
     }
 
     fn ctx(&self) -> ConnectCtx {
-        self.ctx_for(ConnectFor::Tab)
+        self.ctx_for(ConnectFor::Tab, None)
     }
 
-    fn ctx_for(&self, purpose: ConnectFor) -> ConnectCtx {
-        let trust = crate::script::CliTrust::new(self.script_runs.clone(), self.prompts.clone(), purpose.asks_scripts());
+    /// `client`: the MCP client whose request opens the connection, if one does. Every question
+    /// of the connect says so then: the connection's own, the SSH hosts' and the Azure CLI's.
+    fn ctx_for(&self, purpose: ConnectFor, client: Option<&str>) -> ConnectCtx {
+        let (prompts, ssh) = match client {
+            Some(client) => {
+                let prompts = Arc::new(self.prompts.for_client(client));
+                let ssh = self.ssh.asking(Arc::new(HubPrompter::new(prompts.clone(), self.kept.clone())));
+                (prompts, ssh)
+            }
+            None => (self.prompts.clone(), self.ssh.clone()),
+        };
+        let trust = crate::script::CliTrust::new(self.script_runs.clone(), prompts.clone(), purpose.asks_scripts());
         ConnectCtx {
-            ssh: self.ssh.clone(),
+            ssh,
             ssh_profiles: self.ssh_profiles.borrow().clone(),
             secrets: self.secrets.clone(),
-            prompts: self.prompts.clone(),
+            prompts,
             purpose,
             paused_timeout: self.paused_timeout.or(self.settings.borrow().paused_timeout()),
             memory_budget: self.settings.borrow().memory_budget_bytes(),
@@ -204,13 +214,24 @@ impl Core {
     }
 
     pub(super) async fn open_session(&self, conn: &Connection, progress: &mut (dyn FnMut(Stage) + Send)) -> Result<DriverSession, DbError> {
+        self.open_session_for(None, conn, progress).await
+    }
+
+    /// [`Core::open_session`], for a request of the MCP client `client` if one is named: the
+    /// questions of the connect say so.
+    pub(super) async fn open_session_for(
+        &self,
+        client: Option<&str>,
+        conn: &Connection,
+        progress: &mut (dyn FnMut(Stage) + Send),
+    ) -> Result<DriverSession, DbError> {
         if is_local(&conn.id) {
             let path = self.local()?.path().to_path_buf();
             let s = session::open_local(path).await?;
             progress(Stage::File);
             return Ok(s);
         }
-        session::connect(&self.ctx(), conn, progress).await
+        session::connect(&self.ctx_for(ConnectFor::Tab, client), conn, progress).await
     }
 
     /// A session for an MCP tab: read-only on the server. Local is the app's own scratch
@@ -219,7 +240,7 @@ impl Core {
         if is_local(&conn.id) {
             return Err(DbError::new(Stage::Driver, refusal::NOT_RUNNABLE));
         }
-        let ctx = self.ctx_for(ConnectFor::Mcp);
+        let ctx = self.ctx_for(ConnectFor::Mcp, None);
         session::connect_read_only(&ctx, conn, &mut |_| {}).await
     }
 
@@ -328,10 +349,16 @@ impl Core {
                     t.fetch_more();
                 }
             }
-            Command::LoadSchema { connection, request } => self.schema_job(connection, SchemaJob::Load(request)),
-            Command::Check { job, connection, sql } => self.schema_job(connection, SchemaJob::Check { job, sql }),
-            Command::Estimate { job, connection, sql } => self.schema_job(connection, SchemaJob::Estimate { job, sql }),
-            Command::Describe { job, connection, filter, page } => self.schema_job(connection, SchemaJob::Describe { job, filter, page }),
+            cmd @ (Command::LoadSchema { .. } | Command::Check { .. } | Command::Estimate { .. } | Command::Describe { .. }) => {
+                if let Some((connection, job)) = SchemaJob::of(cmd) {
+                    self.schema_job(connection, job);
+                }
+            }
+            Command::ForClient { client, command } => {
+                if let Some((connection, job)) = SchemaJob::of(*command) {
+                    self.schema_job(connection, SchemaJob::ForClient { client, job: Box::new(job) });
+                }
+            }
             Command::RecordRejected { connection, engine, sql } => self.history.borrow_mut().rejected(connection, engine, &sql),
             Command::Pin { pin, tab } => self.pin(pin, tab),
             Command::CancelPin { name } => self.cancel_pin(&name),

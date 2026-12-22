@@ -90,7 +90,7 @@ fn part() -> PartAnswer {
 }
 
 /// Plays a whole listing of `accounts()` and `part()` for the listing the app asked last.
-fn answer(r: &mut Rig) {
+pub(super) fn answer(r: &mut Rig) {
     let list = listing(r);
     r.event(Event::AzureListed { list, result: Ok(accounts()) });
     r.event(Event::AzurePartListed { list, part: Box::new(part()) });

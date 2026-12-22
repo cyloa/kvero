@@ -60,6 +60,9 @@ impl AzField {
         AzField::Wait,
     ];
 
+    /// The fields that decide what is open to an MCP client, and which runs it is asked about.
+    pub const OPENS: [AzField; 5] = [AzField::McpTenants, AzField::Tenant, AzField::Hide, AzField::Env, AzField::Mcp];
+
     pub fn key(self) -> &'static str {
         match self {
             AzField::RefreshAfter => "refresh_after",
@@ -249,6 +252,57 @@ impl CloudConfig {
 
     pub fn resource(&self, key: &ResourceKey) -> Option<&AzSettings> {
         self.resources.iter().find(|(k, _)| k.same(key)).map(|(_, s)| s)
+    }
+
+    /// Whether these tables may open something to an MCP client that `before` did not, or drop
+    /// a production mark, for any resource there may be: the listing may not know it yet. Told
+    /// table by table, so it also says yes to some changes that open nothing in the end; what
+    /// is really opened, the connections built from both tell.
+    pub fn may_open_more_than(&self, before: &CloudConfig) -> bool {
+        let none = AzSettings::default();
+        let more = |b: Option<&AzSettings>, n: Option<&AzSettings>| n.unwrap_or(&none).may_open_more_than(b.unwrap_or(&none));
+        let tenant_more = match (&before.mcp_tenants, &self.mcp_tenants) {
+            (Some(b), Some(n)) => n.iter().any(|t| !b.contains(t)),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let ids = |a: &[(String, AzSettings)], b: &[(String, AzSettings)]| a.iter().chain(b).map(|(k, _)| k.clone()).collect::<Vec<_>>();
+        tenant_more
+            || more(Some(&before.view), Some(&self.view))
+            || ids(&before.tenants, &self.tenants).iter().any(|t| more(before.tenant(t), self.tenant(t)))
+            || ids(&before.subscriptions, &self.subscriptions).iter().any(|s| more(before.subscription(s), self.subscription(s)))
+            || before.resources.iter().chain(&self.resources).any(|(k, _)| more(before.resource(k), self.resource(k)))
+    }
+}
+
+impl AzSettings {
+    /// [`CloudConfig::may_open_more_than`] for one table. A level taken away may open more, as
+    /// a table above may say so; an environment other than prod may cover a prod above.
+    fn may_open_more_than(&self, before: &AzSettings) -> bool {
+        // A broken table is closed.
+        let level = |s: &AzSettings| if s.broken { Some(McpAccess::Off) } else { s.mcp };
+        let raised = match (level(before), level(self)) {
+            (b, n) if b == n => false,
+            (_, Some(McpAccess::Off)) => false,
+            (Some(b), Some(n)) => n > b,
+            _ => true,
+        };
+        let shown = before.hide == Some(true) && self.hide != Some(true);
+        raised || shown || (self.env != before.env && self.env != Some(Env::Prod)) || self.tenant != before.tenant
+    }
+}
+
+/// Drops from an `[azure]` table, and those in it, every key that opens nothing to an MCP client.
+pub(in super::super) fn keep_openings(t: &mut dyn TableLike) {
+    let other = |(k, i): (&str, &Item)| (!i.is_table_like() && !AzField::OPENS.iter().any(|f| f.key() == k)).then(|| k.to_string());
+    let drop: Vec<String> = t.iter().filter_map(other).collect();
+    for k in drop {
+        t.remove(&k);
+    }
+    for (_, item) in t.iter_mut() {
+        if let Some(t) = item.as_table_like_mut() {
+            keep_openings(t);
+        }
     }
 }
 

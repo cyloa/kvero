@@ -25,7 +25,7 @@ pub use listing::{
     PUBLIC_ENDPOINT_PORT, Part, PartAnswer, Query, Stamp, SubEntry, public_endpoint, sql_domain, sql_host, text_ok, under_server,
 };
 pub use tables::{AzField, AzScope, AzSettings, AzValue, CloudConfig, DEFAULT_REFRESH_AFTER, ResourceKey, cloud_key};
-pub(super) use tables::{make_view, missing_names, read_azure, rename_azure, write_azure};
+pub(super) use tables::{keep_openings, make_view, missing_names, read_azure, rename_azure, write_azure};
 
 use super::model::{Cloud, Connection, SshProfile, jump_chain};
 

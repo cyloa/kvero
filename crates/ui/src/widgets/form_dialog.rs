@@ -1054,6 +1054,36 @@ mod tests {
         }
     }
 
+    /// A switch the wheel scrolled away from: the first Space brings it back into view and leaves
+    /// it as it is, the next one sets it.
+    #[test]
+    fn a_key_brings_a_switch_into_view_before_it_sets_it() {
+        let (Some(mut text), theme, mut host) = (Text::for_test(14.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let mut form: Form<char> = Form::new();
+        for i in 0..10 {
+            form.add_text(&format!("Field {i}"), "");
+        }
+        let allow = form.add_checkbox("Allow", false);
+        form.add_button("Save", ButtonKind::Primary, 's');
+        let mut d = FormDialog::new("Edit", "", form);
+        d.set_focused(&mut host, true);
+        d.form.focus_field(&mut host, allow);
+        let window = Rect::new(0, 0, 700, 420);
+        let mut buf = vec![0u32; 700 * 420];
+        let mut c = Canvas::new(&mut buf, 700, 420);
+        d.draw(&mut c, &mut ui, window);
+        d.handle(&mut ui, &mut host, &Input::WheelLines { x: 0.0, y: 50.0, mods: NONE });
+        d.draw(&mut c, &mut ui, window);
+        for on in [false, true] {
+            d.handle(&mut ui, &mut host, &Input::named(NamedKey::Space, NONE));
+            d.draw(&mut c, &mut ui, window);
+            assert_eq!(d.form.checked(allow), on);
+            let (top, bottom) = d.form.focus_span().unwrap();
+            assert!(top >= d.view().y && bottom <= d.view().bottom(), "it shows");
+        }
+    }
+
     /// A form of buttons only (the question about an unknown host key) has no room for fields
     /// under its message: it is as tall as a dialog of the same message, and a field adds the
     /// gap before it.

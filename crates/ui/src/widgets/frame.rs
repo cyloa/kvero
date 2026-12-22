@@ -2,8 +2,8 @@
 //! card. The window is dimmed, the panel sits in its middle at the width it asks for, and a
 //! footer of a fixed height closes it, with a rule over it, the keys it names at its left and
 //! the buttons at its right. What the panel holds goes between its top and the footer; when the
-//! window is too short for all of it, the container scrolls it there (the form dialog does) or
-//! it is cut off at the footer.
+//! window is too short for all of it, the container scrolls it there (the form dialog and the
+//! request card do) or it is cut off at the footer.
 //!
 //! One rule sizes every panel: it keeps [`PANEL_MARGIN`] from each side of the window, and its
 //! content [`PANEL_PAD`] from the panel's sides. The containers lay their content out and say

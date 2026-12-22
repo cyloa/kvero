@@ -105,5 +105,10 @@ hashed, not the target script file's contents, so editing your script does not r
 The Azure CLI that `settings.toml` can name is approved the same way (see
 [`configuration.md`](configuration.md#settingstoml)).
 
-MCP tabs never prompt interactively and refuse to run unapproved scripts. Open the connection once
-in Kvero to approve the script before using it via MCP.
+MCP tabs (the client's `run` and `explain`) never ask about a script and refuse to run an unapproved
+one. Open the connection once in Kvero to approve the script before using it via MCP.
+
+A client's `describe` and `check_sql` use the connection's schema session, as the schema tree and
+completion do. If that session is not open yet, the request connects it, and Kvero may ask you whether
+the script may run. The dialog then says first that a request of an MCP client raised the question,
+with the client's name. **Don't run** fails the request.

@@ -637,6 +637,25 @@ impl ConnectionsFile {
         self.model.azure.iter().find(|c| c.cloud == cloud)
     }
 
+    /// A file of the `[azure.*]` tables alone, with nothing in them but the keys that decide what
+    /// is open to an MCP client ([`AzField::OPENS`]).
+    pub(super) fn azure_openings(&self) -> ConnectionsFile {
+        let mut only = ConnectionsFile::default();
+        if let Some(item) = self.doc.get("azure") {
+            let mut item = item.clone();
+            if let Some(t) = item.as_table_like_mut() {
+                azure::keep_openings(t);
+            }
+            only.doc.insert("azure", item);
+            only.reread();
+        }
+        only
+    }
+
+    pub(super) fn document(&self) -> &DocumentMut {
+        &self.doc
+    }
+
     /// Sets up the Azure view of `cloud` ("Use the Azure CLI"): writes `[azure.<cloud>]`, which
     /// says nothing else, so everything listed starts closed to MCP.
     pub fn enable_azure(&mut self, cloud: Cloud) -> Result<(), Vec<Problem>> {

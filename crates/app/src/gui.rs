@@ -246,6 +246,7 @@ pub fn options(settings: Settings, secrets: Arc<Secrets>, theme: Theme, problems
         history: Some(kvero_engine::History::default_path()),
         session: Some(kvero_platform::paths::state_dir().join("session")),
         azure: Some(kvero_platform::paths::state_dir().join("azure")),
+        agreed: Some(kvero_platform::paths::state_dir().join("mcp-agreed.toml")),
         base_dir: std::env::current_dir().unwrap_or_else(|_| kvero_platform::paths::expand_tilde("~")),
     }
 }

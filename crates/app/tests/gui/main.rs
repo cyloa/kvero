@@ -46,18 +46,22 @@
 //! time range of a tab on Azure Monitor Logs: its bar, its list, custom times, the history and
 //! the session), `upload` (a Local result into a server tab's temporary table, and a pin into
 //! one), `mcp` (MCP runs
-//! paired with their requests) and `mcp_requests` (the MCP client's requests on a real engine).
+//! paired with their requests), `mcp_card` (the request card in windows of every size, with long
+//! SQL and long notes), `mcp_opening` (a `connections.toml` changed outside Kvero that would let
+//! an MCP client do more), `mcp_questions` (questions of a connect the MCP client caused) and
+//! `mcp_requests` (the MCP client's requests on a real engine).
 //! The rig, built with `Rig::builder()`, and the helpers the modules share are in `support`.
 //!
 //! No password is ever printed: secrets are compared, and the messages say which one differed.
 //!
-//! Nineteen tests are ignored. Seventeen write PPM images to `$KVERO_SNAPSHOT_DIR` (default
+//! Twenty tests are ignored. Eighteen write PPM images to `$KVERO_SNAPSHOT_DIR` (default
 //! `$TMPDIR/kvero-app-snapshots`) for a person to look at: those of `snapshots` (the main states,
 //! the time range, the chart view, the switcher, the tabs, the tabs past the window's width and
 //! the Azure view), `forms::dialog_snapshots`, `file_picker::file_picker_snapshots`,
 //! `query_store::query_store_snapshots`, `store_page::store_page_snapshots`,
 //! `first_connection::first_connection_snapshots`, `tooltips::tooltip_snapshots`,
-//! `schema_filter::schema_filter_snapshots`, `command_palette::command_palette_snapshots` and `unsaved::unsaved_snapshots`. Two need Docker: `end_to_end::end_to_end_through_ssh`,
+//! `schema_filter::schema_filter_snapshots`, `command_palette::command_palette_snapshots`,
+//! `mcp_card::mcp_card_snapshots` and `unsaved::unsaved_snapshots`. Two need Docker: `end_to_end::end_to_end_through_ssh`,
 //! with the rig of `docker`, and `ssh::a_jump_chain_asks_each_hop_once_and_remembers_it`, with
 //! two sshds of its own. All run with `cargo test -p kvero --test gui -- --ignored`.
 
@@ -126,6 +130,9 @@ mod kql_tabs;
 mod kql_tree;
 mod legacy_tls;
 mod mcp;
+mod mcp_card;
+mod mcp_opening;
+mod mcp_questions;
 mod mcp_requests;
 mod menus;
 mod named_instance;

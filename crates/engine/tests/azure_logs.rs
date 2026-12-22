@@ -1016,6 +1016,31 @@ fn the_azure_cli_of_the_settings_runs_once_the_user_lets_it() {
     assert_eq!(az.runs().len(), 2, "a token for each start");
 }
 
+/// The schema session that a request of the MCP client opens asks whether the Azure CLI of the
+/// settings may run in the client's name; the user's own load asks in nobody's.
+#[test]
+fn the_question_about_the_azure_cli_names_the_mcp_client() {
+    let fake = FakeHttps::start(|_| recorded(200, "print-la.json"));
+    let az = FakeAz::numbered(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = options(dir.path(), vec![profile(&fake, Target::Workspace)], Vec::new());
+    o.settings.azure_cli = Some(az.path());
+    let mut h = Harness::start_asking(o, Box::new(|_| Reply::Cancel));
+    let load = || Command::LoadSchema { connection: "logs".into(), request: SchemaRequest::Databases };
+    h.send(Command::ForClient { client: "claude-code".into(), command: Box::new(load()) });
+    let Event::ClientPrompt { client, prompt, kind } = h.wait_for(T, |e| matches!(e, Event::ClientPrompt { .. })) else { unreachable!() };
+    assert_eq!(client, "claude-code");
+    assert!(matches!(&kind, PromptKind::RunAzureCli { program } if *program == az.path()), "{kind:?}");
+    h.send(Command::Answer { prompt, answer: Reply::Cancel });
+    h.wait_for(T, |e| matches!(e, Event::Schema { result: Err(_), .. }));
+    assert!(h.asked.is_empty(), "{:?}", h.asked);
+
+    h.send(load());
+    h.wait_for(T, |e| matches!(e, Event::Schema { result: Err(_), .. }));
+    assert_eq!(h.asked, [format!("run azure cli {}", az.path())]);
+    assert!(az.runs().is_empty() && fake.requests().is_empty());
+}
+
 /// The connection test: the token, the connection, then `print 1` proves the target; it says
 /// whom it signed in as and the target.
 #[test]

@@ -184,6 +184,11 @@ impl CodeBox {
         self.rect
     }
 
+    /// Whether it has rows that do not show, as of the last draw.
+    pub fn scrolls(&self) -> bool {
+        self.rows > self.most
+    }
+
     /// The wheel at (x, y): whether the code scrolled.
     pub fn wheel(&mut self, (x, y): (f64, f64), dy: f32, now: Instant) -> bool {
         self.rect.contains(x, y) && self.view.wheel(0.0, dy, false, 1, now)

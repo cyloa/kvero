@@ -19,6 +19,7 @@ use common::ssh_server::{Login, Server, Spec};
 use common::{Harness, options};
 use kvero_core::config::{Connection, SshAuth, SshProfile};
 use kvero_core::driver::{DbError, Engine as Kind, HostKeyFailure, Stage};
+use kvero_core::schema::SchemaRequest;
 use kvero_core::secrets::{Secret, Secrets};
 use kvero_engine::{Answer, ChainHop, Command, Destination, Event, HopChain, HostKeyDecision, PromptKind, SessionInfo};
 
@@ -88,6 +89,68 @@ fn test_shop(dir: &Path, port: u16, host_key: HostKeyDecision) -> (Vec<PromptKin
     drop(h);
     let asked = std::mem::take(&mut *asked.lock().unwrap());
     (asked, result)
+}
+
+/// What the user is asked, each question with the MCP client it names, when the connection's
+/// schema session opens for `client`'s request, or for the user's own load without one. The
+/// session never opens: the server refuses the channel to the database.
+fn asked_for(client: Option<&str>) -> Vec<(Option<String>, PromptKind)> {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = servers(7);
+    let mut o = options(dir.path(), vec![shop()], profiles(srv.port));
+    o.secrets = Arc::new(Secrets::session_only("tests"));
+    o.history = None;
+    let answer = |kind: &PromptKind| match kind {
+        PromptKind::HostKey(_) => Answer::HostKey(HostKeyDecision::AcceptOnce),
+        PromptKind::SshPassword { target, .. } => Answer::Secret { secret: Secret::new(format!("pw-{}", target.profile).as_str()), remember: false },
+        other => panic!("unexpected question {other:?}"),
+    };
+    let own = Arc::new(Mutex::new(Vec::new()));
+    let log = own.clone();
+    let mut h = Harness::start(
+        o,
+        Box::new(move |kind| {
+            log.lock().unwrap().push((None, kind.clone()));
+            answer(kind)
+        }),
+    );
+    let connection = "shop".to_string();
+    match client {
+        Some(client) => {
+            let command = Box::new(Command::Describe { job: 1, connection, filter: None, page: 0 });
+            h.send(Command::ForClient { client: client.into(), command });
+        }
+        None => h.send(Command::LoadSchema { connection, request: SchemaRequest::Databases }),
+    }
+    let mut asked = Vec::new();
+    loop {
+        match h.next(T).expect("the connect ends") {
+            Event::ClientPrompt { client, prompt, kind } => {
+                h.send(Command::Answer { prompt, answer: answer(&kind) });
+                asked.push((Some(client), kind));
+            }
+            Event::Described { result: Err(e), .. } | Event::Schema { result: Err(e), .. } => {
+                assert_eq!(e.stage, Stage::Channel, "every login worked: {e:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    drop(h);
+    asked.append(&mut own.lock().unwrap());
+    asked
+}
+
+/// The connect a request of an MCP client opens asks what any connect does, and each question,
+/// the SSH hosts' too, names the client. A connect of the user's names none.
+#[test]
+fn a_connect_for_an_mcp_client_says_so_in_every_question() {
+    let what = ["host key", "password", "host key", "password", "host key", "password"];
+    for client in [Some("claude-code"), None] {
+        let asked = asked_for(client);
+        assert_eq!(asked.iter().map(|(_, kind)| shown(kind).0).collect::<Vec<_>>(), what);
+        assert!(asked.iter().all(|(named, _)| named.as_deref() == client), "{:?}", asked.iter().map(|(c, _)| c).collect::<Vec<_>>());
+    }
 }
 
 /// The SSH hosts of the chain of [`profiles`] as the questions show them.

@@ -30,6 +30,8 @@ pub(crate) const MAX_HOPS: usize = 8;
 #[derive(Clone)]
 pub struct SshManager {
     inner: Arc<Inner>,
+    /// Who asks the user when a session is opened through this handle.
+    prompter: Arc<dyn Prompter>,
 }
 
 type Slot = Arc<tokio::sync::Mutex<Option<Arc<Live>>>>;
@@ -37,7 +39,6 @@ type Slot = Arc<tokio::sync::Mutex<Option<Arc<Live>>>>;
 struct Inner {
     env: SshEnv,
     opts: SshOptions,
-    prompter: Arc<dyn Prompter>,
     slots: Mutex<HashMap<String, Slot>>,
 }
 
@@ -85,7 +86,13 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 impl SshManager {
     pub fn new(env: SshEnv, opts: SshOptions, prompter: Arc<dyn Prompter>) -> Self {
-        SshManager { inner: Arc::new(Inner { env, opts, prompter, slots: Mutex::new(HashMap::new()) }) }
+        SshManager { inner: Arc::new(Inner { env, opts, slots: Mutex::new(HashMap::new()) }), prompter }
+    }
+
+    /// The same sessions, whose questions go to `prompter` when one is opened through the
+    /// handle this gives: for a caller that has something to add to them.
+    pub fn asking(&self, prompter: Arc<dyn Prompter>) -> Self {
+        SshManager { inner: self.inner.clone(), prompter }
     }
 
     /// A stream to `host:port` as seen from the SSH host of `profile` (PostgreSQL, MSSQL, and
@@ -236,7 +243,7 @@ impl SshManager {
             hops.push(here);
             let asking = hops.len() - 1;
             hop.chain = HopChain { hops: hops.iter().chain(&way.after).cloned().collect(), asking, to: way.to };
-            let session = session::connect(&inner.env, &inner.opts, inner.prompter.clone(), &hop, transport).await?;
+            let session = session::connect(&inner.env, &inner.opts, self.prompter.clone(), &hop, transport).await?;
             let (users, rx) = watch::channel(0usize);
             let live = Arc::new(Live { session, profile: profile.clone(), hops, users });
             spawn_reaper(Arc::downgrade(&self.inner), profile.name.clone(), Arc::downgrade(&live), rx, inner.opts.idle_close);
