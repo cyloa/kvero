@@ -508,6 +508,12 @@ const IGNORE_READONLY_ATTRIBUTE: u32 = 0x40;
 /// How long [`replace_file`] keeps trying while another program holds the target open.
 const REPLACE_PATIENCE: Duration = Duration::from_secs(2);
 
+/// No link counts as planted by another user: Windows lets only an administrator make symbolic
+/// links, or anyone in developer mode, and the folder for temporary files is the user's own.
+pub(super) fn is_planted(_dir: &Path, _link: &fs::Metadata) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Renames `from` over `to`, as `rename(2)` does on Unix.
 ///
 /// With POSIX semantics (NTFS, Windows 10 1709 and later) the old file's name goes at once,

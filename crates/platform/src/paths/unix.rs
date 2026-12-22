@@ -151,3 +151,61 @@ impl Access {
 pub(super) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
+
+/// Whether the symbolic link with metadata `link` in folder `dir` may be one another user
+/// planted there for this one to write through.
+pub(super) fn is_planted(dir: &Path, link: &fs::Metadata) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid cannot fail.
+        is_planted_for(unsafe { libc::geteuid() }, dir, link)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, link);
+        Ok(false)
+    }
+}
+
+/// [`is_planted`] as user `user` meets the link.
+#[cfg(unix)]
+pub(super) fn is_planted_for(user: u32, dir: &Path, link: &fs::Metadata) -> io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = fs::metadata(dir)?;
+    Ok(planted(user, owner(link), owner(&folder), folder.permissions().mode()))
+}
+
+#[cfg(unix)]
+pub(super) fn owner(m: &fs::Metadata) -> u32 {
+    std::os::unix::fs::MetadataExt::uid(m)
+}
+
+/// The rule of Linux's `fs.protected_symlinks`: in a folder others can write to, only the links
+/// of the user and of the folder's owner are followed. Linux asks for the sticky bit as well, as
+/// `/tmp` has it; a folder everyone can write to without it is no safer, so it counts here too.
+#[cfg(unix)]
+fn planted(user: u32, link: u32, folder: u32, folder_mode: u32) -> bool {
+    let everyone = folder_mode & 0o002 != 0;
+    let sticky_group = folder_mode & 0o1020 == 0o1020;
+    (everyone || sticky_group) && link != user && link != folder
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_links_of_strangers_in_shared_folders_are_planted() {
+        let (me, stranger, root) = (1000, 1001, 0);
+        for shared in [0o1777, 0o777, 0o1775, 0o707] {
+            assert!(planted(me, stranger, root, shared), "{shared:o}");
+            assert!(planted(me, stranger, me, shared), "{shared:o}");
+            assert!(!planted(me, me, root, shared), "one's own link, {shared:o}");
+            assert!(!planted(me, root, root, shared), "the link of the folder's owner, {shared:o}");
+        }
+        // Where only a group without the sticky bit, or nobody else, can write.
+        for own in [0o700, 0o755, 0o775, 0o1755] {
+            assert!(!planted(me, stranger, me, own) && !planted(me, root, me, own), "{own:o}");
+        }
+    }
+}

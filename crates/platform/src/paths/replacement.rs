@@ -14,7 +14,7 @@
 //! bits, or on Windows a DACL), and the rename itself, which on Windows has to be asked to replace
 //! a file that is open or read-only as Unix does ([`super::replace_file`]).
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -50,8 +50,9 @@ impl NewFile {
 ///
 /// A `path` that is a symbolic link (dotfiles kept with stow) is written where it points,
 /// through any chain of links, so the link stays a link; a link whose file is missing still
-/// names where the file goes. The temporary file is made next to that file, so the rename stays
-/// within one file system.
+/// names where the file goes. A link that another user may have planted is an error
+/// ([`link_target`]). The temporary file is made next to that file, so the rename stays within one
+/// file system.
 ///
 /// The temporary file is private until it is complete and has its permissions: made with the
 /// usual mode, it could be more open than the file it replaces (a `0600` file saved under umask
@@ -95,7 +96,7 @@ impl Replacement {
     /// Creates the temporary file with `suffix` for `path`, beside the file it replaces; those
     /// left there by a process that is gone (a crash) are removed first. `private` makes it the
     /// user's alone; otherwise it gets the usual permissions of a new file. Links that lead round
-    /// in a circle are an error.
+    /// in a circle, or that another user may have planted, are an error ([`link_target`]).
     pub fn create(path: &Path, suffix: &str, private: bool) -> io::Result<Replacement> {
         let target = link_target(path)?;
         let (part, out) = super::owned_file(folder(&target), &prefix(&target), suffix, private)?;
@@ -166,13 +167,34 @@ impl Drop for Replacement {
 /// through any chain of links. A link whose target is missing still names where the file goes.
 /// The temporary file of the write goes beside what this gives, so its rename stays within one
 /// file system and replaces the file, not the link.
+///
+/// A link that another user made in a folder others can write to (`/tmp`) is an error: it could
+/// lead a file saved there under a known name over any file of the user's. The system refuses to
+/// open a file through such a link (Linux's `fs.protected_symlinks`), but the links are read here,
+/// where it does not look.
 pub fn link_target(path: &Path) -> io::Result<PathBuf> {
+    end_of_links(path, super::sys::is_planted)
+}
+
+/// [`link_target`], with `is_planted` to say of a link, by its folder and its own metadata,
+/// whether another user may have planted it.
+fn end_of_links(path: &Path, is_planted: impl Fn(&Path, &Metadata) -> io::Result<bool>) -> io::Result<PathBuf> {
     let mut at = path.to_path_buf();
     // As many links as the system follows before it calls it a loop.
     for _ in 0..40 {
         match std::fs::symlink_metadata(&at) {
             Ok(m) if m.file_type().is_symlink() => {
                 let to = std::fs::read_link(&at)?;
+                let dir = Some(folder(&at)).filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                if is_planted(dir, &m)? {
+                    let why = format!(
+                        "{} is a link to {} that another user made in a folder others can write to, so nothing is saved through it. \
+                         Choose another name or folder, or remove the link",
+                        at.display(),
+                        to.display()
+                    );
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+                }
                 at = match at.parent() {
                     Some(dir) if to.is_relative() => dir.join(to),
                     _ => to,
@@ -360,6 +382,43 @@ mod tests {
         let mut names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, ["new.sql", "read-only.sql", "session", "usual"]);
+    }
+
+    /// A link that another user made in a folder everyone can write to is not followed: a file
+    /// saved there would replace whatever the link leads to. The link here is the test's own, in
+    /// the system's folder for temporary files, and is asked about as somebody else would meet it.
+    #[cfg(unix)]
+    #[test]
+    #[allow(deprecated)] // `soft_link` is the portable way to make a link for the test.
+    fn a_link_another_user_planted_is_not_followed() {
+        use crate::paths::unix::{is_planted_for, owner};
+        let dir = folder();
+        let real = dir.path().join("mine.sql");
+        fs::write(&real, "keep").unwrap();
+        let shared = std::env::temp_dir();
+        let planted = tempfile::Builder::new().prefix("kvero-test-link-").make_in(&shared, |p| fs::soft_link(&real, p)).unwrap();
+        let link = planted.path();
+        let me = owner(&fs::symlink_metadata(link).unwrap());
+        let other = me + 1;
+        // One's own link works there as anywhere.
+        assert_eq!(link_target(link).unwrap(), real);
+        if owner(&fs::metadata(&shared).unwrap()) == me || paths::mode(&shared).is_none_or(|m| m & 0o002 == 0) {
+            eprintln!("skipped: {} is not a folder that several users share", shared.display());
+            return;
+        }
+        let e = end_of_links(link, |dir, m| is_planted_for(other, dir, m)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        let text = e.to_string();
+        assert!(text.contains(&link.display().to_string()) && text.contains(&real.display().to_string()), "{text}");
+        // Also behind a link that may be followed.
+        let first = dir.path().join("first");
+        fs::soft_link(link, &first).unwrap();
+        let e = end_of_links(&first, |dir, m| is_planted_for(other, dir, m)).unwrap_err();
+        assert!(e.to_string().starts_with(&link.display().to_string()), "{e}");
+        // In a folder of the user's alone a link is followed whoever made it.
+        fs::remove_file(&first).unwrap();
+        fs::soft_link(&real, &first).unwrap();
+        assert_eq!(end_of_links(&first, |dir, m| is_planted_for(other, dir, m)).unwrap(), real);
     }
 
     /// Q13: through a chain of symbolic links (relative and absolute), the file at its end is
