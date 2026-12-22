@@ -6,6 +6,19 @@
 //! ([`Analysis`]), so the steps after it (the check of the tables it reads against the target)
 //! read the text as the gate did, and never read one the gate refused.
 //!
+//! A word after a `|` that this module does not know is an exception: it goes to the server, with
+//! what follows it read as values, so that every call in it is still checked. Whether it is an
+//! operator is the server's to say, and only the server tells the client the place of a typo
+//! (`| sumarize count()`). On Kustainer (2026-12-22, `kql_kustainer_mcp.rs`) nothing is lost by
+//! it. The server reads the whole text before it runs any of it, and refuses a word it does not
+//! know as a syntax error. Of the keywords in Microsoft's published grammar, the operators it
+//! takes that the lists here lack (`super::words`) either hold no query (`mvexpand`,
+//! `project-by-names`, `graph-where-nodes`, `graph-where-edges`, `assert-schema`,
+//! `__executeAndCache`) or are read or refused by name (`mvapply`, `__partitionby`). What this
+//! leaves open is an operator with a query in its parentheses that the server learns later, or
+//! that Azure Monitor Logs has and Kustainer does not: `| newer (union *)` passes the gate. Such
+//! an operator has to be added to the walk (`super::sources`), to be read or to be refused.
+//!
 //! The user's own runs are not held to it; the editor's check (`getschema`) refuses only what
 //! would run in full ([`super::getschema_query`]).
 

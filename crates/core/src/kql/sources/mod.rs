@@ -583,6 +583,8 @@ impl Walker {
             "scan" => self.scalar(rest, &["declare", "with"]),
             "render" | "facet" | "externaldata" | "external_data" => self.scalar(rest, &["with"]),
             "parse-kv" => self.scalar(rest, &["as", "with"]),
+            // The operators that take expressions only, and the words that are no operator known
+            // here, which are the server's to refuse (see `super::gate`).
             _ => self.scalar(rest, &[]),
         }
     }

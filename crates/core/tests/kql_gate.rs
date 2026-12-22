@@ -565,6 +565,33 @@ fn the_gate_answers_as_recorded() {
     assert!(wrong.is_empty(), "{} of {} answers differ:\n{}", wrong.len(), got.len(), wrong.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
 }
 
+/// `mvapply` is the older spelling of `mv-apply`: Microsoft's grammar has both in one production.
+/// So each text of the corpus with one in it gets the same answers with the other, wherever the
+/// operator stands: at the start of a subquery, in `fork`, `union`, a `let` or a function's braces,
+/// and in what is refused. The older one is written with a space after it, so both texts are as
+/// long and every place in them is the same.
+///
+/// Where a name goes the two are not alike, which is right: `mvapply` may name a table or a
+/// column and `mv-apply` may not. So the texts that put each word of KQL there are left out, and
+/// a piece of a query that starts with the operator, where its table goes.
+#[test]
+fn both_spellings_of_mv_apply_answer_alike() {
+    let names: std::collections::HashSet<String> = words().into_iter().collect();
+    let (mut compared, mut taken) = (0, 0);
+    for (text, _) in corpus() {
+        if !text.contains("mv-apply") || text.starts_with("mv-apply") || names.contains(&text) {
+            continue;
+        }
+        let older = text.replace("mv-apply", "mvapply ");
+        let (new, old) = (answer(&text), answer(&older));
+        assert_eq!(old.replace("mvapply ", "mv-apply").replace("mvapply", "mv-apply"), new, "{older:?}");
+        compared += 1;
+        taken += usize::from(new.starts_with("run: ok"));
+    }
+    // The corpus keeps enough of both kinds to tell.
+    assert!(taken >= 20 && compared - taken >= 20, "{taken} taken of {compared}");
+}
+
 /// Texts written to find where the gate's readings could part from the server's or from one
 /// another: `let`s named like statement words, brackets nested and unpaired, strings with
 /// escapes, verbatim and fenced, comments in odd places, `union`, `join`, `lookup`,

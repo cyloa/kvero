@@ -222,6 +222,9 @@ dynamically generated column names or external calls:
     and `database()`, including bracketed forms (`['database'](...)`, `[@'database'](...)`)
   - Wildcard `union`, `search`, and `find` (`union *`, `find in (App*)`), as well as `search` or
     `find` without `in (...)`, which also read views (`KQL_WILDCARD`)
+- **Unknown operators:** A word after a `|` that Kvero does not know is left to the server, so a
+  typo such as `| sumarize count()` comes back as the server's syntax error (`SYN0002`) with its
+  position. Function calls after such a word are checked as everywhere else.
 - **`evaluate` plugin allowlist (`KQL_PLUGIN`):** Only plugins whose output columns are fixed,
   derived from input columns, or named in the query are allowed: `narrow`, `dcount_intersect`,
   `rows_near`, `schema_merge`, `autocluster`, `basket`, `diffpatterns`, `diffpatterns_text`,

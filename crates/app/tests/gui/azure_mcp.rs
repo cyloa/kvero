@@ -11,6 +11,7 @@
 
 use kvero_core::assist::refusal;
 use kvero_core::driver::TimeRange;
+use kvero_core::schema::{Lookup, SchemaRequest};
 use kvero_testkit::{Answer, FakeHttps, Recorded};
 
 use super::azure_logs::{fake_az, recorded, recorded_as};
@@ -396,11 +397,55 @@ fn a_query_whose_tables_cannot_be_read_is_refused() {
     let Some(mut r) = logs_rig(&fake, az_dir.path()) else { return };
     let c = r.request(Request::CheckSql { connection: LOGS.into(), sql: "AppRequests | take 1".into() });
     assert_eq!(r.answer(c)["refused"], refusal::KQL_TABLES_UNREAD);
+    // The functions, asked for with the columns, fail in an event of their own just after. A
+    // request that comes before it waits for that answer too, and is refused for the functions
+    // instead (the test below); this one is to find both failed.
+    let functions = SchemaRequest::Routines { path: schema(&r, "logs").cache.default_path() };
+    r.pump_until("the functions to fail too", |r| matches!(schema(r, "logs").cache.lookup(&functions), Lookup::Missing));
     let c = r.request(Request::Run { connection: LOGS.into(), sql: "AppRequests | take 1".into(), note: String::new(), timespan: None });
     assert_eq!(r.answer(c)["refused"], refusal::KQL_TABLES_UNREAD);
     assert!(r.card().is_none() && r.mcp_waiting() == 0, "nothing waits for the user");
     assert!(fake.requests().iter().all(|q| query_of(q).is_none()), "no query was sent");
     nothing_of_the_server(&r);
+}
+
+/// The columns of a text's tables and the target's functions are asked for together and fail one
+/// after the other. A request that comes between the two failures asks for the columns again and
+/// waits for the functions asked for before it, so whichever failure comes next refuses it, each
+/// with its own words. Either way it gets one answer, and nothing of it is sent.
+#[test]
+fn a_request_between_two_failures_is_refused_for_the_next() {
+    let logs = format!("[[connection]]\nid = \"logs\"\nname = \"{LOGS}\"\nengine = \"azure-logs\"\nworkspace = \"{WS}\"\nmcp = \"run\"\n");
+    for functions_first in [true, false] {
+        let Some(mut r) = Rig::builder().connections(&logs).mcp("/home/me/shop-backend").scripted() else { return };
+        let run = |r: &mut Rig| r.request(Request::Run { connection: LOGS.into(), sql: "AppRequests | take 1".into(), note: String::new(), timespan: None });
+        let refused = |r: &Rig, c: u64| r.answer_to(c).map(|v| v["refused"].clone());
+        let fails = |r: &mut Rig, request: &SchemaRequest| {
+            let e = DbError::new(Stage::Schema, "no access to the metadata");
+            r.event(Event::Schema { connection: "logs".into(), request: request.clone(), result: Err(e) });
+        };
+
+        let first = run(&mut r);
+        let path = schema(&r, "logs").cache.default_path();
+        let columns = SchemaRequest::Columns { path: path.clone(), table: "AppRequests".into() };
+        let functions = SchemaRequest::Routines { path };
+        fails(&mut r, &columns);
+        assert_eq!(refused(&r, first), Some(refusal::KQL_TABLES_UNREAD.into()));
+
+        let second = run(&mut r);
+        assert_eq!(refused(&r, second), None, "it waits for its tables and the functions");
+        let (next, why) = if functions_first { (&functions, refusal::KQL_FUNCTIONS_UNREAD) } else { (&columns, refusal::KQL_TABLES_UNREAD) };
+        fails(&mut r, next);
+        assert_eq!(refused(&r, second), Some(why.into()), "functions first: {functions_first}");
+        fails(&mut r, if functions_first { &columns } else { &functions });
+
+        assert_eq!((r.answers_to(first), r.answers_to(second)), (1, 1));
+        assert!(r.card().is_none() && r.mcp_waiting() == 0, "nothing waits for the user");
+        for kind in ["Check", "Run"] {
+            assert_eq!(commands(&r.rec, kind), Vec::<String>::new(), "no query was sent");
+        }
+        assert_eq!(commands(&r.rec, "LoadSchema").len(), 3, "the columns twice, the functions once");
+    }
 }
 
 /// The hardening review of 2026-12-03 (F4): the server calls a saved function without parameters
