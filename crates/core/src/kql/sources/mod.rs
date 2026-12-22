@@ -45,7 +45,7 @@ use super::functions::{IN_LISTS, LOOKUP_PLUGINS, NOT_CALLED, OPERATOR_WORDS, SOU
 use super::gate::Refusal;
 use super::names::{Name, name_at};
 use super::syntax::{Keys, LetBody, Statement, apply_on, graph_partition, let_body, options, param, partition_group, right_side, statement_kind, statements};
-use super::words::STRING_OPERATORS;
+use super::words::{DASHED, STRING_OPERATORS, TABULAR_OPERATORS};
 use crate::sql::TokenKind;
 
 /// What a walk over a block found.
@@ -62,7 +62,7 @@ pub(super) struct Walk {
 
 /// Walks `code` (a block).
 pub(super) fn walk(code: Code) -> Walk {
-    let mut w = Walker { scopes: vec![Vec::new()], walk: Walk::default(), seen: HashSet::new(), depth: 0 };
+    let mut w = Walker { scopes: vec![Vec::new()], walk: Walk::default(), seen: HashSet::new(), depth: 0, unknown: false };
     w.block(code, true);
     w.walk
 }
@@ -89,6 +89,9 @@ struct Walker {
     /// The names in `walk.sources`, so that a block of thousands costs their number.
     seen: HashSet<String>,
     depth: usize,
+    /// Inside an operator the walk does not know ([`known_operator`]), and not in a query it
+    /// reads there: a query in its groups is refused ([`Walker::group`]).
+    unknown: bool,
 }
 
 impl Walker {
@@ -280,6 +283,7 @@ impl Walker {
             return;
         }
         let src = code.src;
+        let outside = std::mem::replace(&mut self.unknown, false);
         self.nested(|w| {
             w.scopes.push(Vec::new());
             let segments = code.split(|t| t.is_op(src, "|"));
@@ -289,6 +293,7 @@ impl Walker {
             }
             w.scopes.pop();
         });
+        self.unknown = outside;
     }
 
     /// A query without a source (`partition`'s and `mv-apply`'s): each part is an operator.
@@ -377,6 +382,13 @@ impl Walker {
 
     /// An operator and what follows it, up to the next `|`. `source`: it starts the query.
     fn operator(&mut self, seg: Code, source: bool) {
+        let outside = std::mem::replace(&mut self.unknown, !known_operator(seg));
+        self.operator_parts(seg, source);
+        self.unknown = outside;
+    }
+
+    /// [`Walker::operator`], by the grammar of each.
+    fn operator_parts(&mut self, seg: Code, source: bool) {
         if !seg.kind_is(0, TokenKind::Word) {
             self.refuse(Refusal::Unclear);
             return self.scalar(seg, &[]);
@@ -584,7 +596,8 @@ impl Walker {
             "render" | "facet" | "externaldata" | "external_data" => self.scalar(rest, &["with"]),
             "parse-kv" => self.scalar(rest, &["as", "with"]),
             // The operators that take expressions only, and the words that are no operator known
-            // here, which are the server's to refuse (see `super::gate`).
+            // here, which are the server's to refuse unless a query is in their parentheses
+            // (see `super::gate`).
             _ => self.scalar(rest, &[]),
         }
     }
@@ -603,7 +616,7 @@ impl Walker {
                     if code.kind_is(n.next, TokenKind::OpenParen) {
                         if own {
                             let (inner, after) = code.from(n.next).group();
-                            w.scalar(inner, &[]);
+                            w.group(inner);
                             i = n.next + after;
                         } else {
                             i = w.call(code, i, &n.text, n.plain);
@@ -618,7 +631,7 @@ impl Walker {
                     if code.op(i, "{") {
                         w.braces(inner, Vec::new(), false)
                     } else {
-                        w.scalar(inner, &[])
+                        w.group(inner)
                     }
                     i += after;
                     continue;
@@ -626,6 +639,15 @@ impl Walker {
                 i += 1;
             }
         });
+    }
+
+    /// What a group or a call's parentheses hold where scalars go. After a word that is no
+    /// operator known here it must not be a query, which would be read as a value.
+    fn group(&mut self, inner: Code) {
+        if self.unknown && holds_query(inner) {
+            self.refuse(Refusal::Operator);
+        }
+        self.scalar(inner, &[]);
     }
 
     /// The call whose name starts at token `at` of `code`: checked, and its arguments walked.
@@ -641,7 +663,7 @@ impl Walker {
                 self.tabular(a);
             }
         } else if plain && keyword_before_group(name) {
-            self.scalar(inner, &[]);
+            self.group(inner);
         } else if NOT_CALLED.contains(&name) {
             self.refuse(Refusal::Function);
         } else {
@@ -654,15 +676,47 @@ impl Walker {
             match tables {
                 Some((tables, strict)) => {
                     for (k, a) in args().into_iter().enumerate() {
-                        if tables.get(k).copied().unwrap_or(false) { self.tabular_as(a, strict) } else { self.scalar(a, &[]) }
+                        if tables.get(k).copied().unwrap_or(false) { self.tabular_as(a, strict) } else { self.group(a) }
                     }
                 }
-                None if is_built_in(name) => self.scalar(inner, &[]),
+                None if is_built_in(name) => self.group(inner),
                 None => self.refuse(Refusal::Function),
             }
         }
         n.next + after
     }
+}
+
+/// Whether `seg` starts with an operator of KQL's the lists know ([`super::words`]) or the walk
+/// reads by name. One whose name only starts like it (`project-newer`) is another: the lexer
+/// reads a name with a `-` as one word only when it knows it.
+fn known_operator(seg: Code) -> bool {
+    let known = seg.word(0, TABULAR_OPERATORS) || seg.word(0, DASHED) || seg.word(0, &["external_data", "mvapply", "__partitionby"]);
+    let longer = seg.op(1, "-") && seg.kind_is(2, TokenKind::Word) && seg[0].end == seg[1].start && seg[1].end == seg[2].start;
+    known && !longer
+}
+
+/// Whether `code`, what a group holds, is or holds a query, outside its own groups: a `|`,
+/// which no value has, or an operator's word with an operand right after it (`union T`,
+/// `take 1`, `search in (…)`), where a column of that name has an operator or nothing
+/// (`count > 1`). A name alone may be either, and is no query here.
+fn holds_query(code: Code) -> bool {
+    code.find_index(|i| {
+        let source = code.word(i, SOURCE_OPERATORS);
+        if !source && !code.word(i, TABULAR_OPERATORS) && !code.word(i, DASHED) {
+            return code.op(i, "|");
+        }
+        let next = i + 1;
+        match code.get(next).map(|t| t.kind) {
+            Some(TokenKind::Word) => {
+                let between = code.word(next, STRING_OPERATORS) || code.word(next, OPERATOR_WORDS);
+                !between || (code.word(i, &["search", "find"]) && code.word(next, &["in"]))
+            }
+            Some(TokenKind::Number | TokenKind::String | TokenKind::QuotedIdent) => true,
+            _ => code.op(next, "[") || (source && code.op(next, "*")),
+        }
+    })
+    .is_some()
 }
 
 /// Whether a plain name follows an operand in `seg` with no operator between, outside its

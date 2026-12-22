@@ -396,3 +396,70 @@ fn review_bypasses_are_refused() {
         assert_eq!(walked(block).refusal, Some(*why), "{block}");
     }
 }
+
+/// A word after a `|` that is no operator known here is the server's to refuse, but not with a
+/// query in its parentheses, which the walk would read as a value: an operator the server knows
+/// would run it. A query in a place the walk reads as one (`in (…)`, `toscalar(…)`) is checked
+/// there, and what may be a value stays the server's.
+#[test]
+fn a_query_after_an_unknown_operator_is_refused() {
+    let refused = [
+        "T | newer (union *)",
+        "T | newer (union U, Other)",
+        "T | newer (union ['U'])",
+        "T | newer (U | take 1)",
+        "T | jion (U | take 1) on a",
+        "T | newer (join U on a)",
+        "T | newer by (take 1)",
+        "T | newer x to (search 'x')",
+        "T | newer (search in (*) 'x')",
+        "T | newer (find in (Log*) where a > 1)",
+        "T | newer (search * has 'x')",
+        "T | newer (print x = 1)",
+        "T | newer (range x from 1 to 3 step 1)",
+        "T | newer (evaluate narrow())",
+        "T | newer (make-series count() on a) x",
+        "T | newer ((union *))",
+        "T | newer (a, union *)",
+        "T | newer (x = union *)",
+        "T | newer [union *]",
+        "T | newer strlen(union *)",
+        "T | newer x = iff(true, (U | count), 1)",
+        // Named like one it knows, with more after it.
+        "T | project-newer by (union *)",
+        "T | search-newer by (union *)",
+        "T | newer-join by (union *)",
+        // Within another query, and before an operator it knows.
+        "T | join (U | newer (union *)) on a",
+        "T | where a in ((U | newer (union *)))",
+        "T | mv-apply y = x on (newer (union *))",
+        "T | newer (union *) | take 1",
+        "let f = () { T | newer (union *) }; f()",
+    ];
+    let other: Vec<_> = refused.iter().map(|b| (*b, walked(b).refusal)).filter(|(_, r)| *r != Some(Refusal::Operator)).collect();
+    assert!(other.is_empty(), "{other:#?}");
+    let taken: &[(&str, &[&str])] = &[
+        ("T | sumarize count() by b", &["T"]),
+        ("T | sumarize (count()) by (bin(a, 1))", &["T"]),
+        ("T | sumarize count by b", &["T"]),
+        ("T | wher (a > 1 and (b has 'x' or not(a in (1, 2))))", &["T"]),
+        // Columns named like operators.
+        ("T | wher (count > 1) and (top == 2) or (sample.x == 'a') and (take)", &["T"]),
+        ("T | wher (count has 'x') or (limit * 2 > 1, union)", &["T"]),
+        ("T | mvexpand x = dynamic([1, 2]) to typeof(long) limit 5", &["T"]),
+        ("T | mvexpand x = array_concat(range(1, 3), (range(4, 5)))", &["T"]),
+        ("T | project-by-names dynamic(['a', 'b'])", &["T"]),
+        ("T | newer (U)", &["T"]),
+        // Queries the walk reads as such.
+        ("T | wher a in ((U | project a))", &["T", "U"]),
+        ("T | wher a > toscalar(U | count)", &["T", "U"]),
+        // Operators it knows.
+        ("T | project -a, (a)", &["T"]),
+        ("T | join (U | take 1) on a | take 1", &["T", "U"]),
+    ];
+    for (block, sources) in taken {
+        let walk = walked(block);
+        assert_eq!(walk.refusal, None, "{block}");
+        assert_eq!(walk.sources, *sources, "{block}");
+    }
+}

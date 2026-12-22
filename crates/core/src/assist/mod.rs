@@ -633,6 +633,10 @@ pub mod refusal {
         value that is no name, number, string or literal (kind=dynamic([1])), or a place where only a table goes (the \
         query's start, a union operand, join's right side) holds more than a name, a call or a (query); write it more \
         plainly";
+    /// A query in the parentheses of a word that is no operator known here ([`crate::kql::Refusal::Operator`]).
+    pub const KQL_OPERATOR: &str = "a query in parentheses follows an operator the check does not know, so what it \
+        reads cannot be checked: look for a typo in the operator's name, or use one the check reads (join, lookup, \
+        union)";
     pub const NO_PLANS: &str = "the engine has no plans: Azure Monitor Logs has no plan API; check_sql gives the columns of a query";
     pub const BAD_TIMESPAN: &str = "timespan takes an ISO 8601 duration (P1D, PT30M), two times start/end in UTC \
         (2026-12-01T00:00:00Z/2026-12-02T00:00:00Z), or query for the range the query sets itself";

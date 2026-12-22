@@ -731,7 +731,8 @@ const UNLISTED: &[(&str, Result<(), &str>)] = &[
 ];
 
 /// A word after a `|` that the check does not know goes to the server, and what follows it is
-/// checked for calls and for the target's saved functions all the same.
+/// checked for calls and for the target's saved functions all the same. With a query in its
+/// parentheses it is refused: an operator the server knows would run that query.
 #[test]
 fn an_unknown_operator_is_the_servers_to_refuse() {
     for kql in ["Logins | sumarize count() by N", "Logins | wher N == 1", "Logins | newer (count)"] {
@@ -745,6 +746,10 @@ fn an_unknown_operator_is_the_servers_to_refuse() {
         ("Logins | newer x = 1; Logins", refusal::KQL_BATCH),
         ("Nope | newer x = 1", refusal::KQL_NOT_A_TABLE),
         ("Logins | newer x = ScalarF", refusal::KQL_FUNCTION_NAME),
+        // A query in its parentheses, whatever it reads.
+        ("Logins | newer (union *)", refusal::KQL_OPERATOR),
+        ("Logins | jion (Logins | take 1) on N", refusal::KQL_OPERATOR),
+        ("Logins | newer by (take 1)", refusal::KQL_OPERATOR),
     ] {
         assert_eq!(verdict_with_tables(kql), Err(why.to_string()), "{kql}");
     }

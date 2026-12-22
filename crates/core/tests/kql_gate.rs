@@ -98,6 +98,7 @@ const REFUSALS: &[(&str, &str)] = &[
     ("KQL_LITERAL", refusal::KQL_LITERAL),
     ("KQL_NAME", refusal::KQL_NAME),
     ("KQL_UNCLEAR", refusal::KQL_UNCLEAR),
+    ("KQL_OPERATOR", refusal::KQL_OPERATOR),
 ];
 
 fn refusal_name(text: &str) -> String {

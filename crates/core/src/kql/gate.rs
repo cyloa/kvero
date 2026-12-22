@@ -14,10 +14,15 @@
 //! know as a syntax error. Of the keywords in Microsoft's published grammar, the operators it
 //! takes that the lists here lack (`super::words`) either hold no query (`mvexpand`,
 //! `project-by-names`, `graph-where-nodes`, `graph-where-edges`, `assert-schema`,
-//! `__executeAndCache`) or are read or refused by name (`mvapply`, `__partitionby`). What this
-//! leaves open is an operator with a query in its parentheses that the server learns later, or
-//! that Azure Monitor Logs has and Kustainer does not: `| newer (union *)` passes the gate. Such
-//! an operator has to be added to the walk (`super::sources`), to be read or to be refused.
+//! `__executeAndCache`) or are read or refused by name (`mvapply`, `__partitionby`).
+//!
+//! An operator the server learns later, or that Azure Monitor Logs has and Kustainer does not,
+//! could hold a query, so a query in the parentheses of such a word is refused
+//! ([`Refusal::Operator`]: `| newer (union *)`, `| jion (T | take 1) on a`). What this leaves
+//! open is such an operator that reads a table by its name or a wildcard alone (`| newer T`,
+//! `| newer (Log*)`), which cannot be told from a column: a saved function's name is refused
+//! wherever it stands (`assist::check::kql_tables`), but the wildcard would take views in. An
+//! operator like that has to be added to the walk (`super::sources`).
 //!
 //! The user's own runs are not held to it; the editor's check (`getschema`) refuses only what
 //! would run in full ([`super::getschema_query`]).
@@ -115,6 +120,10 @@ pub enum Refusal {
     /// `join`'s right side) that holds more than a name, a call or a parenthesized query, or
     /// text nested deeper than the walk follows.
     Unclear,
+    /// A word after a `|` that is no operator known here, with a query in its parentheses
+    /// (`| newer (union *)`): what an operator the server knows would read there, the check
+    /// cannot see.
+    Operator,
 }
 
 impl Refusal {
@@ -139,7 +148,8 @@ impl Refusal {
             | Refusal::Plugin
             | Refusal::Function
             | Refusal::Wildcard
-            | Refusal::Unclear => "the block is one the MCP client's check refuses",
+            | Refusal::Unclear
+            | Refusal::Operator => "the block is one the MCP client's check refuses",
         }
     }
 }

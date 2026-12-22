@@ -21025,7 +21025,7 @@ first: T
 >>> "restr\\ict access to (U);\nevaluate narrow()"
 = refused KQL_BATCH #cc442018b8d93528
 >>> "declare pattern ScalarF;\nfind in (['Piv' 'otF']) where a > 1;\nmat|erialize(true |// c\n extend x = strlen('a'))|join kind = leftouter ['Piv' 'otF'] on a"
-= refused KQL_BATCH #74ff081346f1bf00
+= refused KQL_OPERATOR #4bcc0d1afbd39232
 >>> "let ['a\\x62'] = (Logins) | search in (*) 'x'\n| summarize count() by take['k']; print x = Loading(['T'] == strlen('a')) |// c\n evaluate hint.distribution = single http_request('u') | project-away a*|mv-expand kind=array x"
 = refused KQL_PLUGIN #7d9d7650795517f6
 >>> "set x = true; set take; evaluate ipv4_lookup(-T, a, b)"
@@ -21929,7 +21929,7 @@ first: T
 >>> "set a; union a, U|"
 = refused KQL_UNCLEAR #711ffe351c68c534
 >>> "AppRequests|where dynamic({'a': 1})| has_any (restrict\n| union kind = dynamic([1]) kind)"
-= ok #c0bbcca5b34182b6
+= refused KQL_OPERATOR #c988daa2eb9510c0
 >>> "let ScalarF = search in (on) 'x'; table('T')"
 = refused KQL_FUNCTION #71541ce52edec977
 >>> "let 1abc = search in (let) 'x';\nset materialize;\ndatatable (a:long) [1]\n| fork (take 1)\n| where 1d"

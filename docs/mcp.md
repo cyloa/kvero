@@ -281,7 +281,9 @@ dynamically generated column names or external calls:
     `find` without `in (...)`, which also read views (`KQL_WILDCARD`)
 - **Unknown operators:** A word after a `|` that Kvero does not know is left to the server, so a
   typo such as `| sumarize count()` comes back as the server's syntax error (`SYN0002`) with its
-  position. Function calls after such a word are checked as everywhere else.
+  position. Function calls after such a word are checked as everywhere else. With a query in its
+  parentheses (`| jion (T | take 1) on Id`) the text is rejected (`KQL_OPERATOR`), as Kvero cannot
+  tell what an operator it does not know would read there.
 - **`evaluate` plugin allowlist (`KQL_PLUGIN`):** Only plugins whose output columns are fixed,
   derived from input columns, or named in the query are allowed: `narrow`, `dcount_intersect`,
   `rows_near`, `schema_merge`, `autocluster`, `basket`, `diffpatterns`, `diffpatterns_text`,
