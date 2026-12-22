@@ -36,7 +36,7 @@ pub use endpoint::{Authority, AuthorityError, EndpointError, HttpsEndpoint, azur
 pub use model::{
     AzureTarget, AzureTargetKind, Cloud, ConnField, Connection, DEFAULT_SCRIPT_TIMEOUT, DEFAULT_WAIT, DbAuth, ENTRA_NEEDS_A_NAME, Env, JumpError, Keyword,
     LOCAL_ID, MAX_SCRIPT_TIMEOUT, MAX_WAIT, McpAccess, Port, Reach, Script, ScriptField, ScriptUse, ScriptWhen, SshAuth, SshField, SshProfile, SshVia, TlsMode,
-    generate_id, is_ip_address, jump_chain, parse_command_line, scripts_before, valid_guid, valid_tenant,
+    generate_id, is_ip_address, jump_chain, no_script, no_ssh_profile, parse_command_line, repeatable_script_name, scripts_before, valid_guid, valid_tenant,
 };
 pub use settings::Settings;
 
@@ -65,6 +65,16 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+impl ConfigError {
+    /// What went wrong, for a sentence that names the file itself.
+    pub fn reason(&self) -> String {
+        match self {
+            ConfigError::Io { error, .. } => error.to_string(),
+            ConfigError::Syntax { message, .. } => message.clone(),
+        }
+    }
+}
 
 /// What a [`Problem`] is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,6 +208,19 @@ fn read_file(path: &Path) -> Result<Option<String>, ConfigError> {
     }
 }
 
+/// `text` as TOML. The error says where it goes wrong and why, but does not quote the line, as
+/// the parser's own text does: it can hold a password someone wrote into the file.
 fn parse_doc(text: &str, path: Option<&Path>) -> Result<DocumentMut, ConfigError> {
-    text.parse::<DocumentMut>().map_err(|e| ConfigError::Syntax { path: path.map(Path::to_path_buf), message: e.to_string().trim_end().to_string() })
+    text.parse::<DocumentMut>().map_err(|e| {
+        let what = e.message().trim_end();
+        let message = match e.span().and_then(|s| text.get(..s.start)) {
+            Some(before) => {
+                let line = before.matches('\n').count() + 1;
+                let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+                format!("line {line}, column {column}: {what}")
+            }
+            None => what.to_string(),
+        };
+        ConfigError::Syntax { path: path.map(Path::to_path_buf), message }
+    })
 }

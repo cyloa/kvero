@@ -20,7 +20,7 @@ use crate::session::{ClosedTab, SavedTab, Session};
 use crate::tab::{KeptOutput, QueryTab, TabKind};
 
 use super::config::target_changed;
-use super::modal::confirmation;
+use super::modal::{confirmation, unsaved_question};
 use super::transactions::AfterTx;
 use super::{AppState, Confirm, Modal};
 
@@ -83,6 +83,13 @@ pub struct TabSet {
 }
 
 impl TabSet {
+    /// The connections a tab has a session on, and Local, which needs none: their dot is filled
+    /// wherever a connection is listed, and the others' hollow.
+    pub fn live(&self) -> Vec<&str> {
+        let on = self.iter().filter(|t| t.live()).map(|t| t.connection().id.as_str());
+        std::iter::once(LOCAL_CONNECTION_ID).chain(on).collect()
+    }
+
     /// No tabs yet: the state opens the first one before anything reads the set.
     pub(super) fn new() -> TabSet {
         TabSet { tabs: Vec::new(), active: 0, next_id: 1, title_hints: HashMap::new(), closed: Vec::new(), next_batch: 1, batch: None, filler: None }
@@ -455,6 +462,7 @@ impl AppState {
         if let Some(choices) = &saved.export {
             self.export_choices = choices.clone();
         }
+        self.recent_files.clone_from(&saved.recent_files);
         // The view and the fold as they were, even without tabs; a view the settings now hide
         // gives way to Connections.
         if let Some(v) = saved.view.filter(|v| self.views().contains(v)) {
@@ -594,6 +602,7 @@ impl AppState {
             azure_show: Some(self.azure.show),
             export: Some(self.export_choices.clone()),
             closed: self.tabs.closed_saved(),
+            recent_files: self.recent_files.clone(),
         }
     }
 
@@ -632,6 +641,12 @@ impl AppState {
     pub(super) fn open_tab(&mut self, kind: TabKind, conn: Connection, place: Place) -> &mut QueryTab {
         let tab = self.tabs.open(kind, conn, place).id();
         self.tabs.filler = None;
+        if kind != TabKind::Mcp {
+            let waiting = self.problems.take_waiting();
+            if !waiting.is_empty() {
+                self.tabs.get_mut(tab).expect("just opened").notes(waiting);
+            }
+        }
         self.open_session(tab);
         // MCP tabs are not kept in the session.
         if kind != TabKind::Mcp {
@@ -907,7 +922,7 @@ impl AppState {
         if t.tx() != TxState::Idle {
             return self.ask_transaction(host, AfterTx::Close(tab));
         }
-        self.close_unless_unsaved(host, tab, now);
+        self.close_unless_unsaved(host, tab, false, now);
     }
 
     /// Whether tab `tab` holds text that is neither in its file nor in the history
@@ -916,12 +931,12 @@ impl AppState {
         self.tabs.get(tab).is_some_and(QueryTab::would_lose_text) && !self.history_holds_text(tab)
     }
 
-    /// Closes tab `tab`, asking first when it has changes not saved to its file: the file is
-    /// what other programs read. Text in no file closes unasked, as Ctrl+Shift+T brings the
-    /// tab back with it, which the status bar says; an MCP tab's, which is not kept, is asked
-    /// about. The question names a tab that does not show (its × or its menu), and points to
-    /// Ctrl+S only for the one that does, which Ctrl+S would save.
-    pub(super) fn close_unless_unsaved(&mut self, host: &mut dyn Host, tab: TabId, now: Instant) {
+    /// Closes tab `tab`, asking first when it has changes not saved to its file, which it can
+    /// save first: the file is what other programs read. Text in no file closes unasked, as
+    /// Ctrl+Shift+T brings the tab back with it, which the status bar says; an MCP tab's, which
+    /// is not kept, is asked about. The question names a tab that does not show (its × or its
+    /// menu). `given_up`: the user chose already to roll back the transaction it has open.
+    pub(super) fn close_unless_unsaved(&mut self, host: &mut dyn Host, tab: TabId, given_up: bool, now: Instant) {
         if !self.text_only_in_tab(tab) {
             return self.close_tab(host, tab);
         }
@@ -930,32 +945,25 @@ impl AppState {
         let Some(t) = self.tabs.get(tab) else { return };
         let (file, kept) = (t.file().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()), worth_reopening(t));
         let dialog = match file {
-            Some(name) => confirmation(
-                &format!("Close {name} without saving?"),
-                if shown {
-                    "Its changes are not in the file. Ctrl+Shift+T brings the tab back with them, and Ctrl+S saves them."
-                } else {
-                    "Its changes are not in the file. Ctrl+Shift+T brings the tab back with them."
-                },
-                "Close without saving",
-                ButtonKind::Destructive,
-            ),
+            Some(name) => {
+                let mut said = "Its changes are not in the file.".to_string();
+                if kept {
+                    said.push_str(" If it closes without saving, Ctrl+Shift+T brings the tab back with them.");
+                }
+                unsaved_question(&format!("Close {name} without saving?"), vec![said])
+            }
             None if kept => {
                 self.close_tab(host, tab);
                 return self.note(format!("Closed {label}. Ctrl+Shift+T brings it back with its text"), false, now);
             }
             None => confirmation(
                 &if shown { "Close this tab and its text?".to_string() } else { format!("Close {label} and its text?") },
-                if shown {
-                    "The text, or some of it as it is now, is in neither the history nor a file. Ctrl+S saves it to a file."
-                } else {
-                    "The text, or some of it as it is now, is in neither the history nor a file."
-                },
+                "The text, or some of it as it is now, is in neither the history nor a file.",
                 "Close",
                 ButtonKind::Destructive,
             ),
         };
-        self.ask(host, dialog, Confirm::CloseTab(tab));
+        self.ask(host, dialog, Confirm::CloseTab { tab, given_up });
     }
 
     /// Whether the history file holds all of untitled tab `tab`'s text as it is now. The file is

@@ -119,6 +119,29 @@ impl Matcher {
         true
     }
 
+    /// Whether the query is made of the starts of words of `candidate`, one after another:
+    /// "nt" and "new t" take "New tab", "ab" does not. Stricter than a match, for texts that
+    /// are sentences: any few letters are somewhere in a sentence in order.
+    pub fn by_starts(&self, candidate: &str) -> bool {
+        let n = self.query.len();
+        // Of the query's first `i` characters: whether they were taken somewhere before this
+        // character, and whether the last of them was the character just before it.
+        let mut taken = vec![false; n + 1];
+        let mut ending = vec![false; n + 1];
+        taken[0] = true;
+        let mut in_word = false;
+        for c in candidate.chars() {
+            let starts = c.is_alphanumeric() && !in_word;
+            in_word = c.is_alphanumeric();
+            let c = fold(c, self.case_sensitive);
+            for i in (1..=n).rev() {
+                ending[i] = self.query[i - 1] == c && (ending[i - 1] || (starts && taken[i - 1]));
+                taken[i] |= ending[i];
+            }
+        }
+        taken[n]
+    }
+
     /// Score only; allocation-free once the buffers have grown.
     pub fn score(&mut self, candidate: &str) -> Option<i32> {
         self.run(candidate, None)
@@ -305,6 +328,21 @@ mod tests {
         let m = Matcher::new("FROM n");
         assert!(m.in_order(&["SELECT FROM needle"]) && !m.in_order(&["select from needle"]));
         assert!(Matcher::new("").in_order(&[]) && !Matcher::new("x").in_order(&[]));
+    }
+
+    /// By the starts of words: the query's letters begin words one after another, or go on in the
+    /// word they are in.
+    #[test]
+    fn by_the_starts_of_words() {
+        let takes = |q: &str, text: &str| Matcher::new(q).by_starts(text);
+        for q in ["n", "new", "nt", "newt", "new t", "tab", "neta"] {
+            assert!(takes(q, "New tab"), "{q}");
+        }
+        for q in ["ew", "ab", "nb", "tn", "tabs", "nw"] {
+            assert!(!takes(q, "New tab"), "{q}");
+        }
+        assert!(takes("sub", "a sub-tab's subject"), "after any sign, and again after a word that only begins so");
+        assert!(takes("äp", "Ärger packen") && takes("", "x"));
     }
 
     #[test]

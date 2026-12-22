@@ -22,7 +22,7 @@ use kvero_ui::theme::Theme;
 use kvero_ui::widgets::palette::{Palette, PaletteItem};
 
 use crate::connections::Connections;
-use crate::fmt::{ago, thousands};
+use crate::fmt::{ago, duration, thousands};
 use crate::latest::{Latest, Threads};
 
 /// Entries read for one search; the palette ranks among them.
@@ -49,6 +49,68 @@ fn line(sql: &str) -> (String, bool) {
         }
     }
     (out, false)
+}
+
+/// What the tooltip of a statement in the sidebar holds of it at most: enough to tell two that
+/// start alike apart, and still a tooltip.
+const TIP_LINES: usize = 12;
+const TIP_CHARS: usize = 600;
+
+/// What the tooltip of a run of the history says: how it went, how long it took and how long
+/// ago that was, then its statement `sql` line by line, whose end is left out where it is long.
+pub fn run_tip(run: &HistoryRun, sql: &str, now: SystemTime) -> String {
+    // That it failed comes first: it is what tells this run from one that went well.
+    let failed = run.failed.then(|| "Failed".to_string());
+    let mut out: Vec<String> = failed.into_iter().chain(source_word(run.source).map(str::to_string)).collect();
+    if !run.failed {
+        out.extend(outcome(run));
+    }
+    if run.source != kvero_engine::HistorySource::McpRejected {
+        out.push(duration(run.duration));
+    }
+    out.push(ago(run.time, now));
+    let mut tip = out.join(" · ");
+    let mut left = TIP_CHARS;
+    for (i, line) in sql.lines().map(str::trim_end).filter(|l| !l.is_empty()).enumerate() {
+        tip.push('\n');
+        if i == TIP_LINES || left == 0 {
+            tip.push('…');
+            break;
+        }
+        let line = line.replace('\t', "    ");
+        let shown: String = line.chars().take(left).collect();
+        left -= shown.chars().count();
+        tip.push_str(&shown);
+        if shown.len() < line.len() {
+            tip.push('…');
+            break;
+        }
+    }
+    tip
+}
+
+/// Whose SQL a run's was where it was not the user's own: run from an MCP client's card, edited,
+/// under a grant, or rejected.
+fn source_word(source: kvero_engine::HistorySource) -> Option<&'static str> {
+    match source {
+        kvero_engine::HistorySource::User => None,
+        kvero_engine::HistorySource::McpApproved => Some("MCP"),
+        kvero_engine::HistorySource::McpEdited => Some("MCP, edited"),
+        kvero_engine::HistorySource::McpGranted => Some("MCP, granted"),
+        kvero_engine::HistorySource::McpRejected => Some("MCP, rejected"),
+    }
+}
+
+/// How a run went: that it failed, or its rows. A rejected request never ran: it has none to
+/// tell.
+fn outcome(run: &HistoryRun) -> Option<String> {
+    if run.failed {
+        Some("failed".to_string())
+    } else if run.source != kvero_engine::HistorySource::McpRejected {
+        Some(format!("{} row{}", thousands(run.rows), if run.rows == 1 { "" } else { "s" }))
+    } else {
+        None
+    }
 }
 
 /// An entry of the history chosen to go into the editor: its whole statement, the connection
@@ -155,23 +217,8 @@ impl HistoryView {
                 // Local's profile comes from there as the others' do.
                 sec.push(conns.standing_for(&e.connection).map_or_else(|| e.connection.clone(), |c| c.name));
             }
-            // The client's SQL says so: run from its card, edited, under a grant, or rejected.
-            let source = match e.source {
-                kvero_engine::HistorySource::User => None,
-                kvero_engine::HistorySource::McpApproved => Some("MCP"),
-                kvero_engine::HistorySource::McpEdited => Some("MCP, edited"),
-                kvero_engine::HistorySource::McpGranted => Some("MCP, granted"),
-                kvero_engine::HistorySource::McpRejected => Some("MCP, rejected"),
-            };
-            if let Some(s) = source {
-                sec.push(s.to_string());
-            }
-            // A rejected request never ran: it has no rows to tell.
-            if e.failed {
-                sec.push("failed".to_string());
-            } else if e.source != kvero_engine::HistorySource::McpRejected {
-                sec.push(format!("{} row{}", thousands(e.rows), if e.rows == 1 { "" } else { "s" }));
-            }
+            sec.extend(source_word(e.source).map(str::to_string));
+            sec.extend(outcome(&e));
             // The time range it ran with, as chosen, which choosing it gives the tab again; "set
             // in query" where it was sent with none (its query filtered on its own time), which
             // leaves the tab's range as it is ([`AppState::range_from_history`]).
@@ -272,6 +319,35 @@ mod tests {
         assert_eq!(ago(t, t + Duration::from_secs(5)), "just now");
         assert_eq!(ago(t, t + Duration::from_secs(700)), "11 min ago");
         assert_eq!(ago(t, t + Duration::from_secs(90_000)), "1 d ago");
+    }
+
+    /// A tooltip says how a run went before its statement: "Failed" first, an MCP run by its
+    /// word, a rejected one without the time it never took. A statement keeps its lines, but the
+    /// empty ones, as far as [`TIP_LINES`] and [`TIP_CHARS`] go.
+    #[test]
+    fn the_tooltip_of_a_run() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let run = |failed, rows, source| HistoryRun {
+            id: 1,
+            time: now - Duration::from_secs(700),
+            connection: "a".into(),
+            duration: Duration::from_millis(38),
+            rows,
+            failed,
+            source,
+            range: None,
+        };
+        use kvero_engine::HistorySource::{McpApproved, McpRejected, User};
+        assert_eq!(run_tip(&run(false, 1204, User), "SELECT 1\n\n\tFROM t  \n", now), "1,204 rows · 38 ms · 11 min ago\nSELECT 1\n    FROM t");
+        assert_eq!(run_tip(&run(true, 0, User), "SELECT nope", now), "Failed · 38 ms · 11 min ago\nSELECT nope");
+        assert_eq!(run_tip(&run(false, 1, McpApproved), "SELECT 1", now), "MCP · 1 row · 38 ms · 11 min ago\nSELECT 1");
+        assert_eq!(run_tip(&run(false, 0, McpRejected), "SELECT 1", now), "MCP, rejected · 11 min ago\nSELECT 1");
+        let lines = run_tip(&run(false, 1, User), &"SELECT 1;\n".repeat(40), now);
+        assert_eq!(lines.lines().count(), 1 + TIP_LINES + 1, "{lines}");
+        assert!(lines.ends_with("\n…"));
+        let long = run_tip(&run(false, 1, User), &"ä".repeat(5000), now);
+        assert_eq!(long.lines().nth(1).unwrap().chars().count(), TIP_CHARS + 1, "cut on a whole character");
+        assert!(long.ends_with("ä…"));
     }
 
     /// A search that panics while it holds the file does not shut the history: the searches

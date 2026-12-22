@@ -221,11 +221,11 @@ fn map_error(e: &mysql_async::Error, stage: Stage) -> DbError {
             }
             err
         }
-        E::Io(IoError::Tls(t)) => DbError::new(Stage::Tls, t.to_string()),
+        E::Io(IoError::Tls(t)) => DbError::new(Stage::Tls, t.to_string()).with_obstacle(crate::tls::certificate_problem(t)),
         E::Io(IoError::Io(io)) => {
             let text = io.to_string();
             if tls_error(&text) && stage == Stage::Login {
-                return DbError::new(Stage::Tls, text);
+                return DbError::new(Stage::Tls, text).with_obstacle(crate::tls::certificate_problem(io));
             }
             DbError::new(Stage::Disconnected, text)
         }

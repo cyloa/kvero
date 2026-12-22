@@ -110,7 +110,7 @@ fn the_system_ssh_fails_as_the_built_in_client_does() {
         (
             "ssh: connect to host 10.9.9.9 port 22: Connection timed out",
             not_yet,
-            SshError::Tcp { host: "10.9.9.9".into(), port: 22, reason: "Connection timed out".into(), profile: "t".into() },
+            SshError::Tcp { host: "10.9.9.9".into(), port: 22, reason: "Connection timed out".into(), profile: "t".into(), cause: Some(Cause::NoAnswer) },
         ),
         (reset, not_yet, SshError::Session { ssh_host: ssh_host.into(), reason: reset.into() }),
     ] {
@@ -143,12 +143,7 @@ fn the_system_ssh_fails_as_the_built_in_client_does() {
          password, no questions). The server accepts: publickey."
     );
     assert_eq!(text(unknown, not_yet), format!("Host key: the system ssh to tester@127.0.0.1:32768 via gw1 did not accept a host key: {unknown}"));
-    assert_eq!(
-        text(refused, not_yet),
-        "Channel to 127.0.0.1:32768 through SSH host me@gw1.example:22: connect failed: Connection \
-         refused. \"Connection refused\" from the SSH host usually means nothing listens on that \
-         port there: check the port, as seen from the SSH host."
-    );
+    assert_eq!(text(refused, not_yet), "Channel to 127.0.0.1:32768 through SSH host me@gw1.example:22: connect failed: Connection refused");
     assert_eq!(text(reset, not_yet), format!("SSH session with tester@127.0.0.1:32768 via gw1: {reset}"));
 }
 

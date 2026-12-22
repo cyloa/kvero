@@ -9,9 +9,8 @@ use std::borrow::Cow;
 use kvero_core::config::{Connection, Env};
 use kvero_ui::canvas::{Canvas, Rect};
 use kvero_ui::icons::{self, Icon};
-use kvero_ui::metrics::{GAP, ICON_SIZE, INDENT, MARK_GAP, PANE_PAD, ROW_RADIUS, SMALL_BUTTON};
+use kvero_ui::metrics::{GAP, ICON_SIZE, INDENT, PANE_PAD};
 use kvero_ui::text::Face;
-use kvero_ui::widgets::buttons::control_box;
 use kvero_ui::widgets::list::RowLit;
 use kvero_ui::widgets::{Ui, chip, chip_width};
 
@@ -194,8 +193,7 @@ fn marks_width(ui: &Ui, marks: &[AzMark]) -> i32 {
 }
 
 /// Draws `marks` from `x` on, left to right, and gives where they end.
-fn draw_marks(c: &mut Canvas, ui: &mut Ui, rr: Rect, mut x: i32, marks: &[AzMark]) -> i32 {
-    let ink = ui.theme.fg_faint;
+fn draw_marks(c: &mut Canvas, ui: &mut Ui, rr: Rect, mut x: i32, marks: &[AzMark], ink: u32) -> i32 {
     for m in marks.iter().rev() {
         icons::draw_in(c, ui, m.icon(), rr, x, ink);
         x += ui.px(ICON_SIZE + GAP);
@@ -203,52 +201,12 @@ fn draw_marks(c: &mut Canvas, ui: &mut Ui, rr: Rect, mut x: i32, marks: &[AzMark
     x
 }
 
-/// The room between the button that empties the filter and the field's end.
-const BUTTON_INSET: f32 = 2.0;
-
-/// The caret's width in the filter's field, as a text field's.
-const CARET_W: f32 = 2.0;
-
-/// The filter's field: its text and a button that empties it, or what it filters while empty.
-/// It is lit and shows the caret while it holds text and the list has the keys: the cursor's
-/// row has them all along. Where the button is.
-pub(super) fn filter_row(c: &mut Canvas, ui: &mut Ui, rr: Rect, text: &str, focused: bool, pointer: (f64, f64)) -> Rect {
-    let t = ui.theme;
-    let h = ui.line_h(Face::Small) + ui.px(2.0 * GAP);
-    let r = Rect::new(rr.x + ui.px(PANE_PAD), rr.y + (rr.h - h) / 2, rr.w - ui.px(2.0 * PANE_PAD), h);
-    let typing = focused && !text.is_empty();
-    control_box(c, ui, r, if typing { t.accent } else { t.line_strong }, t.field);
-    let x = icons::draw_in(c, ui, Icon::Filter, r, r.x + ui.px(GAP), t.fg_faint) + ui.px(MARK_GAP);
-    let y = ui.text_y(r, Face::Small);
-    if text.is_empty() {
-        ui.text.draw(c, (x, y), "Type to filter", Face::Small, t.fg_faint, r.right() - ui.px(GAP) - x);
-        return Rect::default();
-    }
-    let b = ui.px(SMALL_BUTTON).min(r.h);
-    let clear = Rect::new(r.right() - b - ui.px(BUTTON_INSET), r.y + (r.h - b) / 2, b, b);
-    if clear.contains(pointer.0, pointer.1) {
-        c.round_rect(clear, ROW_RADIUS * ui.scale, t.lift_on(t.field));
-    }
-    icons::draw(c, ui, Icon::Close, clear, t.fg_muted);
-    // The end of a long text shows, where the caret is.
-    let caret = ui.px(CARET_W).max(1);
-    let room = Rect::new(x, r.y, (clear.x - ui.px(MARK_GAP) - x).max(0), r.h);
-    let w = ui.text.measure(text, Face::Small).ceil() as i32;
-    let x = x - (w + caret - room.w).max(0);
-    let was = c.narrow_clip(room);
-    ui.text.draw(c, (x, y), text, Face::Small, t.fg, w + 1);
-    if typing {
-        c.fill(Rect::new(x + w, y, caret, ui.line_h(Face::Small)), t.accent);
-    }
-    c.set_clip(was);
-    clear
-}
-
 impl Painter<'_> {
     /// A row of the tree in `rr`: a header with its chevron, label, chip and count, or a
     /// resource as a connection row.
     pub(super) fn az_row(&mut self, c: &mut Canvas, ui: &mut Ui, i: usize, rr: Rect, lit: RowLit, row: &AzRow) {
         let t = ui.theme;
+        let on = lit.ink(t);
         let Some(look) = self.azure.get(&row.node) else { return };
         // Open while opened, or while the filter shows what matches.
         let folded = self.filter.trim().is_empty() && !row.node.open_key().is_some_and(|k| self.opened.contains(&k));
@@ -261,7 +219,7 @@ impl Painter<'_> {
             let engine = Some(look.kind.unwrap_or_default());
             let line = ConnLine { conn, name: &look.label, live, indent, greyed: look.greyed, engine, marks, shared: look.shared };
             let end = self.conn_row(c, ui, (i, rr, lit), line);
-            draw_marks(c, ui, rr, end + ui.px(GAP), &look.marks);
+            draw_marks(c, ui, rr, end + ui.px(GAP), &look.marks, on.faint);
             return;
         }
         // What has a name of its own is as bright as a connection, so that a greyed one shows as
@@ -269,9 +227,9 @@ impl Painter<'_> {
         let ink = if look.greyed {
             greyed_ink(ui, lit)
         } else if lit.focused || !matches!(row.node, AzNode::Kind(..)) {
-            t.fg
+            on.fg
         } else {
-            t.fg_muted
+            on.muted
         };
         let hr = Rect::new(rr.x + indent, rr.y, rr.w - indent, rr.h);
         // The chip, the warning and the marks take their room at the right, before the count.
@@ -286,12 +244,12 @@ impl Painter<'_> {
             c,
             ui,
             Rect::new(hr.x, hr.y, hr.w - right, hr.h),
-            Header { label: &look.label, folded, count: look.count, ink, level: Level::Group, icon: look.icon, shared: look.shared },
+            Header { label: &look.label, folded, count: look.count, ink, faint: on.faint, level: Level::Group, icon: look.icon, shared: look.shared },
         );
         let mut x = rr.right() - ui.px(PANE_PAD) - right + ui.px(GAP);
-        x = draw_marks(c, ui, rr, x, &look.marks);
+        x = draw_marks(c, ui, rr, x, &look.marks, on.faint);
         if look.warn {
-            icons::draw_in(c, ui, Icon::Warning, rr, x, t.error);
+            icons::draw_in(c, ui, Icon::Warning, rr, x, on.error);
             x += ui.px(ICON_SIZE + GAP);
         }
         if let Some(e) = look.env {

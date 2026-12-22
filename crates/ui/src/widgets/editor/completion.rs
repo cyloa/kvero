@@ -333,19 +333,20 @@ impl Popup {
         let items = &self.items;
         self.rows.draw_with(c, ui, Look { focused: true, inset: 0.0, gap: true, marked: None }, |c, ui, i, row, lit| {
             let item = &items[i];
+            let ink = lit.ink(t);
             let inner = row.inset(ui.px(ITEM_PAD), 0);
             let mut lx = inner.x;
             if let Some(icon) = item.icon {
-                icons::draw_in(c, ui, icon, row, lx, if lit.focused { t.fg } else { t.fg_muted });
+                icons::draw_in(c, ui, icon, row, lx, if lit.focused { ink.fg } else { ink.muted });
             }
             lx += icon_w;
             let dw = (ui.text.measure(&item.detail, Face::MonoTiny).ceil() as i32).min(inner.w / 2);
             if dw > 0 {
-                ui.text.draw(c, (inner.right() - dw, ui.text_y(row, Face::MonoTiny)), &item.detail, Face::MonoTiny, t.fg_faint, dw);
+                ui.text.draw(c, (inner.right() - dw, ui.text_y(row, Face::MonoTiny)), &item.detail, Face::MonoTiny, ink.faint, dw);
             }
             let marks = typed_marks(word, &item.label);
             let room = inner.right() - lx - dw - if dw > 0 { ui.px(DETAIL_GAP) } else { 0 };
-            let label = Marked { text: &item.label, face, marks: &marks, color: t.fg, mark: t.accent_text };
+            let label = Marked { text: &item.label, face, marks: &marks, color: ink.fg, mark: ink.accent };
             draw_marked(c, ui, (lx, ui.text_y(row, face)), label, room);
         });
     }

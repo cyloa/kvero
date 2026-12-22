@@ -9,9 +9,9 @@ use kvero_engine::{History, HistoryLimits};
 use kvero_ui::widgets::{Host, Reply};
 
 use crate::azure_tree::TreeAsk;
-use crate::history::{HistoryView, one_line};
+use crate::history::{HistoryView, one_line, run_tip};
 use crate::keymap::Focus;
-use crate::sidebar::{AzNode, AzRow, HistoryLine, Row, SideAction, View};
+use crate::sidebar::{AzNode, AzRow, Button, HistoryLine, Row, SideAction, View};
 use crate::tab::TabKind;
 
 use super::{AppState, Modal};
@@ -142,8 +142,9 @@ impl AppState {
     fn side_action(&mut self, host: &mut dyn Host, a: SideAction, now: Instant) {
         match a {
             SideAction::Activate(Row::Conn { id, .. }, alt) => self.open_connection(host, &id, alt),
-            SideAction::Activate(Row::Button(crate::sidebar::Button::UseAzureCli), _) => self.use_azure_cli(host, kvero_core::config::Cloud::Global, now),
-            SideAction::Activate(Row::Button(crate::sidebar::Button::CopySignIn), _) => self.azure_sign_in(host, now),
+            SideAction::Activate(Row::Button(Button::UseAzureCli), _) => self.use_azure_cli(host, kvero_core::config::Cloud::Global, now),
+            SideAction::Activate(Row::Button(Button::NewConnection), _) => self.new_connection(host, None, now),
+            SideAction::Activate(Row::Button(Button::CopySignIn), _) => self.azure_sign_in(host, now),
             SideAction::Activate(Row::Local, _) => {
                 self.local_tab(host);
             }
@@ -174,6 +175,7 @@ impl AppState {
             SideAction::Refresh(_) => self.refresh_azure(None),
             SideAction::StopListing => self.stop_azure(host, now),
             SideAction::Filter => self.rebuild_sidebar(),
+            SideAction::SchemaFilter => self.schema_filter_changed(),
             SideAction::Menu(row, at) => self.side_menu(row, at),
             _ => {}
         }
@@ -208,6 +210,15 @@ impl AppState {
             Some(Err(e)) => self.note(format!("History: {e}"), true, now),
             None => {}
         }
+    }
+
+    /// What the tooltip of statement `id` of the sidebar's history says: how its run went, and
+    /// the statement as the file has it, or its line where the file does not say.
+    pub(super) fn statement_tip(&mut self, id: i64) -> Option<String> {
+        let now = self.wall();
+        let e = self.side_history.lines().iter().find(|e| e.run.id == id)?;
+        let sql = self.history.handle().and_then(|h| h.statement(id).ok().flatten());
+        Some(run_tip(&e.run, sql.as_deref().unwrap_or(&e.line), now))
     }
 
     /// A statement from the history: into the editor at the caret, or (`new_tab`, and always

@@ -1,7 +1,9 @@
 //! The starter queries of a tab on Azure Monitor Logs (how they look is `crate::starters`'):
 //! which the active tab offers, and what choosing one does, by a click on its line in the empty
-//! editor, by its key (Alt+1 …), or from the editor's menu (a right click). Choosing one puts
-//! its text into the editor and runs nothing.
+//! editor, by its key (Alt+1 …), or from the editor's menu. Choosing one puts its text into the
+//! editor and runs nothing.
+//!
+//! The editor's menu is here too (a right click, Shift+F10 or the Menu key), on every tab.
 
 use kvero_core::driver::Engine;
 use kvero_core::kql::{self, Starter};
@@ -82,17 +84,49 @@ impl AppState {
         true
     }
 
-    /// The editor's menu at `at`, on a tab that offers starters: each of them under a title,
-    /// with its key, to put in at the caret. Whether it opened.
-    pub(super) fn editor_menu(&mut self, at: (i32, i32)) -> bool {
+    /// The editor's menu at `at`: run, the clipboard, the starters the tab offers under a title,
+    /// each with its key, to put in at the caret, and the way on to the tab's own menu. It
+    /// starts with rewriting the block after a KQL error that asks for it, as the messages'
+    /// menu does. What cannot be done is greyed.
+    pub(super) fn editor_menu(&mut self, at: (i32, i32)) {
+        let t = self.tabs.active();
+        let tab = t.id();
+        let f = t.editor.field();
+        let on = |label: &str, key: &str, on: bool, cmd: MenuCmd| {
+            let it = MenuItem::new(label, key);
+            Entry::Item(if on { it } else { it.disabled() }, cmd)
+        };
+        // What an MCP client's tab runs, and when, is the request's to say.
+        let runs = t.is_mcp() || (!t.activity().running() && !f.is_empty());
+        let selected = f.selection().is_some();
+        let mut entries: Vec<Entry<MenuCmd>> = Self::rewrite_item(t).into_iter().flatten().collect();
+        entries.extend([
+            on(if selected { "Run the selection" } else { "Run" }, "Ctrl+Enter", runs, MenuCmd::RunEditor { all: false }),
+            on("Run all", "Ctrl+Shift+Enter", runs, MenuCmd::RunEditor { all: true }),
+            Entry::Separator,
+            on("Cut", "Ctrl+X", selected, MenuCmd::EditorKey("Ctrl+X")),
+            on("Copy", "Ctrl+C", selected, MenuCmd::EditorKey("Ctrl+C")),
+            on("Paste", "Ctrl+V", true, MenuCmd::EditorKey("Ctrl+V")),
+            on("Select all", "Ctrl+A", !f.is_empty(), MenuCmd::EditorKey("Ctrl+A")),
+            Entry::Separator,
+        ]);
         let offered = self.offered_starters();
-        if offered.is_empty() {
-            return false;
+        if !offered.is_empty() {
+            entries.push(Entry::Title(MENU_TITLE.to_string()));
+            entries.extend(offered.iter().enumerate().map(|(i, s)| Entry::Item(MenuItem::new(s.title, &key_label(i)), MenuCmd::InsertStarter(s.text))));
+            entries.push(Entry::Separator);
         }
-        let tab = self.tabs.active().id();
-        let mut entries = vec![Entry::Title(MENU_TITLE.to_string())];
-        entries.extend(offered.iter().enumerate().map(|(i, s)| Entry::Item(MenuItem::new(s.title, &key_label(i)), MenuCmd::InsertStarter(s.text))));
+        entries.push(on("This tab ▸", "", true, MenuCmd::TabMenu));
         self.menu = Some(Menu::new(on_tab(tab, entries), at));
-        true
+    }
+
+    /// Shift+F10 or the Menu key in the editor: its menu under the caret, the first item lit.
+    pub(super) fn editor_menu_from_keys(&mut self) {
+        let caret = self.tabs.active_mut().editor.field_mut().caret_rect(&mut self.text);
+        // A caret scrolled out of sight: the editor's corner nearest to it.
+        let e = self.panes.layout.editor;
+        let at = (caret.x.clamp(e.x, e.right().max(e.x)), caret.bottom().clamp(e.y, e.bottom().max(e.y)));
+        self.editor_menu(at);
+        self.menu = self.menu.take().map(Menu::highlight_first);
     }
 }

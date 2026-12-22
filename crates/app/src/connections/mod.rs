@@ -5,6 +5,7 @@
 //! "Test", the SSH profile form, and the list of Azure Monitor Logs targets its "Find…" opens.
 
 mod conn_form;
+mod prod_word;
 mod script_form;
 mod ssh_form;
 mod target_finder;
@@ -182,7 +183,7 @@ impl Connections {
                 Ok(())
             }
             Err(e) => {
-                let e = e.to_string();
+                let e = e.reason();
                 self.load_error = Some(e.clone());
                 Err(e)
             }
@@ -481,7 +482,7 @@ impl Connections {
                 // The environment as a word on its tint, not only as the dot's colour.
                 let look = look(theme, c);
                 let tag = look.word.zip(look.colors).map(|(w, e)| (w.to_string(), e.tinted()));
-                PaletteItem { color: look.colors.map(|e| e.env), extra, tag, kind: look.engine.to_string(), ..PaletteItem::new(&c.name, &location(c)) }
+                PaletteItem { color: Some(look.dot(theme.fg_faint)), extra, tag, kind: look.engine.to_string(), ..PaletteItem::new(&c.name, &location(c)) }
             })
             .collect();
         (items, all.into_iter().map(|c| c.id).collect())

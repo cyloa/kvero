@@ -1,8 +1,10 @@
 //! What the window asks of the system it runs on through winit's per-system extensions: on
 //! Windows the colours of the frame it draws and the program's icon, on Wayland the
-//! application id. Each call takes winit's types, so this stays beside the window instead of in
+//! application id, and what a dialog of the system's needs to go over it. Each call takes winit's types, so this stays beside the window instead of in
 //! the platform crate, which does not depend on winit.
 
+use kvero_platform::picker::Owner;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes};
 
 use super::{Frame, WindowOptions};
@@ -52,6 +54,17 @@ pub(super) fn apply_frame(window: &Window, frame: Frame) {
     }
     #[cfg(not(windows))]
     let _ = (window, frame);
+}
+
+/// The window's own handle where a dialog of the system's can be put over it by one.
+pub(super) fn dialog_owner(window: &Window) -> Option<Owner> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(Owner::Win32(h.hwnd.get())),
+        #[cfg(unix)]
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok().map(Owner::X11),
+        RawWindowHandle::Xcb(h) => Some(Owner::X11(h.window.get())),
+        _ => None,
+    }
 }
 
 /// A [`Frame`] as Windows takes it: light or dark, which also colours the caption buttons, and

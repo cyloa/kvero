@@ -80,7 +80,7 @@ fn ends_from_list(src: &str, t: &Token) -> bool {
 
 /// A part of a table name as the server reads it: unquoted, and in PostgreSQL folded to lower
 /// case unless it was quoted, so `Orders` finds `orders` and `"Orders"` finds `Orders`.
-fn name_part(dialect: Dialect, src: &str, t: &Token) -> String {
+pub(super) fn name_part(dialect: Dialect, src: &str, t: &Token) -> String {
     let name = ident_text(src, t);
     if dialect == Dialect::Postgres && t.kind == TokenKind::Word { name.to_ascii_lowercase() } else { name }
 }

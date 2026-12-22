@@ -299,7 +299,7 @@ fn closing_several_asks_once_and_leaves_open_transactions() {
         body,
         "Changes not saved to its file: customers.sql (A). Ctrl+Shift+T brings the tab back with them.\nLeft open, with a transaction open: untitled (A)."
     );
-    r.confirm_with("Close 2 tabs");
+    r.confirm_with("Close without saving");
     assert_eq!(names(&r), ["orders", "untitled"]);
     assert!(r.has_tab(tx));
     assert_eq!(r.notice(), Some("Ctrl+Shift+T brings the 2 closed tabs back"), "the question said which stay");
@@ -317,7 +317,7 @@ fn closing_several_asks_once_and_leaves_open_transactions() {
     tab_menu(&mut r, 0);
     r.menu_pick("Close others");
     r.tab_event(tx, TabEvent::Transaction(TxState::Idle));
-    r.confirm_with("Close 2 tabs");
+    r.confirm_with("Close without saving");
     assert_eq!(names(&r), ["orders", "untitled"], "nor is its text lost unasked");
 }
 
@@ -375,8 +375,8 @@ fn reopening_a_file_that_is_open_again() {
     assert_eq!(names(&r), ["report.sql"]);
     assert!(r.notice().unwrap_or_default().ends_with("/report.sql is open already"), "{:?}", r.notice());
 
-    // With changes, closed without saving from its menu while another tab shows, which Ctrl+S
-    // would save: back without the file, beside the open one.
+    // With changes, closed without saving from its menu while another tab shows: back without
+    // the file, beside the open one.
     r.type_text("-- changed\n");
     r.chord("t", M::CONTROL);
     tab_menu(&mut r, 0);
@@ -637,9 +637,10 @@ fn closed_tabs_outlive_a_restart() {
     assert_eq!((n.tab().editor().text(), n.strip_active()), ("SELECT * FROM items".to_string(), 2));
 }
 
-/// Past the tabs a double click opens a tab and a right click the strip's menu; Shift+F10
-/// opens the menu of the tab that shows under it, its first item lit; Ctrl+Shift+O and "Find a
-/// tab…" find a tab by typing; Esc while a tab is dragged puts it back.
+/// Past the tabs a double click opens a tab and a right click the strip's menu; Shift+F10 and
+/// then "This tab" in the editor's menu opens the menu of the tab that shows under it, its first
+/// item lit; Ctrl+Shift+O and "Find a tab…" find a tab by typing; Esc while a tab is dragged puts
+/// it back.
 #[test]
 fn the_strip_by_its_keys_and_past_its_tabs() {
     let Some(mut r) = three_tabs() else { return };
@@ -662,6 +663,7 @@ fn the_strip_by_its_keys_and_past_its_tabs() {
     assert_eq!(r.tab().editor().text(), "SELECT * FROM customers");
     // The menu of the tab that shows, from the keyboard.
     r.key(NamedKey::F10, M::SHIFT);
+    r.menu_pick("This tab ▸");
     assert_eq!(r.menu_lit().as_deref(), Some("Rename…"));
     assert_eq!(r.menu_rect().map(|m| m.y), Some(r.strip_tab(1).bottom()), "under the tab");
     r.key(NamedKey::Escape, NONE);

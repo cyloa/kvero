@@ -18,7 +18,7 @@ use kvero_core::sql::Dialect;
 use kvero_engine::{RunEvent, RunId, Split, TabEvent, TabState, TemporaryEvent, TxState};
 use kvero_ui::widgets::editor::Editor;
 
-use super::{ProfileMark, QueryTab, RunState, RunText, TabKind, error_message, error_range, script_output};
+use super::{ProfileMark, QueryTab, RunState, RunText, TabKind, advice, error_message, error_range, script_output};
 use crate::fmt::duration;
 use crate::results::{ResultKey, ResultOrigin, ResultView, View, result_name};
 
@@ -96,7 +96,7 @@ impl QueryTab {
                     out.run_started();
                 }
                 self.run = RunState::start(run, text, out.results.len(), now);
-                out.messages.clear();
+                out.messages.start_over();
                 self.editor.clear_error();
             }
             // An MCP tab's earlier result, stopped by the run after it, says so.
@@ -195,8 +195,9 @@ impl QueryTab {
                 }
                 let sql = self.run.text.as_ref().map_or("", |c| c.sql.as_str()).to_string();
                 if let Some(e) = &summary.error {
-                    let line = out.messages.lines.len();
+                    let line = out.messages.next_line();
                     out.messages.push_line(error_message(e, &sql, engine));
+                    out.messages.extend(advice(e, &self.connection));
                     out.messages.extend(script_output(e));
                     out.view = View::Messages;
                     self.mark_error(e);
@@ -274,7 +275,19 @@ impl QueryTab {
     /// A command for the tab failed (the session could not open, a run was refused).
     pub fn command_failed(&mut self, e: &DbError) {
         self.output.messages.push_line(error_message(e, "", self.engine()));
+        self.output.messages.extend(advice(e, &self.connection));
         self.output.messages.extend(script_output(e));
+        if self.output.results.is_empty() {
+            self.output.view = View::Messages;
+        }
+    }
+
+    /// Adds `lines`, which are about no run, to the messages, where they stay through the next
+    /// run: they show unless there is a result to look at.
+    pub fn notes(&mut self, lines: impl IntoIterator<Item = crate::results::MessageLine>) {
+        for l in lines {
+            self.output.messages.note(l);
+        }
         if self.output.results.is_empty() {
             self.output.view = View::Messages;
         }

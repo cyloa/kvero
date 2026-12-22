@@ -21,6 +21,7 @@ use crate::results::chart::setup::{Setup, SetupHit, SetupModel, Step};
 use crate::tab::ResultAt;
 
 use super::AppState;
+use super::pointer::Region;
 use super::tabs::TabSet;
 
 /// The chart setup while it is open: for which result (by its key, which no result put in its
@@ -335,8 +336,9 @@ impl AppState {
     }
 
     /// The tooltip for (x, y), where the pointer rests: a greyed chip of the setup, a greyed
-    /// item of a menu or one whose label does not say it all, a tab, a table or column of the
-    /// schema tree, a control of the result strip.
+    /// item of a menu or one whose label does not say it all, a tab or the "+" after them, a row
+    /// of the sidebar, a table or column of the schema tree, a part of the status bar that does
+    /// something, the band of a running query, a control of the result strip, a column's header the grid cuts.
     pub(super) fn tip_at(&mut self, x: f64, y: f64) -> Option<String> {
         if let Some(menu) = &self.menu {
             let line = menu.line_at(x, y)?;
@@ -349,13 +351,31 @@ impl AppState {
         if let Some(i) = self.strip.tab_at(x, y) {
             return self.tab_tip(i);
         }
+        if self.strip.over_new(x, y) {
+            return Some("New tab on this connection (Ctrl+T)".to_string());
+        }
+        if let Some(cmd) = self.status.action_at(x, y) {
+            return Some(cmd.tip().to_string());
+        }
+        if self.region_at(x, y) == Region::Band {
+            return Some("Cancel the query (Esc)".to_string());
+        }
         if let Some(tip) = self.activity.tip(x, y) {
             return Some(tip);
         }
         if let Some(tip) = self.side_tip(x, y) {
             return Some(tip);
         }
-        self.schema_tip(x, y).or_else(|| self.page_tip(x, y)).or_else(|| self.tabs.active().result_tabs().controls.tip(x, y))
+        self.schema_tip(x, y).or_else(|| self.page_tip(x, y)).or_else(|| self.tabs.active().result_tabs().controls.tip(x, y)).or_else(|| self.header_tip(x, y))
+    }
+
+    /// The name and type of the column whose header is at (x, y), where the grid that shows has
+    /// no room for them.
+    pub(super) fn header_tip(&self, x: f64, y: f64) -> Option<String> {
+        if self.region_at(x, y) != Region::Grid {
+            return None;
+        }
+        self.tabs.active().current_result()?.header_tip(x, y)
     }
 
     /// The pointer moved while a menu is open: a greyed item says why once it rests there.

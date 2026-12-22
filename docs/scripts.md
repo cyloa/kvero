@@ -44,7 +44,8 @@ directly, though an Azure Monitor Logs connection with an `ssh` profile still ru
 profile's `before` script.
 
 You can also edit scripts in the GUI via **Script...** next to **Before connecting** in the
-connection and SSH profile forms.
+connection and SSH profile forms. **Browse…** beside its command chooses the program in the system's
+file dialog and keeps the arguments; put an argument with spaces in double quotes.
 
 ## Execution order and sharing
 

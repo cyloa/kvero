@@ -82,6 +82,16 @@ impl GridSource for SetSource<'_> {
         if self.set.columns()[col].kind.is_numeric() { Align::Right } else { Align::Left }
     }
 
+    /// A column that is no number by its type (SQLite gives a computed one none) has its numbers
+    /// at the right all the same, each for itself: its head stands over the first value there is.
+    /// Only the first rows are looked at, in the result's own order, and rows are only ever added
+    /// after them: more rows, a sort or a filter never move the head.
+    fn head_align(&self, col: usize) -> Align {
+        let kind = self.set.columns()[col].kind;
+        let first = || (0..HEAD_ROWS.min(self.set.rows())).filter_map(|row| self.set.cell(row, col)).find(|c| !matches!(c, Cell::Null));
+        if kind.is_numeric() || first().is_some_and(|c| number(kind, c).is_some()) { Align::Right } else { Align::Left }
+    }
+
     /// The type as the source names it; for times shown in local time, saying so.
     fn column_type(&self, col: usize) -> &str {
         let ty = &self.set.columns()[col].type_name;
@@ -118,6 +128,10 @@ impl GridSource for SetSource<'_> {
         }
     }
 }
+
+/// The rows [`SetSource::head_align`] looks for a column's first value in: few enough to look at
+/// for every frame, and all of the first page of any result.
+const HEAD_ROWS: u64 = 200;
 
 /// The text of cell (`row`, `col`) of `set` (a row of its own order) as the grid shows it, into
 /// `out`, and its kind: a number is what core's [`number`] says is one, which sorts and exports
@@ -197,6 +211,9 @@ pub struct ResultView {
     pub note: Option<String>,
     /// The filter as typed (rows where any cell contains it, ignoring case).
     pub filter: TextField,
+    /// Ctrl+F opened the filter: it shows and has the keyboard though it is empty, until it is
+    /// closed, left, or typed into.
+    pub filter_asked: bool,
     /// The sort and filter as asked for, and the view the grid shows for them ([`view`]).
     view: ViewState,
     /// Whether the tab's profile changed where or how it connects after this result came
@@ -239,6 +256,7 @@ impl ResultView {
             source,
             note: None,
             filter,
+            filter_asked: false,
             view: ViewState::default(),
             profile,
             database,
@@ -287,6 +305,12 @@ impl ResultView {
     /// The grid's source: the set through the view.
     pub fn source(&self) -> SetSource<'_> {
         SetSource { set: &self.set, order: self.view.order(), sort: self.view.sort(), times: Some(&self.times) }
+    }
+
+    /// The name and type of the column whose header is at (x, y), where the grid shows and has
+    /// no room for them.
+    pub fn header_tip(&self, x: f64, y: f64) -> Option<String> {
+        if self.over_chart(x, y) { None } else { self.grid.header_tip(&self.source(), x, y) }
     }
 
     /// The grid, and its source beside it (they are borrowed apart).
@@ -442,6 +466,7 @@ impl ResultView {
     /// Esc or the ✕: the filter is cleared.
     pub fn clear_filter(&mut self) {
         self.filter.set_text("");
+        self.filter_asked = false;
         self.rebuild();
     }
 
@@ -519,9 +544,15 @@ impl ResultView {
         FILTER_BAR.height(ui)
     }
 
-    /// Whether the filter strip shows: something is typed, or the field has the keyboard.
+    /// Whether the filter strip shows: it is open, or the field has the keyboard.
     pub fn filter_shown(&self) -> bool {
-        !self.filter.is_empty() || self.filter.focused()
+        self.filter_open() || self.filter.focused()
+    }
+
+    /// Whether the filter has the keyboard with the results: something is typed in it, or Ctrl+F
+    /// opened it.
+    pub fn filter_open(&self) -> bool {
+        !self.filter.is_empty() || self.filter_asked
     }
 
     /// Draws the filter strip into `r`: the field, how many rows match, and a ✕ that clears it

@@ -25,7 +25,8 @@ impl Schemas {
     /// The schema pane of tab `t`'s connection, lent to the sidebar.
     pub(super) fn pane<'a>(&'a mut self, t: &'a QueryTab) -> Option<SchemaPane<'a>> {
         let s = self.get_mut(&t.connection().id)?;
-        Some(SchemaPane { tree: &mut s.tree, title: &t.connection().name })
+        let ((unsearched, loading), long) = (s.unsearched(), s.is_long());
+        Some(SchemaPane { tree: &mut s.tree, title: &t.connection().name, long, unsearched, loading })
     }
 
     /// The schema tree of tab `t`'s connection.
@@ -76,6 +77,53 @@ impl AppState {
         // The tab's temporary tables are asked for again too.
         let tab = self.tabs.active().id();
         self.check_temporary(tab);
+    }
+
+    /// The filter of the active connection's tree changed: what it is to look through loads.
+    pub(super) fn schema_filter_changed(&mut self) {
+        let conn = self.tabs.active().connection();
+        let requests = self.schemas.of(conn).filter_changed();
+        self.send_schema(&conn.id, requests);
+    }
+
+    /// The keyboard goes to the filter over the schema tree of the tab that shows, for typing: the
+    /// sidebar and the pane open for it, and a tree that is not here loads.
+    pub(super) fn ask_schema_filter(&mut self, host: &mut dyn Host) {
+        self.panes.side_folded = false;
+        self.sidebar.open_schema();
+        self.set_focus(host, Focus::Sidebar);
+        self.sidebar.ask_schema_filter();
+        self.load_schema_roots(true);
+        self.touched();
+    }
+
+    /// Esc while the schema tree has the keys: its filter empties, and a field that was asked for
+    /// goes. Whether there was either.
+    pub(super) fn clear_schema_filter(&mut self) -> bool {
+        if !self.sidebar.tree_takes_keys() {
+            return false;
+        }
+        let asked = self.sidebar.leave_schema_filter();
+        let tree = self.schemas.tree_mut(self.tabs.active()).filter(|t| !t.filter().is_empty());
+        let Some(tree) = tree else { return asked };
+        tree.set_filter("");
+        true
+    }
+
+    /// Shows `table` of `path` in the schema tree of the tab that shows, with the keys on it
+    /// ([`ConnSchema::show_table`](crate::schema::ConnSchema::show_table)): the sidebar and the
+    /// pane open for it.
+    pub fn show_in_tree(&mut self, host: &mut dyn Host, path: &SchemaPath, table: &str) {
+        self.panes.side_folded = false;
+        self.sidebar.open_schema();
+        let conn = self.tabs.active().connection();
+        let cs = self.schemas.of(conn);
+        // The user asked: a schema session that could not connect a moment ago tries again.
+        cs.connected();
+        let requests = cs.show_table(path, table);
+        self.send_schema(&conn.id, requests);
+        self.set_focus(host, Focus::Sidebar);
+        self.touched();
     }
 
     /// The tables of `connection` have changed (a pin arrived in Local, a run created or
@@ -144,13 +192,14 @@ impl AppState {
     }
 
     /// What the schema tree says on hover at (x, y): the description of the table or column
-    /// there, where the server gives one. Folded away, the tree is not where it was drawn last.
+    /// there, where the server gives one, else the whole of a row the tree has no room for.
+    /// Folded away, the tree is not where it was drawn last.
     pub(super) fn schema_tip(&self, x: f64, y: f64) -> Option<String> {
         if self.panes.side_folded || !self.sidebar.over_tree(x, y) {
             return None;
         }
         let s = self.schemas.get(&self.tabs.active().connection().id)?;
-        s.tip(s.tree.node_id_at(x, y)?)
+        s.tree.node_id_at(x, y).and_then(|id| s.tip(id)).or_else(|| s.tree.cut_at(x, y))
     }
 
     /// "Copy the name" on node `id` of the tree: copied as Enter inserts it, for the editor of
@@ -328,6 +377,9 @@ impl AppState {
         let used = t.info().and_then(|i| i.database.clone()).filter(|_| c.engine.has_databases());
         let cs = self.schemas.of(c);
         cs.set_session_database(used);
+        let more = cs.take_requests();
+        self.send_schema(&c.id, more);
+        let cs = self.schemas.of(c);
         // Local is a file of our own: its tables show without a query having to connect first.
         if c.id == LOCAL_CONNECTION_ID
             && cs.untouched()

@@ -37,7 +37,9 @@ entry.
 
 ### Runtime dependencies (Linux)
 
-- `libdbus-1` (Secret Service keyring)
+- `libdbus-1` (Secret Service keyring, file dialog)
+- `xdg-desktop-portal` with a backend for your desktop that has a file chooser (optional: for
+  **Browse…**; without it, paths are typed)
 - OpenSSL `libssl` (only for a build with the `legacy-tls` feature)
 - `wl-copy` / `wl-paste` (Wayland) or `xclip` (X11) for clipboard copy/paste and chart PNG copy
 - Standard C libraries and a Wayland compositor or X11 server

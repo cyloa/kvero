@@ -56,7 +56,7 @@ pub fn completion_labels(r: &Rig) -> Vec<String> {
 
 /// Whether closing a tab waits for the question about its text.
 pub fn asks_to_close(r: &Rig) -> bool {
-    matches!(r.top::<Confirm>(), Some(Confirm::CloseTab(_)))
+    matches!(r.top::<Confirm>(), Some(Confirm::CloseTab { .. }))
 }
 
 /// Puts `path` into the path prompt's field.

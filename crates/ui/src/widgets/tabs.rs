@@ -4,7 +4,7 @@
 //! (half way to the strip's colour on an inactive tab). A running query puts a dot before the
 //! name and its elapsed time at the tab's end, where the close button is; unsaved text puts a
 //! dot there. The close button shows under the pointer, and on the active tab unless its time
-//! is there; it takes a click only where it shows.
+//! or the dot is there; it takes a click only where it shows.
 //!
 //! A badge the caller gives a tab (an open transaction's "TX") sits before the name on a chip
 //! of its colour, so it shows on every tab, not only the active one. News of a tab that does
@@ -290,6 +290,17 @@ impl Tabs {
         }
     }
 
+    /// Whether (x, y) is on the "+" as of the last draw, for its tooltip; not while a tab is
+    /// held.
+    pub fn over_new(&self, x: f64, y: f64) -> bool {
+        self.drag.is_none() && self.hit(x, y) == Hit::New
+    }
+
+    /// Where the "+" was at the last draw.
+    pub fn new_rect(&self) -> Rect {
+        self.laid.new
+    }
+
     /// How many tabs at the start are pinned.
     fn pinned(&self) -> usize {
         self.tabs.iter().take_while(|t| t.pinned).count()
@@ -310,12 +321,12 @@ impl Tabs {
     }
 
     /// Whether tab `i` shows its close button: under the pointer, and on the active tab unless
-    /// its time is at its end; never on a pinned tab, which shows its pin there. The drawing and
-    /// the pointer both go by it.
+    /// its time or the dot of its unsaved text is at its end; never on a pinned tab, which shows
+    /// its pin there. The drawing and the pointer both go by it.
     fn shows_close(&self, i: usize) -> bool {
         let Some(tab) = self.tabs.get(i).filter(|t| !t.pinned) else { return false };
         let hovered = matches!(self.hover, Hit::Tab(j) | Hit::Close(j) if j == i);
-        hovered || (i == self.active && tab.time().is_none())
+        hovered || (i == self.active && tab.time().is_none() && !tab.modified)
     }
 
     /// The width tab `i` would like: its text and marks, between the minimum and the maximum
@@ -550,9 +561,9 @@ impl Tabs {
                 ui.text.draw(c, (x + ui.px(BADGE_PAD), ui.text_y(chip, Face::Caps)), word, Face::Caps, *color, w);
                 x += w + ui.px(GAP);
             }
-            // The end: the close button under the pointer and on the active tab that shows no
-            // time ([`Tabs::shows_close`]); else a running tab's time, an unsaved tab's dot, a
-            // pinned tab's pin, or nothing.
+            // The end: the close button under the pointer and on the active tab that shows
+            // neither a time nor the dot ([`Tabs::shows_close`]); else a running tab's time, an
+            // unsaved tab's dot, a pinned tab's pin, or nothing.
             let end = tr.right() - ui.px(PAD_RIGHT);
             let trailing = if self.shows_close(i) {
                 let over = self.hover == Hit::Close(i);
@@ -949,6 +960,54 @@ mod tests {
             tabs.handle(&mut ui, &mut host, &press(close.x + close.w / 2, close.y + close.h / 2, MouseButton::Left)),
             Reply::Action(TabsAction::Close(0))
         );
+    }
+
+    /// Unsaved text puts its dot at the active tab's end as on any other, until the pointer is
+    /// on the tab: then the close button takes its place, and a click. Once saved, the button is
+    /// back. A running tab shows its time all the while, and a pinned tab never a button.
+    #[test]
+    fn the_active_tab_shows_that_it_is_not_saved() {
+        let (Some(mut text), theme, mut host) = (Text::for_test(13.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let mut tabs = Tabs::new();
+        let unsaved = Tab { modified: true, ..Tab::new("orders.sql") };
+        let (w, h) = (800, 40);
+        let end = |tabs: &mut Tabs, ui: &mut Ui| {
+            let mut buf = vec![0u32; (w * h) as usize];
+            tabs.draw(&mut Canvas::new(&mut buf, w, h), ui, Rect::new(0, 0, 800, 32));
+            let (_, t, _) = tabs.laid.tabs[0];
+            (t.y..t.bottom()).flat_map(|y| (t.right() - 30..t.right()).map(move |x| (x, y))).map(|(x, y)| buf[(y * w + x) as usize]).collect::<Vec<_>>()
+        };
+        tabs.set_tabs(vec![Tab::new("orders.sql"), Tab::new("customers")]);
+        tabs.set_active(0);
+        let button = end(&mut tabs, &mut ui);
+        tabs.tabs_mut()[0] = unsaved.clone();
+        let dot = end(&mut tabs, &mut ui);
+        assert!(!tabs.shows_close(0) && dot != button, "the dot, not the button");
+        let (_, _, close) = tabs.laid.tabs[0];
+        let (cx, cy) = (close.x + close.w / 2, close.y + close.h / 2);
+        assert_eq!(
+            tabs.handle(&mut ui, &mut host, &press(cx, cy, MouseButton::Left)),
+            Reply::Action(TabsAction::Select(0)),
+            "a click on the dot closes nothing"
+        );
+        tabs.handle(&mut ui, &mut host, &Input::Release { x: 700.0, y: 5.0, button: MouseButton::Left });
+        assert!(!tabs.shows_close(0));
+        tabs.handle(&mut ui, &mut host, &Input::PointerMove { x: f64::from(cx - 60), y: f64::from(cy) });
+        assert!(tabs.shows_close(0), "under the pointer the button");
+        assert_ne!(end(&mut tabs, &mut ui), dot);
+        assert_eq!(tabs.handle(&mut ui, &mut host, &press(cx, cy, MouseButton::Left)), Reply::Action(TabsAction::Close(0)));
+        tabs.handle(&mut ui, &mut host, &Input::PointerLeft);
+        // Its time comes before the dot, and a pinned tab has no button to show.
+        tabs.tabs_mut()[0] = Tab { running: true, elapsed: Some("3.2 s".into()), ..unsaved.clone() };
+        assert!(!tabs.shows_close(0));
+        assert_ne!(end(&mut tabs, &mut ui), dot, "the time");
+        tabs.tabs_mut()[0] = Tab { pinned: true, ..unsaved };
+        assert!(!tabs.shows_close(0));
+        // Saved, it has its button again.
+        tabs.tabs_mut()[0] = Tab::new("orders.sql");
+        assert!(tabs.shows_close(0));
+        assert_eq!(end(&mut tabs, &mut ui), button);
     }
 
     /// A tab dragged across a neighbour's middle takes its place, a step at a time and back;

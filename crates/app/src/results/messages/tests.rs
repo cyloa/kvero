@@ -98,7 +98,7 @@ fn messages_select_and_copy() {
     assert_eq!(m.selected_text().as_deref(), Some(format!("info: 2 rows affected\n{shown}\nwarning: Cancelled.").as_str()));
     m.draw(&mut c, &mut ui, Rect::new(0, 0, w, h));
 
-    m.clear();
+    m.start_over();
     assert_eq!(m.copy_text(), None);
 }
 

@@ -1737,6 +1737,7 @@ dependencies = [
 name = "kvero-platform"
 version = "0.1.0"
 dependencies = [
+ "dbus",
  "kvero-testkit",
  "libc",
  "socket2",

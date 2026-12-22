@@ -35,6 +35,8 @@ pub(super) struct Panes {
     pub(super) capture: Option<Capture>,
     /// Where the pointer is; (-1, -1) before it came over the window.
     pub(super) pointer: (f64, f64),
+    /// Whether the pointer's last move was over the band of a running query.
+    pub(super) over_band: bool,
 }
 
 impl Panes {
@@ -53,6 +55,7 @@ impl Panes {
             layout: Layout::default(),
             capture: None,
             pointer: (-1.0, -1.0),
+            over_band: false,
         }
     }
 

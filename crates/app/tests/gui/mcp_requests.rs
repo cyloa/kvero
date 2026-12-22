@@ -626,6 +626,7 @@ fn closing_several_leaves_a_busy_mcp_tab() {
     let mine = r.tabs().iter().position(|t| !t.is_mcp()).expect("a tab of the user's");
     r.send(Input::chord(&(mine + 1).to_string(), M::CONTROL));
     r.key(NamedKey::F10, M::SHIFT);
+    r.menu_pick("This tab ▸");
     r.menu_pick("Close all");
     assert!(r.no_modal());
     assert!(r.tabs().iter().any(|t| t.id() == mcp), "left open");
@@ -636,6 +637,7 @@ fn closing_several_leaves_a_busy_mcp_tab() {
     r.answer(c);
     r.settle(Duration::from_millis(300));
     r.key(NamedKey::F10, M::SHIFT);
+    r.menu_pick("This tab ▸");
     r.menu_pick("Close all");
     assert!(r.tabs().iter().all(|t| !t.is_mcp()), "idle, it closes");
 }

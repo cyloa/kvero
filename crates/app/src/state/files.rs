@@ -12,14 +12,16 @@ use crate::files::{PathPrompt, PathPurpose};
 use crate::keymap::Focus;
 use crate::tab::QueryTab;
 
-use super::modal::confirmation;
+use super::modal::{CloseAfter, confirmation};
 use super::{AppState, Confirm, Modal};
 
 impl AppState {
     pub(super) fn open_file_prompt(&mut self, host: &mut dyn Host) {
         let start = format!("{}/", crate::files::display(&self.base_dir).trim_end_matches('/'));
         let language = self.tabs.active().engine().language();
-        self.open_path_prompt(host, PathPrompt::new(PathPurpose::Open, &start, language));
+        let mut p = PathPrompt::new(PathPurpose::Open, &start, language);
+        p.offer_recent(self.recent_files_there());
+        self.open_path_prompt(host, p);
     }
 
     pub(super) fn open_path_prompt(&mut self, host: &mut dyn Host, p: PathPrompt) {
@@ -37,7 +39,7 @@ impl AppState {
             (Some(f), false) => {
                 let f = f.to_path_buf();
                 if t.file_changed_on_disk() {
-                    return self.ask_changed_on_disk(host, tab, f);
+                    return self.ask_changed_on_disk(host, tab, f, None);
                 }
                 // Said in the status bar, whether it worked or not.
                 let _ = self.write_file(tab, &f, now);
@@ -54,8 +56,9 @@ impl AppState {
     }
 
     /// The tab's file changed on disk since the tab read or wrote it (a `git pull`, another
-    /// editor): saving would replace that, so it is asked first.
-    fn ask_changed_on_disk(&mut self, host: &mut dyn Host, tab: TabId, path: PathBuf) {
+    /// editor): saving would replace that, so it is asked first. With `close` the tab closes
+    /// once the file is replaced; Cancel keeps it open.
+    fn ask_changed_on_disk(&mut self, host: &mut dyn Host, tab: TabId, path: PathBuf, close: Option<CloseAfter>) {
         let name = crate::files::display(&path);
         let what = if path.exists() { "changed on disk since this tab read or saved it" } else { "is no longer there" };
         let dialog = confirmation(
@@ -64,7 +67,52 @@ impl AppState {
             "Replace",
             ButtonKind::Destructive,
         );
-        self.ask(host, dialog, Confirm::Overwrite { tab, path });
+        self.ask(host, dialog, Confirm::Overwrite { tab, path, close });
+    }
+
+    /// "Save and close": writes tab `tab` to its file, then closes it. A file that changed on
+    /// disk since the tab read or saved it is asked about first.
+    pub(super) fn save_and_close(&mut self, host: &mut dyn Host, tab: TabId, after: CloseAfter, now: Instant) {
+        let Some(t) = self.tabs.get(tab) else { return };
+        let Some(path) = t.file().map(Path::to_path_buf) else { return };
+        if t.file_changed_on_disk() {
+            return self.ask_changed_on_disk(host, tab, path, Some(after));
+        }
+        self.write_and_close(host, tab, &path, after, now);
+    }
+
+    /// Writes tab `tab` to `path` and closes it, asking about a transaction a run opened while the
+    /// question was up, but not about one the user gave up before it. What cannot be written stays in its tab, which shows, while the status bar
+    /// says what went wrong.
+    pub(super) fn write_and_close(&mut self, host: &mut dyn Host, tab: TabId, path: &Path, after: CloseAfter, now: Instant) {
+        match self.write_file(tab, path, now) {
+            Ok(()) if after.given_up => self.close_tab(host, tab),
+            Ok(()) => self.request_close(host, tab, now),
+            Err(_) => self.show_editor(host, tab),
+        }
+    }
+
+    /// "Save and close" for several tabs: writes `unsaved` to their files, then closes `tabs`.
+    /// One whose file changed on disk, or cannot be written, stays open with its text, and the
+    /// status bar says why: one question about several files would not tell which it replaces.
+    pub(super) fn save_and_close_tabs(&mut self, host: &mut dyn Host, mut tabs: Vec<TabId>, unsaved: &[TabId], show: Option<TabId>, now: Instant) {
+        let (mut kept, mut why) = (Vec::new(), Vec::new());
+        for &id in unsaved {
+            let Some(t) = self.tabs.get(id) else { continue };
+            let Some(path) = t.file().map(Path::to_path_buf) else { continue };
+            let problem = if t.file_changed_on_disk() {
+                let what = if path.exists() { "its file changed on disk since this tab read or saved it" } else { "its file is no longer there" };
+                Some(what.to_string())
+            } else {
+                self.write_file(id, &path, now).err()
+            };
+            if let Some(p) = problem {
+                why.push(format!("Kept {} open, not saved: {p}", self.tab_label(id).unwrap_or_default()));
+                kept.push(id);
+            }
+        }
+        tabs.retain(|id| !kept.contains(id));
+        self.close_tabs_now(host, &tabs, kept.first().copied().or(show), why, now);
     }
 
     /// Writes tab `tab`'s text to `path` (whole, or not at all); the tab remembers the file. An
@@ -80,6 +128,7 @@ impl AppState {
                 if let Some(d) = path.parent() {
                     self.base_dir = d.to_path_buf();
                 }
+                self.used_file(path);
                 self.touched();
                 self.note(format!("Saved {}", crate::files::display(path)), false, now);
                 Ok(())
@@ -95,8 +144,9 @@ impl AppState {
     /// Reads `path` into a tab: the one that has it open already, the active one when it is
     /// empty and has no name of its own, else a new one on the active tab's connection.
     fn open_file(&mut self, host: &mut dyn Host, path: &Path, now: Instant) -> Result<(), String> {
-        if let Some(t) = self.tabs.iter().find(|t| t.file() == Some(path)) {
-            self.show_editor(host, t.id());
+        if let Some(tab) = self.tabs.iter().find(|t| t.file() == Some(path)).map(QueryTab::id) {
+            self.used_file(path);
+            self.show_editor(host, tab);
             return Ok(());
         }
         let (text, format, seen) = crate::files::read_sql(path).map_err(|e| format!("{}: {e}", crate::files::display(path)))?;
@@ -116,6 +166,7 @@ impl AppState {
         if let Some(d) = path.parent() {
             self.base_dir = d.to_path_buf();
         }
+        self.used_file(path);
         self.touched();
         self.set_focus(host, Focus::Editor);
         self.note(format!("Opened {}", crate::files::display(path)), false, now);
@@ -129,6 +180,8 @@ impl AppState {
             p.problem("A file name is needed");
             return;
         };
+        // The system's dialog asked about replacing the file chosen there.
+        let agreed = p.may_replace(&path);
         match p.purpose {
             PathPurpose::Open => {
                 if path.is_dir() {
@@ -151,7 +204,7 @@ impl AppState {
                     p.problem("That is a folder: a file name is needed");
                     return;
                 }
-                if path.exists() {
+                if path.exists() && !agreed {
                     let name = crate::files::display(&path);
                     let dialog = confirmation(
                         &format!("Replace {name}?"),
@@ -175,7 +228,7 @@ impl AppState {
             }
             PathPurpose::Save(tab) => {
                 let own = self.tabs.get(tab).and_then(QueryTab::file) == Some(path.as_path());
-                if path.exists() && !own {
+                if path.exists() && !own && !agreed {
                     let name = crate::files::display(&path);
                     let dialog = confirmation(
                         &format!("Replace {name}?"),
@@ -183,11 +236,11 @@ impl AppState {
                         "Replace",
                         ButtonKind::Destructive,
                     );
-                    self.ask(host, dialog, Confirm::Overwrite { tab, path });
+                    self.ask(host, dialog, Confirm::Overwrite { tab, path, close: None });
                     return;
                 }
                 if own && self.tabs.get(tab).is_some_and(QueryTab::file_changed_on_disk) {
-                    return self.ask_changed_on_disk(host, tab, path);
+                    return self.ask_changed_on_disk(host, tab, path, None);
                 }
                 match self.write_file(tab, &path, now) {
                     Ok(()) => {

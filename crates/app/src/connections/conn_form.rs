@@ -7,12 +7,15 @@ use kvero_core::config::{
     AzureTargetKind, Cloud, ConnField, Connection, ConnectionsFile, DEFAULT_WAIT, DbAuth, Env, MAX_WAIT, McpAccess, Problem, Reach, TlsMode, generate_id,
 };
 use kvero_core::driver::{Engine, TimeRange};
+use kvero_platform::picker::{FileType, Purpose, Request};
 use kvero_ui::canvas::{Canvas, Rect};
 use kvero_ui::widgets::form::{Choice, Form, FormAction};
 use kvero_ui::widgets::form_dialog::{FormDialog, Step};
 use kvero_ui::widgets::{ButtonKind, Host, Input, Overlay, Reply, Ui};
 
+use super::prod_word::prod_word;
 use super::{TestView, cap, show_problems};
+use crate::browse::{BROWSE, complete_typed, is_browse_key, starts_at_saved, type_into};
 use crate::colors::env_colors;
 use crate::panel::ModalReply;
 
@@ -21,6 +24,16 @@ const WIDTH: f32 = 640.0;
 
 /// The environments as the form offers them.
 const ENVS: [(Option<Env>, &str); 4] = [(None, "None"), (Some(Env::Dev), "dev"), (Some(Env::Staging), "staging"), (Some(Env::Prod), "prod: confirm writes")];
+
+/// The hint in the host field. The host is seen from the SSH host only behind one; with SQL
+/// Server's `instances` it says how to name one, SSH or not.
+fn host_hint(instances: bool, behind_ssh: bool) -> &'static str {
+    match (instances, behind_ssh) {
+        (true, _) => "host or host\\INSTANCE",
+        (false, true) => "as seen from the SSH host",
+        (false, false) => "a name or an IP address",
+    }
+}
 
 /// The MCP levels as the form offers them (PLAN-MCP section 9), in the order of [`McpAccess::ALL`].
 const MCP_LABELS: [&str; 3] = ["off: not shown to MCP clients", "schema: describe, check and propose", "run: also explain and run, each approved here"];
@@ -153,6 +166,8 @@ pub enum FormButton {
     Ssh,
     /// The script form, for the script chosen before connecting or a new one.
     Script,
+    /// The system's file dialog, for the file the form asks for.
+    Browse,
     Cancel,
     Save,
 }
@@ -183,6 +198,11 @@ pub struct ConnForm {
     /// What the answer of "Find…" said under the ID field (nothing found, or why not), while
     /// it is there: typing an ID takes it away.
     find_said: Option<String>,
+    /// The environment is the user's word, "None" too, given here or when the connection was
+    /// saved: the form leaves it alone. Otherwise it follows the name, group and host.
+    env_theirs: bool,
+    /// A field that takes a file has Browse… beside it.
+    browse: bool,
 }
 
 /// A profile's subscription with its cloud, account and tenant, as the form opened on them.
@@ -234,6 +254,8 @@ impl ConnForm {
             dialog.subtitle = c.name.clone();
         }
         let subscription = Subscription::of(&c);
+        // What was saved without an environment stays so.
+        let env_theirs = editing.is_some() || c.env.is_some();
         let mut f = ConnForm {
             dialog,
             draft: c,
@@ -247,6 +269,8 @@ impl ConnForm {
             subscription,
             target,
             find_said: None,
+            env_theirs,
+            browse: false,
         };
         f.notes_follow();
         f
@@ -328,7 +352,7 @@ impl ConnForm {
                     host = format!("{host}\\{i}");
                 }
                 let h = form.add_text("Host and port", &host);
-                form.set_placeholder(h, if instances { "host or host\\INSTANCE" } else { "as seen from the SSH host" });
+                form.set_placeholder(h, host_hint(instances, c.ssh.is_some()));
                 let default = if c.instance().is_some() { None } else { c.engine.default_port() };
                 let p = form.add_number("Port", c.port.or(default).map(i64::from));
                 if instances {
@@ -473,13 +497,15 @@ impl ConnForm {
         let (form, fields) = Self::layout(&self.draft, self.editing.is_some(), &self.ssh_choices, &self.scripts, typed, self.target);
         self.dialog.form = form;
         self.fields = fields;
+        self.add_browse();
         self.find_said = None;
         self.notes_follow();
     }
 
-    /// The notes under the TLS and MCP choices and the ID field, and the test's lines, as the
-    /// form is now.
+    /// The notes under the TLS and MCP choices and the ID field, the environment the form sets
+    /// itself, and the test's lines, as the form is now.
     fn notes_follow(&mut self) {
+        self.env_follows();
         self.tls_note();
         self.database_note();
         self.id_note();
@@ -490,7 +516,20 @@ impl ConnForm {
     /// Input; what the window does about it. Changes that only change the form (another engine
     /// or MCP level lays it out again, the SSH and TLS choices set the notes) are done here.
     pub fn handle(&mut self, ui: &mut Ui, host: &mut dyn Host, input: &Input) -> ModalReply<FormButton> {
-        match self.dialog.handle(ui, host, input) {
+        let file = self.file_field().and_then(|f| self.fields.at(f));
+        if self.browse && file.is_some() && is_browse_key(input) && !self.dialog.form.choice_open() {
+            return ModalReply::Act(FormButton::Browse);
+        }
+        if complete_typed(&mut self.dialog.form, file, input) {
+            self.changed(host, file.unwrap_or_default());
+            return ModalReply::Redraw(true);
+        }
+        let reply = self.dialog.handle(ui, host, input);
+        // "None" picked again from its list is a choice too, though nothing changed.
+        if self.dialog.form.take_picked() == Some(self.fields.env.field()) {
+            self.env_chosen();
+        }
+        match reply {
             Reply::Action(FormAction::Changed(i)) => {
                 self.changed(host, i);
                 ModalReply::Redraw(true)
@@ -499,10 +538,60 @@ impl ConnForm {
         }
     }
 
+    /// The field that takes a file, if the form shows one: a SQLite database, or the CA
+    /// certificates of an API's test server. Both are files of this computer.
+    pub fn file_field(&self) -> Option<ConnField> {
+        let database = (self.draft.engine.reach() == Reach::File).then_some(ConnField::Database);
+        [database, Some(ConnField::TlsCa)].into_iter().flatten().find(|f| self.fields.at(*f).is_some())
+    }
+
+    /// Puts Browse… beside the field that takes a file, now and as the form is laid out again:
+    /// this system has a file dialog.
+    pub fn offer_browse(&mut self) {
+        self.browse = true;
+        self.add_browse();
+    }
+
+    fn add_browse(&mut self) {
+        if let Some(i) = self.file_field().filter(|_| self.browse).and_then(|f| self.fields.at(f)) {
+            self.dialog.form.add_side_button(i, BROWSE, FormButton::Browse);
+            // A path and the button share the row.
+            self.dialog.form.wide(i);
+        }
+    }
+
+    /// The system's dialog for the form's file, starting in `folder` when its field is empty.
+    pub fn file_request(&self, folder: &std::path::Path) -> Option<Request> {
+        let field = self.file_field()?;
+        let (folder, name) = starts_at_saved(&self.dialog.form.value(self.fields.at(field)?), folder);
+        let (title, types) = match field {
+            ConnField::TlsCa => ("Choose the CA certificates", FileType::new("Certificates", &["pem", "crt", "cer"])),
+            _ => ("Choose a SQLite file", FileType::new("SQLite databases", &["sqlite", "sqlite3", "db", "db3", "s3db"])),
+        };
+        Some(Request { purpose: Purpose::Open, title: title.into(), folder: Some(folder), name, types: vec![types], owner: None })
+    }
+
+    /// Puts the file chosen into its field, as if `path` were typed.
+    pub fn choose_file(&mut self, host: &mut dyn Host, path: &str) {
+        let Some(i) = self.file_field().and_then(|f| self.fields.at(f)) else { return };
+        self.dialog.form.focus_field(host, i);
+        type_into(&mut self.dialog.form, i, path);
+        self.dialog.form.set_message(i, None, false);
+        self.changed(host, i);
+    }
+
+    /// Says `text` under the field that takes a file, an error or not; `None` takes it away.
+    pub fn say_at_file(&mut self, text: Option<&str>, error: bool) {
+        if let Some(i) = self.file_field().and_then(|f| self.fields.at(f)) {
+            self.dialog.form.set_message(i, text, error);
+        }
+    }
+
     /// Field `i` changed: what follows from it.
     fn changed(&mut self, host: &mut dyn Host, i: usize) {
         let fl = &self.fields;
         let is = |c: Option<usize>| c == Some(i);
+        let names = [ConnField::Name, ConnField::Group, ConnField::Host].into_iter().any(|f| is(fl.at(f)));
         let lays_out = [
             Some(fl.engine.field()),
             Some(fl.mcp.field()),
@@ -525,6 +614,45 @@ impl ConnForm {
             self.database_note();
         } else if is(fl.at(ConnField::AppId)) {
             self.id_note();
+        } else if i == fl.env.field() {
+            self.env_chosen();
+        }
+        if names {
+            self.env_follows();
+        }
+    }
+
+    /// Sets the environment to prod while the name, group or host has a word for it
+    /// ([`prod_word`]), saying why under the choice, and back once none has. Only as long as the
+    /// user chose none: everything that protects production hangs on it.
+    fn env_follows(&mut self) {
+        if self.env_theirs {
+            return;
+        }
+        let (fl, f) = (&self.fields, &mut self.dialog.form);
+        let said = [(ConnField::Name, "name"), (ConnField::Group, "group"), (ConnField::Host, "host")]
+            .into_iter()
+            .find_map(|(field, what)| Some(format!("Set because the {what} says \"{}\"", prod_word(&f.value(fl.at(field)?))?)));
+        f.set(&fl.env, &said.as_ref().map(|_| Env::Prod));
+        f.set_message(fl.env.field(), said.as_deref(), false);
+    }
+
+    /// The user chose the environment: it is theirs from now on.
+    fn env_chosen(&mut self) {
+        self.env_theirs = true;
+        self.dialog.form.set_message(self.fields.env.field(), None, false);
+    }
+
+    /// The form opened on a copy of a connection, which is given its name now. It keeps the
+    /// environment it copied; without one, a name, group or host that now comes to say
+    /// production sets it as in a new connection. One that said so already was saved without it.
+    pub fn is_copy(&mut self) {
+        let says = [ConnField::Name, ConnField::Group, ConnField::Host]
+            .into_iter()
+            .filter_map(|f| self.fields.at(f))
+            .any(|i| prod_word(&self.dialog.form.value(i)).is_some());
+        if self.draft.env.is_none() && !says {
+            self.env_theirs = false;
         }
     }
 
@@ -601,6 +729,13 @@ impl ConnForm {
         Some((f.value(i), f.message(i)))
     }
 
+    /// The hint in the empty text field labelled `label`, for tests.
+    pub fn hint(&mut self, label: &str) -> Option<String> {
+        let f = &mut self.dialog.form;
+        let i = f.find(label)?;
+        Some(f.field_input(i).placeholder().to_string())
+    }
+
     /// What the form says under its title: a problem that fits no field, or why it was not saved.
     pub fn message(&self) -> &str {
         &self.dialog.message
@@ -651,13 +786,16 @@ impl ConnForm {
         self.dialog.form.set_message(i, note, false);
     }
 
-    /// The SSH choice changed. The TLS choice shows the mode in effect: for a profile that names
-    /// none, the default for the new SSH choice ([`Connection::default_tls`]), so a profile saved
-    /// without touching TLS keeps no `tls` line.
+    /// The SSH choice changed. The host field's hint follows it, and the TLS choice shows the mode
+    /// in effect: for a profile that names none, the default for the new SSH choice
+    /// ([`Connection::default_tls`]), so a profile saved without touching TLS keeps no `tls` line.
     fn ssh_changed(&mut self) {
         let c = self.read();
         if let Some(tls) = &self.fields.tls {
             self.dialog.form.set(tls, &c.tls());
+        }
+        if let Some(h) = self.fields.at(ConnField::Host) {
+            self.dialog.form.set_placeholder(h, host_hint(c.engine.uses(ConnField::Instance), c.ssh.is_some()));
         }
         self.tls_note();
     }

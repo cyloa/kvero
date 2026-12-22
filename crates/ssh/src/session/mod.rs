@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 
 use crate::profile::{self, Hop, SshEnv, SshOptions};
 use crate::prompt::Prompter;
-use crate::{SshError, Unreached};
+use crate::{Cause, SshError, Unreached};
 use host_key::{Client, HandlerError};
 
 /// The receive window of each channel: what the server may send on it before the reader takes
@@ -230,17 +230,18 @@ pub(crate) async fn tcp_connect(profile: &str, host: &str, port: u16, timeout: D
         return Err(dns_err("no addresses".to_owned()));
     }
     let mut last = String::new();
+    let mut cause = None;
     for a in addrs {
         match tokio::time::timeout(timeout, TcpStream::connect(a)).await {
             Ok(Ok(s)) => {
                 let _ = s.set_nodelay(true);
                 return Ok(s);
             }
-            Ok(Err(e)) => last = format!("{a}: {e}"),
-            Err(_) => last = format!("{a}: no answer within {} s", timeout.as_secs()),
+            Ok(Err(e)) => (last, cause) = (format!("{a}: {e}"), Cause::of(e.kind())),
+            Err(_) => (last, cause) = (format!("{a}: no answer within {} s", timeout.as_secs()), Some(Cause::NoAnswer)),
         }
     }
-    Err(SshError::Tcp { host: host.to_owned(), port, reason: last, profile: profile.to_owned() })
+    Err(SshError::Tcp { host: host.to_owned(), port, reason: last, profile: profile.to_owned(), cause })
 }
 
 #[cfg(test)]

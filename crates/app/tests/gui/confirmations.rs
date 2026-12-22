@@ -3,9 +3,11 @@
 
 use super::*;
 
-/// Every confirmation starts on Cancel, so a stray Enter does nothing: Delete, Drop, Run them
-/// again, Replace (saving and exporting), Load the rest and Close. Tab goes to the button that
-/// goes ahead. The run key, pressed out of habit, answers nothing; a click outside cancels.
+/// A confirmation starts on Cancel, so a stray Enter does nothing: Delete, Drop, Run them
+/// again and Replace (saving and exporting). Tab goes to the button that goes ahead. Two start
+/// on what loses nothing: "Load the rest" on what was asked for (`results.rs`), and the question
+/// about changes not saved on "Save and close". The run key, pressed out of habit, answers
+/// nothing; a click outside cancels.
 #[test]
 fn confirmations_start_on_cancel() {
     let Some(mut r) = Rig::builder().connections(&sqlite_conn("a", "A", "a.sqlite", "")).scripted() else { return };
@@ -77,15 +79,19 @@ fn confirmations_start_on_cancel() {
     starts_on_cancel(&mut r, "Replace on exporting");
     assert!(!r.export_running());
 
-    // Sorting the paused result asks to load the rest first.
+    // Sorting the paused result asks to load the rest first; Esc and the run key load nothing.
     r.focus(Focus::Results);
     click_header(&mut r, 0);
     assert!(matches!(r.top::<Confirm>(), Some(Confirm::LoadRest { .. })));
-    starts_on_cancel(&mut r, "Load the rest");
+    assert_eq!(r.confirm_dialog().focused_button(), Some("Load the rest"));
+    r.key(NamedKey::Enter, M::CONTROL);
+    assert!(matches!(r.top::<Confirm>(), Some(Confirm::LoadRest { .. })), "the run key answers nothing");
+    r.key(NamedKey::Escape, NONE);
+    assert!(r.no_modal());
     assert!(!r.tab().loading_rest());
 
-    // Closing a tab with changes not saved to its file: Tab goes to Close without saving. The
-    // run key answers nothing, and a click outside cancels.
+    // Closing a tab with changes not saved to its file: Shift+Tab goes to Close without saving.
+    // The run key answers nothing, and a click outside cancels.
     r.focus(Focus::Editor);
     r.editor_mut(0).set_text("DELETE FROM t");
     r.chord("s", M::CONTROL);
@@ -97,8 +103,8 @@ fn confirmations_start_on_cancel() {
     r.chord("w", M::CONTROL);
     assert!(asks_to_close(&r));
     assert_eq!(r.confirm_dialog().title, "Close t.sql without saving?");
-    assert_eq!(r.confirm_dialog().focused_button(), Some("Cancel"));
-    r.key(NamedKey::Tab, NONE);
+    assert_eq!(r.confirm_dialog().focused_button(), Some("Save and close"));
+    r.key(NamedKey::Tab, M::SHIFT);
     assert_eq!(r.confirm_dialog().focused_button(), Some("Close without saving"));
     r.key(NamedKey::Enter, M::CONTROL);
     assert!(asks_to_close(&r), "the run key answers nothing");

@@ -14,7 +14,7 @@
 use std::io::{self, BufWriter, Read, Write};
 use std::sync::Arc;
 
-use kvero_core::config::{ConnectionsFile, Settings};
+use kvero_core::config::{Connection, ConnectionsFile, Settings};
 use kvero_core::driver::{DbError, Engine as Kind, Flow, MessageLevel, Sink};
 use kvero_core::export::{ExportSink, RowFormat, TsvOptions};
 use kvero_core::result::ResultState;
@@ -33,9 +33,20 @@ fn usage() -> i32 {
     2
 }
 
-/// An error as the GUI's Messages pane has it: where, then what, in the server's terms.
-fn print_error(e: &DbError, sql: &str, dialect: Kind) {
-    eprintln!("error{}: {}", ErrorPlace::of(e, sql).words(), e.describe(dialect));
+/// An error as the GUI's Messages pane has it: where, then what, in the server's terms, and
+/// after a connect that failed what to check.
+fn print_error(e: &DbError, sql: &str, c: Option<&Connection>) {
+    eprintln!("{}", error_text(e, sql, c));
+}
+
+fn error_text(e: &DbError, sql: &str, c: Option<&Connection>) -> String {
+    let dialect = c.map_or(Kind::Sqlite, |c| c.engine);
+    let mut text = format!("error{}: {}", ErrorPlace::of(e, sql).words(), e.describe(dialect));
+    if let Some(a) = c.and_then(|c| e.advice(c)) {
+        text.push('\n');
+        text.push_str(a);
+    }
+    text
 }
 
 fn hidden(prompt: &str, remember: bool) -> Answer {
@@ -185,7 +196,8 @@ pub fn main(args: &[String]) -> i32 {
     };
 
     // Local is a SQLite database.
-    let dialect = file.connection(&id).map_or(Kind::Sqlite, |c| c.engine);
+    let connection = file.connection(&id);
+    let dialect = connection.map_or(Kind::Sqlite, |c| c.engine);
     let mut opts = EngineOptions::new(Arc::new(|| {}));
     opts.connections = file.connections().to_vec();
     opts.ssh = file.ssh_profiles().to_vec();
@@ -204,7 +216,7 @@ pub fn main(args: &[String]) -> i32 {
     };
     // A query of Azure Monitor Logs is sent with the profile's time range, as a new tab's
     // would: each block that filters on its own time with none.
-    let range = file.connection(&id).filter(|c| c.engine == Kind::AzureLogs).map(|c| kvero_core::driver::RangeAsk::Tab(c.timespan()));
+    let range = connection.filter(|c| c.engine == Kind::AzureLogs).map(|c| kvero_core::driver::RangeAsk::Tab(c.timespan()));
     engine.send(Command::Open { tab: TAB, session: 0, connection: id, connect: false });
     engine.send(Command::Run { tab: TAB, run: RUN, sql: sql.clone(), delivery: Delivery::Stream, split: Split::Batches, range, history: true });
 
@@ -220,12 +232,12 @@ pub fn main(args: &[String]) -> i32 {
             Event::Tab { event: TabEvent::Run { event, .. }, .. } => event,
             // The session could not be opened, or the run was refused: nothing more comes.
             Event::Tab { event: TabEvent::OpenFailed(error), .. } => {
-                print_error(&error, &sql, dialect);
+                print_error(&error, &sql, connection);
                 status = 1;
                 break;
             }
             Event::RunRefused { why, .. } => {
-                print_error(&why.error(), &sql, dialect);
+                print_error(&why.error(), &sql, connection);
                 status = 1;
                 break;
             }
@@ -258,7 +270,7 @@ pub fn main(args: &[String]) -> i32 {
             }
             RunEvent::Done { summary, .. } => {
                 if let Some(e) = &summary.error {
-                    print_error(e, &sql, dialect);
+                    print_error(e, &sql, connection);
                     status = 1;
                 } else if summary.cancelled && !output_failed {
                     eprintln!("error: the query was cancelled");
@@ -283,4 +295,25 @@ pub fn main(args: &[String]) -> i32 {
     }
     engine.shutdown();
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvero_core::driver::{Obstacle, Stage};
+
+    /// A connect that failed has the error first and what to check on a line of its own; an
+    /// error of the SQL is alone.
+    #[test]
+    fn a_failed_connect_says_what_to_check() {
+        let src = "[[connection]]\nid = \"pg\"\nname = \"Shop\"\nengine = \"postgres\"\nhost = \"db.acme.example\"\nuser = \"report\"\n";
+        let file = ConnectionsFile::parse(src).unwrap();
+        let c = file.connection("pg");
+        let refused = DbError::new(Stage::Tcp, "cannot connect").with_obstacle(Some(Obstacle::Refused));
+        let text = error_text(&refused, "SELECT 1", c);
+        let (error, advice) = text.split_once('\n').expect("two lines");
+        assert!(error.starts_with("error") && error.ends_with("cannot connect"), "{error}");
+        assert_eq!(advice, "Nothing listens on that port: check the port, and that the server runs.");
+        assert!(!error_text(&DbError::new(Stage::Query, "no such column"), "SELECT x", c).contains('\n'));
+    }
 }

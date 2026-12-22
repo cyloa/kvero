@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use kvero_core::config::{Connection, TlsMode};
-use kvero_core::driver::{Engine as Kind, MessageLevel, Stage};
+use kvero_core::driver::{CertificateProblem, Engine as Kind, MessageLevel, Obstacle, Stage};
 use kvero_core::result::ResultState;
 use kvero_core::schema::SchemaRequest;
 use kvero_engine::{Answer, Command, Delivery, EngineOptions, Event, HostKeyDecision, PromptKind, RunEvent, Split, TabEvent, TabId, TabState, TxState};
@@ -584,7 +584,7 @@ pub fn staged_tls(t: &Target, plain: Option<&Target>) {
     let (steps, r) = test_steps(&mut h, 5, with("a", TlsMode::Verify, None), rig);
     assert_eq!(steps, [SshAuth, Channel], "{n}: verify without the CA: {r:?}");
     let e = r.unwrap_err();
-    assert_eq!(e.stage, Tls, "{n}: {e:?}");
+    assert_eq!((e.stage, e.obstacle), (Tls, Some(Obstacle::Certificate(CertificateProblem::Untrusted))), "{n}: {e:?}");
 
     // Directly, the name is checked too: the certificate is for localhost, not 127.0.0.1.
     let mut direct = t.direct("d");
@@ -594,6 +594,7 @@ pub fn staged_tls(t: &Target, plain: Option<&Target>) {
     assert_eq!(steps, [Tcp], "{n}: verify directly: {r:?}");
     let e = r.unwrap_err();
     assert!(e.stage == Tls && e.message.to_lowercase().contains("name"), "{n}: the certificate is for localhost, not 127.0.0.1: {e:?}");
+    assert_eq!(e.obstacle, Some(Obstacle::Certificate(CertificateProblem::OtherName)), "{n}: {e:?}");
     direct.tls = Some(TlsMode::Prefer);
     direct.tls_ca = None;
     let (steps, r) = test_steps(&mut h, 7, direct, rig);
@@ -622,10 +623,12 @@ pub fn staged_tls(t: &Target, plain: Option<&Target>) {
     assert_eq!(steps, [SshAuth], "{n}: {r:?}");
     let e = r.unwrap_err();
     assert!(e.stage == Channel && e.message.contains("5999"), "{n}: {e:?}");
+    assert_eq!(e.obstacle, Some(Obstacle::Refused), "{n}: {e:?}");
     let mut wrong = t.direct("w");
     wrong.port = Some(1);
     let (_, r) = test_steps(&mut h, 11, wrong, rig);
-    assert_eq!(r.unwrap_err().stage, Tcp, "{n}");
+    let e = r.unwrap_err();
+    assert_eq!((e.stage, e.obstacle), (Tcp, Some(Obstacle::Refused)), "{n}: {e:?}");
 
     // A wrong stored password is a login failure, and the password is asked again.
     let mut h2 = engine(rig, Vec::new(), t.password(), |o| o.secrets = stored(&[("bad", "wrong")]));
@@ -635,10 +638,19 @@ pub fn staged_tls(t: &Target, plain: Option<&Target>) {
     });
     let mut bad = t.ssh("bad").unwrap();
     bad.name = "wrong password".into();
-    let (_, r) = test_steps(&mut h2, 12, bad, rig);
+    let (_, r) = test_steps(&mut h2, 12, bad.clone(), rig);
     let e = r.unwrap_err();
     assert_eq!(e.stage, Login, "{n}: {e:?}");
+    assert_eq!(e.advice(&bad), Some("Check the user and the password."), "{n}: {e:?}");
     assert_eq!(h2.asked.last().map(String::as_str), Some("database password bad retry=true"), "{n}");
+
+    // A database the server does not have is told from a refused login by its code.
+    let mut gone = t.ssh("gone").unwrap();
+    gone.database = Some("no_such_database".into());
+    let (_, r) = test_steps(&mut h, 13, gone.clone(), rig);
+    let e = r.unwrap_err();
+    assert_eq!(e.stage, Login, "{n}: {e:?}");
+    assert!(e.advice(&gone).is_some_and(|a| a.starts_with("Check the database")), "{n}: {e:?}");
 
     // Cancel works over a verified TLS session too.
     h.send(Command::SetConfig {

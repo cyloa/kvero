@@ -3,6 +3,12 @@
 All configuration files are plain TOML and can be edited by hand. Kvero reloads `connections.toml`
 automatically when the window regains focus after the file changes.
 
+Problems in `connections.toml`, `settings.toml` and `colors.toml` show in the window when Kvero
+starts or reads the file again: a notice names the file and the first problem, and **Messages**
+lists them all, also under the messages of the next query. The rest of the file still applies. A
+file that cannot be read at all is shown the same way, with the line it goes wrong at but not that
+line's text, which could hold a password.
+
 See [File locations](#file-locations) below for where config and state files live on Linux and
 Windows.
 
@@ -67,6 +73,16 @@ name = "Scratch file"
 engine = "sqlite"
 database = "~/data/scratch.sqlite"
 ```
+
+### Environment
+
+`env` colors the connection, and `prod` makes Kvero
+[ask before anything but a read](keys.md#questions-before-a-run). In the form for a new connection,
+the environment is set to prod while the name, group, or host has the word `prod`, `production`, or
+`live` in it (`ERP PROD`, `db.live.example.com`, `prod2`), or a word that ends in `prod`
+(`erpprod01`), but not for `pre-prod` or `nonprod`. The form says why, and an environment you choose
+yourself, **None** included, is left alone. Opening a saved connection never changes its environment.
+A duplicate keeps the environment it was copied with; without one, the name you give it can set it.
 
 ### Passwords and keyring
 
@@ -201,12 +217,12 @@ env = "prod"
   was probably meant when one name is clearly closest: a column or table differing in case or by a
   typo (`Did you mean TimeGenerated?`), or, for an App Insights classic name on a workspace
   (`requests`, `timestamp`, `customDimensions`), the workspace's name (`AppRequests`,
-  `TimeGenerated`, `Properties`), and the reverse on an App Insights target. Then the tab's menu
-  (`Shift+F10` or the Menu key, outside the sidebar) and the messages' context menu (right-click)
-  start with **Rewrite the block in this workspace's names** (or this App Insights resource's):
-  table and column names are replaced by their tokens, never inside strings or comments, columns
-  according to the block's tables, leaving names the block assigns itself. It is one edit that
-  `Ctrl+Z` undoes, and the query is not run. The entry is gone once the text changes.
+  `TimeGenerated`, `Properties`), and the reverse on an App Insights target. Then the editor's menu
+  and the tab's (`Shift+F10` or the Menu key, outside the sidebar) and the messages' context menu
+  (right-click) start with **Rewrite the block in this workspace's names** (or this App Insights
+  resource's): table and column names are replaced by their tokens, never inside strings or
+  comments, columns according to the block's tables, leaving names the block assigns itself. It is
+  one edit that `Ctrl+Z` undoes, and the query is not run. The entry is gone once the text changes.
 - **MCP:** Clients write KQL; see [`mcp.md`](mcp.md) for restrictions and timespan handling.
 
 ### Azure clouds other than global Azure
@@ -308,7 +324,7 @@ mcp_schemas = ["sales"]
 ## `settings.toml`
 
 Every option has a default; the file can be omitted. Out-of-range or invalid values fall back to
-their defaults with a warning.
+their defaults, which the window says at the start.
 
 ```toml
 [font]
@@ -343,7 +359,8 @@ holds how Kvero runs on this machine, those hold the Azure view's settings, whic
 
 Colors are loaded from `colors.toml` in the config directory if present, otherwise from the active
 Omarchy theme (`~/.local/state/omarchy/current/theme/colors.toml`), falling back to built-in
-defaults (Omarchy's Catppuccin palette). Theme changes reload live while Kvero is running.
+defaults (Omarchy's Catppuccin palette). Theme changes reload live while Kvero is running. A color
+in your own `colors.toml` that is not 6-digit hex keeps its built-in default, which the window says.
 
 A theme provides a base palette in 6-digit hex; all other UI surfaces, borders, and text colors are
 derived automatically (`crates/ui/src/theme.rs`) to preserve contrast in both light and dark themes:
@@ -376,7 +393,9 @@ platforms.
 
 State files:
 - `history.db`: query history (retained for 180 days, up to 64 MB)
-- `session`: open tabs (SQL text, connection, cursor position, file path) and last export settings
+- `session`: open tabs (SQL text, connection, cursor position, file path), last export settings, and
+  the paths of the last 20 files opened or saved (the **Open** dialog lists the latest eight that
+  are still there)
 - `trusted-host-keys`: hostnames, fingerprints, and trust dates for SSH host keys saved via Kvero
   (if missing or corrupted, only the dates are lost)
 - `trusted-scripts`: approved pre-connect scripts per connection or SSH profile (see

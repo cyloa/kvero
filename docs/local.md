@@ -4,8 +4,8 @@ Kvero includes an ephemeral scratch SQLite database (**Local**) for combining qu
 different servers. Pinned tables live in Kvero's runtime directory (see
 [`configuration.md`](configuration.md#file-locations)) and are deleted when Kvero exits.
 
-1. Run a query on one server and press `Ctrl+Shift+P` to pin the result under a name (e.g.,
-   `orders`).
+1. Run a query on one server and press `Ctrl+Shift+P` (or right-click the grid and choose **Pin
+   into Local…**) to pin the result under a name (e.g., `orders`).
 2. Run a query on another server and pin that result (e.g., `customers`).
 3. Open a **Local** tab (from the connection switcher or the sidebar) and join them:
    ```sql
@@ -21,7 +21,7 @@ concurrently.
 
 Once finished, the sidebar shows the pin's source, row count, and age. Its context menu provides
 **Refresh** and **Refresh all** (which re-runs every source query and then re-runs the Local tab's
-query). If a refresh fails, is canceled, or hits a server truncation cap (such as Azure Monitor's
+query; a `DELETE` or `UPDATE` without a `WHERE` in it is asked about first). If a refresh fails, is canceled, or hits a server truncation cap (such as Azure Monitor's
 result limit), the existing table is left intact. A Local tab's schema pane lists pinned tables and
 updates automatically as they are added or removed.
 

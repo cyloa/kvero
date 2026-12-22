@@ -23,18 +23,20 @@
 //! Here are the rig, how it starts, its input and its readers. `pump` takes the engine's events
 //! in and answers its questions; `script` plays the engine's part against the commands the app
 //! sent, and makes every event a scripted test hands the app; `modals` finds the modal on top
-//! and its buttons; `mcp` is the control socket's side; `helpers` holds what the feature
+//! and its buttons; `picker` plays the system's file dialog; `mcp` is the control socket's side; `helpers` holds what the feature
 //! modules share besides the rig.
 
 mod helpers;
 mod mcp;
 mod modals;
+mod picker;
 mod pump;
 mod script;
 
 pub use helpers::*;
 pub use mcp::*;
 pub use modals::*;
+pub use picker::*;
 pub use pump::*;
 pub use script::*;
 
@@ -50,6 +52,7 @@ use kvero::find::FindBar;
 use kvero::keymap::Focus;
 use kvero::layout::Layout;
 use kvero::pins::Pinning;
+use kvero::problems::FileProblems;
 use kvero::schema::ConnSchema;
 use kvero::session::Session;
 use kvero::sidebar::{Row, Sidebar};
@@ -193,6 +196,7 @@ pub struct Builder {
     connections: Option<String>,
     settings: Settings,
     theme: Theme,
+    problems: Vec<FileProblems>,
     scale: f32,
     /// The window's size, logical pixels.
     window: (u32, u32),
@@ -214,6 +218,12 @@ impl Builder {
     /// The settings of the app and of the engine `start` gives it.
     pub fn settings(mut self, settings: Settings) -> Builder {
         self.settings = settings;
+        self
+    }
+
+    /// What was wrong in the files the settings and the theme were read from.
+    pub fn problems(mut self, problems: Vec<FileProblems>) -> Builder {
+        self.problems = problems;
         self
     }
 
@@ -334,7 +344,7 @@ impl Builder {
     ) -> Rig {
         // The real engine and its events, on a rig that has one.
         let (engine, events) = real.map_or((None, None), |(e, ev)| (Some(e), Some(ev)));
-        let opts = options(dir.path(), self.settings, self.theme, secrets.clone());
+        let opts = options(dir.path(), self.settings, self.theme, self.problems, secrets.clone());
         let mut app = AppState::new(opts, text, link);
         let answers = Answers::default();
         app.set_control(Box::new(answers.clone()));
@@ -373,6 +383,7 @@ impl Rig {
             connections: None,
             settings: Settings::default(),
             theme: Theme::default(),
+            problems: Vec::new(),
             scale: 1.0,
             window: (1280, 800),
             secrets: None,
@@ -386,6 +397,12 @@ impl Rig {
     /// The app's next run on this rig's folder, on a recorder: the session it saved comes back.
     pub fn next_run(&self) -> Rig {
         Rig::builder().folder(self.dir.clone()).scripted().expect("the fonts this rig was drawn in")
+    }
+
+    /// The window is now `w` by `h` logical pixels at scale 1: smaller than what was opened in
+    /// it needs, for one.
+    pub fn resize(&mut self, w: u32, h: u32) {
+        self.size(w, h, 1.0);
     }
 
     fn size(&mut self, w: u32, h: u32, scale: f32) {
@@ -613,6 +630,13 @@ impl Rig {
         self.app.select_in_tree(conn, id, now);
     }
 
+    /// Shows `table` of `path` in the active connection's tree, as a list of tables elsewhere
+    /// would.
+    pub fn show_in_tree(&mut self, path: &kvero_core::schema::SchemaPath, table: &str) {
+        self.app.show_in_tree(&mut self.host, path, table);
+        self.draw();
+    }
+
     /// Forgets the schemas loaded so far, as at the start.
     pub fn forget_schemas(&mut self) {
         self.app.forget_schemas();
@@ -794,6 +818,11 @@ impl Rig {
         self.app.strip().tabs().iter().map(|t| t.pinned).collect()
     }
 
+    /// The pointer's shape where it is.
+    pub fn cursor_icon(&self) -> kvero_ui::window::CursorIcon {
+        self.app.cursor()
+    }
+
     /// The tooltip of what is at (x, y), once the pointer rested there.
     pub fn rest_on(&mut self, x: i32, y: i32) -> Option<String> {
         self.send(Input::PointerMove { x: f64::from(x), y: f64::from(y) });
@@ -806,6 +835,11 @@ impl Rig {
     /// Where the last frame drew the tab at place `i` of the strip.
     pub fn strip_tab(&self, i: usize) -> Rect {
         self.app.strip().tab_rect(i).unwrap_or_else(|| panic!("tab {i} shows in the strip"))
+    }
+
+    /// Where the last frame drew the strip's "+".
+    pub fn strip_new(&self) -> Rect {
+        self.app.strip().new_rect()
     }
 
     /// Whether the strip holds a tab pressed in it.
@@ -936,7 +970,7 @@ pub fn history_path(dir: &Path) -> PathBuf {
 
 /// The app's options on the rig's folder: the config, the state and the history are all there,
 /// no `ssh_config` is read, and file prompts start there.
-fn options(dir: &Path, settings: Settings, theme: Theme, secrets: Arc<Secrets>) -> Options {
+fn options(dir: &Path, settings: Settings, theme: Theme, problems: Vec<FileProblems>, secrets: Arc<Secrets>) -> Options {
     Options {
         connections: connections_path(dir),
         recent: Some(dir.join("state").join("recent")),
@@ -944,6 +978,7 @@ fn options(dir: &Path, settings: Settings, theme: Theme, secrets: Arc<Secrets>) 
         settings,
         secrets,
         theme,
+        problems,
         history: Some(history_path(dir)),
         session: Some(dir.join("state").join("session")),
         azure: Some(dir.join("state").join("azure")),

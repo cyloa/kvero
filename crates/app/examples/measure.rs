@@ -82,7 +82,7 @@ fn main() {
     }
 
     // As `gui::run`, without the window.
-    let settings = kvero::gui::load_settings();
+    let (settings, _) = kvero::gui::load_settings();
     let secrets = Arc::new(Secrets::session_only("measuring"));
     let fonts = kvero_platform::fonts::ui_fonts_named(settings.ui_font.as_deref(), settings.mono_font.as_deref());
     let text = Text::with_fonts(&fonts, settings.ui_size * 4.0 / 3.0).expect("fonts");
@@ -90,7 +90,7 @@ fn main() {
     opts.settings = settings.clone();
     opts.secrets = secrets.clone();
     let (engine, events) = Engine::start(opts).expect("engine");
-    let mut app = AppState::new(kvero::gui::options(settings, secrets, Theme::load()), text, Box::new(engine));
+    let mut app = AppState::new(kvero::gui::options(settings, secrets, Theme::load(), Vec::new()), text, Box::new(engine));
     let mut host = MemoryHost::default();
     app.set_scale(1.0);
     app.resize(W, H);

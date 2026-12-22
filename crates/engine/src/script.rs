@@ -573,10 +573,11 @@ pub(crate) fn needs(ctx: &ConnectCtx, conn: &Connection) -> Result<Vec<Need>, Db
                     None if conn.name.is_empty() => "the connection".to_string(),
                     None => format!("connection \"{}\"", conn.name),
                 };
-                DbError::new(
-                    Stage::Script,
-                    format!("{whose} names the script \"{}\", which connections.toml does not have; the connection waits until it is added", u.name),
-                )
+                let which = match config::repeatable_script_name(u.name) {
+                    Some(name) => format!("the script \"{name}\", which"),
+                    None => "a script that".to_string(),
+                };
+                DbError::new(Stage::Script, format!("{whose} names {which} connections.toml does not have; the connection waits until it is added"))
             })?;
             Ok(match u.ssh {
                 Some(p) => {

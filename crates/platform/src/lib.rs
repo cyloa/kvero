@@ -18,6 +18,7 @@ pub mod memory;
 pub mod net;
 pub mod notify;
 pub mod paths;
+pub mod picker;
 pub mod process;
 pub mod sandbox;
 pub mod secret;

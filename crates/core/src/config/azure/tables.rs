@@ -18,7 +18,7 @@ use std::time::Duration;
 use toml_edit::{Item, Table, TableLike};
 
 use super::super::fields::{Fields, Put, put};
-use super::super::model::{Cloud, Env, MAX_WAIT, McpAccess, valid_guid};
+use super::super::model::{Cloud, Env, MAX_WAIT, McpAccess, no_script, no_ssh_profile, valid_guid};
 use super::super::{Field, Problem, Severity, Subject};
 use super::listing::{sql_domain, text_ok};
 use crate::driver::TimeRange;
@@ -719,12 +719,12 @@ pub(in super::super) fn missing_names(clouds: &[CloudConfig], ssh: &[&str], scri
             if let Some(n) = &s.ssh
                 && !ssh.contains(&n.as_str())
             {
-                out.push(Problem::at(&Subject::Azure(path.clone()), AzField::Ssh, format!("no SSH profile \"{n}\""), Severity::Warning));
+                out.push(Problem::at(&Subject::Azure(path.clone()), AzField::Ssh, no_ssh_profile(n), Severity::Warning));
             }
             if let Some(n) = &s.before
                 && !scripts.contains(&n.as_str())
             {
-                out.push(Problem::at(&Subject::Azure(path), AzField::Before, format!("no script \"{n}\""), Severity::Warning));
+                out.push(Problem::at(&Subject::Azure(path), AzField::Before, no_script(n), Severity::Warning));
             }
         }
     }

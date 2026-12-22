@@ -279,6 +279,14 @@ impl SchemaCache {
         self.level(SchemaRequest::Tables { path: path.clone() }, |p| if let SchemaPart::Tables(v) = p { Some(v) } else { None })
     }
 
+    /// Every table loaded so far, with where it is, in the order of the paths: to find one by
+    /// its name wherever it is.
+    pub fn every_table(&self) -> impl Iterator<Item = (&SchemaPath, &TableInfo)> {
+        let mut lists: Vec<_> = self.loaded_tables().collect();
+        lists.sort_by_key(|(p, _)| (&p.database, &p.schema));
+        lists.into_iter().flat_map(|(p, list)| list.iter().map(move |t| (p, t)))
+    }
+
     pub fn columns(&self, path: &SchemaPath, table: &str) -> Lookup<'_, Vec<ColumnInfo>> {
         let req = SchemaRequest::Columns { path: path.clone(), table: table.to_string() };
         self.level(req, |p| if let SchemaPart::Columns(v) = p { Some(v) } else { None })
@@ -472,6 +480,21 @@ mod tests {
         assert_eq!(cache.apply(&SchemaRequest::Databases, SchemaPart::Schemas(vec![])), Arrival::Taken);
         assert_eq!(cache.databases(), Lookup::Missing, "asked for again");
         assert_eq!(cache.schemas(&None), Lookup::Missing);
+    }
+
+    /// Every table that was loaded, each with where it is, in the order of the schemas and not of
+    /// the answers; what is on its way or failed adds none.
+    #[test]
+    fn every_loaded_table_with_its_place() {
+        let mut cache = SchemaCache::new(Engine::Postgres);
+        let at = |schema: &str| SchemaPath::new(None, Some(schema));
+        let tables = |names: &[&str]| SchemaPart::Tables(names.iter().map(|n| table(n)).collect());
+        assert_eq!(cache.every_table().count(), 0);
+        load(&mut cache, tables_at(at("sales")), tables(&["orders", "lines"]));
+        load(&mut cache, tables_at(at("public")), tables(&["orders"]));
+        assert!(cache.mark_loading(&tables_at(at("audit"))));
+        let found: Vec<_> = cache.every_table().map(|(p, t)| (p.schema.as_deref().unwrap_or(""), t.name.as_str())).collect();
+        assert_eq!(found, [("public", "orders"), ("sales", "orders"), ("sales", "lines")]);
     }
 
     #[test]

@@ -116,7 +116,7 @@ fn map_error(e: &tokio_postgres::Error, sql: Option<&str>, stage: Stage) -> DbEr
 fn connect_error(e: &tokio_postgres::Error) -> DbError {
     let text = full_text(e);
     if text.starts_with("error performing TLS handshake") {
-        return DbError::new(Stage::Tls, text);
+        return DbError::new(Stage::Tls, text).with_obstacle(tls::certificate_problem(e));
     }
     let err = map_error(e, None, Stage::Login);
     match e.as_db_error() {

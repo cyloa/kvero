@@ -131,8 +131,15 @@ impl MessageLine {
 /// The text can be selected with the mouse, across messages; Ctrl+A selects all of it and
 /// Ctrl+C copies the selection, else all the messages, as in the cell viewer
 /// ([`Messages::handle`]).
+///
+/// Notes ([`Messages::note`]) are about no run (what is wrong in a configuration file). They
+/// stand under the run's messages and stay through one run, so that a query sent right after
+/// the start does not take them away unread.
 pub struct Messages {
     pub lines: Vec<MessageLine>,
+    /// How many of the last lines are notes a run has started over already, and how many after
+    /// those are notes since.
+    notes: (usize, usize),
     view: TextView,
 }
 
@@ -145,7 +152,7 @@ const MESSAGES_SIDE: f32 = 16.0;
 impl Default for Messages {
     fn default() -> Self {
         let view = TextView::new(MESSAGES_LOOK);
-        Messages { lines: Vec::new(), view }
+        Messages { lines: Vec::new(), notes: (0, 0), view }
     }
 }
 
@@ -187,9 +194,24 @@ impl TextSource for Shown<'_> {
 }
 
 impl Messages {
-    pub fn clear(&mut self) {
-        self.lines.clear();
+    /// A run starts: its messages take the place of those of the run before. The notes since
+    /// then stay.
+    pub fn start_over(&mut self) {
+        let (_, new) = self.notes;
+        self.lines.drain(..self.lines.len() - new);
+        self.notes = (new, 0);
         self.view.reset();
+    }
+
+    /// Where the run's next message goes: after its others, over the notes.
+    pub fn next_line(&self) -> usize {
+        self.lines.len() - self.notes.0 - self.notes.1
+    }
+
+    /// Adds a message that is about no run.
+    pub fn note(&mut self, line: MessageLine) {
+        self.lines.push(line);
+        self.notes.1 += 1;
     }
 
     /// How many messages have been wrapped for the width they were last drawn at, for tests.
@@ -198,17 +220,24 @@ impl Messages {
     }
 
     pub fn push(&mut self, level: MessageLevel, text: impl Into<String>) {
-        self.lines.push(MessageLine::new(level, text));
+        self.push_line(MessageLine::new(level, text));
     }
 
     /// A message made already: an error with its place in the SQL.
     pub fn push_line(&mut self, line: MessageLine) {
-        self.lines.push(line);
+        let at = self.next_line();
+        if at == self.lines.len() {
+            self.lines.push(line);
+        } else {
+            self.insert(at, line);
+        }
     }
 
     /// Adds the message, if there is one.
     pub fn extend(&mut self, line: Option<MessageLine>) {
-        self.lines.extend(line);
+        if let Some(l) = line {
+            self.push_line(l);
+        }
     }
 
     /// Message `i` says more now (an error found its place): the pane lays it out again.

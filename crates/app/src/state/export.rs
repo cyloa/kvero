@@ -136,7 +136,8 @@ impl AppState {
             ExportSource::Loaded { set: r.set.clone(), order: r.order().map(<[u32]>::to_vec) }
         };
         let plan = Plan { path: path.clone(), format, source };
-        if path.exists() {
+        // The system's dialog asked about replacing the file chosen there.
+        if path.exists() && !self.modals.last().is_some_and(|m| matches!(m, Modal::Export(f) if f.may_replace(&path))) {
             let name = crate::files::display(&path);
             let dialog =
                 confirmation(&format!("Replace {name}?"), "The file is there already; the export takes its place.", "Replace", ButtonKind::Destructive);

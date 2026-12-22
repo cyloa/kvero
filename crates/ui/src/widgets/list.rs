@@ -13,6 +13,7 @@ use super::scrollbar::{GUTTER, Scrollbar};
 use super::{Input, Reply, Ui, visible_rows};
 use crate::canvas::{Canvas, Rect};
 use crate::metrics::ROW_RADIUS;
+use crate::theme::{Ink, Theme};
 use crate::window::{Key, MouseButton, NamedKey};
 use std::time::Instant;
 
@@ -69,6 +70,13 @@ pub struct RowLit {
     pub under: Option<u32>,
 }
 
+impl RowLit {
+    /// The text colours that read on the row as it is lit.
+    pub fn ink(&self, t: &Theme) -> Ink {
+        t.ink(self.under)
+    }
+}
+
 /// A scrolled column of rows with a cursor: the layout, scrolling and pointer handling lists and
 /// trees share. The rows are all of one height ([`Rows::layout`]) or each of its own
 /// ([`Rows::layout_sized`]).
@@ -83,13 +91,14 @@ pub struct Rows {
     /// For rows of different heights, where each starts and then where the last ends, in
     /// pixels from the first's top; empty while all are `row_h` tall.
     tops: Vec<i64>,
-    /// The cursor was put somewhere before the rows were laid out: shown once they are.
-    reveal_pending: bool,
+    /// The cursor was put somewhere before the rows were laid out: shown once they are, with this
+    /// many rows after it as far as they fit.
+    reveal_pending: Option<usize>,
 }
 
 impl Default for Rows {
     fn default() -> Self {
-        Rows { cursor: None, hover: None, scroll: ScrollView::new(true, false), row_h: 24, count: 0, tops: Vec::new(), reveal_pending: false }
+        Rows { cursor: None, hover: None, scroll: ScrollView::new(true, false), row_h: 24, count: 0, tops: Vec::new(), reveal_pending: None }
     }
 }
 
@@ -126,10 +135,8 @@ impl Rows {
         self.set_count(count);
         self.scroll.layout(rect, rect, (0, self.content_h()), ui.scale);
         self.scroll.set_glide(ui.glide);
-        if std::mem::take(&mut self.reveal_pending)
-            && let Some(c) = self.cursor
-        {
-            self.show(c, false, ui.now);
+        if let (Some(after), Some(c)) = (self.reveal_pending.take(), self.cursor) {
+            self.show(c, after, false, ui.now);
         }
     }
 
@@ -233,13 +240,27 @@ impl Rows {
         (i < self.count).then_some(i)
     }
 
-    /// Scrolls row `i` into view.
-    pub fn reveal(&mut self, i: usize, now: Instant) {
-        self.show(i, true, now);
+    /// Puts the cursor on row `i`, in sight from the next layout on: for rows that changed with
+    /// it, whose place is only known then.
+    pub fn put(&mut self, i: usize) {
+        self.put_with(i, 0);
     }
 
-    fn show(&mut self, i: usize, glide: bool, now: Instant) {
-        self.scroll.reveal(None, Some((self.top(i), self.top(i + 1))), glide, now);
+    /// As [`Rows::put`], with the `after` rows that follow row `i` in sight too, as far as they
+    /// fit under it.
+    pub fn put_with(&mut self, i: usize, after: usize) {
+        self.cursor = Some(i);
+        self.reveal_pending = Some(after);
+    }
+
+    /// Scrolls row `i` into view.
+    pub fn reveal(&mut self, i: usize, now: Instant) {
+        self.show(i, 0, true, now);
+    }
+
+    fn show(&mut self, i: usize, after: usize, glide: bool, now: Instant) {
+        let end = if self.count > 0 { (i + 1 + after).min(self.count.max(i + 1)) } else { i + 1 };
+        self.scroll.reveal(None, Some((self.top(i), self.top(end))), glide, now);
     }
 
     /// Moves the cursor to `i` (clamped) and scrolls it into view. Whether it moved.
@@ -247,7 +268,7 @@ impl Rows {
         if self.rect().h <= 0 {
             // Not laid out yet: the layout scrolls to it. Clamped already where the count is known.
             let i = Some(if self.count > 0 { i.clamp(0, self.count as isize - 1) } else { i.max(0) } as usize);
-            self.reveal_pending = true;
+            self.reveal_pending = Some(0);
             return std::mem::replace(&mut self.cursor, i) != i;
         }
         if self.count == 0 {

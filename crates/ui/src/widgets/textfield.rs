@@ -240,6 +240,10 @@ impl TextField {
         self.placeholder = s.to_string();
     }
 
+    pub fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
     pub fn set_face(&mut self, face: Face) {
         self.face = face;
     }

@@ -27,7 +27,7 @@ use kvero_core::kql::InQuery;
 use kvero_core::query::{self, Kept};
 use kvero_core::query_store::{self, InText};
 use kvero_core::result::ResultState;
-use kvero_engine::{RunId, SessionId, SessionInfo, Split, TabId, TabState, TxState};
+use kvero_engine::{LOCAL_CONNECTION_ID, RunId, SessionId, SessionInfo, Split, TabId, TabState, TxState};
 use kvero_ui::widgets::editor::Editor;
 
 use crate::highlight::highlighter;
@@ -38,7 +38,7 @@ use crate::upload::Temporary;
 
 pub use compare::CompareEnd;
 use compare::CompareRun;
-pub use errors::{ErrorPlace, error_message, error_range, error_text, line_col, script_output};
+pub use errors::{ErrorPlace, advice, error_message, error_range, error_text, line_col, script_output};
 use events::RunHints;
 use file::TabFile;
 use profile::DeferredProfile;
@@ -837,6 +837,12 @@ impl QueryTab {
         self.session.state
     }
 
+    /// Whether the tab has a session on its connection, which is what a filled dot says; Local
+    /// needs none.
+    pub fn live(&self) -> bool {
+        self.connection().id == LOCAL_CONNECTION_ID || matches!(self.session.state, TabState::Idle | TabState::Running | TabState::Paused)
+    }
+
     /// The session's transaction.
     pub fn tx(&self) -> TxState {
         self.session.tx
@@ -882,6 +888,12 @@ impl QueryTab {
     /// The number of the run that shows, from its start.
     pub fn run_id(&self) -> Option<RunId> {
         self.run.id
+    }
+
+    /// Whether a transaction is open, or may be: a run sent or a paused one may have opened one
+    /// that the engine has not told of yet.
+    pub fn may_have_transaction(&self) -> bool {
+        self.tx() != TxState::Idle || self.busy() || self.run_waits()
     }
 
     /// Whether a run was sent to the session and has neither started nor been refused yet.

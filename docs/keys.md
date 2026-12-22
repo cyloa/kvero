@@ -1,6 +1,8 @@
 # Keys, editor, and results
 
 - [Keyboard shortcuts](#keyboard-shortcuts)
+- [Every action: the command palette](#every-action-the-command-palette)
+- [Choosing files](#choosing-files)
 - [Sidebar and tabs](#sidebar-and-tabs)
 - [Editor](#editor)
 - [Results grid](#results-grid)
@@ -13,11 +15,12 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 
 | Key | Action |
 | --- | --- |
-| `Ctrl+P` / `Ctrl+K` | Connection switcher (fuzzy match on name, group, host, database; recent first). `Enter` opens in the current tab, `Ctrl+Enter` in a new tab |
+| `F1` | [Every action and its key](#every-action-the-command-palette), found by typing what it does; also goes to a table. `F1` again or `Esc` closes it |
+| `Ctrl+P` / `Ctrl+K` | Connection switcher (fuzzy match on name, group, host, database; recent first). `Enter` opens in the current tab, `Ctrl+Enter` in a new tab. The last line is **New connection…**, also when nothing matches |
 | `Ctrl+Enter` | Run the selection, or the statement under the cursor (in the sidebar, opens the selected connection in a new tab instead). In KQL tabs (Azure Monitor Logs), a query is a block separated by blank lines: runs the block under the cursor (including its `let` statements), or each block in the selection in order |
 | `Ctrl+Shift+Enter` | Run the entire editor (each block in order in KQL tabs) |
-| `Esc` | In order: close completion popup, close find bar, leave cell viewer, switch from chart back to grid, clear grid filter, cancel running or paused query, cancel running export |
-| `Ctrl+T` / `Ctrl+W` | Open new tab on the same connection, right after the current one / close tab (asks about changes not saved to the tab's file and about an open transaction; text in no file closes without asking, as `Ctrl+Shift+T` brings it back; switching connection and quitting also ask about a transaction) |
+| `Esc` | In order: close completion popup, close find bar, leave cell viewer, switch from chart back to grid, clear the filter of the grid or of the schema tree, cancel running or paused query (a click on the band over the results that shows it running does the same), cancel running export |
+| `Ctrl+T` / `Ctrl+W` | Open new tab on the same connection, right after the current one / close tab (asks about changes not saved to the tab's file, which **Save and close** or `Ctrl+S` saves first, and about an open transaction; text in no file closes without asking, as `Ctrl+Shift+T` brings it back; switching connection and quitting also ask about a transaction) |
 | `Ctrl+Shift+T` | Reopen the last closed tab where it was, with its text, file, name and the results it showed, on a new session. Tabs closed at once (Close others / to the right / all) come back at once. The last 20 closed tabs that held something are kept, also across a restart; their results only while Kvero runs, and only as many as fit the memory budget (`memory_budget_mb`). Results from before the tab's connection was changed to point elsewhere come back marked so: pinning them or exporting them in full waits for the query to run again |
 | `Ctrl+Shift+O` | Find a tab by typing its name, connection or file |
 | `Ctrl+B` | Fold the sidebar away, or bring it back |
@@ -25,31 +28,71 @@ For chart view (`F4`) and chart shortcuts, see [`charts.md`](charts.md).
 | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1`..`Ctrl+8`, `Ctrl+9` | Next / previous tab, jump to tab 1–8, jump to last tab (in the order the tabs are in) |
 | `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Move the current tab one place left / right |
 | `F2` | Outside the sidebar: rename the current tab |
-| `Shift+F10` / Menu key | Outside the sidebar: the current tab's menu (after a KQL error naming a table or column in App Insights' other naming, it starts with rewriting the block in the target's names, see [Azure Monitor Logs](configuration.md#azure-monitor-logs)) |
+| `Shift+F10` / Menu key | In the editor: [its menu](#the-editors-menu) at the cursor, whose last item, **This tab**, leads to the current tab's menu. In the results and on a Query Store page: the current tab's menu. After a KQL error naming a table or column in App Insights' other naming, both start with rewriting the block in the target's names, see [Azure Monitor Logs](configuration.md#azure-monitor-logs) |
 | `Ctrl+Space` | Autocomplete tables and columns (also opens automatically after `.`, `FROM `, `JOIN `, and while typing). In KQL tabs, also completes operators after `\|`, chart types after `render`, and functions (auto-opens after `.`, `\| `, `join `, `lookup `, `union ` in lowercase, since KQL keywords are case-sensitive). After `.` or `['` on a `dynamic` column (`customDimensions.`, also a level deeper), it offers the keys that column held in results already loaded on the connection this session, the most common first; it sends no query, and the keys are kept in memory only, never shown to MCP clients |
 | `Ctrl+R` / `Ctrl+Shift+R` | Search query history for this connection / all connections (`Enter` inserts, `Ctrl+Enter` opens a new tab on the original connection) |
-| `Ctrl+F` | Find in editor (`Enter` / `↓` next match, `Shift+Enter` / `↑` previous, `Esc` closes with match selected, `Ctrl+F` again selects the search text) |
-| `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` | Open / save / save as (`Tab` completes paths). Saving without an extension appends `.sql` (`.kql` in KQL tabs). Opening accepts any extension (such as `.kql` or `.csl`) as text on the current tab |
+| `Ctrl+F` | Find in editor (`Enter` / `↓` next match, `Shift+Enter` / `↑` previous, `Esc` closes with match selected, `Ctrl+F` again selects the search text). In the results, open the filter |
+| `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` | Open / save / save as (see [Choosing files](#choosing-files)). Saving without an extension appends `.sql` (`.kql` in KQL tabs). Opening accepts any extension (such as `.kql` or `.csl`) as text on the current tab |
 | `F6` / `Shift+F6` | Cycle focus between editor, results, and sidebar |
 | `F3` | Toggle the cell viewer beside the results |
 | `F4` / `Shift+F4` | Toggle chart view / open chart menu (see [`charts.md`](charts.md)) |
 | `Alt+Left` / `Alt+S` / `Alt+Enter` | In chart view: zoom out one step / isolate focused series (toggle) / re-run query over the zoomed time range (Azure Monitor Logs) |
 | `Ctrl+Alt+C` | In chart view: copy chart as PNG |
-| `F5` | Refresh schema for the active connection (preserves expanded nodes) |
+| `F5` | Refresh schema for the active connection (preserves expanded nodes and the tree's filter) |
 | `Ctrl+E` | Open export dialog, or cancel a running export |
-| `Ctrl+Shift+P` | Pin result as a Local table |
+| `Ctrl+Shift+P` | Pin result as a Local table (also **Pin into Local…** in the grid's context menu) |
 | `Ctrl+Shift+L` | Upload rows: from a Local tab into a server tab's temporary table, or from a server tab pull a pin/Local result ([Local](local.md#uploading-rows-to-a-server)). Uses `L` because IBus intercepts `Ctrl+Shift+U` and `Ctrl+Shift+E` for Unicode and emoji input |
 | `Ctrl+C` / `Ctrl+Shift+C` | In results: copy selection as TSV / TSV with column headers |
 | `Space` | In results: open or close the selected rows' details (see [Row details](#row-details-and-filters-from-values)) |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font size |
-| `Ctrl+N` / `Ctrl+D` | In connection list: new connection / duplicate selected connection |
+| `Ctrl+N` | New connection |
+| `Ctrl+D` | In connection list: duplicate the selected connection |
 | `Ctrl+Shift+A` | Open the first pending MCP approval card (or click the status bar badge) |
 | `Ctrl+Shift+D` | On Azure Monitor Logs: open time range picker (or click the toolbar/status bar range). On a SQL Server statement over a [Query Store](query-store.md#the-time-range): pick the range that stands in its text |
 | `Ctrl+Shift+Q` | On SQL Server: list the ready queries over the database's [Query Store](query-store.md) (slow queries, load, waits, who runs what), and its [page](query-store.md#the-page) first |
 | `Alt+1`..`Alt+7` | In the editor on Azure Monitor Logs: insert a [starter query](#starter-queries) without running it. On a [Query Store page](query-store.md#the-page), which has more keys of its own: `Alt+1`..`Alt+5` show a query's tabs |
-| `Enter`, `Ctrl+Enter`, `F2`, `Delete`, Menu key | In connection list: open, open in new tab, edit, delete (with confirmation), context menu. Double-click opens in a new tab, `Ctrl`+double-click in the current tab |
+| `Enter`, `Ctrl+Enter`, `F2`, `Delete`, `Shift+F10` / Menu key | In connection list: open, open in new tab, edit, delete (with confirmation), context menu. Double-click opens in a new tab, `Ctrl`+double-click in the current tab |
 | `Tab` | In sidebar: switch focus between connection list and schema tree |
-| `Enter` / `→` / `←` | In schema tree: insert table or column name at cursor / expand or collapse node |
+| `Enter` / `→` / `←` / `Shift+F10` or Menu key | In schema tree: insert table or column name at cursor / expand / collapse node / context menu |
+| Typing | In schema tree: [filter it](#finding-a-table). `Backspace` takes the last character back, `Ctrl+V` pastes, `Esc` empties the filter |
+
+## Choosing files
+
+Every field that takes a file (open, save as, export, a chart's picture, a SQLite file, CA
+certificates, an SSH key, a script's command) has a **Browse…** button beside it, which opens the
+system's file dialog. `Ctrl+O` in the form does the same. The dialog starts at the file or folder
+the field names, and Kvero stays usable while it is open.
+
+- Choosing a file to open opens it at once; choosing where to save a tab or a picture saves at
+  once. The system's dialog asks before replacing a file, so Kvero does not ask again for that
+  one. A path typed into the field is asked about as before.
+- In the export dialog and the connection forms, the file chosen goes into the field, and nothing
+  happens until you press the form's own button. In a script's command, the program is replaced
+  and the arguments stay.
+- Paths can always be typed, with `~` for the home folder. `Tab` completes what is typed, and goes
+  on to the next control once there is nothing to complete.
+- **Open** lists the files opened or saved last until you type: `↓` and `Enter`, or a click, opens
+  one.
+
+On a system without a file dialog there is no **Browse…** button (see
+[Known limits](limits.md)).
+
+## Every action: the command palette
+
+`F1` opens a list of everything Kvero can do, each with its key, from anywhere in the main window:
+the editor, the results, the sidebar, a Query Store page, the cell viewer, or the find bar. With
+nothing typed it is the list of the keys, in groups. Type what you want to do, in your own words
+(`stop` finds **Cancel the query**, `dark` finds where the colors are set), or a key (`ctrl+e`), and
+press `Enter` or click a line. It does what the key does, from where the keyboard was.
+
+- What cannot be done now is dimmed and says why (`No result yet`, `No transaction is open`).
+- Actions without a key are in it too: **Commit the transaction** and **Roll back the
+  transaction**, copying as CSV or JSON, duplicating or pinning a tab, saving a chart's picture. They
+  ask the same questions as the menus and the editor do: `COMMIT` asks on a production connection.
+- Some lines only tell what a key does, such as typing to filter the rows; choosing one says in the
+  status bar where the key works.
+- Once something is typed, the tables and views of the current tab's schema that have been loaded
+  follow the actions. Choosing one shows it in the schema tree, opened to its columns.
 
 ## Sidebar and tabs
 
@@ -61,27 +104,71 @@ resource or database row, `Enter`, `Ctrl+Enter`, `Left`, `Right` and the Menu ke
 connection row. In a row's menu, `Right` opens the second menu of an item with a **▸**, and `Esc`
 or `Left` goes back.
 
-Each connection in the sidebar has a dot colored by its environment: filled when a tab has an active
-session on that connection, hollow otherwise. A bar highlights the active tab's connection. If a
-connection (or its SSH profile) uses a pre-connect script, the connection's context menu includes
-**Run `<script>` now** and **Show last output** (see [`scripts.md`](scripts.md)).
+Add a connection with `Ctrl+N`, the **+** on the Connections header, **New connection…** in the
+menu of that header, of a group (the form then has the group filled in) or of the empty part of the
+list, or the last line of the switcher (`Ctrl+P`). Without any connections yet, the list has a
+button for it.
+
+Each connection has a dot colored by its environment: filled when a tab has an active session on that
+connection, hollow otherwise; Local's is always filled. The switcher shows the same dots. Under
+**This tab**, and in the list of tabs (`Ctrl+Shift+O`), the dot is about that tab's own session. A
+bar highlights the active tab's connection, and a mark after a name says that this tab (bright) or
+another one (faint) works on it. The row under the pointer has two buttons: open in this tab, and
+open in a new tab. If a connection (or its SSH profile) uses a pre-connect script, the connection's
+context menu includes **Run `<script>` now** and **Show last output** (see
+[`scripts.md`](scripts.md)).
+
+Rest the pointer on a button or a mark for what it does or means and its key, on a name the sidebar
+cuts for all of it, and on a statement in the history for the whole of it (the start of a long
+one), how it went and when. The parts of the status bar that can be clicked have tooltips too.
 
 The schema pane below the connection list follows the active tab. Its top level loads automatically
 on first connect (or earlier on click / `F5`; Local loads immediately), child levels load on expand,
 and the schema refreshes automatically after DDL statements (`CREATE`, `ALTER`, `DROP`). Tabs not
 backed by a file are titled using the connection name and the first table queried.
 
+### Finding a table
+
+Typing in the schema tree filters it, in KQL tabs too: what stays are the tables, views, routines
+and other entries with the text anywhere in their name, in upper or lower case, under the schemas
+they are in. The cursor goes to the best match, so `Enter` inserts it. Several words must all
+match: `sales ord` and `sales.ord` find `orders` in the schema `sales`, and `sales.` lists that
+schema. A click into the field above the tree, or `F6` and then `Tab`, brings the keyboard there.
+Emptying the filter (`Esc`, or the **✕** in the field) leaves the row under the cursor selected,
+and opens nothing but what it is in.
+
+The filter looks through the schemas of the database the tab works in (on MySQL, through the
+databases), also those not opened yet: it loads the names of their tables and routines. It does not
+load:
+
+- **Columns:** those of tables that were opened are found. A line under the tree says that the
+  others were not searched.
+- **Other databases** on a SQL Server, and in a database with more than 50 schemas all but the
+  default one. A line under the tree says how many were not searched; opening one includes it.
+- **The server's own schemas,** such as `sys` and `pg_catalog`. Opening one includes it.
+
+Each connection has a filter of its own, which its tabs share as they share its tree.
+
+A tab with changes not saved to its file has a dot in place of its close button, which comes back
+under the pointer. Closing it asks: **Save and close** (or `Ctrl+S`) writes the file first,
+**Close without saving** leaves the file as it is, and `Ctrl+Shift+T` brings the tab back with its
+changes. If the file changed on disk since the tab read or saved it, Kvero asks before replacing it;
+if it cannot be written, the tab stays open and the status bar says why.
+
 Tabs can be dragged to another place (`Esc` while dragging puts the tab back); the session keeps
 their order. Double-click a tab (or press `F2`) to give it a name of your own, which the session
 keeps; an empty name goes back to the one worked out from its file or text. Right-click a tab (or
-press `Shift+F10`) for **Rename…**, **Duplicate** (a copy right after it, on a session of its own
-and without the file), **Pin tab**, **Change connection…**, **Close**, **Close others**, **Close
-to the right**, **Close all**, **Reopen closed tab** and **Copy file path**. Closing several tabs
-asks once if any has changes not saved to its file, naming those, and also when more than 20
-close and some with text in no file or history do not fit among the 20 that `Ctrl+Shift+T`
-keeps (tabs whose text is kept elsewhere make room first). It leaves open the tabs with an open
-transaction and MCP tabs a client is using; one `Ctrl+Shift+T` brings the closed ones back. Rest the pointer on a tab for its whole name, its connection, its file and what it is
-doing; `Ctrl+Shift+O` lists the tabs, the current and the pinned ones marked.
+press `Shift+F10` in the results, or choose **This tab** in the editor's menu) for **Rename…**,
+**Duplicate** (a copy right after it, on a session of its own and without the file), **Pin tab**,
+**Change connection…**, **Close**, **Close others**, **Close to the right**, **Close all**,
+**Reopen closed tab** and **Copy file path**. Closing several tabs asks once if any has changes not
+saved to its file, naming those (**Save and close** saves them all, and leaves open the ones whose
+file changed on disk or cannot be written), and also when more than 20 close and some with text in
+no file or history do not fit among the 20 that `Ctrl+Shift+T` keeps (tabs whose text is kept
+elsewhere make room first). It leaves open the tabs with an open transaction and MCP tabs a client
+is using; one `Ctrl+Shift+T` brings the closed ones back. Rest the pointer on a tab for its whole
+name, its connection, its file and what it is doing; `Ctrl+Shift+O` lists the tabs, the current and
+the pinned ones marked.
 
 A pinned tab stays at the left, shows a pin instead of its close button and leaves out its
 connection; in a narrow window it gets narrower than the others, down to the start of its name. **Close others**, **Close to the right**, **Close all** and a middle click leave it
@@ -90,8 +177,10 @@ open; `Ctrl+W` or **Close** in its menu close it. The session keeps it pinned.
 A tab with an open transaction shows **TX** (**TX!** once it failed) whether it is the current
 tab or not. A tab whose query ended while another tab showed has a check mark before its name, or
 a red mark if the query failed, until you look at it; a query that paused on its first page
-counts as ended. Double-click the strip past the tabs to open a new tab, or right-click it for
-**New tab**, **Reopen closed tab** and **Find a tab…**.
+counts as ended. While a transaction is open, the status bar says so too: click **transaction open**
+for **Commit** and **Roll back**, which run like the same statements typed in the editor (a failed
+transaction can only be rolled back). Double-click the strip past the tabs to open a new tab, or
+right-click it for **New tab**, **Reopen closed tab** and **Find a tab…**.
 
 ## Editor
 
@@ -101,6 +190,14 @@ comments, and `Tab` / `Shift+Tab` indent and unindent selected lines.
 Clipboard copy and paste use `wl-copy`/`wl-paste` (Wayland) or `xclip` (X11) on Linux, and the
 native Win32 clipboard on Windows. Pasting ignores clipboard payloads larger than 16 MiB or
 containing invalid UTF-8.
+
+### The editor's menu
+
+Right-click the editor, or press `Shift+F10` or the Menu key, for **Run** (**Run the selection**
+when text is selected), **Run all**, **Cut**, **Copy**, **Paste**, and **Select all**. A right-click
+moves the cursor to where you click, unless you click inside the selection, which stays. On Azure
+Monitor Logs the menu also has the [starter queries](#starter-queries). **This tab** leads to the
+tab's menu.
 
 ### Starter queries
 
@@ -116,6 +213,22 @@ Click a starter, or press its key (`Alt+1`, `Alt+2`, ...), to put it in the edit
 When the editor already has text, the same keys, or right-clicking the editor and choosing from
 **Insert a starter query**, insert it as a separate query, separated by blank lines: after the query
 the cursor is in, or at the cursor between queries.
+
+### Questions before a run
+
+A `DELETE` or `UPDATE` without a `WHERE` asks before it runs, on every connection and on Local. The
+question names the table and says that every row of it goes or changes; where something else may
+limit the statement (a join, `USING`, `TOP`, `LIMIT`), it says only that there is no `WHERE`. In a
+batch, it gives the statement's number and marks its lines. A `WHERE` inside a subquery does not
+count, and a selection that leaves the `WHERE` out asks too.
+
+On a connection with `env = "prod"`, everything but a plain read asks. The steps around a careful
+change do not, as they change nothing: `BEGIN` (`START TRANSACTION`, `BEGIN TRAN`), `SAVEPOINT`
+(`SAVE TRAN`), and `ROLLBACK`, alone or several of them. `COMMIT` asks. On MySQL and MariaDB, a
+`BEGIN` asks while a transaction is open, because beginning another commits it.
+
+**Cancel** has the focus. The run button and `Ctrl+Enter` work once the question has been up for a
+moment.
 
 ### MySQL client commands
 
@@ -138,16 +251,18 @@ MySQL client commands.
   `Ctrl+End` for first/last row), `Ctrl+A` selects all, `Shift+Space` selects full rows,
   `Ctrl+Space` selects full columns, dragging selects a range, and clicking row numbers selects
   rows. Drag column borders to resize, or double-click a border to auto-fit.
-- **Filtering:** Start typing in the grid to filter rows (case-insensitive substring match across
-  any cell). A filter bar appears above the grid with the match count and a clear button (`✕`). Use
-  `Backspace` to edit and `Esc` to clear.
+- **Filtering:** Start typing in the grid, or press `Ctrl+F`, to filter rows (case-insensitive
+  substring match across any cell). A filter bar appears above the grid with the match count and a
+  clear button (`✕`). Use `Backspace` to edit and `Esc` to clear. While the grid has the keyboard,
+  the status bar shows this and the other keys to start with, if there is room.
 - **Sorting:** Click a column header to sort ascending (this also selects the column), click again
   for descending, and a third time to restore server order. The header shows the sort arrow and the
-  status bar shows the row count and sort order.
+  status bar shows the row count and sort order. Rest the pointer on a header that is cut for the
+  column's whole name and its type.
 - **Paused results:** Sorting and filtering operate on the full result set. On a paused result, a
   prompt offers to load the remaining rows (up to the memory budget) before applying the sort or
-  filter. Selection, copy, the cell viewer, and **Loaded rows** export all follow the active sort
-  and filter.
+  filter; `Enter` loads them. Selection, copy, the cell viewer, and **Loaded rows** export all
+  follow the active sort and filter.
 
 ### Context menu
 
@@ -177,8 +292,8 @@ offers:
   query", or whose query filters on its own time), the query has no time filter and searches the
   whole retention period. Not offered for a result from before its connection was changed to
   point at another target: run the query again.
-- **Cell viewer**, **Show as chart** ([`charts.md`](charts.md)), **Export**, and (in Local tabs)
-  **Upload to...**
+- **Cell viewer**, **Show as chart** ([`charts.md`](charts.md)), **Pin into Local…**
+  ([`local.md`](local.md), not in Local tabs), **Export**, and (in Local tabs) **Upload to...**
 - **Times in local time** (results with times that carry an offset: KQL `datetime`, SQL
   `timestamptz` or `datetimeoffset`): shows them on this computer's clock, each with the offset of
   its own moment after it (`2018-02-01T18:33:09.788+01:00`; summer and winter times get theirs).

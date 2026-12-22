@@ -335,11 +335,11 @@ pub fn draw(c: &mut Canvas, ui: &mut Ui, r: Rect, rows: &Rows, state: &mut Table
         let y = body.y + (n - state.scroll) as i32 * rh;
         let line = Rect::new(r.x, y, r.w, rh);
         let shown = line.intersect(&body);
-        if Some(row.key) == chosen {
-            c.fill(line, if focused { t.sel } else { t.sel_blur });
-        } else if state.hover == Some(i) {
-            c.fill(line, t.hover);
+        let under = if Some(row.key) == chosen { Some(if focused { t.sel } else { t.sel_blur }) } else { (state.hover == Some(i)).then_some(t.hover) };
+        if let Some(fill) = under {
+            c.fill(line, fill);
         }
+        let ink = t.ink(under);
         let mut x = r.x - state.left;
         for ((cell, w), col) in row.cells.iter().zip(&widths).zip(&rows.cols) {
             let at = Rect::new(x, y, *w, rh);
@@ -349,9 +349,9 @@ pub fn draw(c: &mut Canvas, ui: &mut Ui, r: Rect, rows: &Rows, state: &mut Table
                 c.fill_a(bar, t.accent, 150);
             }
             let color = match cell.tone {
-                Tone::Plain => t.fg,
-                Tone::Muted => t.fg_muted,
-                Tone::Warn => t.warn,
+                Tone::Plain => ink.fg,
+                Tone::Muted => ink.muted,
+                Tone::Warn => ink.warn,
             };
             if draw_text(c, ui, at, &cell.text, Face::Grid, color, col.right, pad) {
                 hits.cut.push((at.intersect(&shown), cell.text.clone()));

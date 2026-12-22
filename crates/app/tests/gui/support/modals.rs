@@ -9,7 +9,7 @@ use kvero::history::HistoryView;
 use kvero::pins::PinForm;
 use kvero::prompts::PromptDialog;
 use kvero::state::mcp::RequestCard;
-use kvero::state::{Choice, Confirm, LogsList, Modal, StoreList, TabFinder};
+use kvero::state::{Choice, CommandList, Confirm, LogsList, Modal, StoreList, TabFinder};
 use kvero::time_range::RangeForm;
 use kvero::upload::{UploadForm, UploadPick};
 use kvero_ui::widgets::form_dialog::FormDialog;
@@ -142,6 +142,7 @@ modal_kinds! {
     TabFinder: Modal::TabFinder(x) => x,
     StoreList: Modal::StoreList(x) => x,
     LogsList: Modal::LogsList(x) => x,
+    CommandList: Modal::Commands(x) => x,
     TargetFinder: Modal::FindTarget(x) => x,
 }
 
@@ -160,6 +161,24 @@ impl Buttons for ConnForm {
 impl Buttons for SshForm {
     fn focused_button(&self) -> Option<&str> {
         SshForm::focused_button(self)
+    }
+}
+
+impl Buttons for ScriptForm {
+    fn focused_button(&self) -> Option<&str> {
+        ScriptForm::focused_button(self)
+    }
+}
+
+impl Buttons for PathPrompt {
+    fn focused_button(&self) -> Option<&str> {
+        self.dialog().form.focused_button()
+    }
+}
+
+impl Buttons for ExportForm {
+    fn focused_button(&self) -> Option<&str> {
+        self.dialog().form.focused_button()
     }
 }
 
@@ -210,6 +229,7 @@ fn kind_name(m: &Modal) -> &'static str {
         Modal::TabFinder(_) => "the tab finder",
         Modal::StoreList(_) => "the list over a Query Store",
         Modal::LogsList(_) => "the connections to look for a query on",
+        Modal::Commands(_) => "the palette of actions",
         Modal::FindTarget(_) => "the list of Azure Monitor Logs targets",
     }
 }

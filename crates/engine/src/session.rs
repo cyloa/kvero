@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use kvero_core::assist::shape::PlanStep;
 use kvero_core::config::{self, Connection, JumpError, SshAuth as ConfigAuth};
-use kvero_core::driver::{AbsoluteRange, Blocked, CancelHandle, Column, DbError, Engine, HostKeyFailure, Sink, Stage, Summary};
+use kvero_core::driver::{AbsoluteRange, Blocked, CancelHandle, Column, DbError, Engine, HostKeyFailure, Obstacle, Sink, Stage, Summary};
 use kvero_core::schema::{ColumnInfo, SchemaPart, SchemaPath, SchemaRequest, TableDetails, TableInfo};
 use kvero_core::secrets::{Secret, SecretKey, Secrets};
-use kvero_ssh::{Destination, HostKeyError, SshAuth, SshError, SshManager, SshProfile, Unreached, Via};
+use kvero_ssh::{Cause, Destination, HostKeyError, SshAuth, SshError, SshManager, SshProfile, Unreached, Via};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::azure_logs::AzureLogsSession;
@@ -448,7 +448,8 @@ pub(crate) async fn open_local(path: PathBuf) -> Result<DriverSession, DbError> 
 /// A failed SSH step in the driver interface's terms: its stage, its text, and for a host key
 /// the SSH layer did not trust, why, typed, so that the app never reads the text back. The
 /// system ssh says why only in its own words, so its host key failures carry the text alone.
-/// A host that could not be reached is named for the scripts before connecting.
+/// A host that could not be reached is named for the scripts before connecting, and why, for the
+/// user to be told what to check.
 pub(crate) fn ssh_error(e: SshError) -> DbError {
     use kvero_ssh::Stage as S;
     let stage = match e.stage() {
@@ -458,7 +459,12 @@ pub(crate) fn ssh_error(e: SshError) -> DbError {
         S::Auth | S::Cancelled => Stage::SshAuth,
         S::Channel => Stage::Channel,
     };
-    let mut error = DbError::new(stage, e.to_string());
+    let obstacle = e.cause().map(|c| match c {
+        Cause::Refused => Obstacle::Refused,
+        Cause::NoAnswer => Obstacle::NoAnswer,
+        Cause::UnknownName => Obstacle::UnknownName,
+    });
+    let mut error = DbError::new(stage, e.to_string()).with_obstacle(obstacle);
     match e.unreached() {
         Some(Unreached::Ssh(profile)) => error = error.with_blocked(Blocked::Ssh(profile)),
         Some(Unreached::Target) => error = error.with_blocked(Blocked::Database),
@@ -544,7 +550,7 @@ pub(crate) async fn ssh_profile(ctx: &ConnectCtx, name: &str) -> Result<SshProfi
         sp.jump = built.take().map(Box::new);
         built = Some(sp);
     }
-    built.ok_or_else(|| DbError::new(Stage::SshTcp, format!("no SSH profile \"{name}\"")))
+    built.ok_or_else(|| DbError::new(Stage::SshTcp, kvero_core::config::no_ssh_profile(name)))
 }
 
 /// The route for `conn`: through its SSH profile or straight to the host.
@@ -594,11 +600,11 @@ async fn tcp(host: String, port: u16) -> Result<tokio::net::TcpStream, DbError> 
     })
     .await
     .map_err(|e| DbError::new(Stage::Dns, e.to_string()))?
-    .map_err(|e| DbError::new(Stage::Dns, format!("cannot resolve {host}: {e}")))?;
+    .map_err(|e| unknown_name(&host, &e))?;
     if addrs.is_empty() {
-        return Err(DbError::new(Stage::Dns, format!("{host} has no address")));
+        return Err(DbError::new(Stage::Dns, format!("{host} has no address")).with_obstacle(Some(Obstacle::UnknownName)));
     }
-    let mut last = None;
+    let (mut last, mut obstacle) = (None, None);
     for a in addrs {
         match tokio::time::timeout(std::time::Duration::from_secs(15), tokio::net::TcpStream::connect(a)).await {
             Ok(Ok(s)) => {
@@ -608,17 +614,57 @@ async fn tcp(host: String, port: u16) -> Result<tokio::net::TcpStream, DbError> 
                 let _ = kvero_platform::net::keep_alive(&s);
                 return Ok(s);
             }
-            Ok(Err(e)) => last = Some(e.to_string()),
-            Err(_) => last = Some("timed out".to_string()),
+            Ok(Err(e)) => (last, obstacle) = (Some(e.to_string()), obstacle_of(e.kind())),
+            Err(_) => (last, obstacle) = (Some("timed out".to_string()), Some(Obstacle::NoAnswer)),
         }
     }
     // Refused, reset or not answered: what an allow list in front of the server does.
-    Err(DbError::new(Stage::Tcp, format!("cannot connect to {host}:{port}: {}", last.unwrap_or_default())).with_blocked(Blocked::Database))
+    Err(DbError::new(Stage::Tcp, format!("cannot connect to {host}:{port}: {}", last.unwrap_or_default()))
+        .with_blocked(Blocked::Database)
+        .with_obstacle(obstacle))
+}
+
+/// The error of looking up `host`, which failed for `e`.
+pub(crate) fn unknown_name(host: &str, e: &std::io::Error) -> DbError {
+    DbError::new(Stage::Dns, format!("cannot resolve {host}: {e}")).with_obstacle(Some(Obstacle::UnknownName))
+}
+
+/// What a TCP connection that failed with an error of this kind ran into.
+fn obstacle_of(kind: std::io::ErrorKind) -> Option<Obstacle> {
+    use std::io::ErrorKind as K;
+    match kind {
+        K::ConnectionRefused => Some(Obstacle::Refused),
+        K::TimedOut | K::HostUnreachable | K::NetworkUnreachable => Some(Obstacle::NoAnswer),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a direct connect ran into is read from the kind of the system's error, a port
+    /// nothing listens on tried for real; what one through SSH did, from the SSH layer's cause,
+    /// told apart from a channel the SSH server does not allow.
+    #[tokio::test]
+    async fn a_connect_says_what_it_ran_into() {
+        // Bound and let go of again: nothing listens there.
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let e = tcp("127.0.0.1".into(), port).await.unwrap_err();
+        assert_eq!((e.stage, e.obstacle), (Stage::Tcp, Some(Obstacle::Refused)), "{e:?}");
+        use std::io::ErrorKind as K;
+        assert_eq!(obstacle_of(K::TimedOut), Some(Obstacle::NoAnswer));
+        assert_eq!(obstacle_of(K::HostUnreachable), Some(Obstacle::NoAnswer));
+        assert_eq!(obstacle_of(K::ConnectionReset), None);
+        let e = unknown_name("db", &std::io::Error::other("Name or service not known"));
+        assert_eq!((e.stage, e.obstacle, e.message.as_str()), (Stage::Dns, Some(Obstacle::UnknownName), "cannot resolve db: Name or service not known"));
+
+        let channel = |reason: &str, unreached| SshError::Channel { ssh_host: "me@jump:22".into(), target: "db:1".into(), reason: reason.into(), unreached };
+        let e = ssh_error(channel("connect failed: Connection refused", Some(Unreached::Target)));
+        assert_eq!((e.stage, e.obstacle, e.blocked.as_deref()), (Stage::Channel, Some(Obstacle::Refused), Some(&Blocked::Database)));
+        let e = ssh_error(channel("administratively prohibited", None));
+        assert_eq!((e.obstacle, e.blocked), (None, None));
+    }
 
     /// Q13: what a connect through a broken jump chain says, before it connects anywhere: a
     /// profile that jumps through itself or a ring names the profile connected through and
@@ -703,7 +749,7 @@ mod tests {
     #[test]
     fn an_unreached_hop_is_blocked() {
         let channel = |unreached| SshError::Channel { ssh_host: "me@h:22".into(), target: "db:5432".into(), reason: "connect failed".into(), unreached };
-        let tcp = SshError::Tcp { host: "h".into(), port: 22, reason: "refused".into(), profile: "jump".into() };
+        let tcp = SshError::Tcp { host: "h".into(), port: 22, reason: "refused".into(), profile: "jump".into(), cause: Some(Cause::Refused) };
         for (e, blocked) in [
             (channel(Some(Unreached::Target)), Some(Blocked::Database)),
             (channel(Some(Unreached::Ssh("inner".into()))), Some(Blocked::Ssh("inner".into()))),

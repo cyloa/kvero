@@ -323,8 +323,10 @@ impl Grid {
             let y = top + at as i32 * rh;
             let row = Rect::new(block.x, y, block.w, rh);
             let on_fold = hover == (Hit::Fold { row: o.row, line: k });
-            if picked == Some((o.row, k)) {
-                c.fill(row, if focused { theme.sel } else { theme.sel_blur });
+            let under = (picked == Some((o.row, k))).then_some(if focused { theme.sel } else { theme.sel_blur });
+            let ink = theme.ink(under);
+            if let Some(fill) = under {
+                c.fill(row, fill);
             } else if on_fold || hover == (Hit::Detail { row: o.row, line: k }) {
                 c.fill_a(row, theme.fg, 10);
             }
@@ -332,7 +334,7 @@ impl Grid {
             if holds {
                 let icon = Icon::Chevron(if o.unfolded[k] { Dir::Down } else { Dir::Right });
                 let at = Rect::new(block.x + pad + l.depth as i32 * indent, y, fold, rh);
-                icons::draw_scaled(c, scale, theme, icon, at, 10.0, if on_fold { theme.fg } else { theme.fg_muted });
+                icons::draw_scaled(c, scale, theme, icon, at, 10.0, if on_fold { ink.fg } else { ink.muted });
             }
             let value_face = Grid::face_of(l.kind, grid_face);
             let (name_run, value_run) = o.runs[k].get_or_insert_with(|| {
@@ -350,20 +352,20 @@ impl Grid {
             if name_room > 0 {
                 let ny = y + (rh - text.metrics(Face::Small).height) / 2;
                 let was = c.narrow_clip(Rect::new(nx, y, name_room, rh));
-                text.draw_run(c, name_run, Face::Small, (nx, ny), theme.fg_muted, name_room);
+                text.draw_run(c, name_run, Face::Small, (nx, ny), ink.muted, name_room);
                 c.set_clip(was);
             }
             let vx = block.x + pad + names_w + gap;
             let value_room = block.right() - pad - vx;
             if value_room > 0 {
                 let color = match l.kind {
-                    CellKind::Null => theme.fg_faint,
-                    CellKind::Binary => theme.binary,
-                    _ => theme.fg,
+                    CellKind::Null => ink.faint,
+                    CellKind::Binary => ink.binary,
+                    _ => ink.fg,
                 };
                 let vy = y + (rh - text.metrics(value_face).height) / 2;
                 let was = c.narrow_clip(Rect::new(vx, y, value_room, rh));
-                text.draw_run_inks(c, value_run, value_face, (vx, vy), &[color, theme.fg_faint], value_room);
+                text.draw_run_inks(c, value_run, value_face, (vx, vy), &[color, ink.faint], value_room);
                 c.set_clip(was);
             }
         }

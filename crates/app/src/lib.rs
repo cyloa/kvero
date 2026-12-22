@@ -4,6 +4,7 @@
 
 pub mod activity;
 pub mod azure_tree;
+pub mod browse;
 pub mod card;
 pub mod colors;
 pub mod complete;
@@ -24,6 +25,7 @@ pub mod mcp;
 pub mod mcp_hub;
 pub mod panel;
 pub mod pins;
+pub mod problems;
 pub mod prompts;
 pub mod results;
 pub mod safety;

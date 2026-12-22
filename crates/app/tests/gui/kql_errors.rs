@@ -2,7 +2,7 @@
 //! a fake Azure CLI (never Azure): the name it quotes is marked in the editor, and Messages says
 //! where it is and, once the schema is read, what may have been meant: a column's name in
 //! another case, or what this target calls a name of App Insights' other naming. A block in that
-//! naming is rewritten in the target's names from the tab's menu (Shift+F10) or the messages'
+//! naming is rewritten in the target's names from the editor's menu (Shift+F10) or the messages'
 //! menu, in one edit Ctrl+Z undoes, and does not run.
 //!
 //! Unix only: the fake `az` is a shell script.
@@ -85,7 +85,7 @@ fn a_slip_of_a_name_is_marked_and_named() {
 }
 
 /// App Insights' classic names on a workspace: what the workspace calls the table, and the
-/// block rewritten in its names from the tab's menu, opened with Shift+F10 in the editor; the
+/// block rewritten in its names from the editor's menu, opened with Shift+F10; the
 /// messages' menu offers it too. Ctrl+Z gives the text back; the rewrite is not run.
 #[test]
 fn classic_names_are_rewritten_for_a_workspace() {
@@ -100,7 +100,7 @@ fn classic_names_are_rewritten_for_a_workspace() {
     let hint = "requests is App Insights' classic name: this workspace calls it AppRequests.";
     r.pump_until("the hint", |r| messages(r).iter().any(|l| l.starts_with(hint)));
     let m = messages(&r);
-    assert!(m[1].ends_with("\nThe tab's menu (Shift+F10), or a right click here, rewrites the block in this workspace's names."), "{m:?}");
+    assert!(m[1].ends_with("\nThe menu on Shift+F10, or a right click here, rewrites the block in this workspace's names."), "{m:?}");
     let sent = queries(&fake);
     let label = "Rewrite the block in this workspace's names";
 
@@ -111,7 +111,12 @@ fn classic_names_are_rewritten_for_a_workspace() {
     assert_eq!(r.menu_entries().first().map(|i| i.label.as_str()), Some(label));
     r.key(NamedKey::Escape, NONE);
 
-    // The tab's menu from the editor, Shift+F10: first, and lit.
+    // The tab's menu, Shift+F10 in the results: first, and lit.
+    r.focus(Focus::Results);
+    r.key(NamedKey::F10, M::SHIFT);
+    assert_eq!(r.menu_lit().as_deref(), Some(label));
+    r.key(NamedKey::Escape, NONE);
+    // The editor's, Shift+F10 there: the same.
     r.focus(Focus::Editor);
     r.key(NamedKey::F10, M::SHIFT);
     assert_eq!(r.menu_lit().as_deref(), Some(label));
@@ -128,7 +133,7 @@ fn classic_names_are_rewritten_for_a_workspace() {
     r.key(NamedKey::F10, M::SHIFT);
     let labels: Vec<String> = r.menu_entries().into_iter().map(|i| i.label).collect();
     assert!(!labels.iter().any(|l| l.starts_with("Rewrite")), "the text is not the one that ran any more: {labels:?}");
-    assert_eq!(r.menu_lit().as_deref(), Some("Rename…"), "the tab's menu as it is otherwise");
+    assert_eq!(r.menu_lit().as_deref(), Some("Run"), "the editor's menu as it is otherwise");
     r.key(NamedKey::Escape, NONE);
 }
 

@@ -105,9 +105,10 @@ fn a_run_without_a_result_drops_the_stale_one_as_it_ends() {
     assert!(r.messages(tab).iter().any(|m| m == "Cancelled."), "{:?}", r.messages(tab));
 
     let Some(mut r) = rig_with_a_result() else { return };
-    r.run_all("UPDATE t SET a = 1");
+    let sql = "UPDATE t SET a = 1 WHERE b = 2";
+    r.run_all(sql);
     let run = r.start(tab);
-    run.statement(&mut r, 0, 0..18);
+    run.statement(&mut r, 0, 0..sql.len());
     run.statement_done(&mut r, 0, Summary { rows_affected: Some(3), ..Summary::default() });
     assert_eq!(r.tab().view(), View::Stale, "until the run ends");
     run.end(&mut r, Summary { rows_affected: Some(3), ..Summary::default() }, None);

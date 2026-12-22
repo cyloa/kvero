@@ -4,12 +4,14 @@
 //! and saves into `connections.toml` at once, as the SSH profile form does.
 
 use kvero_core::config::{DEFAULT_SCRIPT_TIMEOUT, MAX_SCRIPT_TIMEOUT, Problem, Script, ScriptField, ScriptWhen, parse_command_line};
+use kvero_platform::picker::{Purpose, Request};
 use kvero_ui::metrics::PANEL_WIDE;
 use kvero_ui::widgets::form::{Choice, Form};
 use kvero_ui::widgets::form_dialog::FormDialog;
 use kvero_ui::widgets::{ButtonKind, Host, Input, Ui};
 
 use super::show_problems;
+use crate::browse::{BROWSE, is_browse_key, starts_at_saved, type_into};
 use crate::panel::{ModalReply, form_overlay};
 
 /// What the form says when nothing is wrong.
@@ -26,6 +28,8 @@ const WHEN: [(ScriptWhen, &str); 2] =
 pub enum ScriptButton {
     Cancel,
     Save,
+    /// The system's file dialog, for the program.
+    Browse,
 }
 
 pub struct ScriptForm {
@@ -36,6 +40,40 @@ pub struct ScriptForm {
     command: usize,
     timeout: usize,
     when: Choice<ScriptWhen>,
+    /// The command has Browse… beside it.
+    browse: bool,
+}
+
+/// Where the first argument of the command line `line` ends: the program, as
+/// [`parse_command_line`] reads it. All of a line whose first quote is not closed is the program.
+fn program_end(line: &str) -> usize {
+    let start = line.len() - line.trim_start().len();
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in line[start..].char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => return start + i,
+            _ => {}
+        }
+    }
+    line.len()
+}
+
+/// The program of the command line `line`, without what follows it.
+fn program(line: &str) -> String {
+    parse_command_line(&line[..program_end(line)]).ok().and_then(|a| a.into_iter().next()).unwrap_or_default()
+}
+
+/// The command line `line` with `program` in place of the one it runs, quoted as
+/// [`parse_command_line`] reads it back; the arguments stay as they are typed.
+fn with_program(line: &str, program: &str) -> String {
+    let quoted = Script { run: vec![program.to_string()], ..Script::default() }.command_line();
+    match line[program_end(line)..].trim_start() {
+        "" => quoted,
+        rest => format!("{quoted} {rest}"),
+    }
 }
 
 impl ScriptForm {
@@ -53,10 +91,52 @@ impl ScriptForm {
         let title = if editing.is_some() { "Edit script" } else { "New script" };
         let mut dialog = FormDialog::new(title, INTRO, f);
         dialog.width = PANEL_WIDE;
-        ScriptForm { dialog, editing, name, command, timeout, when }
+        ScriptForm { dialog, editing, name, command, timeout, when, browse: false }
+    }
+
+    /// Puts Browse… beside the command: this system has a file dialog.
+    pub fn offer_browse(&mut self) {
+        self.browse = true;
+        self.dialog.form.add_side_button(self.command, BROWSE, ScriptButton::Browse);
+    }
+
+    /// The system's dialog for the program, starting in `folder` when the command names none, or
+    /// one of the search path. Every file is offered: a script can have any extension, or none.
+    pub fn program_request(&self, folder: &std::path::Path) -> Request {
+        let named = program(&self.dialog.form.value(self.command));
+        let named = if named.contains(std::path::is_separator) { named } else { String::new() };
+        let (folder, name) = starts_at_saved(&named, folder);
+        Request { purpose: Purpose::Open, title: "Choose a program".into(), folder: Some(folder), name, types: Vec::new(), owner: None }
+    }
+
+    /// Puts the program chosen at the front of the command line, in place of the one there; the
+    /// arguments stay.
+    pub fn choose_program(&mut self, host: &mut dyn Host, path: &str) {
+        let line = with_program(&self.dialog.form.value(self.command), path);
+        self.dialog.form.focus_field(host, self.command);
+        type_into(&mut self.dialog.form, self.command, &line);
+        self.dialog.form.set_message(self.command, None, false);
+    }
+
+    /// Says `text` under the command, an error or not; `None` takes it away.
+    pub fn say_at_program(&mut self, text: Option<&str>, error: bool) {
+        self.dialog.form.set_message(self.command, text, error);
+    }
+
+    /// The label of the button with the keyboard, if a button has it.
+    pub fn focused_button(&self) -> Option<&str> {
+        self.dialog.form.focused_button()
+    }
+
+    /// The panel the form is drawn in: where it and its parts were drawn, for tests.
+    pub fn dialog(&self) -> &FormDialog<ScriptButton> {
+        &self.dialog
     }
 
     pub fn handle(&mut self, ui: &mut Ui, host: &mut dyn Host, input: &Input) -> ModalReply<ScriptButton> {
+        if self.browse && is_browse_key(input) && !self.dialog.form.choice_open() {
+            return ModalReply::Act(ScriptButton::Browse);
+        }
         ModalReply::of_form(self.dialog.handle(ui, host, input), ScriptButton::Cancel)
     }
 
@@ -129,6 +209,31 @@ form_overlay!(ScriptForm);
 mod tests {
     use super::*;
     use crate::connections::tests::file;
+
+    /// Another program takes the first one's place in the command line and reads back as it is,
+    /// whatever its name has in it; the arguments stay as they were typed, also in a line that
+    /// cannot be read yet.
+    #[test]
+    fn a_program_chosen_keeps_the_arguments() {
+        let odd = r#"/opt/my "tools"/allow\me"#;
+        for (line, first, rest) in [
+            ("", "", ""),
+            ("~/bin/allow-me", "~/bin/allow-me", ""),
+            ("  ~/bin/allow-me   --rule  \"my rule\"", "~/bin/allow-me", "--rule  \"my rule\""),
+            (r#""/opt/my tools/x" -v"#, "/opt/my tools/x", "-v"),
+            (r"/opt/my\ tools/x -v", "/opt/my tools/x", "-v"),
+            ("run \"open", "run", "\"open"),
+        ] {
+            assert_eq!(program(line), first, "{line}");
+            let new = with_program(line, "/bin/new");
+            assert_eq!(new, format!("/bin/new {rest}").trim_end(), "{line}");
+            let new = with_program(line, odd);
+            assert_eq!(program(&new), odd, "{new}");
+            assert!(new.ends_with(rest));
+        }
+        assert_eq!(parse_command_line(&with_program("x --rule \"my rule\"", odd)).unwrap(), [odd, "--rule", "my rule"]);
+        assert_eq!(with_program("\"open all of it", "/bin/new"), "/bin/new", "all of it was the program");
+    }
 
     /// The form shows a script's command line and reads back its arguments; a line that cannot
     /// be read and a time limit out of range stop saving at their fields.

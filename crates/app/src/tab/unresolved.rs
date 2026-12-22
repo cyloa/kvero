@@ -134,7 +134,7 @@ impl QueryTab {
         let mut said = hint.line(&help.name);
         if let Some(r) = &u.rewrite {
             let target = target_words(r.naming);
-            said.push_str(&format!("\nThe tab's menu (Shift+F10), or a right click here, rewrites the block in this {target}'s names."));
+            said.push_str(&format!("\nThe menu on Shift+F10, or a right click here, rewrites the block in this {target}'s names."));
         }
         let line = MessageLine::new(MessageLevel::Info, said);
         if u.hinted {

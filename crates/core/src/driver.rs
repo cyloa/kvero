@@ -26,7 +26,7 @@ mod time_range;
 
 pub use self::column::{Column, ColumnKind, FromSchema, SchemaSource};
 pub use self::engine::{Engine, Language};
-pub use self::error::{Blocked, DbError, ErrorCode, HostKeyFailure, KqlCode, ScriptOutput, SqlPosition, SqlState, Stage};
+pub use self::error::{Blocked, CertificateProblem, DbError, ErrorCode, HostKeyFailure, KqlCode, Obstacle, ScriptOutput, SqlPosition, SqlState, Stage};
 pub use self::sink::{CancelHandle, Flow, Message, MessageLevel, PauseGate, Resume, Resumed, RunNote, Sink, Summary, pause};
 pub use self::stats::QueryStats;
 pub use self::text::{Alphabet, Forms, TextRules};

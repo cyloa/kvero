@@ -79,7 +79,7 @@ async fn system_ssh_fails_as_the_built_in_client_does() {
     (closed.port, closed.via) = (Some(port), Via::System);
     let e = m.open_stream(&closed, TARGET, ECHO_PORT).await.err().unwrap();
     println!("system ssh, SSH host refuses: {e}");
-    assert_eq!(e, SshError::Tcp { host: "127.0.0.1".into(), port, reason: "Connection refused".into(), profile: "closed".into() });
+    assert_eq!(e, SshError::Tcp { host: "127.0.0.1".into(), port, reason: "Connection refused".into(), profile: "closed".into(), cause: Some(Cause::Refused) });
 
     let mut nowhere = rig.profile("nowhere", rig.key_auth());
     (nowhere.host, nowhere.via) = ("no-such-host.invalid".into(), Via::System);

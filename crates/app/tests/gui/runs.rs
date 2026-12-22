@@ -217,7 +217,7 @@ fn a_replaced_sessions_last_run_events_stay_out_of_the_new_run() {
 fn a_refused_run_leaves_nothing_for_the_next_one() {
     let Some(mut r) = Rig::builder().connections(&sqlite("a", "A")).scripted() else { return };
     let tab = r.tab_id();
-    r.run_all("DELETE FROM t");
+    r.run_all("DELETE FROM t WHERE n = 1");
     r.refuse(tab, "a query is still running in this tab; cancel it first");
     assert!(r.messages(tab).iter().any(|m| m == "Error: a query is still running in this tab; cancel it first"), "{:?}", r.messages(tab));
     assert_eq!(r.notice().unwrap_or_default(), "a query is still running in this tab; cancel it first");
@@ -439,4 +439,56 @@ fn a_paused_result_given_up_shows_no_run_before_the_next_starts() {
     assert!(matches!(r.tab().activity(), Activity::Running { since } if since >= r.now() - Duration::from_secs(1)));
     assert_eq!(r.tab_marks(), [(true, Some("0 s".to_string()))]);
     assert!(r.status().contains(&"running 0 s".to_string()), "{:?}", r.status());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The band over a running query
+
+/// A click on the band that says "Esc cancels" cancels the query, as Esc does: it lights under
+/// the pointer, which becomes a hand, and says what the click does. It is not the grid's.
+#[test]
+fn a_click_on_the_band_cancels() {
+    use kvero_ui::window::CursorIcon;
+    let Some(mut r) = Rig::builder().connections(&sqlite("a", "A")).scripted() else { return };
+    let tab = r.tab_id();
+    r.run_all("SELECT 1 AS one");
+    let run = r.start(tab);
+    run.started(&mut r);
+    let band = r.layout().band;
+    assert!(!band.is_empty());
+    let (x, y) = (band.x + band.w / 2, band.y + band.h / 2);
+    let pixel = |r: &Rig| r.buf[(y * r.w as i32 + x) as usize];
+    let plain = pixel(&r);
+    assert_eq!(r.rest_on(x, y).as_deref(), Some("Cancel the query (Esc)"));
+    assert_ne!(pixel(&r), plain, "lit under the pointer");
+    assert_eq!(r.cursor_icon(), CursorIcon::Pointer);
+    let cancels = |r: &Rig| r.count(|c| matches!(c, Command::Cancel { tab: t } if *t == tab));
+    // The other buttons do nothing there.
+    r.click(x, y, MouseButton::Right);
+    assert!(r.menu_entries().is_empty() && cancels(&r) == 0);
+    r.click(x, y, MouseButton::Left);
+    assert_eq!(cancels(&r), 1);
+    run.cancelled(&mut r, &[]);
+    assert!(r.layout().band.is_empty(), "the band goes with the query");
+    assert_ne!(r.cursor_icon(), CursorIcon::Pointer, "and its hand");
+}
+
+/// Leaving the band puts it out.
+#[test]
+fn the_band_is_lit_only_under_the_pointer() {
+    let Some(mut r) = Rig::builder().connections(&sqlite("a", "A")).scripted() else { return };
+    r.run_all("SELECT 1 AS one");
+    let run = r.start(r.tab_id());
+    run.started(&mut r);
+    let band = r.layout().band;
+    let (x, y) = (band.x + band.w / 2, band.y + band.h / 2);
+    let pixel = |r: &Rig| r.buf[(y * r.w as i32 + x) as usize];
+    let plain = pixel(&r);
+    r.send(Input::PointerMove { x: x.into(), y: y.into() });
+    assert_ne!(pixel(&r), plain);
+    r.send(Input::PointerMove { x: x.into(), y: f64::from(band.bottom() + 40) });
+    assert_eq!(pixel(&r), plain);
+    r.send(Input::PointerMove { x: x.into(), y: y.into() });
+    r.send(Input::PointerLeft);
+    assert_eq!(pixel(&r), plain, "the pointer left the window");
 }

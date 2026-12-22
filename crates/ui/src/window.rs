@@ -207,6 +207,13 @@ impl Context<'_> {
         }
     }
 
+    /// The window as a dialog of the system's names the one it goes over: on Windows and X11.
+    /// `None` on Wayland, where another process can only be told of a window through a protocol
+    /// winit does not have, and with no window (offscreen).
+    pub fn dialog_owner(&self) -> Option<kvero_platform::picker::Owner> {
+        self.window.and_then(os::dialog_owner)
+    }
+
     /// Closes the window and ends the loop once this event is handled.
     pub fn exit(&mut self) {
         self.state.exit = true;

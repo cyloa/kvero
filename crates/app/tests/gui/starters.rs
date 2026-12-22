@@ -85,8 +85,11 @@ fn the_editors_menu_inserts_a_starter() {
     r.click(editor.x + 120, editor.y + editor.h / 2, MouseButton::Right);
     let caret = r.tab().editor().field().cursor();
     assert!(caret.line == 2 && caret.index > 0, "the caret is where the click was: {caret:?}");
-    let items = r.menu_entries();
-    assert_eq!(items.len(), 6, "{items:?}");
+    // After run and the clipboard, which every tab's editor has, and before the tab's menu.
+    let all: Vec<String> = r.menu_entries().into_iter().map(|it| it.label).collect();
+    assert_eq!(all[..6], ["Run", "Run all", "Cut", "Copy", "Paste", "Select all"]);
+    assert_eq!(all.last().map(String::as_str), Some("This tab ▸"));
+    let items = &r.menu_entries()[6..12];
     assert_eq!((items[0].label.as_str(), items[0].hint.as_str()), ("Failed requests by name and result code", "Alt+1"));
     assert_eq!((items[5].label.as_str(), items[5].hint.as_str()), ("Traces by severity", "Alt+6"));
     r.menu_pick("Traces by severity");
@@ -121,8 +124,8 @@ fn a_workspace_offers_the_starters_of_its_tables() {
     assert_eq!(r.tab().editor().text(), "Usage\n| summarize MB = sum(Quantity) by DataType\n| order by MB desc");
 }
 
-/// A tab on another engine lists none, keeps the keys of the empty editor, and its editor has
-/// no menu.
+/// A tab on another engine lists none, keeps the keys of the empty editor, and its editor's
+/// menu has none.
 #[test]
 fn a_sql_tab_has_no_starters() {
     let Some(mut r) = Rig::builder().scripted() else { return };
@@ -132,5 +135,5 @@ fn a_sql_tab_has_no_starters() {
     assert_eq!(r.tab().editor().text(), "");
     let editor = r.layout().editor;
     r.click(editor.x + 40, editor.y + editor.h / 2, MouseButton::Right);
-    assert!(r.menu_entries().is_empty());
+    assert!(!r.menu_entries().is_empty() && r.menu_entries().iter().all(|it| !it.hint.starts_with("Alt+")), "{:?}", r.menu_entries());
 }

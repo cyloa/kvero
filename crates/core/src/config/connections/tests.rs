@@ -109,7 +109,7 @@ engine = "mysql"
         "file, field \"weird\": unknown entry, ignored",
         "SSH profile \"broken\", field \"host\": missing; give a host name or an alias from ~/.ssh/config",
         "connection \"Bad port\", field \"port\": 70000 is not a port (1 to 65535)",
-        "connection \"Bad engine\", field \"engine\": \"oracle\" is not one of postgres, mssql, mysql, sqlite, azure-logs",
+        "connection \"Bad engine\", field \"engine\": not one of postgres, mssql, mysql, sqlite, azure-logs",
         "connection \"Fine\", field \"colour\": unknown field, ignored",
         "connection \"Same id\", field \"id\": \"a3\" is used by another connection",
         "connection \"Fine\", field \"ssh\": no SSH profile \"nowhere\"",
@@ -219,7 +219,7 @@ fn tls_modes_read_and_reject() {
     assert_eq!(a.tls_ca.as_deref(), Some("~/ca.pem"));
     assert!(f.connection("b").is_none());
     let shown: Vec<String> = f.problems().iter().map(|p| p.to_string()).collect();
-    assert_eq!(shown, ["connection \"B\", field \"tls\": \"maybe\" is not one of off, prefer, require, verify"]);
+    assert_eq!(shown, ["connection \"B\", field \"tls\": not one of off, prefer, require, verify"]);
     for m in TlsMode::ALL {
         assert_eq!(TlsMode::parse(m.key()), Some(m));
     }
@@ -351,7 +351,7 @@ fn mcp_keys_read_write_and_reject() {
     assert!(limit.sees("dbo") && !limit.sees("DBO") && !limit.sees("acme"));
     assert!(f.connection("c").is_none());
     let shown: Vec<String> = f.problems().iter().map(|p| p.to_string()).collect();
-    assert_eq!(shown, ["connection \"C\", field \"mcp\": \"always\" is not one of off, schema, run"]);
+    assert_eq!(shown, ["connection \"C\", field \"mcp\": not one of off, schema, run"]);
     f.update_connection(a.clone()).unwrap();
     f.update_connection(b).unwrap();
     assert_eq!(f.to_toml(), text, "unchanged profiles write nothing");
@@ -656,9 +656,9 @@ fn wrong_words_are_named_with_the_choices() {
     assert_eq!(
         shown,
         [
-            "SSH profile \"j\", field \"via\": \"putty\" is not one of builtin, system",
-            "SSH profile \"k\", field \"auth\": \"kerberos\" is not one of agent, key, password",
-            "connection \"A\", field \"env\": \"qa\" is not one of prod, staging, dev",
+            "SSH profile \"j\", field \"via\": not one of builtin, system",
+            "SSH profile \"k\", field \"auth\": not one of agent, key, password",
+            "connection \"A\", field \"env\": not one of prod, staging, dev",
             "connection \"B\", field \"engine\": missing; one of postgres, mssql, mysql, sqlite, azure-logs",
         ]
     );
@@ -702,6 +702,29 @@ fn stand_in_ids_stay_through_an_edit() {
     assert_eq!(ConnectionsFile::parse(text).unwrap().connections()[0].id, ids[0], "and from start to start");
 }
 
+/// A command written where a script's name belongs may hold a password: no problem repeats it,
+/// neither the file's nor the form's.
+#[test]
+fn a_command_in_the_place_of_a_script_is_not_repeated() {
+    for command in ["/opt/vpn/up.sh --password hunter2", "vpn-up hunter2", "PASS=hunter2", "https://ops:hunter2@vpn"] {
+        let text = format!(
+            "[ssh.jump]\nhost = \"j\"\nbefore = \"{command}\"\n\n[azure.global]\nbefore = \"{command}\"\n\n\
+             [[connection]]\nid = \"c1\"\nname = \"Shop\"\nengine = \"postgres\"\nhost = \"h\"\nbefore = \"{command}\"\n"
+        );
+        let mut f = ConnectionsFile::parse(&text).unwrap();
+        let mut said: Vec<String> = f.problems().iter().map(|p| p.to_string()).collect();
+        assert_eq!(said.len(), 3, "{said:?}");
+        said.extend(f.validate_connection(&f.connection("c1").unwrap().clone()).iter().map(|p| p.to_string()));
+        said.extend(f.validate_ssh(&f.ssh_profile("jump").unwrap().clone(), Some("jump")).iter().map(|p| p.to_string()));
+        assert_eq!(said.len(), 5, "{said:?}");
+        let refused = f.set_azure(Cloud::Global, &AzScope::View, AzField::Before, Some(AzValue::Text(command.into()))).unwrap_err();
+        said.extend(refused.iter().map(|p| p.to_string()));
+        for s in said {
+            assert!(s.contains("no script of that name") && !s.contains("hunter2"), "{s}");
+        }
+    }
+}
+
 /// An SSH profile `name` that jumps through `jump`.
 fn hop(name: &str, jump: Option<&str>) -> SshProfile {
     SshProfile { name: name.into(), host: format!("{name}.example"), jump: jump.map(Into::into), ..SshProfile::default() }
@@ -725,6 +748,8 @@ fn jump_chains_end_loop_or_miss() {
     assert_eq!(jump_chain(&broken, "nowhere"), Err(JumpError::Missing("nowhere".into())));
     assert_eq!(JumpError::Loop("a".into()).to_string(), "jump hosts loop through \"a\"");
     assert_eq!(JumpError::Missing("gone".into()).to_string(), "no SSH profile \"gone\"");
+    let login = JumpError::Missing("ops:hunter2@jump".into()).to_string();
+    assert!(login.contains("no SSH profile") && !login.contains("hunter2") && !login.contains("ops"), "{login}");
 }
 
 /// Q13: what the file says about each: a loop skips the profile and those that jump into it, a
@@ -1046,10 +1071,7 @@ fn the_cloud_is_read_written_and_azure_monitors_alone() {
     assert_eq!([cloud("cn"), cloud("cn2"), cloud("gl"), cloud("none")], [Cloud::China, Cloud::China, Cloud::Global, Cloud::Global]);
     assert!(f.connection("gov").is_none(), "a cloud Kvero does not know is not taken for another");
     let problems: Vec<String> = f.problems().iter().map(ToString::to_string).collect();
-    assert_eq!(
-        problems,
-        ["connection \"gov\", field \"cloud\": \"usgov\" is not one of global, china", "connection \"pg\", field \"cloud\": not used by PostgreSQL",]
-    );
+    assert_eq!(problems, ["connection \"gov\", field \"cloud\": not one of global, china", "connection \"pg\", field \"cloud\": not used by PostgreSQL",]);
 
     let mut f = ConnectionsFile::parse("").unwrap();
     let mut c = Connection::new(Engine::AzureLogs);
@@ -1111,7 +1133,7 @@ fn azure_logs_problems_name_the_field() {
              only api.loganalytics.azure.com, api.loganalytics.io, api.applicationinsights.io may be named, or this computer (localhost, 127.0.0.1, ::1) \
              for tests",
             "connection \"slow\", field \"wait\": 601 is outside 1 to 600 seconds",
-            "connection \"span\", field \"timespan\": \"P1M\" is not a time range: a duration such as P1D, PT30M or PT1H30M, or \"query\"",
+            "connection \"span\", field \"timespan\": not a time range: a duration such as P1D, PT30M or PT1H30M, or \"query\"",
             "connection \"db\", field \"host\": not used by Azure Monitor Logs",
             "connection \"db\", field \"port\": not used by Azure Monitor Logs",
             "connection \"db\", field \"database\": not used by Azure Monitor Logs",
@@ -1296,7 +1318,7 @@ before = "ok"
         skipped("script \"notalist\", field \"run\": expected a list of strings, found string"),
         skipped("script \"slow\", field \"timeout\": 601 is outside 1 to 600 seconds"),
         skipped("script \"never\", field \"timeout\": 0 is outside 1 to 600 seconds"),
-        skipped("script \"sometimes\", field \"when\": \"sometimes\" is not one of first, always"),
+        skipped("script \"sometimes\", field \"when\": not one of first, always"),
         skipped("script \"mixed\", field \"run\": expected a list of strings, found a integer"),
         warned("SSH profile \"jump\", field \"before\": no script \"gone\""),
         warned("connection \"Missing script\", field \"before\": no script \"nowhere\""),

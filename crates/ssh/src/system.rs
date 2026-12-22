@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::SshConfig;
 use crate::profile::{self, HopName, SshAuth, SshEnv, SshOptions, SshProfile};
-use crate::{HostKeyError, SshError, Unreached};
+use crate::{Cause, HostKeyError, SshError, Unreached};
 
 /// Which OpenSSH the system ssh is, where they read the forward's config or command line
 /// differently. A value rather than a `cfg`, so that the tests of each system's form run on
@@ -190,7 +190,13 @@ fn failure(hops: &[HopName], target: &str, messages: String, progress: Progress)
     });
     if let Some((host, port, reason)) = unreachable {
         // ssh does not say which of its hops this was: the stream's profile stands for them all.
-        return SshError::Tcp { host: host.to_owned(), port, reason: reason.trim().to_owned(), profile: hops[0].profile.clone() };
+        return SshError::Tcp {
+            host: host.to_owned(),
+            port,
+            reason: reason.trim().to_owned(),
+            profile: hops[0].profile.clone(),
+            cause: Cause::in_words(reason),
+        };
     }
     SshError::Session { ssh_host, reason: messages }
 }

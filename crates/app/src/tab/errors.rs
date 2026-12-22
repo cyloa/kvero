@@ -4,6 +4,7 @@
 
 use std::ops::Range;
 
+use kvero_core::config::Connection;
 use kvero_core::driver::{DbError, Engine, MessageLevel, SqlPosition};
 
 use crate::results::{Excerpt, MessageLine};
@@ -112,6 +113,12 @@ pub fn error_message(e: &DbError, sql: &str, dialect: Engine) -> MessageLine {
         ErrorPlace::Nowhere => None,
     };
     MessageLine::error(text, &what, excerpt.as_ref())
+}
+
+/// What to check after a connect of `c` that failed ([`DbError::advice`]), as a message of its
+/// own under the error, whose own text stays as the driver gave it.
+pub fn advice(e: &DbError, c: &Connection) -> Option<MessageLine> {
+    e.advice(c).map(|a| MessageLine::new(MessageLevel::Info, a.to_string()))
 }
 
 /// What a script before connecting that failed printed (PLAN-CONNECT-SCRIPT section 6): its last
