@@ -25,7 +25,9 @@
 //! ways to a new connection), `tooltips` (what the window's frame says under the pointer), `dots`
 //! (the dot before a connection, wherever it is drawn), `pins` (and their refreshes), `export`, `profiles` (config changes under open
 //! tabs, and a tab whose connection is replaced), `transactions` (and the wait for a COMMIT),
-//! `command_palette` (F1: every action with its key, and the tables it finds),
+//! `command_palette` (F1: every action with its key, and the tables it finds), `keys_view`
+//! (Shift+F1: every key at a glance), `settings` (the form over `settings.toml`, and what saving
+//! it changes at once),
 //! `confirmations` (the questions asked before something is done), `config_problems` (what is
 //! wrong in the files edited by hand, said in the window), `connect_advice` (what a failed
 //! connect says to check), `contrast` (text on a lit row, measured in the pixels), `menus` (a context menu
@@ -55,14 +57,15 @@
 //!
 //! No password is ever printed: secrets are compared, and the messages say which one differed.
 //!
-//! Twenty tests are ignored. Eighteen write PPM images to `$KVERO_SNAPSHOT_DIR` (default
+//! Twenty-two tests are ignored. Twenty write PPM images to `$KVERO_SNAPSHOT_DIR` (default
 //! `$TMPDIR/kvero-app-snapshots`) for a person to look at: those of `snapshots` (the main states,
 //! the time range, the chart view, the switcher, the tabs, the tabs past the window's width and
 //! the Azure view), `forms::dialog_snapshots`, `file_picker::file_picker_snapshots`,
 //! `query_store::query_store_snapshots`, `store_page::store_page_snapshots`,
 //! `first_connection::first_connection_snapshots`, `tooltips::tooltip_snapshots`,
 //! `schema_filter::schema_filter_snapshots`, `command_palette::command_palette_snapshots`,
-//! `mcp_card::mcp_card_snapshots` and `unsaved::unsaved_snapshots`. Two need Docker: `end_to_end::end_to_end_through_ssh`,
+//! `mcp_card::mcp_card_snapshots`, `keys_view::keys_view_snapshots`, `settings::settings_snapshots`
+//! and `unsaved::unsaved_snapshots`. Two need Docker: `end_to_end::end_to_end_through_ssh`,
 //! with the rig of `docker`, and `ssh::a_jump_chain_asks_each_hop_once_and_remembers_it`, with
 //! two sshds of its own. All run with `cargo test -p kvero --test gui -- --ignored`.
 
@@ -125,6 +128,7 @@ mod first_connection;
 mod forms;
 mod grid_times;
 mod history;
+mod keys_view;
 mod kql_completion;
 mod kql_errors;
 mod kql_tabs;
@@ -150,6 +154,7 @@ mod row_details;
 mod runs;
 mod schema;
 mod schema_filter;
+mod settings;
 mod snapshots;
 mod ssh;
 mod ssh_prompts;

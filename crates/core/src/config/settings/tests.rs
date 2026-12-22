@@ -74,3 +74,163 @@ fn every_problem_names_its_section_and_setting() {
     let (_, problems) = Settings::parse("font = 1\n[results]\n").unwrap();
     assert_eq!(problems.iter().map(|p| p.to_string()).collect::<Vec<_>>(), ["file, field \"font\": expected a [section]"]);
 }
+
+/// A folder of a test's own, which goes with it.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Folder {
+        let dir = std::env::temp_dir().join(format!("kvero-core-test-{}", crate::config::generate_id(&[])));
+        std::fs::create_dir(&dir).unwrap();
+        Folder(dir)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+/// `text` in a file, changed from what it says by `change`; the file's text after it.
+fn changed(text: &str, change: impl FnOnce(&mut Settings)) -> String {
+    let dir = Folder::new();
+    let path = dir.0.join("settings.toml");
+    std::fs::write(&path, text).unwrap();
+    let (was, _) = Settings::load(&path).unwrap();
+    let mut new = was.clone();
+    change(&mut new);
+    let (now, _) = Settings::change(&path, &was, &new, &[]).unwrap();
+    assert_eq!(now, new, "the file says what was asked for");
+    assert_eq!(Settings::load(&path).unwrap().0, new);
+    std::fs::read_to_string(&path).unwrap()
+}
+
+/// A change touches the settings that changed and nothing else: comments, order, spacing,
+/// unknown keys and a value written another way that means the same stay.
+#[test]
+fn a_change_leaves_the_rest_of_the_file() {
+    let text = "# mine\n[results]   # rows\nrow_page =  500 # enough\ncolour = 1\nmemory_budget_mb = 256\n\n[font]\nui_size = 13.0\nmono = 'JetBrains Mono'\n";
+    assert_eq!(changed(text, |_| {}), text);
+    let got = changed(text, |s| {
+        s.row_page = 2000;
+        s.grid_size = 10.1;
+    });
+    let want = "# mine\n[results]   # rows\nrow_page =  2000 # enough\ncolour = 1\nmemory_budget_mb = 256\n\n[font]\nui_size = 13.0\nmono = 'JetBrains Mono'\ngrid_size = 10.1\n";
+    assert_eq!(got, want);
+    // Back at the default, a setting the file names keeps its line; a font that is given up goes.
+    let got = changed(text, |s| {
+        s.ui_size = 9.75;
+        s.mono_font = None;
+    });
+    assert_eq!(got, "# mine\n[results]   # rows\nrow_page =  500 # enough\ncolour = 1\nmemory_budget_mb = 256\n\n[font]\nui_size = 9.75\n");
+}
+
+/// Every setting is written where the reader looks for it: a file made from nothing with each
+/// at another value than its default reads back as those, without a problem, and holds each once.
+#[test]
+fn every_setting_is_written() {
+    let all = Settings {
+        ui_font: Some("Inter".into()),
+        mono_font: Some("JetBrains Mono".into()),
+        ui_size: 10.5,
+        editor_size: 13.0,
+        grid_size: 9.1,
+        row_page: 5000,
+        memory_budget_mb: 512,
+        cell_viewer_mb: 64,
+        keepalive_secs: 0,
+        paused_timeout_minutes: 30,
+        crash_dumps: true,
+        azure_cli: Some("~/.local/bin/az".into()),
+        azure_view: false,
+    };
+    let dir = Folder::new();
+    // The folder does not exist yet either.
+    let path = dir.0.join("kvero").join("settings.toml");
+    let (now, problems) = Settings::change(&path, &Settings::default(), &all, &[]).unwrap();
+    assert_eq!((&now, problems.len()), (&all, 0));
+    let want = "[font]\nui = \"Inter\"\nmono = \"JetBrains Mono\"\nui_size = 10.5\neditor_size = 13\ngrid_size = 9.1\n\n\
+                [results]\nrow_page = 5000\nmemory_budget_mb = 512\ncell_viewer_mb = 64\npaused_timeout_minutes = 30\n\n\
+                [ssh]\nkeepalive_seconds = 0\n\n[azure]\ncli = \"~/.local/bin/az\"\nview = false\n\n[debug]\ncrash_dumps = true\n";
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+    // Nothing changed: no file is made.
+    let none = dir.0.join("none.toml");
+    Settings::change(&none, &all, &all, &[]).unwrap();
+    assert!(!none.exists());
+}
+
+/// A section the file does not have goes to its end, under the comments that end it, whatever
+/// shape the others have.
+#[test]
+fn a_new_section_goes_to_the_end() {
+    let rows = |s: &mut Settings| s.row_page = 50;
+    assert_eq!(changed("# only a comment\n", rows), "# only a comment\n\n[results]\nrow_page = 50\n");
+    assert_eq!(changed("[font]\nui_size = 12\n# grid_size = 14", rows), "[font]\nui_size = 12\n# grid_size = 14\n\n[results]\nrow_page = 50\n");
+    // An inline table takes the setting where it is; how toml_edit spaces it there is its own.
+    let inline = changed("results = { cell_viewer_mb = 8 }\n", rows);
+    assert!(inline.starts_with("results = { cell_viewer_mb = 8") && inline.lines().count() == 1, "{inline}");
+    assert_eq!(changed("results.cell_viewer_mb = 8\n", rows), "results.cell_viewer_mb = 8\nresults.row_page = 50\n");
+}
+
+/// What changed in the file since the form read it stays, unless the form changed it too; a
+/// wrong value gives way to the one in use.
+#[test]
+fn a_change_goes_onto_what_the_file_says_now() {
+    let dir = Folder::new();
+    let path = dir.0.join("settings.toml");
+    std::fs::write(&path, "[results]\nrow_page = 500\nmemory_budget_mb = 8\n").unwrap();
+    let (was, wrong) = Settings::load(&path).unwrap();
+    assert_eq!(wrong.len(), 1);
+    let new = Settings { row_page: 700, ..was.clone() };
+    std::fs::write(&path, "[results]\nrow_page = 600\nmemory_budget_mb = 8\ncell_viewer_mb = 4\n").unwrap();
+    let (now, problems) = Settings::change(&path, &was, &new, &wrong).unwrap();
+    assert_eq!((now.row_page, now.memory_budget_mb, now.cell_viewer_mb, problems.len()), (700, 256, 4, 0));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[results]\nrow_page = 700\nmemory_budget_mb = 256\ncell_viewer_mb = 4\n");
+}
+
+/// Values nobody changed stay as they are written, comments and all: rounded ones, blank ones,
+/// and wrong ones, unless the form showed what is wrong with them, which `wrong` says.
+#[test]
+fn a_value_nobody_changed_stays_as_written() {
+    let text = "[font]\nui = 7 # my font\n\n[results]\nrow_page = 5\ncell_viewer_mb = 2.5 # rounded\n\n[azure]\ncli = \"\" # fill in later\nview = \"no\"\n";
+    let got = changed(text, |s| s.grid_size = 11.0);
+    assert_eq!(got, text.replace("# my font\n", "# my font\ngrid_size = 11\n"));
+
+    let dir = Folder::new();
+    let path = dir.0.join("settings.toml");
+    std::fs::write(&path, text).unwrap();
+    let (was, wrong) = Settings::load(&path).unwrap();
+    assert_eq!(wrong.len(), 3, "{wrong:?}");
+    let (now, problems) = Settings::change(&path, &was, &was, &wrong).unwrap();
+    assert_eq!((now, problems.len()), (was, 0));
+    let want = "[font]\n\n[results]\nrow_page = 1000\ncell_viewer_mb = 2.5 # rounded\n\n[azure]\ncli = \"\" # fill in later\nview = true\n";
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+}
+
+/// A file from an editor on Windows keeps its line ends and its byte order mark, and is not
+/// written at all when nothing changed.
+#[test]
+fn line_ends_and_the_byte_order_mark_stay() {
+    let text = "\u{feff}# mine\r\n[results]\r\nrow_page = 500 # enough\r\n";
+    assert_eq!(changed(text, |_| {}), text);
+    let got = changed(text, |s| {
+        s.row_page = 600;
+        s.crash_dumps = true;
+    });
+    assert_eq!(got, "\u{feff}# mine\r\n[results]\r\nrow_page = 600 # enough\r\n\r\n[debug]\r\ncrash_dumps = true\r\n");
+}
+
+/// A file that cannot be read as settings is not written over.
+#[test]
+fn a_broken_file_is_left_alone() {
+    let dir = Folder::new();
+    let path = dir.0.join("settings.toml");
+    let (was, new) = (Settings::default(), Settings { row_page: 50, ..Settings::default() });
+    for (text, why) in [("[results\nrow_page = 5\n", "line 1"), ("results = 1\n", "\"results\" is not a [results] section")] {
+        std::fs::write(&path, text).unwrap();
+        let e = Settings::change(&path, &was, &new, &[]).unwrap_err();
+        assert!(e.reason().contains(why), "{}", e.reason());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+}

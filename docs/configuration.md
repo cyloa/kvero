@@ -374,6 +374,19 @@ mcp_schemas = ["sales"]
 
 ## `settings.toml`
 
+Open the settings with `Ctrl+,` or the gear at the bottom of the activity bar. **Save** writes only
+the values you changed to this file and keeps everything else in it, including comments and unknown
+keys. Changes apply immediately, with these exceptions:
+
+- `row_page`, `memory_budget_mb` and `paused_timeout_minutes` apply from the next run, in open
+  tabs too.
+- `keepalive_seconds` and `crash_dumps` apply after a restart.
+
+An invalid value in the file is reported under its field, and saving replaces it with the value the
+field shows. If the file has a syntax error, Kvero reports it and does not open or overwrite the
+file until it is fixed.
+
+You can also edit the file by hand. Kvero reads it at startup and when you save the settings.
 Every option has a default; the file can be omitted. Out-of-range or invalid values fall back to
 their defaults, which the window says at the start.
 
@@ -399,7 +412,7 @@ crash_dumps = false             # set true to allow core dumps of the window and
 
 [azure]
 cli = "~/.local/bin/az"         # path to Azure CLI for entra-cli logins and the Azure view (defaults to `az` on PATH)
-view = true                     # the Azure view in the activity bar; false hides it
+view = true                     # the Azure view in the activity bar; false hides it, and the bar with it
 ```
 
 `cli` names a program that Kvero runs on this computer, so it needs your approval: Kvero shows the
@@ -412,6 +425,9 @@ have opened a connection that needs `az` in the window and approved it.
 To share profiles between machines, put only `connections.toml` in the synced folder (it can be a
 symbolic link there), not the whole config folder: `settings.toml` is for this machine, and anyone
 who can change it can name a program in it.
+
+The environment variables `KVERO_FONT` and `KVERO_MONO_FONT` override `ui` and `mono`, which is
+useful for trying out a font.
 
 `[azure]` here and the `[azure.<cloud>]` tables of `connections.toml` are not the same: this one
 holds how Kvero runs on this machine, those hold the Azure view's settings, which a synced

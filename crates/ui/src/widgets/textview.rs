@@ -130,8 +130,9 @@ pub struct TextView {
     /// How many lines each block takes: as wrapped, once it has been, else an estimate; 0 for
     /// a block not counted yet.
     rows: Vec<u32>,
-    /// The text width and size (its bits) the lines and estimates are for.
-    wrapped_for: Option<(i32, u32)>,
+    /// The text width and the fonts and sizes ([`crate::text::Text::generation`]) the lines and
+    /// estimates are for.
+    wrapped_for: Option<(i32, u64)>,
     /// The lines on screen at the last draw, for the pointer.
     drawn: Vec<Line>,
     /// The text's left edge and the height of a line, as of the last draw.
@@ -465,7 +466,7 @@ impl TextView {
         let text_w = self.text_width(ui, r);
         let text_x = r.x + ui.px(left);
         self.text_x = text_x;
-        let key = (text_w, ui.text.px_of(face).to_bits());
+        let key = (text_w, ui.text.generation());
         if self.wrapped_for != Some(key) {
             self.wrapped.clear();
             self.rows.clear();
@@ -625,6 +626,29 @@ mod tests {
 
     fn look() -> TextLook {
         TextLook { face: Face::Sans, margins: [10.0, 8.0, 10.0, 8.0], gap: 6.0, line_h: 0.0 }
+    }
+
+    /// Text wrapped in one font wraps again in another of the same size, as a view that was
+    /// never drawn in the first.
+    #[test]
+    fn another_font_wraps_again() {
+        let (Some(mut text), theme) = (Text::for_test(14.0), Theme::default()) else { return };
+        let src = Blocks(vec!["ill will still fill until ".repeat(20)]);
+        let (w, h) = (300, 200);
+        let mut buf = vec![0u32; (w * h) as usize];
+        let mut c = Canvas::new(&mut buf, w, h);
+        let mut lines = |text: &mut Text, v: &mut TextView| {
+            let mut ui = Ui { text, theme: &theme, scale: 1.0, now: Instant::now(), glide: false };
+            v.draw(&mut c, &mut ui, Rect::new(0, 0, w, h), &src);
+            v.wrapped(0).unwrap().to_vec()
+        };
+        let mut v = TextView::new(look());
+        let before = lines(&mut text, &mut v);
+        let fonts = kvero_platform::fonts::ui_fonts();
+        assert!(text.set_fonts(&kvero_platform::fonts::UiFonts { sans: fonts.mono.clone(), sans_bold: fonts.mono_bold.clone(), ..fonts }));
+        let after = lines(&mut text, &mut v);
+        assert_ne!(after, before, "the monospace face is wider");
+        assert_eq!(after, lines(&mut text, &mut TextView::new(look())));
     }
 
     /// The pointer selects across lines and blocks, Ctrl+C copies the selection (or all of it)

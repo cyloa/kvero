@@ -23,8 +23,9 @@ back. `Ctrl+B` does the same, and `Ctrl+Shift+B` and `Ctrl+Shift+M` show Connect
 with the keyboard in the sidebar. The session keeps which view is up, whether the sidebar is
 folded, which rows of the tree are open, and how the tree is grouped.
 
-Without Azure, set `view = false` under `[azure]` in `settings.toml`. That hides the Azure icon,
-and with Connections the only view the bar is not drawn at all.
+Without Azure, untick **Show the Azure view** in the settings (`Ctrl+,`), or set `view = false`
+under `[azure]` in `settings.toml`. This also hides the activity bar, as Connections is then the only
+view. `Ctrl+,` still opens the settings, and `Shift+F1` the key overview.
 
 ## Setting it up
 
@@ -35,10 +36,10 @@ once. If `connections.toml` is in a synced folder, the setup and every setting b
 your other machines, as profiles do.
 
 The view uses the `az` that Azure SQL's `entra-cli` logins use (`cli` under `[azure]` in
-`settings.toml`, or `az` on `PATH`). Sign in with `az login` in a terminal; **Copy `az login`** in
-the header's menu copies the command, as does the button the view shows while nobody is signed
-in. That menu opens with the three dots at the right of the **AZURE** header, or with a
-right-click on it.
+`settings.toml`, **Azure CLI** in the settings, or `az` on `PATH`). Sign in with `az login` in a
+terminal; **Copy `az login`** in the header's menu copies the command, as does the button the view
+shows while nobody is signed in. That menu opens with the three dots at the right of the **AZURE**
+header, or with a right-click on it.
 
 ## The tree
 
@@ -167,8 +168,8 @@ subscription out, and the profile signs in by the tenant.
 
 ## When something is missing
 
-- **`az` not found:** install the Azure CLI, or set `cli` under `[azure]` in `settings.toml`. Kvero
-  asks once before it runs the program named there.
+- **`az` not found:** install the Azure CLI, or set its path under **Azure CLI** in the settings
+  (`Ctrl+,`). Kvero asks once before it runs the program named there.
 - **Not signed in:** run `az login` in a terminal, then Refresh.
 - **A tenant or subscription with a warning:** its listing failed, and the tooltip has the
   message. Where the tenant asks you to sign in again (multi-factor authentication, Conditional

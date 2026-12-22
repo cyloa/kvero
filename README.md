@@ -66,6 +66,8 @@ Passwords are stored in the system keyring, not in `connections.toml`.
 | Key | Action |
 | --- | --- |
 | F1 | Every action and its key; type what you want to do, or a table's name |
+| Shift+F1 | Overview of all keyboard shortcuts |
+| Ctrl+, | Settings |
 | Ctrl+N | New connection |
 | Ctrl+P | Switch connection |
 | Ctrl+Enter / Ctrl+Shift+Enter | Run statement under cursor / run entire editor |

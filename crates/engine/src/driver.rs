@@ -30,7 +30,7 @@ use kvero_core::driver::{AbsoluteRange, CancelHandle, Column, DbError, Engine, F
 use kvero_core::result::Chunk;
 
 use crate::cancel::{Stall, Watching};
-use crate::session::{SessionInfo, TxState};
+use crate::session::{SessionInfo, SessionLimits, TxState};
 
 /// An open database session of one engine.
 ///
@@ -115,6 +115,12 @@ pub trait Driver {
     /// user's on such a session sets it first: a run, a pin, a full export. The other engines
     /// have none, and ignore it.
     fn set_timespan(&mut self, _timespan: Option<AbsoluteRange>) {}
+
+    /// The limits the session's next runs keep to, from the settings as they are now: a session
+    /// opened before they changed takes them in here. MySQL tells its server, Azure Monitor Logs
+    /// reads its answers by them; the other engines have nothing to keep to, and ignore them. A
+    /// job looks at its cancel after this, as a cancel may have ended the statement sent here.
+    async fn set_limits(&mut self, _limits: SessionLimits) {}
 
     /// Whether a batch's answer is read whole before its rows are handed over, and says only
     /// at its end, after every result set, whether it is complete ([`Tally::incomplete`]):

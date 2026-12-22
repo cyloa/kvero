@@ -4,7 +4,8 @@
 //! document that is kept: an edit changes the document and the profiles are read from it again,
 //! so saving writes back only what changed, and the user's comments, ordering and layout survive.
 //! A broken entry does not make the file unusable: it is reported as a [`Problem`] naming the
-//! profile and the field, skipped, and left in the file untouched. `settings.toml` is only read.
+//! profile and the field, skipped, and left in the file untouched. `settings.toml` is written by
+//! the settings form in the same way ([`Settings::change`]).
 //!
 //! - `model`: the profiles and scripts, the words their fields take ([`Keyword`]), the names of
 //!   the fields ([`ConnField`], [`SshField`], [`ScriptField`]), and which fields each engine
@@ -50,7 +51,8 @@ pub enum ConfigError {
         path: PathBuf,
         error: io::Error,
     },
-    /// TOML syntax; the message carries the line and column.
+    /// TOML syntax; the message carries the line and column. Or, for a write, a section of the
+    /// file that is something else, which the message names.
     Syntax {
         path: Option<PathBuf>,
         message: String,

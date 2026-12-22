@@ -313,6 +313,22 @@ impl Text {
         Some(t)
     }
 
+    /// Takes the faces in `fonts` in place of its own, at the sizes it has: runs shaped before
+    /// are invalid (see [`Text::generation`]). False, with nothing changed, when no font file of
+    /// `fonts` could be read.
+    pub fn set_fonts(&mut self, fonts: &UiFonts) -> bool {
+        let Some(mut new) = Text::with_fonts(fonts, self.sizes[0]) else { return false };
+        new.set_sizes(self.sizes);
+        new.generation = self.generation + 1;
+        *self = new;
+        true
+    }
+
+    /// The family `face` is drawn in, as its font file names it.
+    pub fn family(&self, face: Face) -> &str {
+        &self.families[face as usize]
+    }
+
     /// Sets the em size of the UI, the editor and the grid alike, in physical pixels. Runs
     /// shaped before are invalid after a change (see [`Text::generation`]).
     pub fn set_px(&mut self, px: f32) {

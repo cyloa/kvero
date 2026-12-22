@@ -43,8 +43,9 @@ impl AppState {
 
     /// Says what is wrong in the files just read, but for one that was read with the
     /// problems it had before. The first goes into the notice, which a tab's Messages goes on from: there
-    /// each has a line, after the notice this one takes the place of.
-    pub fn tell_problems(&mut self, files: Vec<FileProblems>, now: Instant) {
+    /// each has a line, after the notice this one takes the place of. Whether there was anything
+    /// to say.
+    pub fn tell_problems(&mut self, files: Vec<FileProblems>, now: Instant) -> bool {
         let mut lines = Vec::new();
         for f in files {
             let known = self.problems.files.iter().position(|k| k.file == f.file);
@@ -59,7 +60,7 @@ impl AppState {
                 None => self.problems.files.push(f),
             }
         }
-        let Some((_, first)) = lines.first() else { return };
+        let Some((_, first)) = lines.first() else { return false };
         let notice = match lines.len() - 1 {
             0 => first.clone(),
             more => format!("{first} ({more} more in Messages)"),
@@ -78,5 +79,6 @@ impl AppState {
             Some(t) => t.notes(lines),
             None => self.problems.waiting.extend(lines),
         }
+        true
     }
 }

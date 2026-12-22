@@ -164,8 +164,13 @@ pub struct TextField {
     widest: f32,
     runs: RunCache,
     drag: Option<Drag>,
-    /// The caret was put somewhere by the caller: the next draw scrolls it into view.
+    /// The caret was put somewhere by the caller, or moved out of a view it was in by another
+    /// font: the next draw scrolls it into view.
     reveal_pending: bool,
+    /// What the offsets were laid out with: `Text::generation`, and the width of a space.
+    laid_with: Option<(u64, f32)>,
+    /// The last draw showed the caret's place, or was gliding there.
+    caret_shown: bool,
     ground: Ground,
 }
 
@@ -211,6 +216,8 @@ impl TextField {
             ground: Ground::Boxed(None),
             drag: None,
             reveal_pending: false,
+            laid_with: None,
+            caret_shown: false,
         }
     }
 

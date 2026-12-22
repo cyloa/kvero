@@ -32,7 +32,7 @@ use crate::local::{Local, is_local, local_connection};
 use crate::prompt::{HubPrompter, PromptHub};
 use crate::script::ScriptEvent;
 use crate::secret_queue::SecretQueue;
-use crate::session::{self, ConnectCtx, ConnectFor, DriverSession};
+use crate::session::{self, ConnectCtx, ConnectFor, DriverSession, SessionLimits};
 
 /// How long the engine waits at its end for the secrets' changes still to be made.
 const SECRET_WRITES_AT_EXIT: Duration = Duration::from_secs(5);
@@ -172,6 +172,12 @@ impl Core {
         self.ctx_for(ConnectFor::Tab, None)
     }
 
+    /// What a session has to know of the settings as they are now.
+    pub(super) fn session_limits(&self) -> SessionLimits {
+        let settings = self.settings.borrow();
+        SessionLimits { paused_timeout: self.paused_timeout.or(settings.paused_timeout()), memory_budget: settings.memory_budget_bytes() }
+    }
+
     /// `client`: the MCP client whose request opens the connection, if one does. Every question
     /// of the connect says so then: the connection's own, the SSH hosts' and the Azure CLI's.
     fn ctx_for(&self, purpose: ConnectFor, client: Option<&str>) -> ConnectCtx {
@@ -190,8 +196,7 @@ impl Core {
             secrets: self.secrets.clone(),
             prompts,
             purpose,
-            paused_timeout: self.paused_timeout.or(self.settings.borrow().paused_timeout()),
-            memory_budget: self.settings.borrow().memory_budget_bytes(),
+            limits: self.session_limits(),
             entra: crate::entra::Entra {
                 tokens: self.entra.clone(),
                 cli: crate::entra::AzCli::new(self.settings.borrow().azure_cli.as_deref(), self.azure_cli_dir.clone(), trust),

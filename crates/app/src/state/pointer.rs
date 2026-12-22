@@ -33,6 +33,8 @@ pub(super) enum StatusCmd {
     Watch,
     /// The open transaction, or the failed one: Commit and Roll back.
     Transaction,
+    /// The last of the grid's keys: every key there is.
+    Keys,
 }
 
 impl StatusCmd {
@@ -44,6 +46,7 @@ impl StatusCmd {
             StatusCmd::TimeRange => "Choose the time range (Ctrl+Shift+D)",
             StatusCmd::Watch => "What there is to do with the watch",
             StatusCmd::Transaction => "Commit or roll back",
+            StatusCmd::Keys => "Keyboard shortcuts (Shift+F1)",
         }
     }
 }
@@ -69,7 +72,7 @@ pub(super) enum Capture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Region {
     Status,
-    /// The activity bar left of the sidebar: a click on a view's button.
+    /// The activity bar left of the sidebar: a click on one of its buttons.
     Activity,
     /// The switch over an MCP tab's editor: whether the edited SQL goes back.
     McpSwitch,
@@ -239,7 +242,7 @@ impl AppState {
                 // once it rests on one.
                 // So do the tabs, with their whole name and what they are doing, and a table or
                 // column of the schema tree, with what it holds.
-                // So does the activity bar's button, with its view's name and key.
+                // So does the activity bar's button, with its name and key.
                 let schema_tip = self.schema_tip(px, py).is_some();
                 redraw |= self.activity.pointer_move(px, py);
                 // A row of the sidebar may, once it is drawn under the pointer; so may the "+"
@@ -316,6 +319,7 @@ impl AppState {
                     Reply::Action(StatusAction::Clicked(StatusCmd::McpCard)) => self.open_mcp_card(host, now),
                     Reply::Action(StatusAction::Clicked(StatusCmd::Watch)) => self.watch_menu(),
                     Reply::Action(StatusAction::Clicked(StatusCmd::Transaction)) => self.transaction_menu(),
+                    Reply::Action(StatusAction::Clicked(StatusCmd::Keys)) => self.open_key_sheet(host),
                     Reply::Action(StatusAction::Clicked(StatusCmd::TimeRange)) => self.range_list(super::range::ListFrom::Status, now),
                     _ => {}
                 }
@@ -324,9 +328,9 @@ impl AppState {
             // A click, never a drag: the bar takes no capture.
             Region::Activity => {
                 if button == MouseButton::Left
-                    && let Some(v) = self.activity.hit(x, y)
+                    && let Some(b) = self.activity.hit(x, y)
                 {
-                    self.activity_click(host, v, now);
+                    self.activity_click(host, b, now);
                 }
                 true
             }

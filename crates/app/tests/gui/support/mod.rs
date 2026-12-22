@@ -975,6 +975,12 @@ pub fn connections_path(dir: &Path) -> PathBuf {
     dir.join("config").join("connections.toml")
 }
 
+/// The settings file in the rig's folder, which is not there until a test or the settings form
+/// writes it.
+pub fn settings_path(dir: &Path) -> PathBuf {
+    dir.join("config").join("settings.toml")
+}
+
 /// `text` with `$DIR` as the rig's folder, written as it goes into a TOML string: a Windows
 /// path's backslashes doubled, so `C:\users\…` is not read as escapes.
 fn with_dir(text: &str, dir: &Path) -> String {
@@ -999,6 +1005,7 @@ fn options(dir: &Path, settings: Settings, theme: Theme, problems: Vec<FileProbl
         recent: Some(dir.join("state").join("recent")),
         ssh_config: None,
         settings,
+        settings_file: settings_path(dir),
         secrets,
         theme,
         problems,

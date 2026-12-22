@@ -216,6 +216,7 @@ impl AppState {
         let changed = t.apply(ev, now);
         let (started, ended) = match ev {
             TabEvent::Run { event: RunEvent::Started, .. } => {
+                t.set_memory_budget_mb(self.settings.memory_budget_mb);
                 self.clear_loading_note(tab);
                 (true, false)
             }
@@ -557,7 +558,7 @@ impl AppState {
             Some(ResultAt::Live(i)) => t.results()[i].set.rows(),
             _ => 0,
         };
-        let budget = self.settings.memory_budget_bytes() / (1024 * 1024);
+        let budget = t.memory_budget_mb();
         // Loading the rest is what was asked for, takes nothing away and stops with Esc: Enter
         // does it.
         let dialog = confirmation_of(

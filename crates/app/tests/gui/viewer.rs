@@ -49,6 +49,14 @@ fn values_show_whole_up_to_the_setting() {
     r.viewer_ready();
     let s = r.viewer().shown().expect("a cell shows");
     assert_eq!((s.cut.as_deref(), s.text.len()), (Some("Showing the first 2.0 MB of 3.0 MB"), 2 * 1024 * 1024));
+
+    // More of it once the settings say so, without going to another cell and back.
+    r.chord(",", M::CONTROL);
+    r.modal_mut::<kvero::settings_form::SettingsForm>().set("Cell viewer limit (MB)", "4");
+    r.key(NamedKey::Enter, M::CONTROL);
+    r.viewer_ready();
+    let s = r.viewer().shown().expect("the cell still shows");
+    assert_eq!((s.cut.as_deref(), s.text.len()), (None, 3 * 1024 * 1024));
 }
 
 /// A value over a megabyte is made ready on the viewer's thread: until the window wakes to take

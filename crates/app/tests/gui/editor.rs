@@ -25,6 +25,26 @@ fn tabs_and_fonts() {
     assert_eq!(r.text().px(), px);
 }
 
+/// The font keys keep the caret in view, at the end of a long line far down the text too: a step
+/// to the left of there scrolls nothing.
+#[test]
+fn font_keys_keep_the_caret_in_view() {
+    let Some(mut r) = Rig::builder().connections(&sqlite_conn("a", "First", "a.sqlite", "")).start() else { return };
+    let text = format!("{}{}", "SELECT 1;\n".repeat(200), "SELECT 'a long line' ".repeat(100));
+    r.active_editor_mut().set_text(&text);
+    r.key(NamedKey::End, M::CONTROL);
+    for key in ["-", "-", "-", "-", "=", "0"] {
+        r.chord(key, M::CONTROL);
+        r.draw();
+        let shown = r.active_editor_mut().field().scroll();
+        assert!(shown.0 > 0 && shown.1 > 0, "{key}: {shown:?}");
+        r.key(NamedKey::ArrowLeft, NONE);
+        r.draw();
+        assert_eq!(r.active_editor_mut().field().scroll(), shown, "Ctrl+{key}");
+        r.key(NamedKey::End, NONE);
+    }
+}
+
 /// The editor, the grid and the UI each at their own configured size.
 #[test]
 fn sizes_from_the_settings() {
@@ -304,9 +324,9 @@ fn the_grids_keys_in_the_status_bar() {
     assert!(seen.is_sorted_by(|a, b| a >= b) && seen[4] < 2, "{seen:?}");
 }
 
-/// The empty editor's keys end with the one that leads to all the others.
+/// The empty editor's keys end with the two that lead to all the others.
 #[test]
-fn the_empty_editor_ends_with_f1() {
+fn the_empty_editor_ends_with_the_keys_to_all() {
     // Where the last text of the empty editor is drawn, F1's line is: a window with room for
     // one line less does not draw it.
     let Some(mut r) = Rig::builder().connections(&sqlite("a", "Orders")).scripted() else { return };
@@ -325,5 +345,5 @@ fn the_empty_editor_ends_with_f1() {
         }
         n
     };
-    assert_eq!(lines(&r), 8, "seven keys and F1");
+    assert_eq!(lines(&r), 9, "seven keys, Shift+F1 and F1");
 }

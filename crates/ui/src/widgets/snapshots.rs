@@ -82,6 +82,7 @@ fn widget_snapshots() {
     menu_scene();
     sidebar_text_scene();
     palette_scene();
+    key_sheet_scene();
     form_scene();
     dialog_scene();
     statusbar_scene();
@@ -373,6 +374,31 @@ fn palette_scene() {
         let mut ui = s.ui();
         p.draw(c, &mut ui, win);
     });
+}
+
+fn key_sheet_scene() {
+    use super::key_sheet::{KeySheet, SheetGroup, SheetRow};
+    let row = |text: &str, keys: &[&str]| SheetRow { text: text.into(), keys: keys.iter().map(|k| k.to_string()).collect(), also: String::new() };
+    let groups = || {
+        let of = |title: &str, rows| SheetGroup { title: title.into(), rows };
+        vec![
+            of("Run", vec![row("Run the statement under the cursor, or the selection", &["Ctrl+Enter"]), row("Cancel the query", &["Esc"])]),
+            of("Editor", vec![row("Find in the editor", &["Ctrl+F"]), row("Redo", &["Ctrl+Shift+Z", "Ctrl+Y"]), row("Undo", &["Ctrl+Z"])]),
+            of("Tabs", vec![row("New tab", &["Ctrl+T"]), row("Next tab", &["Ctrl+Tab"])]),
+        ]
+    };
+    for (name, typed) in [("key_sheet", ""), ("key_sheet_typed", "the")] {
+        snap(name, 760, 320, |s, c| {
+            clear(s, c);
+            let mut k = KeySheet::new("Keys", groups(), "Find a key…");
+            Overlay::set_focused(&mut k, &mut s.host, true);
+            for ch in typed.chars() {
+                s.send(|ui, host| k.handle(ui, host, &Input::typed(&ch.to_string())));
+            }
+            let win = Rect::new(0, 0, c.width(), c.height());
+            k.draw(c, &mut s.ui(), win);
+        });
+    }
 }
 
 /// Draws a form on its own into `r`: its fields, its buttons under them at the right, and an

@@ -767,3 +767,68 @@ fn a_long_bidi_line_shapes_only_what_changed() {
         assert_eq!(r.field.cursor(), Pos::new(1, at), "{unit}");
     }
 }
+
+/// At another font size the view stays on the text it showed: a caret in it is in it still, also
+/// at the far end of a long line and far down, and one the user scrolled away from is left where
+/// it is, with the same line at the top.
+#[test]
+fn another_font_size_keeps_the_view() {
+    let Some(mut r) = Rig::focused(Mode::MultiLine) else { return };
+    let long = "SELECT 1, ".repeat(400);
+    let lines: Vec<String> = (0..400).map(|i| if i == 300 { long.clone() } else { format!("line {i}") }).collect();
+    r.field.set_text(&lines.join("\n"));
+    let caret_in_view = |r: &mut Rig, what: &str| {
+        let (c, area) = (r.field.caret_rect(&mut r.text), r.field.area());
+        assert!(c.x >= area.x && c.right() <= area.right() && c.y >= area.y && c.bottom() <= area.bottom(), "{what}: {c:?} in {area:?}");
+    };
+    for at in [Pos::new(300, long.len()), Pos::new(300, long.len() / 2), Pos::new(300, 3), Pos::new(399, 2)] {
+        r.field.set_cursor(at);
+        r.draw();
+        for px in [13.0, 9.0, 24.0, 40.0, 14.0] {
+            r.text.set_px(px);
+            r.draw();
+            caret_in_view(&mut r, &format!("{at:?} at {px} px"));
+            // The line has text beside the caret, not only the room past its end.
+            assert!(r.field.scroll().0 <= r.field.x_of(&mut r.text, at) as i64);
+        }
+    }
+    // Scrolled away from the caret: to line 100, and along the long line.
+    r.field.set_cursor(Pos::new(0, 0));
+    r.draw();
+    r.field.scroll_to_line(100);
+    r.draw();
+    for px in [9.0, 24.0, 14.0] {
+        r.text.set_px(px);
+        r.draw();
+        assert_eq!(r.field.scroll().1 / r.field.line_height() as i64, 100, "at {px} px");
+    }
+    let y = 300 * r.field.line_height() as i64;
+    let x = r.field.x_of(&mut r.text, Pos::new(300, 2000)) as i64;
+    r.field.scroll_to(x, y);
+    r.draw();
+    for px in [9.0, 24.0, 14.0] {
+        r.text.set_px(px);
+        r.draw();
+        let (sx, sy) = r.field.scroll();
+        let byte = r.field.x_of(&mut r.text, Pos::new(300, 2000)) as i64;
+        assert_eq!(sy / r.field.line_height() as i64, 300, "at {px} px");
+        assert!((sx - byte).abs() < 40, "at {px} px: the view starts at {sx}, byte 2000 is at {byte}");
+    }
+}
+
+/// A single-line field too keeps its caret in view, whether or not it has the focus.
+#[test]
+fn another_font_size_keeps_a_single_lines_caret() {
+    for focused in [true, false] {
+        let Some(mut r) = Rig::new(Mode::SingleLine) else { return };
+        r.field.set_focused(&mut r.host, focused);
+        r.field.set_text(&"one long value ".repeat(40));
+        r.draw();
+        for px in [10.0, 20.0, 12.0] {
+            r.text.set_px(px);
+            r.draw();
+            let (c, area) = (r.field.caret_rect(&mut r.text), r.field.area());
+            assert!(c.x > area.x + area.w / 2 && c.right() <= area.right(), "focused {focused}, {px} px: {c:?} in {area:?}");
+        }
+    }
+}

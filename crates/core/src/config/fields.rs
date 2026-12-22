@@ -1,7 +1,7 @@
 //! Reading and writing the fields of one table of `connections.toml`: typed values, with
 //! problems that name the profile and the field, and writes that leave every value that did not
-//! change as the user wrote it. `settings.toml` is read through the same reader, one section at a
-//! time.
+//! change as the user wrote it. `settings.toml` is read and written the same way, one section at
+//! a time.
 
 use std::marker::PhantomData;
 use std::ops::RangeInclusive;
@@ -288,6 +288,30 @@ impl Put for u32 {
     }
     fn written_as(&self, old: &Value) -> bool {
         old.as_integer() == Some(i64::from(*self))
+    }
+}
+
+impl Put for u64 {
+    fn value(&self) -> Value {
+        Value::from(i64::try_from(*self).unwrap_or(i64::MAX))
+    }
+    fn written_as(&self, old: &Value) -> bool {
+        old.as_integer().is_some_and(|n| u64::try_from(n) == Ok(*self))
+    }
+}
+
+/// A font size: a whole one is written without a fraction, any other with the digits it was
+/// typed with (`10.1`, not the closest `f64` to the `f32`).
+impl Put for f32 {
+    fn value(&self) -> Value {
+        match self.to_string().parse::<f64>() {
+            Ok(v) if v.fract() == 0.0 => Value::from(v as i64),
+            Ok(v) => Value::from(v),
+            Err(_) => Value::from(f64::from(*self)),
+        }
+    }
+    fn written_as(&self, old: &Value) -> bool {
+        old.as_float().or_else(|| old.as_integer().map(|n| n as f64)).is_some_and(|v| v as f32 == *self)
     }
 }
 

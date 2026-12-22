@@ -304,8 +304,9 @@ fn found_by_what_it_does() {
         ("switch connection", "Switch the connection…"),
         ("new connection", "New connection…"),
         ("add connection", "New connection…"),
-        ("settings", "Settings"),
-        ("preferences", "Settings"),
+        ("settings", "Settings…"),
+        ("preferences", "Settings…"),
+        ("ctrl+,", "Settings…"),
         ("dark", "Colors, dark or light"),
         ("theme", "Colors, dark or light"),
         ("bigger font", "Larger text"),
@@ -313,7 +314,8 @@ fn found_by_what_it_does() {
         ("ctrl+k", "Switch the connection…"),
         ("ctrl+y", "Redo"),
         ("f5", "Refresh the schema"),
-        ("shortcuts", "Every action and its key: this list"),
+        ("shortcuts", "Keyboard shortcuts"),
+        ("keybindings", "Keyboard shortcuts"),
         ("shift+f4", "Choose the kind of chart…"),
     ] {
         r.type_text(typed);

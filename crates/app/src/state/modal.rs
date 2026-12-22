@@ -11,6 +11,7 @@ use kvero_engine::{Answer, Command, PinRequest, PromptKind, TabId};
 use kvero_ui::widgets::dialog::{Block, Body};
 use kvero_ui::widgets::form::{Form, FormAction};
 use kvero_ui::widgets::form_dialog::FormDialog;
+use kvero_ui::widgets::key_sheet::{KeySheet, SheetAction};
 use kvero_ui::widgets::palette::{Palette, PaletteAction};
 use kvero_ui::widgets::tabs::{NameAction, NameEdit};
 use kvero_ui::widgets::{ButtonKind, Host, Input, Overlay, Reply, Ui};
@@ -25,6 +26,7 @@ use crate::panel::ModalReply;
 use crate::pins::PinForm;
 use crate::prompts::PromptDialog;
 use crate::results::ResultKey;
+use crate::settings_form::{SettingsButton, SettingsForm};
 use crate::tab::{ResultAt, RunText};
 use crate::time_range::RangeForm;
 use crate::upload::{Decided, PickOption, UploadButton, UploadForm, UploadPick};
@@ -230,6 +232,10 @@ pub enum Modal {
     LogsList(Box<super::query_store::LogsList>),
     /// Every action with its key, found by typing (F1).
     Commands(Box<super::commands::CommandList>),
+    /// Every key at a glance (Shift+F1).
+    Keys(Box<KeySheet>),
+    /// The settings (Ctrl+,).
+    Settings(Box<SettingsForm>),
     /// The Azure Monitor Logs targets the account can read, over the connection form that
     /// opened it ("Find…").
     FindTarget(Box<TargetFinder>),
@@ -260,6 +266,8 @@ impl Modal {
             Modal::StoreList(l) => l.palette.as_mut(),
             Modal::LogsList(l) => l.palette.as_mut(),
             Modal::Commands(l) => l.palette.as_mut(),
+            Modal::Keys(s) => s.as_mut(),
+            Modal::Settings(f) => f.as_mut(),
             Modal::FindTarget(f) => f.palette.as_mut(),
         }
     }
@@ -269,7 +277,7 @@ impl Modal {
         self.overlay().set_focused(host, on);
     }
 
-    /// Whether it glides: only the palettes do.
+    /// Whether it glides: the palettes and the sheet of the keys do.
     pub fn animating(&self) -> bool {
         match self {
             Modal::Switcher { palette, .. } => palette.animating(),
@@ -279,6 +287,7 @@ impl Modal {
             Modal::StoreList(l) => l.palette.animating(),
             Modal::LogsList(l) => l.palette.animating(),
             Modal::Commands(l) => l.palette.animating(),
+            Modal::Keys(s) => s.animating(),
             Modal::FindTarget(f) => f.palette.animating(),
             _ => false,
         }
@@ -456,6 +465,9 @@ enum Then {
     LogsLine(usize),
     /// A line of the palette of actions.
     Command(usize),
+    /// The palette of actions and the sheet of the keys, one in the other's place.
+    SwapKeyLists,
+    Settings(SettingsButton),
     /// An Azure Monitor Logs target chosen from the list of "Find…", for the form under it.
     TargetChosen(Box<kvero_engine::AzureResource>),
 }
@@ -527,7 +539,14 @@ impl AppState {
                 Reply::Action(PaletteAction::Closed) => Then::Close,
                 r => Then::Redraw(r.redraw()),
             },
+            m if super::key_sheet::is_other_key(m, input) => Then::SwapKeyLists,
             // Its key again closes it.
+            Modal::Keys(_) if matches!(input, Input::Key(k) if super::key_sheet::is_the_key(k)) => Then::Close,
+            Modal::Keys(s) => match s.handle(&mut ui, host, input) {
+                Reply::Action(SheetAction::Closed) => Then::Close,
+                r => Then::Redraw(r.redraw()),
+            },
+            Modal::Settings(f) => f.handle(&mut ui, host, input).then(Then::Settings),
             Modal::Commands(_) if matches!(input, Input::Key(k) if super::commands::is_the_key(k)) => Then::Close,
             Modal::Commands(l) => match l.palette.handle(&mut ui, host, input) {
                 Reply::Action(PaletteAction::Chosen { index, .. }) => Then::Command(index),
@@ -631,6 +650,8 @@ impl AppState {
             Then::StoreLine(index) => self.store_line_chosen(host, index, now),
             Then::LogsLine(index) => self.logs_line_chosen(host, index, now),
             Then::Command(index) => self.command_chosen(host, index, now),
+            Then::SwapKeyLists => self.swap_key_lists(host),
+            Then::Settings(b) => self.settings_button(host, b, now),
             Then::TargetChosen(r) => {
                 self.pop_modal(host);
                 self.target_chosen(host, &r);
