@@ -4,13 +4,17 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use mysql_common::{
-    constants::MAX_PAYLOAD_LEN,
+    constants::{ColumnType, MAX_PAYLOAD_LEN},
     io::{ParseBuf, ReadMysqlExt},
     packets::{ComStmtSendLongData, LocalInfilePacket},
     value::Value,
 };
 
-use crate::{error::LocalInfileError, queryable::Protocol, Conn, Error, Statement};
+use crate::{
+    error::LocalInfileError,
+    queryable::{query_result::ResultSetMeta, Protocol},
+    Conn, DriverError, Error, Statement,
+};
 
 impl Conn {
     /// Helper, that sends all `Value::Bytes` in the given list of parameters as long data.
@@ -131,7 +135,13 @@ impl Conn {
     where
         P: Protocol,
     {
+        // Kvero: for a header no server sends, where there was a panic or an assertion.
+        let payload = packet.to_vec();
+        let unexpected = || Error::from(DriverError::UnexpectedPacket { payload });
         let column_count = packet.read_lenenc_int()?;
+        if column_count == 0 {
+            return Err(unexpected());
+        }
         // Reading 1st byte only if metadata skip is not possible, otherwise it can be a part of the first column definition.
         // Reading column metadata only if it is not skipped - if skip is not possible or if metadata is present.
         let meta = if !(P::metadata_skip_possible(self) && packet.first() == Some(&0x00)) {
@@ -143,8 +153,27 @@ impl Conn {
             P::result_set_meta(Arc::from(columns.into_boxed_slice()))
         } else {
             // Since metadata is skipped, stmt must be present.
-            P::result_set_meta(stmt.unwrap().columns())
+            let Some(stmt) = stmt else {
+                return Err(unexpected());
+            };
+            P::result_set_meta(stmt.columns())
         };
+        // Kvero: `mysql_common` panics on a value of these types in the binary protocol.
+        if let ResultSetMeta::Binary(columns) = &meta {
+            let unsupported = |t| {
+                matches!(
+                    t,
+                    ColumnType::MYSQL_TYPE_TIMESTAMP2
+                        | ColumnType::MYSQL_TYPE_DATETIME2
+                        | ColumnType::MYSQL_TYPE_TIME2
+                        | ColumnType::MYSQL_TYPE_TYPED_ARRAY
+                        | ColumnType::MYSQL_TYPE_UNKNOWN
+                )
+            };
+            if columns.iter().any(|c| unsupported(c.column_type())) {
+                return Err(unexpected());
+            }
+        }
         self.set_pending_result(Some(meta))?;
         Ok(())
     }

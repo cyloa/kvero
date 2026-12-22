@@ -26,6 +26,10 @@
 //! else the system's roots), and `mysql_async`'s built-in roots (the same Mozilla list) only
 //! where the system has none.
 //!
+//! `mysql_async` comes patched (`vendor/mysql_async`): what a server may answer to the login, to
+//! the reading of its settings and as a result's header gives an error where it panicked, since a
+//! panic ends the app (`broken_server.rs`).
+//!
 //! Values: every value comes as the server's text; integers become numbers, `bit(n)` its number,
 //! binary strings and blobs bytes, everything else (decimals, floats, dates, JSON) stays the
 //! server's exact text. Cancel is `KILL QUERY <id>` on a second connection along the same route.
@@ -42,6 +46,8 @@
 //! protocol's floats as the text protocol does, `schema.rs` answers the schema tree,
 //! `temporary.rs` keeps the names of the session's temporary tables.
 
+#[cfg(test)]
+mod broken_server;
 mod float;
 mod schema;
 mod temporary;
@@ -231,6 +237,12 @@ fn map_error(e: &mysql_async::Error, stage: Stage) -> DbError {
         }
         E::Driver(DriverError::NoClientSslFlagFromServer) => DbError::new(Stage::Tls, "the server does not support TLS"),
         E::Driver(DriverError::ConnectionClosed) => DbError::new(Stage::Disconnected, e.to_string()),
+        E::Driver(DriverError::UnknownAuthPlugin { name }) => {
+            DbError::new(stage, format!("the server asks this account to log in with the plugin {name}, which Kvero does not support"))
+        }
+        // Of the login without TLS, where the password goes encrypted with that key.
+        E::Driver(DriverError::InvalidPublicKey) => DbError::new(stage, "the public key the server sent for the password cannot be used"),
+        E::Driver(DriverError::PasswordTooLong) => DbError::new(stage, "the password is too long for the server's public key; over TLS it would not need one"),
         other => DbError::new(stage, other.to_string()),
     }
 }

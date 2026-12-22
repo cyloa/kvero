@@ -181,6 +181,13 @@ pub enum DriverError {
     #[error("Invalid parsec ext-salt packet received from server")]
     InvalidParsecSalt,
 
+    // Kvero: for the key check in conn/public_key.rs.
+    #[error("The server's public key for the password is not usable")]
+    InvalidPublicKey,
+
+    #[error("The password is too long for the server's public key")]
+    PasswordTooLong,
+
     #[error("Bulk execute error: {}", _0)]
     BulkExecute(BulkExecuteRequestError),
 }

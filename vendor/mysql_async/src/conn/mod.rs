@@ -54,6 +54,7 @@ use self::routines::Routine;
 #[cfg(feature = "binlog")]
 pub mod binlog_stream;
 pub mod pool;
+mod public_key;
 pub mod routines;
 pub mod stmt_cache;
 
@@ -531,6 +532,16 @@ impl Conn {
         };
 
         self.inner.capabilities = handshake.capabilities() & self.inner.opts.get_capabilities();
+        // Kvero: `mysql_common` finds other digits than ASCII's too, and then panics on them.
+        if String::from_utf8_lossy(handshake.server_version_ref())
+            .chars()
+            .any(|c| c.is_numeric() && !c.is_ascii())
+        {
+            return Err(DriverError::CantParseServerVersion {
+                version_string: handshake.server_version_str().into_owned(),
+            }
+            .into());
+        }
         self.inner.version = handshake
             .maria_db_server_version_parsed()
             .inspect(|_| self.inner.is_mariadb = true)
@@ -635,6 +646,20 @@ impl Conn {
         if !self.inner.auth_switched {
             self.inner.auth_switched = true;
             self.inner.nonce = auth_switch_request.plugin_data().to_vec();
+
+            // Kvero: without their features `mysql_common` panics when it is to answer for these.
+            let plugin = auth_switch_request.auth_plugin();
+            let built_in = match plugin {
+                AuthPlugin::Ed25519 => cfg!(feature = "client_ed25519"),
+                AuthPlugin::MariadbParsec { .. } => cfg!(feature = "client_parsec"),
+                _ => true,
+            };
+            if !built_in {
+                return Err(DriverError::UnknownAuthPlugin {
+                    name: String::from_utf8_lossy(plugin.as_bytes()).to_string(),
+                }
+                .into());
+            }
 
             if matches!(
                 auth_switch_request.auth_plugin(),
@@ -815,15 +840,24 @@ impl Conn {
                         if self.inner.server_key.is_none() {
                             self.write_bytes(&[0x02][..]).await?;
                             let packet = self.read_packet().await?;
-                            self.inner.server_key = Some(packet[1..].to_vec());
+                            // Kvero: `get`, as the packet may be empty.
+                            let key = packet.get(1..).unwrap_or_default();
+                            self.inner.server_key = Some(key.to_vec());
+                        }
+                        // Kvero: `crypto::encrypt` panics on a key it cannot use.
+                        let key = self.inner.server_key.as_deref().expect("unreachable");
+                        let key = public_key::usable(key, pass.len())?;
+                        // Kvero: a switch to this plugin may have come without a nonce.
+                        if self.inner.nonce.is_empty() {
+                            return Err(DriverError::UnexpectedPacket {
+                                payload: packet.to_vec(),
+                            }
+                            .into());
                         }
                         for (i, byte) in pass.as_mut().iter_mut().enumerate() {
                             *byte ^= self.inner.nonce[i % self.inner.nonce.len()];
                         }
-                        let encrypted_pass = crypto::encrypt(
-                            &pass,
-                            self.inner.server_key.as_deref().expect("unreachable"),
-                        );
+                        let encrypted_pass = crypto::encrypt(&pass, key);
                         self.write_bytes(&encrypted_pass).await?;
                     };
                     self.drop_packet().await?;
@@ -933,7 +967,8 @@ impl Conn {
 
     /// Returns future that reads packets from a server.
     pub(crate) async fn read_packets(&mut self, n: usize) -> Result<Vec<PooledBuf>> {
-        let mut packets = Vec::with_capacity(n);
+        // Kvero: `n` is what the server says, so no room is made for that many.
+        let mut packets = Vec::new();
         for _ in 0..n {
             packets.push(self.read_packet().await?);
         }
@@ -1129,25 +1164,24 @@ impl Conn {
             }
 
             fn apply(&self, conn: &mut Conn, value: Option<crate::Value>) {
+                // Kvero: `from_value` panics on a value that is not of the type.
+                fn read<T: crate::prelude::FromValue>(value: Option<crate::Value>) -> Option<T> {
+                    value.and_then(|v| crate::from_value_opt(v).ok())
+                }
                 match self {
                     Cfg::Socket => {
-                        conn.inner.socket = value.and_then(crate::from_value);
+                        conn.inner.socket = read(value);
                     }
                     Cfg::MaxAllowedPacket => {
                         if let Some(stream) = conn.inner.stream.as_mut() {
                             stream.set_max_allowed_packet(
-                                value
-                                    .and_then(crate::from_value)
-                                    .unwrap_or(DEFAULT_MAX_ALLOWED_PACKET),
+                                read(value).unwrap_or(DEFAULT_MAX_ALLOWED_PACKET),
                             );
                         }
                     }
                     Cfg::WaitTimeout => {
-                        conn.inner.wait_timeout = Duration::from_secs(
-                            value
-                                .and_then(crate::from_value)
-                                .unwrap_or(DEFAULT_WAIT_TIMEOUT) as u64,
-                        );
+                        conn.inner.wait_timeout =
+                            Duration::from_secs(read(value).unwrap_or(DEFAULT_WAIT_TIMEOUT) as u64);
                     }
                 }
             }
