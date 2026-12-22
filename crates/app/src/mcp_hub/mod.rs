@@ -44,10 +44,8 @@ pub const PROFILE_CHANGED: &str = "the connection's profile was changed while th
 /// it does not run, and a run on it does not tell what it found.
 pub fn open_for_runs(conn: Option<&Connection>) -> Result<&Connection, &'static str> {
     let conn = conn.ok_or(refusal::NOT_OPEN_TO_MCP)?;
-    match conn.mcp_level() {
+    match conn.mcp {
         McpAccess::Run => Ok(conn),
-        // Set to `run`, which its login does not allow.
-        McpAccess::Schema if conn.mcp == McpAccess::Run => Err(refusal::RIGHTS_ENTRA),
         McpAccess::Schema => Err(refusal::NEEDS_RUN),
         McpAccess::Off => Err(refusal::NOT_OPEN_TO_MCP),
     }

@@ -75,13 +75,13 @@ fn checked_why(label: &str, on: bool, why: &str, cmd: MenuCmd) -> Entry<MenuCmd>
 }
 
 /// What MCP level `level` lets a client do at `scope`. Listed SQL databases sign in with Entra ID,
-/// so `run` is open as `schema` on them ([`Connection::mcp_level`]).
+/// so every run on them asks ([`Connection::mcp_every_run_asks`]).
 ///
-/// [`Connection::mcp_level`]: kvero_core::config::Connection::mcp_level
+/// [`Connection::mcp_every_run_asks`]: kvero_core::config::Connection::mcp_every_run_asks
 fn az_mcp_says(level: McpAccess, scope: &AzScope) -> String {
     match (level, scope) {
-        (McpAccess::Run, AzScope::Server { .. } | AzScope::Database { .. }) => "as schema: SQL databases sign in with Entra ID".to_string(),
-        (McpAccess::Run, AzScope::View | AzScope::Tenant(_) | AzScope::Subscription(_)) => format!("{}; SQL databases as schema", mcp_says(level)),
+        (McpAccess::Run, AzScope::Server { .. } | AzScope::Database { .. }) => format!("{}, without grants", mcp_says(level)),
+        (McpAccess::Run, AzScope::View | AzScope::Tenant(_) | AzScope::Subscription(_)) => format!("{}; no grants on SQL databases", mcp_says(level)),
         _ => mcp_says(level).to_string(),
     }
 }

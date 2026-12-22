@@ -540,14 +540,8 @@ pub mod refusal {
     /// Nothing says that such a login can write, and nothing that it cannot: as long as it stays
     /// as it is, no check of it will tell.
     pub const RIGHTS_UNKNOWN: &str = "it cannot be established that the login of this SQL Server connection only reads (it does not \
-        see all of its own rights, or may have some through a Windows or Microsoft Entra group), so run and explain are refused for \
+        see all of its own rights, or may have some through a Windows group), so run and explain are refused for \
         it; a SQL login that can only read, and may see its rights, is needed";
-    /// The profile alone tells that the check of the login's rights cannot pass
-    /// ([`Connection::mcp_level`](crate::config::Connection::mcp_level)): refused before the user
-    /// is asked, and nothing connects.
-    pub const RIGHTS_ENTRA: &str = "this SQL Server connection signs in with Microsoft Entra ID, and what such a login may do \
-        through its groups cannot be established, so run and explain are refused for it; describe, check_sql and propose work, \
-        and run needs a SQL login that can only read";
     /// The server did not tell this time, which says nothing of the login.
     pub const RIGHTS_UNANSWERED: &str = "what the login of this SQL Server connection can do could not be established this time (the \
         server did not answer the check in full, or a database is changing its state); nothing ran, and the request can be sent \

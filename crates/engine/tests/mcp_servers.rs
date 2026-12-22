@@ -740,30 +740,33 @@ enum Says {
     /// It only reads.
     Reads,
     Writes,
+    /// All that is shown only reads, but it may have more through a group.
+    Grouped,
     /// Nothing shows that it can write, and nothing that it cannot.
     Unknown,
     /// It has a right that is not counted, so the answer is that it only reads: why that is so.
     Beyond(&'static str),
 }
 
-use Says::{Beyond, Reads, Unknown, Writes};
+use Says::{Beyond, Grouped, Reads, Unknown, Writes};
 
 impl Says {
     /// The first column of the batch's answer.
     fn answer(self) -> &'static str {
         match self {
             Reads | Beyond(_) => "0",
-            Writes => "1",
-            Unknown => "2",
+            Grouped => "1",
+            Unknown => "3",
+            Writes => "4",
         }
     }
 
-    /// The refusal of the client's run.
+    /// The refusal of the client's run, on a login that is not one with Entra ID.
     fn refusal(self) -> Option<&'static str> {
         match self {
             Reads | Beyond(_) => None,
             Writes => Some(refusal::RIGHTS),
-            Unknown => Some(refusal::RIGHTS_UNKNOWN),
+            Grouped | Unknown => Some(refusal::RIGHTS_UNKNOWN),
         }
     }
 }
@@ -1182,7 +1185,9 @@ fn unquoted(text: &str) -> String {
 }
 
 /// A login that may have rights through a group is never said to only read, whatever is found of
-/// its own; one that is found to write is still said to. The tokens are simulated: the server is
+/// its own. That this is all that is open is said only where it is: one that is found to write, or
+/// is kept from seeing something else, is still said to, and no Entra login of these runs then. The
+/// tokens are simulated: the server is
 /// told that a SQL login is a Windows one, with and without a group, as no Windows domain and no
 /// Entra tenant is at hand. What a real one of theirs holds is not shown here.
 #[test]
@@ -1217,7 +1222,7 @@ fn mssql_rights_by_a_simulated_group() {
         h.open(tab, name);
         for (who, sql, place, grouped) in &asked {
             let want = match says[*place] {
-                Reads | Beyond(_) if *grouped => Unknown,
+                Reads | Beyond(_) if *grouped => Grouped,
                 says => says,
             };
             let answer = mssql_answer(&mut h, tab, sql);
@@ -1268,7 +1273,7 @@ fn mssql_rights_in_closed_databases() {
             ][..],
         ),
         (
-            ["3", "NULL"],
+            ["2", "NULL"],
             &[
                 (921, "Wait and try again"),
                 (922, "Waiting until recovery is finished"),
@@ -1284,9 +1289,9 @@ fn mssql_rights_in_closed_databases() {
                 (701, "insufficient system memory"),
             ],
         ),
-        (["2", "NULL"], &[(229, "permission was denied")]),
-        (["3", "1205"], &[(1205, "deadlock victim")]),
-        (["3", "1222"], &[(1222, "Lock request time out")]),
+        (["3", "NULL"], &[(229, "permission was denied")]),
+        (["2", "1205"], &[(1205, "deadlock victim")]),
+        (["2", "1222"], &[(1222, "Lock request time out")]),
     ] {
         for (n, text) in errors {
             let says = rig.sqlcmd(&format!("SELECT text FROM sys.messages WHERE message_id = {n} AND language_id = 1033"));

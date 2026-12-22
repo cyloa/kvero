@@ -359,7 +359,8 @@ impl Driver for MssqlSession {
     /// What the login can do, for a session that runs an MCP client's SQL (PLAN-MCP section 7);
     /// the other servers' sessions for the client are read-only. `BEGIN TRAN … ROLLBACK TRAN`
     /// undoes ordinary writes but not all of them, so only a login that is shown to do no more
-    /// than read is let through. What shows it is [`rights`]'s.
+    /// than read is let through, and one with Entra ID where the user approved the run. What shows
+    /// it is [`rights`]'s.
     ///
     /// A check that was cancelled, lost its connection, or waited in vain for somebody else's
     /// lock is the error it ended with. After any other error, and without the answer expected,
@@ -402,7 +403,7 @@ impl Driver for MssqlSession {
                 Err(e)
             }
             Some(e) => Ok(Rights::Unknown { why: refusal::RIGHTS_UNANSWERED, note: e.message }),
-            None => answer.read(),
+            None => answer.read(self.auth),
         }
     }
 

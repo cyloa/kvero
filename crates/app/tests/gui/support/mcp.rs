@@ -10,7 +10,7 @@ use kvero::mcp_hub::GrantFor;
 use kvero::state::mcp::RequestCard;
 use kvero_core::assist::{Request, Response, wire};
 use kvero_core::config::Connection;
-use kvero_engine::{Command, TabId};
+use kvero_engine::{Command, HistorySource, TabId};
 use kvero_ui::window::{ModifiersState as M, NamedKey};
 use serde_json::Value;
 
@@ -128,6 +128,12 @@ impl Rig {
                 _ => None,
             })
             .collect()
+    }
+
+    /// How the user let each MCP run sent to `tab` go, in order.
+    pub fn sent_sources(&self, tab: TabId) -> Vec<HistorySource> {
+        let sent = self.rec.0.lock().unwrap();
+        sent.iter().filter_map(|c| if let Command::McpRun { tab: t, source, .. } = c { (*t == tab).then_some(*source) } else { None }).collect()
     }
 
     /// Keeps the desktop notifications from here on: the names of the connections, in order.

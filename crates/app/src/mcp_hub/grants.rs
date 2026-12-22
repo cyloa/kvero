@@ -42,9 +42,10 @@ pub const GRANT_RATE: usize = 60;
 pub const GRANT_MINUTES: u64 = 15;
 
 /// Whether a connection can have grants: one open to MCP runs, on dev or staging. A profile
-/// without `env` gets none, and every run on prod gets a card.
+/// without `env` gets none, and every run on prod gets a card, as does one on a login that is not
+/// shown to only read ([`Connection::mcp_every_run_asks`]).
 pub fn grants_allowed(conn: &Connection) -> bool {
-    conn.mcp_level() == McpAccess::Run && matches!(conn.env, Some(Env::Dev | Env::Staging))
+    conn.mcp == McpAccess::Run && !conn.mcp_every_run_asks() && matches!(conn.env, Some(Env::Dev | Env::Staging))
 }
 
 /// A connected bridge: one MCP client session.
@@ -146,8 +147,28 @@ impl Bridge {
 
 #[cfg(test)]
 mod tests {
+    use kvero_core::config::DbAuth;
+    use kvero_core::driver::Engine;
+
     use super::*;
     use crate::mcp_hub::tests::conn;
+
+    /// A SQL Server connection has no grants with an Entra login, on dev neither, and one that comes
+    /// to sign in with Entra ID loses its grant.
+    #[test]
+    fn an_entra_login_has_no_grants() {
+        let t0 = Instant::now();
+        let mut b = Bridge::default();
+        let mut c = Connection { engine: Engine::Mssql, auth: DbAuth::Sql, ..conn("dev", Some(Env::Dev)) };
+        assert!(b.grant(&c, &[], GrantFor::Session, t0));
+        assert!(b.covers(&c, &[], t0).is_some());
+        for auth in [DbAuth::EntraCli, DbAuth::EntraToken] {
+            c.auth = auth;
+            assert!(!grants_allowed(&c), "{auth:?}");
+            assert!(b.covers(&c, &[], t0).is_none(), "{auth:?}");
+            assert!(!b.grant(&c, &[], GrantFor::Session, t0), "{auth:?}");
+        }
+    }
 
     /// Grants exist on dev and staging only, end when they run out, and cover at most 60 runs a
     /// minute; a profile moved to prod loses its grant.

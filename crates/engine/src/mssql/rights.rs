@@ -3,9 +3,11 @@
 //!
 //! A statement of the client's reaches every database the login may open (`other_db.dbo.t`), so
 //! the batch asks the server and then each of those databases. Each is a place that says one of
-//! four things ([`READS`] and the ones after it). The login can write if any place says so; if
-//! none does, but one is not told everything or does not answer, nothing is established; and only
-//! where every place says that it reads does it only read.
+//! five things ([`READS`] and the ones after it), and what weighs most of all they say is said of
+//! the login. It can write if any place says so; if none does, but one is not told everything or
+//! does not answer, nothing is established; if every place answered in full, but the login may be
+//! in a group, that is what is said ([`GROUPED`]); and only where every place says that it reads
+//! does it only read.
 //!
 //! The batch names the permissions that only read ([`READING`], [`VIEWING`]) and takes every
 //! other for one that writes, so one that a later version adds counts as writing until it is
@@ -26,7 +28,9 @@
 //! What the login has through a Windows or a Microsoft Entra group is found where it is in effect
 //! on the whole server or database, or through a fixed role; a grant to the group on a single
 //! thing is not, as whether a member sees it is not documented. So a login that may be in such a
-//! group is never said to only read. A SQL login cannot be in one: it is made in SQL Server and
+//! group is never said to only read. For a Microsoft Entra login, which is never known to be in
+//! none, the user decides on each run ([`Rights::Grouped`]); a Windows login is refused. A SQL
+//! login cannot be in one: it is made in SQL Server and
 //! based on no Windows user, and `IS_MEMBER` answers nothing about Windows groups for it.
 //!
 //! Left out on purpose, and so not told of a login that is said to only read:
@@ -55,15 +59,19 @@ use kvero_core::value::Cell;
 
 use crate::driver::Rights;
 
+// What a place says of the login, each weighing more than those before it.
+
 /// The login only reads.
 const READS: i64 = 0;
-/// The login can write.
-const WRITES: i64 = 1;
+/// All that is shown only reads, but the login may have more through a group ([`GROUPS`]).
+const GROUPED: i64 = 1;
+/// The place did not answer this time, which says nothing of the login.
+const UNANSWERED: i64 = 2;
 /// The login is not told of everything it can do, and will not be until something is changed for
 /// it.
-const UNKNOWN: i64 = 2;
-/// The place did not answer this time, which says nothing of the login.
-const UNANSWERED: i64 = 3;
+const UNKNOWN: i64 = 3;
+/// The login can write.
+const WRITES: i64 = 4;
 
 /// The permissions that do no more than read and connect; [`VIEWING`] are the others that change
 /// nothing.
@@ -202,9 +210,9 @@ impl Sink for Answer {
 }
 
 impl Answer {
-    /// What the answer means: that the login only reads is said by nothing but the one number for
-    /// it. An error that ended the check is the run's.
-    pub(super) fn read(self) -> Result<Rights, DbError> {
+    /// What the answer means for a login by `auth`: that it only reads is said by nothing but the
+    /// one number for it. An error that ended the check is the run's.
+    pub(super) fn read(self, auth: DbAuth) -> Result<Rights, DbError> {
         let why = self.why.unwrap_or_else(|| "the server's answer was not the one expected".into());
         if let Some(n) = self.error {
             return Err(DbError::new(Stage::Query, why).with_number(n));
@@ -212,7 +220,8 @@ impl Answer {
         Ok(match self.says {
             Some(READS) => Rights::ReadOnly,
             Some(WRITES) => Rights::Writes,
-            Some(UNKNOWN) => Rights::Unknown { why: refusal::RIGHTS_UNKNOWN, note: why },
+            Some(GROUPED) if auth.is_entra() => Rights::Grouped { note: why },
+            Some(GROUPED | UNKNOWN) => Rights::Unknown { why: refusal::RIGHTS_UNKNOWN, note: why },
             _ => Rights::Unknown { why: refusal::RIGHTS_UNANSWERED, note: why },
         })
     }
@@ -264,8 +273,7 @@ fn place(name: &str, ask: &str, shut: &str) -> String {
          END CATCH; \
          IF @error IN ({ends}) BEGIN SELECT {UNANSWERED}, @error, @said; RETURN; END; \
          SET @here = ISNULL(@here, {UNANSWERED}); \
-         IF @here = {WRITES} OR @here <> {READS} AND @answer = {READS} OR @here = {UNKNOWN} AND @answer = {UNANSWERED} \
-         SELECT @answer = @here, @why = {name} + N': ' + ISNULL(@said, N'no answer');"
+         IF @here > @answer SELECT @answer = @here, @why = {name} + N': ' + ISNULL(@said, N'no answer');"
     )
 }
 
@@ -277,6 +285,9 @@ struct Questions {
     read: Vec<String>,
     /// Hold where the login is not told of everything, each with the reason for the user.
     kept: Vec<(String, &'static str)>,
+    /// Holds where the login may have more rights through a group, which it is not told of either.
+    /// Asked last: only where nothing else is kept from it is this all that is open.
+    grouped: Option<String>,
 }
 
 impl Questions {
@@ -290,6 +301,9 @@ impl Questions {
         }
         let reasons: String = self.kept.iter().map(|(condition, reason)| format!(" WHEN {condition} THEN {}", literal(reason))).collect();
         sql.push_str(&format!(" IF @here = {READS} SET @said = CASE{reasons} END; IF @said IS NOT NULL SET @here = {UNKNOWN};"));
+        if let Some(grouped) = &self.grouped {
+            sql.push_str(&format!(" IF @here = {READS} AND {grouped} SELECT @here = {GROUPED}, @said = {};", literal(GROUPS)));
+        }
         sql
     }
 }
@@ -345,18 +359,18 @@ fn on_server(reach: Reach, auth: DbAuth) -> Questions {
             "the login is denied a look at definitions there",
         ));
     }
-    match (auth, reach) {
-        (DbAuth::Sql, _) => {}
+    let grouped = match (auth, reach) {
+        (DbAuth::Sql, _) => None,
         // The token names every login and group whose grants are in effect. Windows groups are
         // told by their type; whatever else a token holds is not understood here.
         (DbAuth::Windows, Reach::Server) => {
-            kept.push(("EXISTS (SELECT 1 FROM sys.login_token t WHERE t.type NOT IN ('SQL LOGIN', 'WINDOWS LOGIN', 'SERVER ROLE'))".into(), GROUPS))
+            Some("EXISTS (SELECT 1 FROM sys.login_token t WHERE t.type NOT IN ('SQL LOGIN', 'WINDOWS LOGIN', 'SERVER ROLE'))".into())
         }
         // How the groups of an Entra ID account show is not documented; on a Managed Instance a
         // Windows login is one too, and `sys.login_token` is not documented there.
-        _ => kept.push(("1 = 1".into(), GROUPS)),
-    }
-    Questions { told, read, kept }
+        _ => Some("1 = 1".into()),
+    };
+    Questions { told, read, kept, grouped }
 }
 
 /// Asks about the current database.
@@ -415,13 +429,13 @@ fn in_database(reach: Reach) -> Questions {
             ),
             "the login is denied a look at definitions there",
         ),
-        // A group may be a user of the database without having a login.
-        ("EXISTS (SELECT 1 FROM sys.user_token t WHERE t.type NOT IN ('SQL USER', 'WINDOWS LOGIN', 'ROLE', 'DATABASE ROLE', 'SERVER ROLE'))".into(), GROUPS),
     ];
     if reach == Reach::Database {
         kept.push(("DB_NAME() = 'master'".into(), "Azure does not tell in master which server roles a login has; connect to the database to read"));
     }
-    Questions { told, read, kept }
+    // A group may be a user of the database without having a login.
+    let grouped = "EXISTS (SELECT 1 FROM sys.user_token t WHERE t.type NOT IN ('SQL USER', 'WINDOWS LOGIN', 'ROLE', 'DATABASE ROLE', 'SERVER ROLE'))";
+    Questions { told, read, kept, grouped: Some(grouped.into()) }
 }
 
 /// The catalog views of what else in a database has an owner of its own.
@@ -507,7 +521,7 @@ mod tests {
             for auth in LOGINS {
                 let sql = plain(edition, auth);
                 let never = !(auth == DbAuth::Sql || auth == DbAuth::Windows && !matches!(edition, Some(5 | 8 | 12)));
-                assert_eq!(sql.contains("WHEN 1 = 1 THEN"), never, "{edition:?}, {auth:?}: {sql}");
+                assert_eq!(sql.contains("AND 1 = 1 SELECT @here"), never, "{edition:?}, {auth:?}: {sql}");
             }
         }
     }
@@ -537,19 +551,26 @@ mod tests {
     /// nobody expects. A lock that was in the way is the run's own error, with its number.
     #[test]
     fn nothing_but_its_own_answer_lets_a_login_through() {
-        let read = |says, error| Answer { says, error, why: Some("the server: because".into()) }.read();
-        assert_eq!(read(Some(READS), None).unwrap(), Rights::ReadOnly);
-        assert_eq!(read(Some(WRITES), None).unwrap(), Rights::Writes);
-        for (says, told) in [
-            (Some(UNKNOWN), refusal::RIGHTS_UNKNOWN),
-            (Some(UNANSWERED), refusal::RIGHTS_UNANSWERED),
-            (Some(4), refusal::RIGHTS_UNANSWERED),
-            (Some(-1), refusal::RIGHTS_UNANSWERED),
-            (None, refusal::RIGHTS_UNANSWERED),
-        ] {
-            assert_eq!(read(says, None).unwrap(), Rights::Unknown { why: told, note: "the server: because".into() }, "{says:?}");
+        let read_by = |auth, says, error| Answer { says, error, why: Some("the server: because".into()) }.read(auth);
+        let note = || "the server: because".to_string();
+        for auth in LOGINS {
+            assert_eq!(read_by(auth, Some(READS), None).unwrap(), Rights::ReadOnly);
+            assert_eq!(read_by(auth, Some(WRITES), None).unwrap(), Rights::Writes);
+            for (says, told) in [
+                (Some(UNKNOWN), refusal::RIGHTS_UNKNOWN),
+                (Some(UNANSWERED), refusal::RIGHTS_UNANSWERED),
+                (Some(5), refusal::RIGHTS_UNANSWERED),
+                (Some(-1), refusal::RIGHTS_UNANSWERED),
+                (None, refusal::RIGHTS_UNANSWERED),
+            ] {
+                assert_eq!(read_by(auth, says, None).unwrap(), Rights::Unknown { why: told, note: note() }, "{auth:?}: {says:?}");
+            }
+            // The user may let an Entra login run all the same, and no other.
+            let grouped = if auth.is_entra() { Rights::Grouped { note: note() } } else { Rights::Unknown { why: refusal::RIGHTS_UNKNOWN, note: note() } };
+            assert_eq!(read_by(auth, Some(GROUPED), None).unwrap(), grouped, "{auth:?}");
         }
-        assert!(matches!(Answer::default().read(), Ok(Rights::Unknown { why: refusal::RIGHTS_UNANSWERED, .. })));
+        let read = |says, error| read_by(DbAuth::EntraCli, says, error);
+        assert!(matches!(Answer::default().read(DbAuth::Sql), Ok(Rights::Unknown { why: refusal::RIGHTS_UNANSWERED, .. })));
         for n in ENDS {
             let e = read(Some(UNANSWERED), Some(n)).unwrap_err();
             assert!(ends(&e) && e.code == Some(ErrorCode::Number(n)), "{e:?}");
