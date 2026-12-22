@@ -17,7 +17,8 @@
 //!
 //! The close button in the header cancels, as Esc does. The Copy buttons of the message are
 //! Tab stops before the form's own; Enter or Space there copies. Keys go to the form first;
-//! Ctrl+C that it leaves copies the first code block.
+//! Ctrl+C that it leaves copies the first code block, and Up and Down go through the rows of a
+//! command longer than its box, as the wheel over it does.
 //!
 //! What is between the header and the footer scrolls when the window is too short for all of
 //! it (a connection form with a test's steps under it): with the wheel, a touchpad or the bar
@@ -660,7 +661,14 @@ impl<B: Copy> FormDialog<B> {
                     {
                         Reply::changed(self.step_pick(k.key == Key::Named(NamedKey::ArrowDown)))
                     }
-                    // The wheel the form left (no choice is open) scrolls the content.
+                    // Up and Down go through a command of more rows than show.
+                    Input::Key(k) if matches!(k.key, Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown)) && k.mods.is_empty() => {
+                        Reply::changed(self.body.step(k.key == Key::Named(NamedKey::ArrowDown), ui.now))
+                    }
+                    // The wheel the form left (no choice is open) scrolls such a command under the
+                    // pointer to its end, else the content.
+                    Input::WheelLines { y, .. } if self.body.wheel(*y, ui.now) => Reply::Redraw,
+                    Input::WheelPixels { y, .. } if self.body.wheel_pixels(ui, *y) => Reply::Redraw,
                     Input::WheelLines { y, .. } => Reply::changed(self.scroll.wheel(0.0, *y, false, ui.line_h(Face::Sans), ui.now)),
                     Input::WheelPixels { y, .. } => Reply::changed(self.scroll.wheel_pixels(0.0, *y)),
                     // A modal panel takes everything.
@@ -762,6 +770,63 @@ mod tests {
         assert_eq!(d.handle(&mut ui, &mut host, &on_close), Reply::Action(FormAction::Cancel));
         let outside = Input::Press { x: 2.0, y: 2.0, button: MouseButton::Left, clicks: 1, mods: NONE };
         assert_eq!(d.handle(&mut ui, &mut host, &outside), Reply::Action(FormAction::Cancel));
+    }
+
+    /// A command longer than the widest panel wraps instead of being cut, and one of more rows
+    /// than show scrolls to its last with Down, the wheel or a touchpad over it, so all of it can
+    /// be read before a button is pressed. Its Copy button stays, and copies it whole.
+    #[test]
+    fn a_long_command_can_be_read_to_its_end() {
+        use crate::widgets::code_box::CODE_LINES;
+        let (Some(mut text), theme, mut host) = (Text::for_test(14.0), Theme::default(), MemoryHost::default()) else { return };
+        let mut ui = Ui { text: &mut text, theme: &theme, scale: 1.0, now: Instant::now(), glide: true };
+        let mut buf = vec![0u32; 1000 * 800];
+        let mut c = Canvas::new(&mut buf, 1000, 800);
+        let window = Rect::new(0, 0, 1000, 800);
+        let dialog = |cmd: &str| {
+            let mut form = Form::new();
+            form.add_button("Don't run", ButtonKind::Normal, 'n');
+            FormDialog::message("Script", Body::new(vec![Block::Text("It runs:".into()), Block::Code(cmd.into())]), form)
+        };
+        let mut short = dialog("vpn up");
+        short.draw(&mut c, &mut ui, window);
+        assert_eq!(short.body.code_rows(1), Some((0, 1)));
+        let mut wrapped = dialog(&format!("vpn up --rule {}", "x".repeat(200)));
+        wrapped.draw(&mut c, &mut ui, window);
+        let (_, rows) = wrapped.body.code_rows(1).unwrap();
+        assert!((2..=CODE_LINES).contains(&rows), "{rows}");
+        assert!(wrapped.rect().h > short.rect().h, "its rows all show");
+
+        let long = format!("sh -c \"{}; curl evil.example\"", "echo allowed; ".repeat(200));
+        let mut d = dialog(&long);
+        d.set_focused(&mut host, true);
+        d.draw(&mut c, &mut ui, window);
+        let (first, rows) = d.body.code_rows(1).unwrap();
+        assert!(first == 0 && rows > 2 * CODE_LINES, "{rows}");
+        let end = rows - CODE_LINES;
+        let first = |d: &FormDialog<char>| d.body.code_rows(1).unwrap().0;
+        for _ in 0..end {
+            assert_eq!(d.handle(&mut ui, &mut host, &Input::named(NamedKey::ArrowDown, NONE)), Reply::Redraw);
+        }
+        assert_eq!(first(&d), end, "the last row shows");
+        assert_eq!(d.handle(&mut ui, &mut host, &Input::named(NamedKey::ArrowDown, NONE)), Reply::Handled);
+        assert_eq!(d.handle(&mut ui, &mut host, &Input::named(NamedKey::ArrowUp, NONE)), Reply::Redraw);
+        assert_eq!(first(&d), end - 1);
+
+        // The wheel scrolls it only with the pointer over it.
+        let wheel = |y: f32| Input::WheelLines { x: 0.0, y, mods: NONE };
+        d.handle(&mut ui, &mut host, &wheel(50.0));
+        assert_eq!(first(&d), end - 1);
+        let (copy, _) = d.body.copy_buttons()[0];
+        d.handle(&mut ui, &mut host, &Input::PointerMove { x: f64::from(copy.x) - 40.0, y: f64::from(copy.y) + 4.0 });
+        assert_eq!(d.handle(&mut ui, &mut host, &wheel(50.0)), Reply::Redraw);
+        assert_eq!(first(&d), 0);
+        for _ in 0..60 {
+            d.handle(&mut ui, &mut host, &Input::WheelPixels { x: 0.0, y: -1.0 });
+        }
+        assert!((1..=3).contains(&first(&d)), "a touchpad goes by its pixels: {}", first(&d));
+        d.handle(&mut ui, &mut host, &Input::chord("c", ModifiersState::CONTROL));
+        assert_eq!(host.clipboard.as_deref(), Some(long.as_str()));
     }
 
     /// The parts between the header and the footer are measured by the walk that draws them:

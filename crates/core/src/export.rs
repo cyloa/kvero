@@ -89,11 +89,16 @@ pub struct TsvOptions {
     /// doubled, so no text reads as `\N`; text that is `NULL` does read as `NULL`, which TSV has
     /// no way to quote.
     pub null: String,
+    /// The rows go to a terminal, which would obey a control character in a value or a column's
+    /// name (move the cursor, change what was printed before): the ones without an escape of
+    /// their own are escaped too, as `\u{1b}`. Off by default: whoever reads the file, the pipe
+    /// or the clipboard gets every value as it is.
+    pub terminal: bool,
 }
 
 impl Default for TsvOptions {
     fn default() -> TsvOptions {
-        TsvOptions { header: true, null: "NULL".to_string() }
+        TsvOptions { header: true, null: "NULL".to_string(), terminal: false }
     }
 }
 
@@ -272,14 +277,16 @@ fn json_keys(columns: &[Column]) -> Vec<String> {
     keys
 }
 
-/// Backslash escapes for TSV files, so every row stays one line and the text is unambiguous.
-fn push_tsv_escaped(out: &mut String, s: &str) {
+/// Backslash escapes for TSV files, so every row stays one line and the text is unambiguous;
+/// for a `terminal` also of the other control characters ([`TsvOptions::terminal`]).
+fn push_tsv_escaped(out: &mut String, s: &str, terminal: bool) {
     for c in s.chars() {
         match c {
             '\\' => out.push_str("\\\\"),
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            c if terminal && c.is_control() => out.extend(c.escape_default()),
             c => out.push(c),
         }
     }
@@ -462,7 +469,7 @@ impl RowWriter {
                     out.push('\n');
                 }
                 if o.header {
-                    separated(out, "\t", names, push_tsv_escaped);
+                    separated(out, "\t", names, |out, n| push_tsv_escaped(out, n, o.terminal));
                     out.push('\n');
                 }
             }
@@ -499,7 +506,7 @@ impl RowWriter {
                     } else {
                         scratch.clear();
                         write_plain(cell, scratch);
-                        push_tsv_escaped(out, scratch);
+                        push_tsv_escaped(out, scratch, o.terminal);
                     }
                 });
                 out.push('\n');

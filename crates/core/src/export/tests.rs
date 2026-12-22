@@ -134,7 +134,7 @@ fn csv_writes_null_as_chosen() {
 fn tsv_writes_null_as_chosen() {
     let written = |null: &str| {
         let (cols, chunk) = nullish();
-        let mut s = ExportSink::new(Vec::new(), RowFormat::Tsv(TsvOptions { header: false, null: null.into() }));
+        let mut s = ExportSink::new(Vec::new(), RowFormat::Tsv(TsvOptions { header: false, null: null.into(), ..TsvOptions::default() }));
         s.columns(&cols);
         s.rows(chunk);
         String::from_utf8(s.finish().unwrap().0).unwrap()
@@ -245,6 +245,28 @@ fn tsv_sink_escapes() {
     assert_eq!(text, "id\tname\tprice\tid\n1\tplain\t12.50\t0xCAFE\n2\ta,\"quoted\"\\nline\\ttab\\\\\tNULL\tNULL\n3\tit's\t-3\t0x\n");
 }
 
+/// On a terminal no control character of a value or a column's name reaches it; the tabs and
+/// line breaks between cells and rows stay, and so does the text a reader sees. Anywhere else
+/// each value is written byte for byte.
+#[test]
+fn tsv_for_a_terminal_escapes_control_characters() {
+    let name = "n\u{1b}]0;title\u{7}";
+    let cols = [Column::new(name, "text", ColumnKind::Text)];
+    let text = "\u{1b}[2J\u{9b}31m\u{7f}\u{8} \\ Zürich\u{202e}\n";
+    let written = |terminal: bool| {
+        let mut b = ChunkBuilder::new(cols.len());
+        b.push_text(text);
+        b.end_row();
+        let mut s = ExportSink::new(Vec::new(), RowFormat::Tsv(TsvOptions { terminal, ..TsvOptions::default() }));
+        s.columns(&cols);
+        s.rows(b.take().unwrap());
+        String::from_utf8(s.finish().unwrap().0).unwrap()
+    };
+    assert_eq!(written(true), "n\\u{1b}]0;title\\u{7}\n\\u{1b}[2J\\u{9b}31m\\u{7f}\\u{8} \\\\ Zürich\u{202e}\\n\n");
+    assert_eq!(written(false), "n\u{1b}]0;title\u{7}\n\u{1b}[2J\u{9b}31m\u{7f}\u{8} \\\\ Zürich\u{202e}\\n\n");
+    assert!(!TsvOptions::default().terminal, "what the app copies and saves stays as it is");
+}
+
 #[test]
 fn sinks_report_write_errors() {
     #[derive(Debug)]
@@ -292,7 +314,7 @@ fn a_sink_writes_what_a_copy_of_every_row_gives() {
     let formats = [
         RowFormat::Csv(CsvOptions { bom: true, delimiter: ';', ..CsvOptions::default() }),
         RowFormat::JsonLines,
-        RowFormat::Tsv(TsvOptions { header: false, null: "\\N".into() }),
+        RowFormat::Tsv(TsvOptions { header: false, null: "\\N".into(), ..TsvOptions::default() }),
         RowFormat::SpreadsheetTsv { header: true },
         RowFormat::JsonArray,
         RowFormat::SqlList(sql::Dialect::Postgres),

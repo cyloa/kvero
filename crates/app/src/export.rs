@@ -526,7 +526,7 @@ impl ExportForm {
         let header = f.checked(self.header);
         match f.get(&self.format) {
             Format::JsonLines => RowFormat::JsonLines,
-            Format::Tsv => RowFormat::Tsv(TsvOptions { header, null: self.null_text().into() }),
+            Format::Tsv => RowFormat::Tsv(TsvOptions { header, null: self.null_text().into(), ..TsvOptions::default() }),
             Format::Csv => RowFormat::Csv(CsvOptions {
                 delimiter: f.get(&self.delimiter),
                 bom: f.checked(self.bom),
@@ -697,7 +697,7 @@ mod tests {
     fn choices_start_the_dialog_and_round_trip() {
         let choices = ExportChoices { format: Format::Tsv, delimiter: ';', header: false, bom: true, csv_null: "NULL", tsv_null: "\\N" };
         let mut f = ExportForm::new(of(1, true, FullResult::Offered), "out.tsv", &choices);
-        assert_eq!(f.export_format(), RowFormat::Tsv(TsvOptions { header: false, null: "\\N".into() }));
+        assert_eq!(f.export_format(), RowFormat::Tsv(TsvOptions { header: false, null: "\\N".into(), ..TsvOptions::default() }));
         assert_eq!(f.choices(), choices);
         f.set_format(Format::Csv);
         assert_eq!(f.export_format(), RowFormat::Csv(CsvOptions { delimiter: ';', bom: true, header: false, null: "NULL".into(), ..CsvOptions::default() }));

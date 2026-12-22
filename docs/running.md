@@ -18,6 +18,11 @@ cargo build --release -p kvero
 characters, and a blank line between result sets) and prints messages and errors to stderr (after a
 failed connect also what to check).
 
+Text from a server or a config file cannot send commands to the terminal. When stdout is a terminal,
+control characters in values and column names are escaped too (`\u{1b}` for Esc); piped or redirected
+output has them as they are. Questions, messages, and errors on stderr always show control
+characters, text direction overrides, and invisible characters this way.
+
 Exit codes:
 - `0`: query succeeded
 - `1`: connection or server error
@@ -29,6 +34,9 @@ Exit codes:
 Interactive prompts (passwords, SSH passphrases, pasted Entra ID tokens, unknown SSH host keys,
 legacy TLS confirmation, and unapproved pre-connect scripts) are asked on the terminal. Without a
 terminal, prompts are declined and the run fails. Press `Ctrl+C` to cancel a prompt.
+
+When an SSH server asks questions of its own (keyboard-interactive login), Kvero first says which
+server asks, and every line from it starts with `(user@host)`. A question without that is Kvero's.
 
 `kvero --exec` refuses to run inside Claude Code (when `CLAUDECODE` is set, exiting with `2`) so
 query results cannot leak into the model's context; AI assistants should use the MCP server instead
