@@ -19,6 +19,7 @@ use std::time::Instant;
 use kvero_core::assist::check::Purpose;
 use kvero_core::assist::shape::{self, DescribeScope, Described, LoadedTables, SchemaLimit};
 use kvero_core::assist::{KqlNames, Response, SafeError, refusal};
+use kvero_core::config::azure::fingerprint;
 use kvero_core::config::{Connection, McpAccess, SshProfile};
 use kvero_core::driver::{Column, DbError, Engine, Language};
 use kvero_core::kql;
@@ -32,7 +33,35 @@ use crate::tab::Activity;
 pub use grants::{Bridge, GRANT_MINUTES, GRANT_RATE, GrantFor, grants_allowed};
 pub use lane::{Approved, Cancelled, Editing, McpLane, Stop};
 pub use queue::{Pending, QUEUE_LIMIT, Queue};
-pub use run::{Active, Phase, RunSpec, Settled};
+pub use run::{Active, Limits, Phase, RunSpec, Settled};
+
+/// The refusal of a `check_sql` or `describe` whose connection was changed while the engine
+/// worked on it, so that what came no longer fits the profile.
+pub const PROFILE_CHANGED: &str = "the connection's profile was changed while this request was on its way; call it again";
+
+/// The connection whose profile is `conn` now, if it is open to MCP runs; else why a request on
+/// it does not run, and a run on it does not tell what it found.
+pub fn open_for_runs(conn: Option<&Connection>) -> Result<&Connection, &'static str> {
+    let conn = conn.ok_or(refusal::NOT_OPEN_TO_MCP)?;
+    match conn.mcp {
+        McpAccess::Run => Ok(conn),
+        McpAccess::Schema => Err(refusal::NEEDS_RUN),
+        McpAccess::Off => Err(refusal::NOT_OPEN_TO_MCP),
+    }
+}
+
+/// The profile that the answer to a `check_sql` or `describe` on connection `id` goes out by, as
+/// it is in `conns` now; else why there is none. The connection has to be open to MCP still, and
+/// to connect where it did when the request came (`target`, its [`fingerprint`] then, as grants
+/// go by it): the engine may have asked the server of before, and the profile's limits are now
+/// for another one.
+fn answers_by<'a>(conns: &'a Connections, id: &str, target: u64) -> Result<&'a Connection, &'static str> {
+    let conn = conns.find(id).filter(|c| c.mcp != McpAccess::Off).ok_or(refusal::NOT_OPEN_TO_MCP)?;
+    if fingerprint(conn, conns.file.ssh_profiles()) != target {
+        return Err(PROFILE_CHANGED);
+    }
+    Ok(conn)
+}
 
 /// A call of a bridge: what an answer goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,7 +88,9 @@ impl Ask {
     }
 }
 
-/// A `check_sql` or `describe` on its way through the engine.
+/// A `check_sql` or `describe` on its way through the engine. The answer goes by the profile as
+/// it is when it goes out: a job keeps no setting of the profile to answer by, only what tells
+/// that the profile changed (`target`, and the limit in a describe's `scope`).
 #[derive(Clone, Debug)]
 pub enum Job {
     /// `asked` is the SQL as the client sent it, whose statement starts at byte `start`: the
@@ -68,20 +99,21 @@ pub enum Job {
         call: CallRef,
         /// The connection's id: its schema cache tells a KQL answer's names.
         connection: String,
+        /// Where the connection went when the request came ([`fingerprint`]).
+        target: u64,
         dialect: Engine,
         asked: String,
         start: usize,
-        limit: SchemaLimit,
     },
     Describe {
         call: CallRef,
         connection: String,
+        /// As for a check.
+        target: u64,
         scope: DescribeScope,
     },
     /// The planner's estimate of a waiting run, for its card.
-    Estimate {
-        call: CallRef,
-    },
+    Estimate { call: CallRef },
 }
 
 /// A request on KQL that waits for the target's tables before it is checked further: the
@@ -157,9 +189,10 @@ pub struct Hub {
     /// once it came; both forget a request once it no longer waits ([`Hub::estimated`]).
     estimates: HashMap<CallRef, kvero_engine::Estimate>,
     estimating: HashSet<CallRef>,
-    /// Connections whose MCP runs the engine refused for good (a SQL Server login that can
-    /// write), with why: the profile form says so. It holds until a run there passes the check,
-    /// or the profile connects elsewhere or as another login (`AppState::config_changed`).
+    /// Connections whose last MCP run the engine refused for the login's rights (a SQL Server
+    /// login that can write), with why: the profile form says so. The engine asks anew before
+    /// each run, so it holds until a run there passes the check, or the profile connects
+    /// elsewhere or as another login (`AppState::config_changed`).
     refused: HashMap<String, &'static str>,
     /// KQL requests waiting for their tables to load, at most [`QUEUE_LIMIT`].
     parked: Vec<Parked>,
@@ -296,12 +329,13 @@ impl Hub {
         self.estimating.iter()
     }
 
-    /// Why the engine refuses MCP runs on connection `id` for good, if it does.
+    /// Why the engine refused the last MCP run on connection `id` for its login's rights, if it
+    /// did.
     pub fn refusal(&self, id: &str) -> Option<&'static str> {
         self.refused.get(id).copied()
     }
 
-    /// Whether the engine refuses MCP runs on any connection for good.
+    /// Whether the engine refused the last MCP run on any connection for its login's rights.
     pub fn any_refusal(&self) -> bool {
         !self.refused.is_empty()
     }
@@ -507,18 +541,23 @@ impl Hub {
         stops
     }
 
-    /// The engine prepared the statement of a `check_sql`: the client gets its columns, or its
-    /// error with the position in the text it sent. `schemas` holds the connections' schema
-    /// caches: the names of a KQL query's columns go only as [`KqlNames`] lets them, as a query
-    /// can name columns after values of the data (PLAN-APPINSIGHTS section 9).
-    pub fn checked(&mut self, job: u64, result: &Result<Vec<Column>, DbError>, schemas: &Schemas) {
-        let Some(Job::Check { call, connection, dialect, asked, start, limit }) = self.jobs.remove(&job) else { return };
+    /// The engine prepared the statement of a `check_sql`: the client gets its columns as its
+    /// profile in `conns` lets it, or its error with the position in the text it sent. `schemas`
+    /// holds the connections' schema caches: the names of a KQL query's columns go only as
+    /// [`KqlNames`] lets them, as a query can name columns after values of the data
+    /// (PLAN-APPINSIGHTS section 9); that goes by the text and the caches, by no setting.
+    pub fn checked(&mut self, job: u64, result: &Result<Vec<Column>, DbError>, conns: &Connections, schemas: &Schemas) {
+        let Some(Job::Check { call, connection, target, dialect, asked, start }) = self.jobs.remove(&job) else { return };
+        let conn = match answers_by(conns, &connection, target) {
+            Ok(c) => c,
+            Err(why) => return self.answer(call, &Response::Refused(why)),
+        };
         let r = match result {
             Ok(cols) if dialect.language() == Language::Kql => {
                 let names = KqlNames::of(&asked, &LoadedTables::new(schemas.cache(&connection)));
                 Response::Checked(shape::kql_columns(cols, &names))
             }
-            Ok(cols) => Response::Checked(shape::columns(cols, &limit)),
+            Ok(cols) => Response::Checked(shape::columns(cols, &SchemaLimit::of(conn))),
             Err(e) => {
                 // The statement was prepared alone: its position, in the client's text.
                 let mut e = e.clone();
@@ -530,14 +569,19 @@ impl Hub {
         self.answer(call, &r);
     }
 
-    /// A page of a `describe` came: the client gets it as its profile in `conns` lets it.
+    /// A page of a `describe` came: the client gets it as its profile in `conns` lets it. Once
+    /// the profile names other schemas than when the call came, the page does not fit it: the
+    /// engine counted the tables of the schemas of before, and does not name the ones hidden
+    /// since, which code from the catalog may hold. The client calls again then.
     pub fn described(&mut self, job: u64, result: &Result<Described, DbError>, conns: &Connections) {
-        let Some(Job::Describe { call, connection, scope }) = self.jobs.remove(&job) else { return };
-        let Some(conn) = conns.get(&connection).filter(|c| c.mcp != McpAccess::Off) else {
-            return self.answer(call, &Response::Refused(refusal::NOT_OPEN_TO_MCP));
+        let Some(Job::Describe { call, connection, target, scope }) = self.jobs.remove(&job) else { return };
+        let conn = match answers_by(conns, &connection, target) {
+            Ok(c) if SchemaLimit::of(c).same_schemas(&scope.limit) => c,
+            Ok(_) => return self.answer(call, &Response::Refused(PROFILE_CHANGED)),
+            Err(why) => return self.answer(call, &Response::Refused(why)),
         };
         let r = match result {
-            Ok(d) => Response::Description(shape::description(&conn, &scope, d)),
+            Ok(d) => Response::Description(shape::description(conn, &scope, d)),
             Err(e) => Response::Error(kvero_core::assist::errors::safe_error(conn.engine, e, "")),
         };
         self.answer(call, &r);
@@ -575,8 +619,8 @@ impl Hub {
     }
 
     /// An event of run `run` of tab `tab`: the run that answers a request reports to it, and
-    /// the client gets its answer when the run comes to one. `conns` holds the profile a plan
-    /// is told by, `schemas` the schema caches a KQL result's names are told by.
+    /// the client gets its answer when the run comes to one ([`Active::answer`]). `conns` holds
+    /// the profile it is told by, `schemas` the schema caches a KQL result's names are told by.
     pub fn run_event(&mut self, tab: TabId, run: RunId, ev: &RunEvent, now: Instant, conns: &Connections, schemas: &Schemas) {
         let Some(lane) = self.lanes.get_mut(&tab) else { return };
         let Some(a) = lane.active.as_mut().filter(|a| a.spec.run == run) else { return };
@@ -607,27 +651,18 @@ impl Hub {
             RunEvent::Rows { chunk, .. } => a.rows(chunk.rows()),
             RunEvent::Message(_) => a.message(),
             RunEvent::ResultState { state, .. } => {
-                if let Settled::Ran(shape) = a.result_state(*state, now) {
+                let settled = a.result_state(*state, now);
+                if let Some(r) = a.answer(settled, conns.find(&a.spec.connection)) {
                     a.set_answered();
                     let call = a.spec.call;
-                    self.answer(call, &Response::Ran(shape));
+                    self.answer(call, &r);
                 }
             }
             RunEvent::StatementDone { summary, .. } => a.statement_done(summary),
             RunEvent::Done { summary, .. } => {
                 let Some(mut a) = lane.active.take() else { return };
-                let conn = conns.get(&a.spec.connection);
-                let r = match a.run_done(summary) {
-                    Settled::Waiting => None,
-                    Settled::Cancelled => Some(Response::Cancelled),
-                    Settled::Ran(shape) => Some(Response::Ran(shape)),
-                    Settled::Plan(Ok(steps)) => match &conn {
-                        Some(c) => Some(Response::Plan(shape::plan(c, a.known_sql(), a.keeps_edit(), &steps))),
-                        None => Some(Response::Refused(refusal::NOT_OPEN_TO_MCP)),
-                    },
-                    Settled::Plan(Err(e)) | Settled::Failed(e) => Some(Response::Error(a.safe(&e))),
-                };
-                if let Some(r) = r {
+                let settled = a.run_done(summary);
+                if let Some(r) = a.answer(settled, conns.find(&a.spec.connection)) {
                     self.answer(a.spec.call, &r);
                 }
             }
@@ -640,10 +675,13 @@ mod tests {
     use std::cell::RefCell;
     use std::ops::Range;
     use std::rc::Rc;
+    use std::sync::Arc;
 
     use super::*;
+    use kvero_core::assist::wire;
     use kvero_core::config::Env;
-    use kvero_core::driver::{ColumnKind, Engine};
+    use kvero_core::driver::{ColumnKind, Engine, SqlPosition, Stage, Summary};
+    use kvero_core::result::{ChunkBuilder, ResultState};
 
     pub(super) fn conn(id: &str, env: Option<Env>) -> Connection {
         let mut c = Connection::new(Engine::Postgres);
@@ -686,8 +724,7 @@ mod tests {
             batches,
             send_back,
             source: HistorySource::McpApproved,
-            counts,
-            limit: SchemaLimit::default(),
+            limits: Limits { counts, schema: SchemaLimit::default() },
         }
     }
 
@@ -847,9 +884,6 @@ mod tests {
     /// the lane without answering again.
     #[test]
     fn stopped_unstarted_start_and_mcp_refused_answer_once() {
-        use kvero_core::driver::Summary;
-        use kvero_core::result::ResultState;
-
         let (mut hub, told) = hub();
         let conns = Connections::load(std::path::PathBuf::new(), None, None);
         let schemas = Schemas::default();
@@ -880,5 +914,361 @@ mod tests {
         hub.run_event(5, 12, &RunEvent::Done { summary: Summary::default(), recorded: false }, now, &conns, &schemas);
         assert!(told.take().is_empty(), "Done after McpRefused does not answer again");
         assert!(hub.lanes[&5].active.is_none() && !hub.call_in_use(call2) && hub.may_start(5, Activity::Idle));
+    }
+
+    /// `connections.toml` in a folder of its own with the profile "dev", which the user changes
+    /// while a request is on its way.
+    struct Profiles {
+        dir: tempfile::TempDir,
+        conns: Connections,
+    }
+
+    impl Profiles {
+        /// "dev" on PostgreSQL, open to MCP runs, with `keys` more in its profile.
+        fn new(keys: &str) -> Profiles {
+            Profiles::of(&format!("{DEV}{keys}"))
+        }
+
+        /// The file is `text`, and the user agreed to what it opens: it is the first one read.
+        fn of(text: &str) -> Profiles {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("connections.toml");
+            std::fs::write(&path, text).unwrap();
+            Profiles { dir, conns: Connections::load(path, None, None) }
+        }
+
+        /// The file is `text` from now on, and read again.
+        fn set(&mut self, text: &str) {
+            std::fs::write(self.dir.path().join("connections.toml"), text).unwrap();
+            self.conns.reload().unwrap();
+        }
+
+        fn dev(&self) -> Connection {
+            self.conns.get("dev").unwrap()
+        }
+
+        fn target(&self) -> u64 {
+            fingerprint(&self.dev(), self.conns.file.ssh_profiles())
+        }
+    }
+
+    const DEV: &str = "[[connection]]\nid = \"dev\"\nname = \"Dev\"\nengine = \"postgres\"\nhost = \"db\"\nmcp = \"run\"\n";
+
+    /// Columns `names`, each of a type in the schema `finance`.
+    fn money(names: &[&str]) -> Vec<Column> {
+        names.iter().map(|n| Column::new(*n, "finance.money", ColumnKind::Other)).collect()
+    }
+
+    fn not_a_column() -> DbError {
+        DbError::new(Stage::Query, "column \"nope\" does not exist").with_sqlstate("42703").with_position(SqlPosition::Offset(7)).at_prepare()
+    }
+
+    /// The one answer the client got, and the line it reads.
+    fn one_answer(told: &Told) -> (Response, String) {
+        let mut said = told.take();
+        assert_eq!(said.len(), 1, "{said:?}");
+        let (call, r) = said.pop().unwrap();
+        let line = wire::encode_response(call, &r);
+        (r, line)
+    }
+
+    /// What a `check_sql` of `asked` on "dev" is answered when the profile, opened with `keys`,
+    /// turns into `then` before `result` comes.
+    fn check_answer(keys: &str, then: &str, asked: &str, result: Result<Vec<Column>, DbError>) -> (Response, String) {
+        let (mut hub, told) = hub();
+        let mut p = Profiles::new(keys);
+        let call = CallRef { bridge: 1, call: 1 };
+        let job = Job::Check { call, connection: "dev".into(), target: p.target(), dialect: p.dev().engine, asked: asked.into(), start: 0 };
+        let job = hub.job(job);
+        p.set(then);
+        hub.checked(job, &result, &p.conns, &Schemas::default());
+        one_answer(&told)
+    }
+
+    const ASKED: &str = "SELECT nope, total FROM orders";
+
+    /// A `check_sql` on a connection removed while the engine prepared it is refused, whether
+    /// the statement prepared or failed.
+    #[test]
+    fn a_check_on_a_removed_connection_is_refused() {
+        for result in [Ok(money(&["total"])), Err(not_a_column())] {
+            assert_eq!(check_answer("", "", ASKED, result).0, Response::Refused(refusal::NOT_OPEN_TO_MCP));
+        }
+    }
+
+    /// So is one on a connection closed to MCP meanwhile, in KQL too; one closed to runs alone
+    /// is still open to checks.
+    #[test]
+    fn a_check_on_a_closed_connection_is_refused() {
+        for result in [Ok(money(&["total"])), Err(not_a_column())] {
+            let off = DEV.replace("\"run\"", "\"off\"");
+            assert_eq!(check_answer("", &off, ASKED, result).0, Response::Refused(refusal::NOT_OPEN_TO_MCP));
+        }
+        let schema = DEV.replace("\"run\"", "\"schema\"");
+        let (r, _) = check_answer("", &schema, ASKED, Ok(money(&["total"])));
+        assert_eq!(r, Response::Checked(shape::columns(&money(&["total"]), &SchemaLimit::default())));
+
+        let logs = DEV.replace("postgres\"\nhost = \"db", "azure-logs\"\nworkspace = \"aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa");
+        for (then, open) in [(logs.clone(), true), (logs.replace("\"run\"", "\"off\""), false)] {
+            let (mut hub, told) = hub();
+            let mut p = Profiles::of(&logs);
+            let call = CallRef { bridge: 1, call: 1 };
+            let asked = "T | project Name".to_string();
+            let job = hub.job(Job::Check { call, connection: "dev".into(), target: p.target(), dialect: Engine::AzureLogs, asked, start: 0 });
+            p.set(&then);
+            let columns = ["Name", "jane@acme.example"].map(|n| Column::new(n, "string", ColumnKind::Text));
+            hub.checked(job, &Ok(columns.to_vec()), &p.conns, &Schemas::default());
+            let (r, line) = one_answer(&told);
+            assert_eq!(matches!(r, Response::Checked(_)), open, "{line}");
+            assert!(!line.contains("jane"), "a name that may come from the data: {line}");
+            assert!(open || r == Response::Refused(refusal::NOT_OPEN_TO_MCP), "{line}");
+        }
+    }
+
+    /// The schemas are those the profile names when the answer goes out, not those it named when
+    /// the request came. A check waits for nobody's approval, so more of them show too.
+    #[test]
+    fn a_check_shows_the_schemas_of_the_profile_now() {
+        let limited = format!("{DEV}mcp_schemas = [\"public\"]\n");
+        let (_, line) = check_answer("", &limited, ASKED, Ok(money(&["total"])));
+        assert!(line.contains("\"money\"") && !line.contains("finance"), "{line}");
+        let (_, line) = check_answer("mcp_schemas = [\"public\"]\n", DEV, ASKED, Ok(money(&["total"])));
+        assert!(line.contains("\"finance.money\""), "{line}");
+        let (r, line) = check_answer("", &limited, ASKED, Err(not_a_column()));
+        assert!(matches!(&r, Response::Error(e) if e.message == "column does not exist" && e.position.is_some()), "{line}");
+        assert!(line.contains("\"nope\""), "the client's own name: {line}");
+    }
+
+    /// An unchanged profile answers a check as ever; a change of its name or environment, and a
+    /// change of another profile, are none that matter.
+    #[test]
+    fn a_check_on_an_unchanged_connection_is_answered() {
+        let other = DEV.replace("\"dev\"", "\"dev2\"").replace("\"Dev\"", "\"Two\"");
+        for then in [DEV.to_string(), format!("{}env = \"prod\"\n", DEV.replace("\"Dev\"", "\"Shop\"")), format!("{other}\n{DEV}")] {
+            let (_, line) = check_answer("", &then, ASKED, Ok(money(&["total"])));
+            assert!(line.contains("\"total\"") && line.contains("\"finance.money\""), "{line}");
+            let (r, _) = check_answer("", &then, ASKED, Err(not_a_column()));
+            assert!(matches!(r, Response::Error(_)), "{r:?}");
+        }
+    }
+
+    /// A profile pointed at another server or engine under a check: what came is of the server of
+    /// before, and the profile's limits are for the one now, so the client asks again.
+    #[test]
+    fn a_check_of_another_target_is_not_answered_by_this_ones_profile() {
+        for (was, then) in [("host = \"db\"", "host = \"other\""), ("engine = \"postgres\"", "engine = \"mssql\"")] {
+            for result in [Ok(money(&["total"])), Err(not_a_column())] {
+                let (r, _) = check_answer("mcp_schemas = [\"public\"]\n", &DEV.replace(was, then), ASKED, result);
+                assert_eq!(r, Response::Refused(PROFILE_CHANGED), "{then}");
+            }
+        }
+    }
+
+    /// A `describe` follows the profile too. The page the engine loaded is for the schemas the
+    /// profile named when the call came: its count of tables, and the hidden names that code
+    /// from the catalog is searched for. With other schemas the client calls again.
+    #[test]
+    fn a_describe_follows_the_profile() {
+        use kvero_core::assist::shape::DescribedTable;
+        use kvero_core::schema::{SchemaPath, TableDetails, TableExtra, TableInfo, TableKind};
+        let answer = |keys: &str, then: &str, failed: bool| {
+            let (mut hub, told) = hub();
+            let mut p = Profiles::new(keys);
+            let scope = DescribeScope::new(&p.dev(), Some("orders"), 0);
+            let job = hub.job(Job::Describe { call: CallRef { bridge: 1, call: 1 }, connection: "dev".into(), target: p.target(), scope });
+            p.set(then);
+            let extra = TableExtra { definition: Some("SELECT * FROM finance.ledger".into()), ..TableExtra::default() };
+            let orders = DescribedTable {
+                path: SchemaPath::new(None, Some("public")),
+                info: TableInfo::new("orders", TableKind::View),
+                columns: Some(Vec::new()),
+                details: Some(TableDetails { extra: Some(extra), ..TableDetails::default() }),
+            };
+            let page = Described { tables: vec![orders], total: 7, ..Described::default() };
+            hub.described(job, &if failed { Err(not_a_column()) } else { Ok(page) }, &p.conns);
+            one_answer(&told)
+        };
+        let details = "mcp_details = true\n";
+        let (_, line) = answer(details, &format!("{DEV}{details}"), false);
+        assert!(line.contains("orders") && line.contains("finance.ledger"), "unchanged: {line}");
+        let (_, line) = answer(details, DEV, false);
+        assert!(line.contains("orders") && !line.contains("finance"), "without the details: {line}");
+        for failed in [false, true] {
+            let limited = format!("{DEV}{details}mcp_schemas = [\"public\"]\n");
+            assert_eq!(answer(details, &limited, failed).0, Response::Refused(PROFILE_CHANGED), "the view names a schema hidden since");
+            assert_eq!(answer(details, &DEV.replace("host = \"db\"", "host = \"other\""), failed).0, Response::Refused(PROFILE_CHANGED));
+            assert_eq!(answer(details, &DEV.replace("\"run\"", "\"off\""), failed).0, Response::Refused(refusal::NOT_OPEN_TO_MCP));
+            assert_eq!(answer(details, "", failed).0, Response::Refused(refusal::NOT_OPEN_TO_MCP));
+        }
+    }
+
+    /// Where a run's answer goes out.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        /// At the pause of the last statement's result.
+        Paused,
+        /// At the run's end.
+        Done,
+        /// At the end of a run the user cancelled in its last statement.
+        Cancelled,
+    }
+
+    /// What a run of two statements on "dev" is answered at `end`, when the profile, opened with
+    /// `keys`, turns into `then` after the first statement ended and the second one's columns
+    /// came. The user edited the SQL and keeps the edit with `kept`. Nothing told the hub of
+    /// the change ([`Hub::follow_profiles`]).
+    fn run_answer(keys: &str, then: &str, end: End, kept: bool) -> (Response, String) {
+        let (mut hub, told) = hub();
+        let mut p = Profiles::new(keys);
+        let mut a = approved(1, 1, HistorySource::McpApproved);
+        a.sql = "select one from t; select two from t".into();
+        a.pending.sql = if kept { "select one from t".into() } else { a.sql.clone() };
+        a.send_back = !kept;
+        let run = Active::new(RunSpec::new(&a, 11, &p.dev(), vec![0..17, 19..36]));
+        hub.lane(5, "dev").sent(run, a);
+        let (now, schemas) = (Instant::now(), Schemas::default());
+        let mut send = |conns: &Connections, ev: RunEvent| hub.run_event(5, 11, &ev, now, conns, &schemas);
+        let rows = |n: i64| {
+            let mut b = ChunkBuilder::new(1);
+            (0..n).for_each(|v| {
+                b.push_i64(v);
+                b.end_row();
+            });
+            Arc::new(b.take().unwrap())
+        };
+        send(&p.conns, RunEvent::Started);
+        send(&p.conns, RunEvent::StatementStarted { index: 0, range: 0..17 });
+        send(&p.conns, RunEvent::Columns { set: 0, columns: money(&["one"]).into() });
+        send(&p.conns, RunEvent::Rows { set: 0, chunk: rows(3) });
+        send(&p.conns, RunEvent::ResultState { set: 0, state: ResultState::Truncated, note: None });
+        send(&p.conns, RunEvent::StatementDone { index: 0, summary: Summary::default() });
+        send(&p.conns, RunEvent::StatementStarted { index: 1, range: 19..36 });
+        send(&p.conns, RunEvent::Columns { set: 1, columns: money(&["two"]).into() });
+        p.set(then);
+        send(&p.conns, RunEvent::Rows { set: 1, chunk: rows(4) });
+        match end {
+            End::Paused => send(&p.conns, RunEvent::ResultState { set: 1, state: ResultState::Paused, note: None }),
+            End::Done | End::Cancelled => {
+                let summary = Summary { cancelled: end == End::Cancelled, ..Summary::default() };
+                send(&p.conns, RunEvent::StatementDone { index: 1, summary: summary.clone() });
+                send(&p.conns, RunEvent::Done { summary, recorded: true });
+            }
+        }
+        one_answer(&told)
+    }
+
+    const ENDS: [End; 3] = [End::Paused, End::Done, End::Cancelled];
+
+    /// The first column's name and type, the rows and the more-rows flag of each statement of a
+    /// run's answer, each with one result set.
+    fn sets(r: &Response) -> Vec<(&str, &str, Option<u64>, Option<bool>)> {
+        let Response::Ran(shape) = r else { panic!("{r:?}") };
+        let first = shape.statements.iter().map(|s| (&s.sets[0], &s.sets[0].columns[0]));
+        first.map(|(set, c)| (c.name.as_str(), c.type_name.as_str(), set.rows, set.more)).collect()
+    }
+
+    /// A run on an unchanged profile is answered with everything it lets the client see.
+    #[test]
+    fn a_run_on_an_unchanged_profile_shows_what_it_did() {
+        for end in ENDS {
+            let (r, line) = run_answer("", DEV, end, false);
+            assert_eq!(sets(&r), [("one", "finance.money", Some(3), Some(true)), ("two", "finance.money", Some(4), Some(end == End::Paused))], "{end:?}");
+            assert!(line.contains("finance.money") && line.contains("\"rows\":3") && line.contains("\"more_rows\":true"), "{line}");
+            let keys = "mcp_schemas = [\"finance\"]\nmcp_counts = false\n";
+            let (r, _) = run_answer(keys, &format!("{DEV}{keys}"), end, false);
+            assert_eq!(sets(&r), [("one", "finance.money", None, None), ("two", "finance.money", None, None)], "{end:?}");
+        }
+    }
+
+    /// Schemas hidden while a run is going are hidden in its whole answer: in the statement that
+    /// ended before the change as in the one after it, at the last one's pause as at the end.
+    #[test]
+    fn schemas_hidden_during_a_run_are_hidden_in_its_answer() {
+        for end in ENDS {
+            let (r, line) = run_answer("", &format!("{DEV}mcp_schemas = [\"public\"]\n"), end, false);
+            assert_eq!(sets(&r), [("one", "money", Some(3), Some(true)), ("two", "money", Some(4), Some(end == End::Paused))], "{end:?}");
+            assert!(!line.contains("finance") && line.contains("\"rows\":3"), "{line}");
+        }
+    }
+
+    /// So do counts turned off while it is going: neither the rows nor whether there are more.
+    #[test]
+    fn counts_turned_off_during_a_run_are_not_in_its_answer() {
+        for end in ENDS {
+            let (r, line) = run_answer("", &format!("{DEV}mcp_counts = false\n"), end, false);
+            assert_eq!(sets(&r), [("one", "finance.money", None, None), ("two", "finance.money", None, None)], "{end:?}");
+            assert!(!line.contains("\"rows\"") && !line.contains("more_rows"), "{line}");
+        }
+    }
+
+    /// Settings loosened while a run is going change nothing in its answer: it was approved as
+    /// the profile was.
+    #[test]
+    fn settings_loosened_during_a_run_show_nothing_more() {
+        for end in ENDS {
+            let (r, line) = run_answer("mcp_schemas = [\"public\"]\nmcp_counts = false\n", DEV, end, false);
+            assert_eq!(sets(&r), [("one", "money", None, None), ("two", "money", None, None)], "{end:?}");
+            assert!(!line.contains("finance") && !line.contains("\"rows\"") && !line.contains("more_rows"), "{line}");
+            // One schema for another: neither list has what the other hides.
+            let (r, _) = run_answer("mcp_schemas = [\"public\"]\n", &format!("{DEV}mcp_schemas = [\"finance\"]\n"), end, false);
+            assert_eq!(sets(&r).iter().map(|s| s.1).collect::<Vec<_>>(), ["money", "money"], "{end:?}");
+        }
+    }
+
+    /// The user's kept edit stays home whatever the profile does meanwhile: the names only it
+    /// writes are withheld, and the types follow the profile.
+    #[test]
+    fn a_kept_edit_stays_home_under_a_changed_profile() {
+        for end in ENDS {
+            let (r, line) = run_answer("", &format!("{DEV}mcp_schemas = []\n"), end, true);
+            assert_eq!(sets(&r).iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), [("one", "money"), ("(withheld)", "money")], "{end:?}");
+            assert!(!line.contains("two") && !line.contains("finance"), "{line}");
+        }
+    }
+
+    /// A run whose connection was closed or removed tells nothing it found, also when an event
+    /// of it comes before the hub is told of the change.
+    #[test]
+    fn a_run_on_a_closed_connection_tells_nothing() {
+        for end in ENDS {
+            assert_eq!(run_answer("", &DEV.replace("\"run\"", "\"schema\""), end, false).0, Response::Refused(refusal::NEEDS_RUN), "{end:?}");
+            assert_eq!(run_answer("", &DEV.replace("\"run\"", "\"off\""), end, false).0, Response::Refused(refusal::NOT_OPEN_TO_MCP), "{end:?}");
+            assert_eq!(run_answer("", "", end, false).0, Response::Refused(refusal::NOT_OPEN_TO_MCP), "{end:?}");
+        }
+    }
+
+    /// A plan goes by the stricter of the profile when it was asked for and now, and by none
+    /// once the connection is closed to runs. So does the error of a plan that failed.
+    #[test]
+    fn a_plan_follows_the_profile() {
+        use kvero_core::assist::shape::PlanStep;
+        let answer = |keys: &str, then: &str, failed: bool| {
+            let (mut hub, told) = hub();
+            let mut p = Profiles::new(keys);
+            let mut a = approved(1, 1, HistorySource::McpApproved);
+            a.pending.ask = Ask::Explain;
+            let run = Active::new(RunSpec::new(&a, 11, &p.dev(), std::iter::once(0..8).collect()));
+            hub.lane(5, "dev").sent(run, a);
+            let (now, schemas) = (Instant::now(), Schemas::default());
+            hub.run_event(5, 11, &RunEvent::Started, now, &p.conns, &schemas);
+            let step =
+                PlanStep { depth: 0, op: "Seq Scan", schema: Some("finance".into()), relation: Some("ledger".into()), index: None, rows: None, cost: None };
+            hub.run_event(5, 11, &RunEvent::Explained(if failed { Err(not_a_column()) } else { Ok(vec![step]) }), now, &p.conns, &schemas);
+            p.set(then);
+            hub.run_event(5, 11, &RunEvent::Done { summary: Summary::default(), recorded: false }, now, &p.conns, &schemas);
+            one_answer(&told)
+        };
+        let limited = "mcp_schemas = [\"public\"]\n";
+        let (_, line) = answer("", DEV, false);
+        assert!(line.contains("finance") && line.contains("ledger"), "unchanged: {line}");
+        for (keys, then) in [("", format!("{DEV}{limited}")), (limited, DEV.to_string())] {
+            let (r, line) = answer(keys, &then, false);
+            assert!(matches!(r, Response::Plan(_)) && line.contains("hidden") && !line.contains("finance") && !line.contains("ledger"), "{line}");
+        }
+        assert!(matches!(answer("", DEV, true).0, Response::Error(_)));
+        for failed in [false, true] {
+            assert_eq!(answer("", &DEV.replace("\"run\"", "\"schema\""), failed).0, Response::Refused(refusal::NEEDS_RUN));
+            assert_eq!(answer("", "", failed).0, Response::Refused(refusal::NOT_OPEN_TO_MCP));
+        }
     }
 }

@@ -13100,11 +13100,248 @@ written: T, fork
 shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
 first: T
 >>> "T | partition by a (fork (take 1))"
-run: ok "T | partition by a (fork (take 1))"
-getschema: ok ..34
-sources: T
+run: refused KQL_FORK
+getschema: ForkOrFacet
 written: T, partition, by, a, fork, take
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | partition by a (fork y = (take 1) (count))"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: T, partition, by, a, fork, y, take, count
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | partition by a (facet by b)"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: T, partition, by, a, facet, by, b
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | partition by a (fork)"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: T, partition, by, a, fork
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | partition // c\n hint.strategy=native // (\n by // c\n ['a b'] // c\n ( // c\n facet // c\n by b)"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: T, partition, hint, strategy, native, by, "a b", facet, by, b
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | partition by a (mv-apply y = x on (facet by b))"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: T, partition, by, a, mv-apply, y, x, on, facet, by, b
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | mv-apply y = x on (facet by b)"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: T, mv-apply, y, x, on, facet, by, b
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | mv-apply with_itemindex=i y = x to typeof(long) limit 2 on (fork (take 1))"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: T, mv-apply, with_itemindex, i, y, x, to, typeof, long, limit, on, fork, take
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "let on = (n:long) { n }; T | mv-apply y = on(1) on (fork (take 1))"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: let, on, n, long, n, T, mv-apply, y, on, on, fork, take
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "union (T | partition by a (facet by b)), U"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: union, T, partition, by, a, facet, by, b, U
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string, c:string
+>>> "T | extend n = toscalar(U | partition by a (fork (take 1)) | count)"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: T, extend, n, toscalar, U, partition, by, a, fork, take, count
+shape: exact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string, n
+first: T
+>>> "T | partition by a { facet by b }"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: T, partition, by, a, facet, by, b
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | partition by a { fork (take 1) }"
+run: refused KQL_FUNCTION
+getschema: ok ..36
+written: T, partition, by, a, fork, take
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | partition by a { U | facet by c }"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: T, partition, by, a, U, facet, by, c
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "let fork = U; T | partition by a { fork | take 1 }"
+run: ok "let fork = U; T | partition by a { fork | take 1 }"
+getschema: ok ..50
+sources: U, T
+written: let, fork, U, T, partition, by, a, fork, take
 tables: ok
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "let fork = (n:long) { U | take n }; T | partition by a { fork(1) }"
+run: ok "let fork = (n:long) { U | take n }; T | partition by a { fork(1) }"
+getschema: ok ..66
+sources: U, T
+written: let, fork, n, long, U, take, n, T, partition, by, a, fork
+tables: ok
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "print fork = 1 | summarize sum(fork)"
+run: ok "print fork = 1 | summarize sum(fork)"
+getschema: ok ..36
+written: print, fork, summarize, sum, fork
+tables: ok
+shape: exact sum_fork:long
+>>> "print facet = 1 | project x = tostring(facet)"
+run: ok "print facet = 1 | project x = tostring(facet)"
+getschema: ok ..45
+written: print, facet, project, x, tostring, facet
+tables: ok
+shape: exact x:string
+>>> "T | where (fork == 1)"
+run: ok "T | where (fork == 1)"
+getschema: ok ..21
+sources: T
+written: T, where, fork
+tables: ok
+shape: exact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | extend y = (fork)"
+run: ok "T | extend y = (fork)"
+getschema: ok ..21
+sources: T
+written: T, extend, y, fork
+tables: ok
+shape: exact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string, y:long
+first: T
+>>> "T | where a in (fork, 2)"
+run: ok "T | where a in (fork, 2)"
+getschema: ok ..24
+sources: T, fork
+written: T, where, a, in, fork
+tables: refused KQL_NOT_A_TABLE
+shape: exact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | top 1 by (fork)"
+run: ok "T | top 1 by (fork)"
+getschema: ok ..19
+sources: T
+written: T, top, by, fork
+tables: ok
+shape: exact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | partition by fork (take 1)"
+run: ok "T | partition by fork (take 1)"
+getschema: ok ..30
+sources: T
+written: T, partition, by, fork, take
+tables: ok
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | partition by a (where (fork == 1))"
+run: ok "T | partition by a (where (fork == 1))"
+getschema: ok ..38
+sources: T
+written: T, partition, by, a, where, fork
+tables: ok
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | mv-apply fork = x on (where (fork == 1))"
+run: ok "T | mv-apply fork = x on (where (fork == 1))"
+getschema: ok ..44
+sources: T
+written: T, mv-apply, fork, x, on, where, fork
+tables: ok
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "let fork = U; T | join (fork) on a"
+run: ok "let fork = U; T | join (fork) on a"
+getschema: ok ..34
+sources: U, T
+written: let, fork, U, T, join, fork, on, a
+tables: ok
+shape: exact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string, a1:long, c:string
+first: T
+>>> "let fork = (n:long) { n }; T | where (fork(a) == 1)"
+run: ok "let fork = (n:long) { n }; T | where (fork(a) == 1)"
+getschema: ok ..51
+sources: T
+written: let, fork, n, long, n, T, where, fork, a
+tables: ok
+shape: exact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "let f = (facet:long, fork:long) { facet + fork }; print f(1, 2)"
+run: ok "let f = (facet:long, fork:long) { facet + fork }; print f(1, 2)"
+getschema: ok ..63
+written: let, f, facet, long, fork, long, facet, fork, print, f
+tables: ok
+shape: exact print_0
+>>> "T | mvapply y = x on (take 1)"
+run: ok "T | mvapply y = x on (take 1)"
+getschema: ok ..29
+sources: T
+written: T, mvapply, y, x, on, take
+tables: ok
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "let on = (n:long) { n }; T | mvapply y = x on (facet by b)"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: let, on, n, long, n, T, mvapply, y, x, on, facet, by, b
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "let on = (n:long) { n }; T | mvapply y = x on (union *)"
+run: refused KQL_WILDCARD
+getschema: ok ..55
+written: let, on, n, long, n, T, mvapply, y, x, on, union
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | __partitionby a (take 1)"
+run: refused KQL_UNCLEAR
+getschema: ok ..28
+written: T, __partitionby, a, take
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | __partitionby a id 1 (union *)"
+run: refused KQL_UNCLEAR
+getschema: ok ..34
+written: T, __partitionby, a, id, union
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "let a = (n:long) { n }; T | __partitionby a (facet by b)"
+run: refused KQL_FORK
+getschema: ForkOrFacet
+written: let, a, n, long, n, T, __partitionby, a, facet, by, b
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "T | make-graph a --> b with U on a partitioned-by b (graph-to-table nodes)"
+run: refused KQL_UNCLEAR
+getschema: ok ..74
+written: T, make-graph, a, b, with, U, on, a, partitioned, by, b, graph-to-table, nodes
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "let b = (n:long) { n }; T | make-graph a --> b with U on a partitioned-by b (graph-to-table nodes | union *)"
+run: refused KQL_UNCLEAR
+getschema: ok ..108
+written: let, b, n, long, n, T, make-graph, a, b, with, U, on, a, partitioned, by, b, graph-to-table, nodes, union
+shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
+first: T
+>>> "let csv = (s:string) { s }; T | inline_external_table (a:string) kind=storage dataformat=csv (h@'https://example.com/x')"
+run: refused KQL_EXTERNAL_DATA
+getschema: ok ..120
+written: let, csv, s, string, s, T, inline_external_table, a, string, kind, storage, dataformat, csv
 shape: inexact a:long, b:string, x:dynamic, fork:long, sig:string, "a b":string
 first: T
 >>> "T; U"
@@ -20330,9 +20567,9 @@ first: T
 >>> "print x = materialize|mv-apply y = x on (getschema) |// c\n project a, b = x; evaluate http_request('u')\n| extend x = 's'|where -1"
 = refused KQL_PLUGIN #7900380a1509d583
 >>> "let b = (with:(*), n:long = dynamic([1, 2])) { set a; PivotF |// c\n lookup kind = dynamic([1]) [ 'Logins' ] on a|summarize count() by 'a\\'b'\n| search in (*) 'x' };\nset un=ion;\nunion kind='a' 'b' *, T*|mv-apply y = x on (fork (take 1)) |// c\n mv-apply y = x on (union kind=-1 ScalarF)"
-= refused KQL_WILDCARD #329a5e4e07a91c24
+= refused KQL_WILDCARD #0eeb092ee54c2bd9
 >>> "let [h'T'] = view () { (find in (view) where a > 1 |// c\n project-away a*\n| mv-apply y = x on (view)) }; let 1abc = (toscalar:(*), n:long = true) { (U(\"s\") | mv-expand with_itemindex=i x|search in (*) 'x'\n| [ 'Logins' ]) | partition by a (fork (take 1)) }; search in (b) 'x'\n| union kind = dynamic([1]) true|top 1 by a['k'] in (search in (with) 'x' | lookup withsource=S [\"U\"] on a\n| getschema|kind)|[ 'Logins' ]"
-= refused KQL_FUNCTION #b2d16918bb2c55ab
+= refused KQL_FUNCTION #48528ff0ced1d966
 >>> "set kind; let union = view () { (search in (where) 'x'\n| search 'x' | (union kind = dynamic([1]) [ 'Logins' ])\n| fork (take 1) | summarize count() by (1abc in (long(1), evaluate))\n| render timechart with (title = [@'x']) }; [@'x']\n| project a, b = iff(-1, -1, PivotF) in (['T'] |// c\n lookup true on a\n| restrict | search in (*) 'x') |// c\n extend x = union['k'] has_any (x(datetime(2020-01-01)) | as 1abc)"
 = refused KQL_BRACKETS #dea09b0f78f620a5
 >>> "let kind = set['k'];\n[ 'Logins' ] | search in (*) 'x'|union kind=-(1) ['Piv' 'otF'] |// c\n project a, b = (true)"
@@ -20610,7 +20847,7 @@ first: T
 >>> "let ['a\\x62'] = view () { datatable (a:long) [1] |// c\n search 'x' | where toscalar(find in (1abc) where a > 1 |// c\n project-away a*\n| union kind='a' 'b' x | search in (*) 'x') };(range x from 1 to 3 step 1\n| search 'x')"
 = refused KQL_FUNCTION #9cad33452fa506e2
 >>> "set truncationmaxrecords = dynamic({'a': 1});\nmaterialize($left | partition by a (fork (take 1)) |// c\n evaluate hint.distribution = single pivot(a)) |// c\n evaluate hint.distribution = single pivot(a)"
-= refused KQL_PLUGIN #d1d42987f781c9ec
+= refused KQL_PLUGIN #6948ba98d6c5530b
 >>> "restrict access to (x); U(toscalar(let|partition by a (summarize count() by h's')\n| top 1 by restrict))\n| where b and 'a\\'b'|getschema |// c\n where ('s')"
 = refused KQL_FUNCTION #dcb7264ac6a082c1
 >>> "datatable (a:long) [1] |// c\n invoke where(([@'x'] | evaluate ipv4_lookup(T, a, b)))|extend x = \"s\" and restrict"
@@ -20778,7 +21015,7 @@ first: T
 >>> "(Logins | as U|project-away a* | search 'x')\n| mv-expand kind=array x\n| search in (*) 'x'|lookup kind = leftouter [```T```] on a"
 = refused KQL_WILDCARD #e3df8d3f55655ac4
 >>> "let T = x.[@'x'];\nrestrict access to (['Piv' 'otF']);\nrange x from 1 to 3 step 1 |// c\n partition by a (fork (take 1))"
-= ok #fcd35bb9f97d4d9e
+= refused KQL_FORK #886e82bed3224b61
 >>> "let x = find@ in (b) where a > 1|take 1 |// c\n where toscalar;\nkind(dynamic([1, 2]))"
 = refused KQL_WILDCARD #376e5a30c569fdee
 >>> "let PivotF = (AppRequests:(*), n:long = 1.5) { declare query_parameters (p:string = 'a');true };let [\"U\"] = datatable (a:l[ong) [1]\n| render timechart with (title = U and 1d)\n| summarize count() by kind in ([h'T']\n| fork (take 1) |// c\n evaluate hint.distribution = single pivot(a)|project-away a*)|summarize count() by ScalarF == bool(true);find in (PivotF) where a > 1|evaluate hint.distribution = single ipv4_lookup(T, a, b)|summarize count() by dynamic([1, 2]);"
@@ -21048,7 +21285,7 @@ first: T
 >>> "a(x)\n| restrict | where datetime(2020-01-01);\nprint x = @'s'\n| union true | top 1 by -1 | as ScalarF"
 = refused KQL_FUNCTION #b78c3021af94a20d
 >>> "find in (f) where a > 1 | partition by a (fork (take 1))"
-= ok #0426b59139692ef2
+= refused KQL_FORK #9e19337149e78b24
 >>> "range x from 1 to 3 step 1|mv-apply y = x on (project-away a*)|as Logins | fork (take 1)"
 = refused KQL_FORK #7a66d49ea4d90bec
 >>> "restrict access to (U);where"
@@ -21108,7 +21345,7 @@ first: T
 >>> "print x = 1.5 |/{/ c\n lookup withsource=S Log* on a;"
 = refused KQL_BRACKETS #6ff70acf08ff4b5c
 >>> "declare query_parameters (p:string = 'a'); tr}ue\n| mv-apply y = x on (fork (take 1)) |// c\n render timechart with (title = take) | union [h'T']"
-= refused KQL_BRACKETS #178b84f92382db7a
+= refused KQL_BRACKETS #3376da9613bbfc30
 >>> "union kind='a' 'b' materialize, view"
 = ok #a985fad75a368ae3
 >>> "evaluate [ 'piv' 'ot' ](a)|getschema |// c\n project-away a*"
@@ -21790,7 +22027,7 @@ first: T
 >>> "print x = now()|take 1|invoke [h'T'](Log*) |// c\n pr.oject-away a*"
 = refused KQL_FUNCTION #f0dbfdee70776181
 >>> "(AppRequests\n| evaluate [ 'piv' 'ot' ](a) | mv-apply y = x on (top 1 by PivotF) | mv-apply y = x on (fork (take 1))) |// c\n summarize count() by datetime(2020-01-01)|partition by a (evaluate hint.distribution = single [ 'piv' 'ot' ](a))\n| render timechart with (title = [h'T'])"
-= refused KQL_PLUGIN #259af13c6bc4fc0d
+= refused KQL_PLUGIN #5099161d5491686c
 >>> "Logins |// c\n invoke [\"U\"](union);\nprint x = b has_any ([h'T'] |// c\n fork (take 1) | fork (take 1)\n| search in (T) 'x')\n| getschema |// c\n join evaluate on a | union hint.y = [ 'z' ] (take|summarize count() by strlen('a')\n| project a, b = restrict | extend x = long(1));\ndatatable (a:long) [1] | render timechart with (title = (['T'])) | render timechart with (title = 's' has_any (['a\\x62']))"
 = refused KQL_PLUGIN #8b45a7bcc57b56c3
 >>> "restrict access to (restrict);materialize | getschema |// c\n mv-expand kind=array x"
@@ -21810,7 +22047,7 @@ first: T
 >>> "take\n| take 1 |// c\n mv-expand kind=arra}y x;\nlet T = dynamic({'a': 1}) == restrict;\nunion hint.strategy = broadcast 1abc, U"
 = refused KQL_BRACKETS #bba0322e39c6cf59
 >>> "declare pattern view; print x = toscalar([ 'Logins' ] |// c\n as take |// c\n where f\n| mv-apply y = x on (fork (take 1)))|project a, b = iff(pattern, dynamic([1, 2]), a)\n| mv-apply y = x on (lookup hint.y = [ 'z' ] [@'x'] on a)"
-= ok #d2654c7f5dbc5dad
+= refused KQL_FORK #effde4bad41a035d
 >>> "find in (kind) where a > 1\n| fork (take 1)"
 = refused KQL_FORK #3b389589cdc25514
 >>> "datatable (a:long) [1]\n| extend x = a['k'] == (strlen('a'))"
@@ -21954,7 +22191,7 @@ first: T
 >>> "evaluate narrow()\n| top 1 by null has_any ([@'x'])|lookup kind=foo(1) ($left | fork (take 1)) on a"
 = refused KQL_FORK #f46a4105008420d2
 >>> "table('PivotF')\n| take 1\n| mv-apply y = x on (fork (take 1))\n| search in (*) 'x'"
-= refused KQL_FUNCTION #cb56712146a91c4a
+= refused KQL_FUNCTION #c98c3bce7c39153c
 >>> "set true; union |// c\n project a, b = Logins|where long(1); set(1d)|union isfuzzy=true let;"
 = refused KQL_FUNCTION #f155666f77259017
 >>> "search in (\n\n['a\\x62']) 'x' | fork (take 1)|getschema;\nLogins;"
@@ -22374,7 +22611,7 @@ first: T
 >>> "f(@'s' == [\"U\"] in ([```T```]['k'], datetime(2020-01-01)))"
 = refused KQL_FUNCTION #bda0a984468343c5
 >>> "restrict access to (with);materialize(T)\n| partition by a (fork (take 1))|search 'x' | take 1"
-= ok #ab986bcc003efce3
+= refused KQL_FORK #057d8204fb5f7eb7
 >>> "evaluate n@arrow()|on"
 = refused KQL_PLUGIN #c47bf01bee4c502c
 >>> "set restrict;\ntoscalar | take 1 | take 1 |// c\n take 1"

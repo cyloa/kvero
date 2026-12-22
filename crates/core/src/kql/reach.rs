@@ -20,6 +20,11 @@ use crate::sql::TokenKind;
 /// Azure Data Explorer's, which the proxy may pass on.
 const OTHER_RESOURCES: &[&str] = &["workspace", "app", "resource", "adx", "arg", "cluster", "database"];
 
+/// The operators that read the URLs the query names. `inline_external_table` is undocumented, but
+/// the server has it, also after a `|` (Kustainer, 2026-12-22), where its groups would pass for
+/// calls of the block's own functions.
+const READS_URLS: &[&str] = &["externaldata", "external_data", "inline_external_table"];
+
 /// The plugins of `evaluate` the MCP client's KQL may call: each makes no request, returns one
 /// table, and names its columns only after the input's columns, the query's own arguments or
 /// fixed words, never after values of the data. Read from Microsoft's list of plugins (the
@@ -65,7 +70,7 @@ fn scan(code: Code) -> Option<Refusal> {
             return Some(Refusal::Management);
         }
         if let Some(n) = name_at(code, i) {
-            if n.is(&["externaldata", "external_data"]) {
+            if n.is(READS_URLS) {
                 return Some(Refusal::ExternalData);
             }
             // A bracketed name with escapes the server reads otherwise than here could be any

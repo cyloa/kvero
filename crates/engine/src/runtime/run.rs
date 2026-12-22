@@ -6,8 +6,8 @@
 //! ([`RunRecord`], which a full export keeps too). They differ in how a statement
 //! runs ([`Kind`]): the user's batches go to the server as they are; each of the client's
 //! statements is proven single by the server and runs in a read-only transaction of its own that
-//! is rolled back, and a session whose login can write runs none of them. The first run on a new
-//! session says what the lost one took with it (in the user's tabs only, see
+//! is rolled back, and a login that can write when the run starts runs none of them. The first
+//! run on a new session says what the lost one took with it (in the user's tabs only, see
 //! [`SeatState::lost_note`]).
 
 use std::borrow::Cow;
@@ -104,7 +104,7 @@ pub(super) enum Kind {
 enum Stop {
     /// The engine refused the client's SQL, before anything of it reached the server.
     Refused(&'static str),
-    /// Cancelled before anything reached the server.
+    /// Cancelled before anything of the SQL reached the server.
     Cancelled,
     Failed(DbError),
 }
@@ -303,9 +303,18 @@ impl Core {
             Ok(statements) => match self
                 .on_session_state(tab, seat, ticket, async |s, state| {
                     // SQL Server's sessions for the client are not read-only on the server: a login
-                    // that can write runs nothing of the client's.
-                    if matches!(plan.kind, Kind::Client { .. }) && state.can_write() {
-                        return Err(Stop::Refused(refusal::RIGHTS));
+                    // that can write runs nothing of the client's. Asked before each run, as its
+                    // rights may have changed since the last one; a right it gets after the answer
+                    // is missed.
+                    if matches!(plan.kind, Kind::Client { .. }) {
+                        let can_write = s.can_write().await;
+                        // Cancelled meanwhile, whatever became of the question.
+                        if ticket.cancelled() {
+                            return Err(Stop::Cancelled);
+                        }
+                        if can_write.map_err(Stop::Failed)? {
+                            return Err(Stop::Refused(refusal::RIGHTS));
+                        }
                     }
                     if let Some(text) = state.lost_note() {
                         tab.run_event(plan.run, RunEvent::Message(Message::warning(text)));

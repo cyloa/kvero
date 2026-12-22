@@ -42,13 +42,18 @@ const TSQL_STATEMENT_STARTS: &[&str] = &[
 /// right after one of them belongs to the statement (`GRANT SELECT`, `UNION SELECT`, `THEN
 /// UPDATE`, `CURSOR FOR SELECT`, `ON DELETE SET NULL`). A word that may end a statement must not
 /// be here (`ON` of `SET NOCOUNT ON`, `ENABLE` of `ALTER LOGIN … ENABLE`): two statements would
-/// then run as one.
+/// then run as one. So neither may a word that SQL Server takes as a name without quotes, since
+/// a statement may end with any name (`SELECT 1 AS first SELECT 2`, `DELETE FROM next DELETE FROM
+/// a`): `APPLY`, `DUMP`, `FIRST`, `LOAD`, `NEXT`, `OFFSET`, `TIES` and `USING` are such words,
+/// and the places where they are keywords are told by what stands around them
+/// ([`MAY_END_AFTER`], [`ControlFlow::may_end`], [`ControlFlow::starts_query`]). A test checks
+/// that each word here is one the server refuses as a name.
 const TSQL_NOT_LAST: &[&str] = &[
-    "ADD", "ALTER", "AND", "ANY", "APPLY", "AS", "BACKUP", "BEGIN", "BETWEEN", "BULK", "BY", "CASE", "CLOSE", "CREATE", "DBCC", "DEALLOCATE", "DECLARE",
-    "DELETE", "DENY", "DISTINCT", "DROP", "DUMP", "ESCAPE", "EXCEPT", "EXEC", "EXECUTE", "EXISTS", "FETCH", "FIRST", "FOR", "FROM", "GOTO", "GRANT", "HAVING",
-    "IF", "IN", "INSERT", "INTERSECT", "INTO", "IS", "JOIN", "KILL", "LIKE", "LOAD", "MERGE", "NEXT", "NOT", "OFFSET", "OPEN", "OR", "OVER", "PERCENT",
-    "PRINT", "RAISERROR", "READTEXT", "RESTORE", "REVOKE", "SAVE", "SELECT", "SET", "SOME", "THEN", "TIES", "TO", "TOP", "TRUNCATE", "UNION", "UPDATE",
-    "UPDATETEXT", "USE", "USING", "VALUES", "WAITFOR", "WHEN", "WHERE", "WHILE", "WITH", "WRITETEXT",
+    "ADD", "ALTER", "AND", "ANY", "AS", "BACKUP", "BEGIN", "BETWEEN", "BULK", "BY", "CASE", "CLOSE", "CREATE", "DBCC", "DEALLOCATE", "DECLARE", "DELETE",
+    "DENY", "DISTINCT", "DROP", "ESCAPE", "EXCEPT", "EXEC", "EXECUTE", "EXISTS", "FETCH", "FOR", "FROM", "GOTO", "GRANT", "HAVING", "IF", "IN", "INSERT",
+    "INTERSECT", "INTO", "IS", "JOIN", "KILL", "LIKE", "MERGE", "NOT", "OPEN", "OR", "OVER", "PRINT", "RAISERROR", "READTEXT", "RESTORE", "REVOKE", "SAVE",
+    "SELECT", "SET", "SOME", "THEN", "TO", "TOP", "TRUNCATE", "UNION", "UPDATE", "UPDATETEXT", "USE", "VALUES", "WAITFOR", "WHEN", "WHERE", "WHILE", "WITH",
+    "WRITETEXT",
 ];
 
 /// The words after which a name and a parenthesis are a function call, as SQL Server reads
@@ -81,29 +86,39 @@ const TABLE_SOURCES: &[(&str, &str)] = &[("SELECT", "FROM"), ("INSERT", "FROM"),
 /// `WHILE` condition is an expression too. Checked with SQL Server 2022.
 const EXPRESSION_VERBS: &[&str] = &["DECLARE", "DELETE", "IF", "INSERT", "MERGE", "PRINT", "RECEIVE", "RETURN", "SELECT", "SET", "UPDATE", "WHILE", "WITH"];
 
-/// The words T-SQL reserves that are functions, which a parenthesis follows as their call:
-/// the other reserved words are no function's name (`SELECT NULL (SELECT 1)` is two statements).
+/// The words [`is_reserved`] counts that are functions, which a parenthesis follows as their
+/// call: the other reserved words are no function's name (`SELECT NULL (SELECT 1)` is two
+/// statements).
 const RESERVED_FUNCTIONS: &[&str] = &[
-    "COALESCE", "CONTAINS", "CONTAINSTABLE", "CONVERT", "FREETEXT", "FREETEXTTABLE", "LEFT", "NULLIF", "OPENDATASOURCE", "OPENQUERY", "OPENROWSET", "OPENXML",
-    "RIGHT",
+    "CAST", "COALESCE", "CONTAINS", "CONTAINSTABLE", "CONVERT", "FREETEXT", "FREETEXTTABLE", "LEFT", "NULLIF", "OPENDATASOURCE", "OPENQUERY", "OPENROWSET",
+    "OPENXML", "RIGHT",
 ];
 
-/// The actions of an `ALTER` that are not statement words. Once one came, a statement word
-/// starts the next statement.
-const ALTER_ACTIONS: &[&str] =
-    &["CHECK", "DISABLE", "ENABLE", "MODIFY", "NOCHECK", "REBUILD", "REGENERATE", "REMOVE", "REORGANIZE", "RESTART", "SPLIT", "SWITCH", "TRANSFER"];
+/// The words a count takes besides numbers, variables and functions: the count of an `OFFSET …
+/// ROWS` is an expression without columns ([`ControlFlow::in_count`]).
+const COUNT_WORDS: &[&str] = &["AND", "BETWEEN", "CASE", "ELSE", "END", "IN", "IS", "LIKE", "NOT", "NULL", "OR", "THEN", "WHEN"];
+
+/// The actions of an `ALTER` that start no statement where they stand in one: those that are
+/// not statement words, and `MERGE` and `RECONFIGURE` ([`STATEMENT_WORD_CONTEXT`]). Once one
+/// came, a statement word starts the next statement.
+const ALTER_ACTIONS: &[&str] = &[
+    "CHECK", "DISABLE", "ENABLE", "MERGE", "MODIFY", "NOCHECK", "REBUILD", "RECONFIGURE", "REGENERATE", "REMOVE", "REORGANIZE", "RESTART", "SPLIT", "SWITCH",
+    "TRANSFER",
+];
 
 /// Where a word has to stand to start a statement ([`STATEMENT_WORD_CONTEXT`]).
 #[derive(Clone, Copy)]
 enum Context {
     /// Only when one of these words follows it.
     Before(&'static [&'static str]),
-    /// Not when one of these words follows it.
-    NotBefore(&'static [&'static str]),
     /// Not when a parenthesis follows it.
     NotBeforeParen,
-    /// Not right after one of these words.
+    /// Not right after these words, all of them in this order.
     NotAfter(&'static [&'static str]),
+    /// Not as the `FETCH` of a query ([`ControlFlow::fetch_of_query`]).
+    NotFetchOfQuery,
+    /// Not as the action of an `ALTER PARTITION FUNCTION f ()`.
+    NotPartitionMerge,
     /// Where a common table expression starts (`WITH x AS (`, `WITH x (a, b) AS (`, `WITH
     /// XMLNAMESPACES (`), not as the `WITH` of a table hint or of options.
     Cte,
@@ -115,7 +130,9 @@ enum Context {
 /// The words that start a statement only in some places, and where: all other words of
 /// [`MSSQL_STATEMENT_WORDS`] and [`TSQL_STATEMENT_STARTS`] start one wherever they stand. The
 /// words T-SQL does not reserve count only in the form of their statement, and `END` is the end
-/// of a block but in `END CONVERSATION`.
+/// of a block but in `END CONVERSATION`. Where a word next to one decides, and SQL Server takes
+/// that word as a name too (`governor`, `rows`, `range`), it alone says nothing: `SELECT 1 AS
+/// governor RECONFIGURE` and `SELECT 1 rows FETCH NEXT FROM c` are two statements.
 const STATEMENT_WORD_CONTEXT: &[(&str, Context)] = &[
     ("END", Context::Before(&["CONVERSATION"])),
     ("ENABLE", Context::Before(&["TRIGGER"])),
@@ -126,10 +143,10 @@ const STATEMENT_WORD_CONTEXT: &[(&str, Context)] = &[
     // `UPDATE(col)` in a trigger's condition is a function.
     ("UPDATE", Context::NotBeforeParen),
     // The `OFFSET … ROWS FETCH` of a query.
-    ("FETCH", Context::NotAfter(&["ROW", "ROWS"])),
-    // `ALTER PARTITION FUNCTION … MERGE RANGE`, `ALTER RESOURCE GOVERNOR RECONFIGURE`.
-    ("MERGE", Context::NotBefore(&["RANGE"])),
-    ("RECONFIGURE", Context::NotAfter(&["GOVERNOR"])),
+    ("FETCH", Context::NotFetchOfQuery),
+    // `ALTER PARTITION FUNCTION f () MERGE RANGE (1)`, not `MERGE range USING …`.
+    ("MERGE", Context::NotPartitionMerge),
+    ("RECONFIGURE", Context::NotAfter(&["ALTER", "RESOURCE", "GOVERNOR"])),
     ("WITH", Context::Cte),
     ("IF", Context::NotDropExists),
 ];
@@ -137,8 +154,16 @@ const STATEMENT_WORD_CONTEXT: &[(&str, Context)] = &[
 /// The words that end a statement, or not, by the word before them: right after one of the
 /// words given, a word of [`TSQL_NOT_LAST`] can end a statement and another word cannot. `THEN
 /// DELETE` of a `MERGE`, `FOR UPDATE` of a cursor and `DEFAULT VALUES` can end one; `UNION ALL`
-/// and `SELECT ALL` cannot, where `CONSTRAINT ALL` can.
-const MAY_END_AFTER: &[(&str, &[&str])] = &[("ALL", &["UNION", "SELECT"]), ("DELETE", &["THEN"]), ("UPDATE", &["FOR"]), ("VALUES", &["DEFAULT"])];
+/// and `SELECT ALL` cannot, where `CONSTRAINT ALL` can, nor can `CROSS APPLY` and `WITH TIES`,
+/// where a name can (`SELECT 1 AS apply`). No name is written as one of the words before them.
+const MAY_END_AFTER: &[(&str, &[&str])] = &[
+    ("ALL", &["UNION", "SELECT"]),
+    ("APPLY", &["CROSS", "OUTER"]),
+    ("DELETE", &["THEN"]),
+    ("TIES", &["WITH"]),
+    ("UPDATE", &["FOR"]),
+    ("VALUES", &["DEFAULT"]),
+];
 
 /// What a statement goes on with after its verb where a statement word would otherwise start
 /// the next statement: the verb, the words, and whether it takes them only once. An `INSERT`
@@ -191,7 +216,7 @@ impl Flow {
     /// The tables of `code`, a script's code tokens (or a statement's, for a rule over those
     /// alone) with their parentheses paired. A `CASE … END` nests like a block, as
     /// [`ControlFlow::block`] reads it, so a `CASE` takes the `END` after it before its block
-    /// does.
+    /// does, whatever follows it: `CASE … END conversation` names a column.
     pub(super) fn new(code: Code) -> Flow {
         let none = Flow::default();
         let rule = ControlFlow::new(code, &none, 0, None);
@@ -202,7 +227,7 @@ impl Flow {
             } else if t.is_word(code.src, &["BEGIN", "CASE", "END"]) {
                 if rule.opens_block(k) || rule.word(k, &["CASE"]) {
                     open.push(k);
-                } else if rule.closes_block(k)
+                } else if (rule.closes_block(k) || (rule.word(k, &["END"]) && open.last().is_some_and(|&o| rule.word(o, &["CASE"]))))
                     && let Some(o) = open.pop()
                 {
                     blocks.push((o, k));
@@ -553,14 +578,81 @@ impl<'a> ControlFlow<'a> {
         let Some(&(_, context)) = STATEMENT_WORD_CONTEXT.iter().find(|(w, _)| t.is_word(self.src, &[w])) else {
             return t.is_word(self.src, MSSQL_STATEMENT_WORDS) || t.is_word(self.src, TSQL_STATEMENT_STARTS);
         };
-        let after = |words: &[&str]| k > 0 && self.word(k - 1, words);
         match context {
             Context::Before(words) => self.word(k + 1, words),
-            Context::NotBefore(words) => !self.word(k + 1, words),
             Context::NotBeforeParen => !self.tok(k + 1).is_some_and(|n| n.kind == TokenKind::OpenParen),
-            Context::NotAfter(words) => !after(words),
+            Context::NotAfter(words) => !self.follows(k, words),
+            Context::NotFetchOfQuery => !self.fetch_of_query(k),
+            // The function's name and its empty parentheses stand between.
+            Context::NotPartitionMerge => {
+                !(k >= 3
+                    && self.kind(k - 1) == Some(TokenKind::CloseParen)
+                    && self.kind(k - 2) == Some(TokenKind::OpenParen)
+                    && self.follows(k - 3, &["ALTER", "PARTITION", "FUNCTION"]))
+            }
             Context::Cte => self.starts_cte(k),
             Context::NotDropExists => !self.if_exists_of_drop(k),
+        }
+    }
+
+    /// Whether the tokens right before token `k` are `words`, all of them in this order.
+    fn follows(&self, k: usize, words: &[&str]) -> bool {
+        k >= words.len() && words.iter().rev().enumerate().all(|(n, w)| self.word(k - 1 - n, &[w]))
+    }
+
+    /// Whether token `k` is the `FETCH` of a query's `OFFSET 5 ROWS FETCH NEXT 5 ROWS ONLY`, not
+    /// one that fetches from a cursor: whether the `ROWS` before it ends the count of an
+    /// `OFFSET`. SQL Server reads every `FETCH` after such a count as the query's, and every one
+    /// after a name `rows` as a cursor's (`SELECT 1 AS rows FETCH NEXT FROM c`). What follows the
+    /// word does not tell, as a cursor may be named `next` (`SELECT 1 rows FETCH next (SELECT
+    /// 2)`). The `OFFSET` comes after an operand: at the start of one it is a name itself
+    /// (`SELECT offset - 1 rows`). Checked with SQL Server 2022.
+    fn fetch_of_query(&self, k: usize) -> bool {
+        let Some(rows) = k.checked_sub(1).filter(|&r| self.word(k, &["FETCH"]) && self.word(r, &["ROW", "ROWS"])) else { return false };
+        for j in self.code.slice(..rows).back() {
+            if self.word(j, &["OFFSET"]) {
+                // `FIRST` and `NEXT` are names there. `may_end` would ask of them whether they
+                // follow such a `FETCH`, one before the other as far back as the text has them.
+                let operand = |i: usize| !self.op(i, "*") && (self.word(i, &["FIRST", "NEXT"]) || self.may_end(i));
+                return j > 0 && j + 1 < rows && operand(j - 1);
+            }
+            if !self.in_count(j) {
+                return false;
+            }
+        }
+        // It looked back to the start of the level, which is not before the run's.
+        self.read(0);
+        false
+    }
+
+    /// Whether the parenthesis at token `k`, behind the `ORDER BY` of a query, starts the count
+    /// of its `OFFSET` or `FETCH`, or opens the arguments of a function that starts it (`OFFSET
+    /// (SELECT 1) ROWS`, `OFFSET ISNULL((SELECT 1), 0) ROWS`).
+    fn starts_count(&self, k: usize) -> bool {
+        let after = |i: usize| i > 0 && (self.word(i - 1, &["OFFSET"]) || (self.word(i - 1, &["FIRST", "NEXT"]) && !self.may_end(i - 1)));
+        after(k) || (k > 0 && self.function_name(k - 1) && self.name_before(k).is_some_and(|f| after(f.first)))
+    }
+
+    /// Whether token `j` can stand in the count of an `OFFSET … ROWS`: a number, a variable, an
+    /// operator, a function's name or a word of a `CASE`. A column or another name cannot, nor
+    /// a word that starts a clause.
+    fn in_count(&self, j: usize) -> bool {
+        match self.kind(j) {
+            Some(TokenKind::Number | TokenKind::Variable | TokenKind::String | TokenKind::Operator | TokenKind::Dot) => true,
+            Some(TokenKind::Word | TokenKind::QuotedIdent) => {
+                self.word(j, COUNT_WORDS) || (self.function_name(j) && matches!(self.kind(j + 1), Some(TokenKind::OpenParen | TokenKind::Dot)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether token `i` can be a function's name: a quoted name, or a word that is not reserved
+    /// but for [`RESERVED_FUNCTIONS`].
+    fn function_name(&self, i: usize) -> bool {
+        match self.tok(i) {
+            Some(t) if t.kind == TokenKind::QuotedIdent => true,
+            Some(t) if t.kind == TokenKind::Word => !is_reserved(Dialect::Mssql, t.text(self.src)) || self.word(i, RESERVED_FUNCTIONS),
+            _ => false,
         }
     }
 
@@ -572,14 +664,22 @@ impl<'a> ControlFlow<'a> {
     /// Whether the parenthesis at token `k` starts a statement of its own: a query in
     /// parentheses (`(SELECT …)`) after a token that can end a statement. SQL Server reads
     /// `SELECT 1 (SELECT 2)` as two statements. After `ALL` it is the subquery of a comparison
-    /// (`> ALL (SELECT …)`), and after a function's name its argument (`ISNULL((SELECT …), 0)`).
-    /// `verb`: the verb of the statement it stands in, if known.
+    /// (`> ALL (SELECT …)`), after the `USING` of a `MERGE` its source, and after a function's
+    /// name its argument (`ISNULL((SELECT …), 0)`). `verb`: the verb of the statement it stands
+    /// in, if known. The count of an `OFFSET (SELECT …) ROWS` reads as one here too:
+    /// [`ControlFlow::simple`] knows of the `ORDER BY` before it ([`ControlFlow::starts_count`]).
     fn starts_query(&self, k: usize, verb: Option<usize>) -> bool {
         let mut j = k;
         while self.kind(j) == Some(TokenKind::OpenParen) {
             j += 1;
         }
-        j > k && self.word(j, &["SELECT"]) && k > 0 && self.may_end(k - 1) && !self.word(k - 1, &["ALL"]) && !self.call(k, verb)
+        j > k
+            && self.word(j, &["SELECT"])
+            && k > 0
+            && self.may_end(k - 1)
+            && !self.word(k - 1, &["ALL"])
+            && !self.table_source(k - 1, verb)
+            && !self.call(k, verb)
     }
 
     /// Whether the parenthesis at token `k` opens the arguments of a function: it follows a
@@ -591,13 +691,8 @@ impl<'a> ControlFlow<'a> {
         if !self.takes_expressions(k, verb) {
             return false;
         }
-        let name = |i: usize| match self.tok(i) {
-            Some(t) if t.kind == TokenKind::QuotedIdent => true,
-            Some(t) if t.kind == TokenKind::Word => !is_reserved(Dialect::Mssql, t.text(self.src)) || self.word(i, RESERVED_FUNCTIONS),
-            _ => false,
-        };
         // `dbo.f`, `[db].[dbo].[f]`: what stands before the name's first part counts.
-        let Some(called) = self.name_before(k).filter(|_| name(k - 1)) else { return false };
+        let Some(called) = self.name_before(k).filter(|_| self.function_name(k - 1)) else { return false };
         let Some(before) = called.first.checked_sub(1) else { return false };
         match self.kind(before) {
             Some(TokenKind::Operator) => !self.op(before, "}"),
@@ -694,12 +789,15 @@ impl<'a> ControlFlow<'a> {
 
     /// Whether a statement can end with token `k`: a name, a literal, a variable, a closing
     /// parenthesis, `*`, the `}` of an ODBC escape, or a word not in [`TSQL_NOT_LAST`], unless
-    /// the word before it says otherwise ([`MAY_END_AFTER`]). The `ON` of a join and the count
-    /// of a `TOP` cannot.
+    /// the word before it says otherwise ([`MAY_END_AFTER`]). The `ON` of a join, the count of a
+    /// `TOP` with its `PERCENT` (which ends a `WITH SAMPLE 10 PERCENT`), and the `FIRST` or
+    /// `NEXT` of a query's `FETCH` cannot.
     fn may_end(&self, k: usize) -> bool {
         let Some(t) = self.tok(k) else { return false };
         match t.kind {
             TokenKind::Word if self.join_condition(k) => false,
+            TokenKind::Word if self.word(k, &["PERCENT"]) => !(k > 0 && self.top_count(k - 1)),
+            TokenKind::Word if self.word(k, &["FIRST", "NEXT"]) => !(k > 0 && self.fetch_of_query(k - 1)),
             TokenKind::Word => {
                 let after = MAY_END_AFTER.iter().any(|(w, before)| t.is_word(self.src, &[w]) && k > 0 && self.word(k - 1, before));
                 !t.is_word(self.src, TSQL_NOT_LAST) != after
@@ -986,10 +1084,14 @@ impl<'a> ControlFlow<'a> {
         let mut taken = false;
         // `REFERENCES` came, so `ON DELETE` and `ON UPDATE` are the actions of a foreign key.
         let mut references = false;
+        // `ORDER` came, after whose expressions no name stands: an `OFFSET` is the query's.
+        let mut ordered = false;
         // A statement may start with the parenthesis of a query.
         let mut depth = Depth { parens: u32::from(self.kind(k) == Some(TokenKind::OpenParen)), cases: 0 };
         for j in k + 1..self.toks.len() {
             match self.step(j, &mut depth, Some(verb)) {
+                // The count of an `OFFSET (SELECT …) ROWS`.
+                At::Query if ordered && self.starts_count(j) => depth.parens += 1,
                 // The query in parentheses that uses a common table expression (`WITH c AS (…)
                 // (SELECT …)`), or that an `INSERT` takes (`INSERT INTO a (n) (SELECT …)`).
                 At::Query if cte || (self.word(verb, &["INSERT"]) && !taken) => {
@@ -1001,11 +1103,14 @@ impl<'a> ControlFlow<'a> {
                 At::Inside => {}
                 At::Top if self.delimiter(j) || self.word(j, &["ELSE"]) || self.closes_block(j) || self.control(j) => return j - 1,
                 At::Top if self.word(j, &["REFERENCES"]) => references = true,
+                At::Top if self.word(j, &["ORDER"]) => ordered = true,
                 // `INSERT … VALUES` and `INSERT … DEFAULT VALUES` take no query after them.
                 At::Top if self.word(verb, &["INSERT"]) && self.word(j, &["VALUES", "DEFAULT"]) => taken = true,
                 // An `ALTER` that did what it does (`ALTER LOGIN sa ENABLE`, `ALTER INDEX i ON
                 // t REBUILD`) takes no further action. `WITH CHECK ADD` is one.
-                At::Top if self.word(verb, &["ALTER"]) && !taken && self.word(j, ALTER_ACTIONS) && !self.word(j - 1, &["WITH"]) => taken = true,
+                At::Top if self.word(verb, &["ALTER"]) && !taken && self.word(j, ALTER_ACTIONS) && !self.statement_word(j) && !self.word(j - 1, &["WITH"]) => {
+                    taken = true;
+                }
                 At::Top if cte && self.statement_word(j) => {
                     verb = j;
                     cte = false;
@@ -1036,6 +1141,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::sql::keywords::MSSQL_RESERVED;
     use crate::sql::{Stmt, tokenize};
 
     /// Each word that counts anywhere in a statement is one T-SQL reserves, so it is never a
@@ -1045,6 +1151,127 @@ mod tests {
         for w in MSSQL_STATEMENT_WORDS {
             assert!(is_reserved(Dialect::Mssql, w), "{w}");
         }
+    }
+
+    /// No word that cannot end a statement is one that SQL Server takes as a name without
+    /// quotes, which can. T-SQL's own list counts here, not [`is_reserved`], which also holds
+    /// words that only other dialects reserve (`OFFSET`, `USING`), and without the words of it
+    /// that SQL Server 2022 takes as names all the same ([`MSSQL_RESERVED`]). The words that
+    /// tell a keyword from a name ([`MAY_END_AFTER`]) are no names either.
+    #[test]
+    fn words_that_cannot_end_a_statement_are_no_names() {
+        let no_name = |w: &str| MSSQL_RESERVED.contains(&w) && !["DISK", "DUMP", "LOAD", "OUTPUT", "PRECISION", "SECURITYAUDIT"].contains(&w);
+        for w in TSQL_NOT_LAST.iter().chain(MAY_END_AFTER.iter().flat_map(|(_, before)| *before)) {
+            assert!(no_name(w), "{w}");
+        }
+    }
+
+    /// The statements of each text are exactly those between its `|`.
+    fn cuts(texts: &[&str]) {
+        for marked in texts {
+            let want: Vec<&str> = marked.split('|').map(str::trim).collect();
+            assert_eq!(sqls(&want.join(" ")), want, "{marked}");
+        }
+    }
+
+    /// A word that is a keyword somewhere and a name elsewhere hides no statement after it,
+    /// whatever it names, with a comment before or after it too. SQL Server 2022 reads such
+    /// texts the same way (`tests/tsql_ranges.rs` has some of each kind).
+    #[test]
+    fn names_that_are_keywords_elsewhere_end_a_statement() {
+        for w in ["apply", "first", "next", "offset", "ties", "using", "rows", "range", "governor", "conversation"] {
+            for a in [
+                "SELECT 1 AS @", "SELECT 1 @", "SELECT 1 AS [@]", "SELECT a.@", "SELECT 1, n AS /* c */ @", "SELECT * FROM @", "SELECT * FROM a AS @",
+                "SELECT * FROM a @", "SELECT n FROM a ORDER BY @", "DELETE FROM @", "DROP TABLE a, dbo.@", "GRANT SELECT ON a TO @", "FETCH NEXT FROM @",
+                "FETCH @", "EXEC @", "GOTO @",
+            ] {
+                let a = a.replace('@', w);
+                for b in ["SELECT 2", "DELETE FROM t", "FETCH NEXT FROM c", "RECONFIGURE", "MERGE range USING t ON 1 = 1 WHEN MATCHED THEN DELETE"] {
+                    assert_eq!(sqls(&format!("{a} {b}")), [a.as_str(), b]);
+                    assert_eq!(sqls(&format!("{a}\n-- note\n{b}")), [a.clone(), format!("-- note\n{b}")]);
+                }
+            }
+            for a in ["SELECT 1 AS @", "SELECT 1 @", "SELECT 1 /* c */ @", "DROP TABLE a, @", "FETCH @", "EXEC @"] {
+                let a = a.replace('@', w);
+                assert_eq!(sqls(&format!("{a} (SELECT 2)")), [a.as_str(), "(SELECT 2)"]);
+            }
+        }
+        cuts(&[
+            "SELECT 1 AS dump | SELECT 2",
+            "SELECT 1 AS load | (SELECT 2)",
+            // What only looks like the count of an `OFFSET`, and the cursor's `FETCH` after it.
+            "SELECT offset - 1 rows | FETCH next | (SELECT 2)",
+            "SELECT 2 * offset - 1 rows | FETCH next | SELECT 2",
+            "SELECT TOP 5 offset - 1 rows | FETCH next",
+            "SELECT dbo.offset (1) rows | FETCH next",
+            "SELECT 1 offset | (SELECT 2 AS rows) ORDER BY rows | FETCH next",
+            "SELECT * FROM a offset CROSS JOIN (SELECT 1 AS n) rows | FETCH next",
+            "SELECT n FROM a ORDER BY n OFFSET 1 ROWS | UPDATE t SET n = 1 FROM t rows | FETCH NEXT FROM c",
+            "GRANT SELECT ON offset TO rows | FETCH NEXT FROM c",
+            // The words before the action of an `ALTER`, and what follows it.
+            "ALTER RESOURCE GOVERNOR WITH (CLASSIFIER_FUNCTION = NULL) | RECONFIGURE",
+            "ALTER RESOURCE GOVERNOR RECONFIGURE | DROP TABLE t",
+            "ALTER PARTITION FUNCTION pf () MERGE RANGE (1) | ALTER TABLE t ADD n int",
+            "UPDATE STATISTICS a WITH SAMPLE 10 PERCENT | SELECT 2",
+            "BEGIN SELECT CASE WHEN 1 = 1 THEN 1 END conversation END | DELETE FROM t",
+        ]);
+    }
+
+    /// The same words as keywords: what they belong to stays one statement.
+    #[test]
+    fn keywords_that_are_names_elsewhere_keep_a_statement_whole() {
+        cuts(&[
+            "SELECT n FROM a ORDER BY n OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
+            "SELECT n FROM a ORDER BY next OFFSET (@p - 1) * 5 ROWS FETCH NEXT @p + 1 ROWS ONLY",
+            "SELECT n FROM a ORDER BY offset OFFSET (SELECT 1) ROW FETCH FIRST (SELECT 1) ROW ONLY",
+            "SELECT n FROM a ORDER BY load DESC OFFSET (SELECT 1) * 2 + 1 ROWS /* c */ FETCH /* c */ NEXT (SELECT 1) ROWS ONLY",
+            "SELECT n FROM a ORDER BY n OFFSET CASE WHEN @p > 1 THEN dbo.f(@p) ELSE 0 END ROWS FETCH NEXT CAST((SELECT 1) AS int) ROWS ONLY",
+            "INSERT INTO b SELECT n FROM a ORDER BY n OFFSET ISNULL((SELECT 1), 0) ROWS FETCH NEXT dbo.f((SELECT 1)) ROWS ONLY",
+            // Still being typed.
+            "SELECT n FROM a ORDER BY n OFFSET 5 ROWS FETCH",
+            "SELECT n FROM a ORDER BY n OFFSET 5 ROWS FETCH NEXT",
+            "SELECT * FROM a CROSS APPLY (SELECT 1 AS x) b OUTER /* c */ APPLY ((SELECT 1 AS x) UNION (SELECT 2)) c",
+            "SELECT * FROM a CROSS APPLY apply((SELECT 1)) x",
+            "SELECT TOP 5 WITH TIES (SELECT 1) AS n FROM a ORDER BY n",
+            "SELECT TOP (5) PERCENT (SELECT 1) AS n FROM a",
+            "MERGE t USING (SELECT 1 AS id) AS s ON t.id = s.id WHEN MATCHED THEN DELETE",
+            "MERGE range USING ((SELECT 1 AS id) UNION ALL (SELECT 2)) AS s ON range.id = s.id WHEN MATCHED THEN DELETE",
+            "WITH c AS (SELECT 1 AS id) MERGE t USING (SELECT id FROM c) AS s ON t.id = s.id WHEN MATCHED THEN DELETE",
+            "FETCH NEXT FROM c INTO @x",
+            "FETCH FIRST FROM next",
+            "ALTER RESOURCE GOVERNOR RECONFIGURE",
+            "ALTER PARTITION FUNCTION pf () MERGE RANGE (10)",
+            "ALTER PARTITION SCHEME ps NEXT USED fg",
+            "SELECT CAST((SELECT 1) AS int)",
+        ]);
+        // Protect sees no other statement in them, inside parentheses either.
+        for sql in [
+            "SELECT * FROM (SELECT n FROM a ORDER BY n OFFSET @p * 2 ROWS FETCH NEXT 1 ROWS ONLY) x",
+            "SELECT n FROM a ORDER BY rows OFFSET (SELECT 1) ROWS FETCH FIRST 1 ROW ONLY",
+        ] {
+            assert!(crate::sql::is_plain_read(Dialect::Mssql, sql), "{sql}");
+        }
+        for sql in ["SELECT 1 AS governor RECONFIGURE", "SELECT 1 rows FETCH NEXT FROM c", "SELECT 1 AS first RECEIVE * FROM q"] {
+            assert!(!crate::sql::is_plain_read(Dialect::Mssql, sql), "{sql}");
+        }
+    }
+
+    /// Telling a query's `FETCH` from a cursor's looks back over one count, not over the ones
+    /// before it, and asks nothing that comes back to it: a text of nothing but such counts is
+    /// read in a moment, on a small stack.
+    #[test]
+    fn many_counts_in_a_row() {
+        let started = Instant::now();
+        let texts = ["OFFSET 1 ROWS FETCH NEXT ", "FETCH next offset 1 rows ", "ORDER BY 1 OFFSET (SELECT 1) ROWS FETCH FIRST (SELECT 1) "];
+        let cut = move || {
+            for piece in texts {
+                let text = format!("SELECT 1 {}", piece.repeat(LEVELS / 16));
+                assert!(Script::new(Dialect::Mssql, &text).statements().count() > 0);
+                crate::sql::is_plain_read(Dialect::Mssql, &text);
+            }
+        };
+        std::thread::Builder::new().stack_size(256 << 10).spawn(cut).expect("a thread").join().expect("no overflow, no panic");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     }
 
     /// What Protect counts as a statement other than a query, with the words T-SQL does not
@@ -1308,6 +1535,14 @@ mod tests {
             "(SELECT 2) ",
             "DROP TABLE IF EXISTS #t ",
             "SET NOCOUNT ON ",
+            "ORDER BY offset ",
+            "OFFSET (SELECT 1) ROWS ",
+            "offset - 1 rows ",
+            "FETCH NEXT (SELECT 1) ROWS ONLY ",
+            "FETCH next ",
+            "MERGE t USING (SELECT 1) s ON 1 = 1 ",
+            "ALTER RESOURCE GOVERNOR ",
+            "RECONFIGURE ",
             "WITH c AS (SELECT 1) ",
             "l: ",
             "RECEIVE ",

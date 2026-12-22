@@ -39,6 +39,12 @@
 //! - `getschema`'s answer does not depend on the data, also with `assert()` or a runtime
 //!   error inside `toscalar()`, so it is no oracle for `check_sql`.
 //!
+//! And where an operator stands without a `|` before it (2026-12-22): the server runs `fork` and
+//! `facet` first in a subquery that has no source (`partition by a (facet by b)`), and takes both
+//! words for names everywhere else; the check refuses the first and lets the names pass. It knows
+//! operators its documentation leaves out (`__partitionby`, `mvapply`, `inline_external_table`),
+//! which the check reads or refuses.
+//!
 //! Needs Docker and the Kustainer image (about 3.5 GB), so it is ignored:
 //! `cargo test -p kvero-core --test kql_kustainer_mcp -- --ignored --nocapture`. The container
 //! is named `kvero-test-kusto-…`, publishes its port on 127.0.0.1 with a port Docker picks, and
@@ -48,7 +54,7 @@
 use kvero_core::assist::check::{self, Purpose};
 use kvero_core::assist::{KqlNames, refusal};
 use kvero_core::driver::Engine;
-use kvero_core::kql::{Catalog, Column, TableColumns, called_functions, getschema_query, is_column_type};
+use kvero_core::kql::{Catalog, Column, SAFE_PLUGINS, TableColumns, called_functions, getschema_query, is_column_type};
 use kvero_testkit::Kusto;
 use serde_json::Value;
 
@@ -79,7 +85,9 @@ const BRACKETED: &[&str] = &[
     "['datab\\x61se']('NetDefaultDB').Logins | count",
 ];
 
-/// A use of each plugin the check lets through that takes a table of its input.
+/// A use of each plugin the check lets through ([`every_allowed_plugin_has_a_query`]), `narrow`
+/// also behind a hint and by its bracketed name. The lookup tables hold the values of
+/// `Logins.Secret`, so a column named after one would show.
 const ALLOWED: &[&str] = &[
     "Logins | evaluate narrow()",
     "Logins | evaluate hint.distribution = single ['narrow']()",
@@ -99,6 +107,16 @@ const ALLOWED: &[&str] = &[
     "Logins | evaluate funnel_sequence_completion(Id, Ts, datetime(2026-01-01), datetime(2026-01-03), 1d, Secret, \
      dynamic(['alice@example.com', 'hunter2']), dynamic([1d]))",
     "Logins | evaluate sequence_detect(Ts, 5d, 10d, a = N == 1, b = N == 2, Id)",
+    "union (Logins | getschema), (Logins | project N, Extra = Secret | getschema) | evaluate schema_merge(false)",
+    "let Nets = Logins | project Network = '10.0.0.0/8', Secret, Place = Secret;\n\
+     Logins | extend Ip = '10.1.2.3' | evaluate ipv4_lookup(Nets, Ip, Network, Secret, return_unmatched = true)",
+    "let Nets = Logins | project Network = 'fe80::/10', Place = Secret;\n\
+     Logins | extend Ip = 'fe80::1' | evaluate ipv6_lookup(Nets, Ip, Network, return_unmatched = true)",
+    "let Roads = Logins | project Road = Secret, Line = dynamic({'type': 'LineString', 'coordinates': [[-73.95, 40.80], [-73.96, 40.79]]});\n\
+     Logins | extend Lon = -73.955, Lat = 40.795 | evaluate geo_line_lookup(Roads, Line, Lon, Lat, 100, return_lookup_key = true)",
+    "let Areas = Logins | project Area = Secret, Shape = dynamic({'type': 'Polygon', \
+     'coordinates': [[[-74.0, 40.7], [-73.9, 40.7], [-73.9, 40.9], [-74.0, 40.9], [-74.0, 40.7]]]});\n\
+     Logins | extend Lon = -73.955, Lat = 40.795 | evaluate geo_polygon_lookup(Areas, Shape, Lon, Lat, return_lookup_key = true)",
 ];
 
 /// The names an allowed plugin's answer has that its documentation does not give, which stay
@@ -156,6 +174,14 @@ fn server_schema(kusto: &Kusto, query: &str) -> Result<Vec<[String; 3]>, String>
 /// The names of `query`'s columns as the server's `getschema` gives them.
 fn server_names(kusto: &Kusto, query: &str) -> Result<Vec<String>, String> {
     Ok(server_schema(kusto, query)?.into_iter().map(|[n, _, _]| n).collect())
+}
+
+/// The names of the columns `query` returns when it runs.
+fn run_names(kusto: &Kusto, query: &str) -> Result<Vec<String>, String> {
+    let answer = kusto.query(query).map_err(|e| message(&e))?;
+    let v: Value = serde_json::from_str(&answer).map_err(|e| e.to_string())?;
+    let cols = v["Tables"][0]["Columns"].as_array().ok_or("no columns")?;
+    Ok(cols.iter().map(|c| c["ColumnName"].as_str().unwrap_or_default().to_string()).collect())
 }
 
 /// The check's verdict on `kql` with the target's tables: the text's, then whether each name
@@ -472,6 +498,147 @@ fn hardening_review(kusto: &Kusto, wrong: &mut Vec<String>) {
     }
 }
 
+/// Queries with `fork` or `facet` first in a subquery, which the server runs.
+const BRANCHES: &[&str] = &[
+    "Logins | partition by Id (facet by N)",
+    "Logins | partition by Id (fork (take 1))",
+    "Logins | partition by Id (fork A = (take 1))",
+    "Logins | partition hint.strategy=native by Id (facet by N)",
+    "Logins | partition hint.strategy = shuffle hint.shufflekey = Id by ['Id'] (fork (take 1))",
+    "Logins | partition // c\n hint.strategy=native // c\n by // c\n Id // c\n ( // c\n facet // c\n by N)",
+    "Logins | partition by Id { Logins | facet by N }",
+    "Logins | partition by Id (mv-apply x = dynamic([1]) on (facet by N))",
+    "Logins | mv-apply x = dynamic([1]) on (facet by N)",
+    "Logins | mv-apply x = dynamic([1]) on (fork (take 1))",
+    "Logins | mv-apply with_itemindex=i x = dynamic([1]) to typeof(long) limit 2 on (facet by N)",
+    "Logins | mv-apply x = dynamic([1]) id guid(74be27de-1e4e-49d9-b579-fe0b331d3642) on (facet by N)",
+    "Logins | join kind=inner (Logins | partition by Id (facet by N)) on N",
+    "print x = toscalar(Logins | partition by Id (facet by N) | count)",
+    "let on = (x:long) { x }; Logins | mvapply x = dynamic([1]) on (facet by N)",
+    "let Id = (x:long) { x }; Logins | __partitionby Id (facet by N)",
+    "Logins | __partitionby Id id 1 (fork A = (take 1))",
+    "let fork = (x:long) { x }; let Id = (x:long) { x }; Logins | __partitionby Id (fork (take 1))",
+];
+
+/// Queries with `fork` or `facet` in a place where the server takes no operator, so refuses them
+/// as syntax errors; so does the check, whatever its reason.
+const NO_OPERATOR: &[&str] = &[
+    "Logins | partition by Id (fork)",
+    "Logins | partition by Id (fork | take 1)",
+    "Logins | partition by Id { facet by N }",
+    "Logins | partition by Id { fork (take 1) }",
+    "Logins | partition by Id { fork A = (take 1) }",
+    "Logins | partition by Id ((facet by N))",
+    "Logins | partition by Id (| facet by N)",
+];
+
+/// Queries where `fork` and `facet` are names, of a column, a table, a function or a parameter:
+/// the server runs each, and the check lets it pass.
+const BRANCH_NAMES: &[&str] = &[
+    "print fork = 1 | summarize sum(fork)",
+    "print facet = 1 | project x = tostring(facet)",
+    "print fork = 1 | where (fork == 1)",
+    "print facet = 1 | extend y = (facet)",
+    "print fork = 1 | where 1 in (fork, 2)",
+    "print facet = 1 | top 1 by (facet)",
+    "let fork = 5; print x = (fork)",
+    "let fork = Logins; fork | take 1",
+    "let fork = (x:long) { x + 1 }; print x = toint(fork(1))",
+    "let fork = (x:long) { x + 1 }; Logins | where (fork(N) > 2)",
+    "let f = (facet:long, fork:long) { facet + fork }; print x = f(1, 2)",
+    "Logins | as fork | join (fork | take 1) on N",
+    "Logins | join (fork) on N",
+    "Logins | join kind=inner (fork | take 1) on N",
+    "Logins | lookup (fork) on N",
+    "Logins | where N in (fork)",
+    "union (fork), (facet)",
+    "(fork | take 1)",
+    "print x = toscalar(facet | count)",
+    "Logins | extend fork = 1 | partition by fork (take 1)",
+    "Logins | extend fork = 1 | partition by Id (where fork == 1)",
+    "Logins | extend facet = 1 | mv-apply fork = pack_array(facet) on (where fork == 1)",
+    "let fork = (x:long) { x }; Logins | partition by Id (where (fork(N) == 1))",
+    "Logins | partition by Id { fork | take 1 }",
+    "let fork = (n:long) { Logins | take n }; Logins | partition by Id { fork(1) }",
+];
+
+/// `fork` and `facet` as operators without a `|` before them and as names, and the operators the
+/// server knows beside the documented ones.
+fn operators_without_a_pipe(kusto: &Kusto, wrong: &mut Vec<String>) {
+    for t in [
+        ".create table fork (N: long, facet: string)",
+        ".create table facet (N: long, fork: string)",
+        ".set-or-append fork <| datatable(N: long, facet: string) [1, 'f1', 2, 'f2']",
+    ] {
+        kusto.mgmt(t).unwrap_or_else(|e| panic!("{}", message(&e)));
+    }
+    for kql in BRANCHES {
+        if let Err(e) = kusto.query(kql) {
+            wrong.push(format!("{kql}\n  the server refused it, so it shows nothing: {}", message(&e)));
+        }
+        if verdict(kql) != Err(refusal::KQL_FORK.to_string()) || getschema_query(kql).is_ok() {
+            wrong.push(format!("{kql}\n  the check: {:?}, {:?}", verdict(kql), getschema_query(kql)));
+        }
+    }
+    for kql in NO_OPERATOR {
+        match kusto.query(kql).map_err(|e| message(&e)) {
+            Err(e) if e.contains("Syntax error") => {}
+            other => wrong.push(format!("{kql}\n  no syntax error on the server: {other:?}")),
+        }
+        if verdict(kql).is_ok() {
+            wrong.push(format!("{kql}\n  the check let it through"));
+        }
+    }
+    for kql in BRANCH_NAMES {
+        if let Err(e) = kusto.query(kql) {
+            wrong.push(format!("{kql}\n  the server refused it: {}", message(&e)));
+        }
+        match getschema_query(kql).map(|q| kusto.query(&q)) {
+            Ok(Ok(_)) => {}
+            other => wrong.push(format!("{kql}\n  its check: {other:?}")),
+        }
+        if let Err(e) = verdict(kql) {
+            wrong.push(format!("{kql}\n  the check refused it: {e}"));
+        }
+    }
+
+    // The server's own `partition`, also with a literal before its subquery, and the graph of
+    // each part, whose subqueries the check does not read.
+    for kql in [
+        "Logins | __partitionby Id id 1 (take 1)",
+        "let Id = (x:long) { x }; Logins | __partitionby Id (take 1)",
+        "let N = (x:long) { x }; Logins | make-graph Secret --> Id with Logins on Id partitioned-by N (graph-match (a)-[e]->(b) project a.Id)",
+    ] {
+        if let Err(e) = kusto.query(kql) {
+            wrong.push(format!("{kql}\n  the server refused it, so it shows nothing: {}", message(&e)));
+        }
+        if verdict(kql) != Err(refusal::KQL_UNCLEAR.to_string()) {
+            wrong.push(format!("{kql}\n  the check: {:?}", verdict(kql)));
+        }
+    }
+    // The older spelling of `mv-apply` is read as `mv-apply`.
+    let older = "Logins | mvapply x = dynamic([1]) on (where N in (fork))";
+    if let Err(e) = kusto.query(older) {
+        wrong.push(format!("{older}\n  the server refused it: {}", message(&e)));
+    }
+    if let Err(e) = verdict(older) {
+        wrong.push(format!("{older}\n  the check refused it: {e}"));
+    }
+    // `inline_external_table` reads the URL it is given, here an address inside the container: the
+    // server takes it after a `|`, and its schema is what the query declares.
+    let url = "Logins | inline_external_table (a:string) kind=storage dataformat=csv (h@'https://127.0.0.1/none')";
+    let called = format!("let csv = (x:string) {{ x }}; {url}");
+    match server_names(kusto, &called) {
+        Ok(names) if names == ["a"] => {}
+        other => wrong.push(format!("{called}\n  is no table on the server: {other:?}")),
+    }
+    for kql in [url, called.as_str()] {
+        if verdict(kql) != Err(refusal::KQL_EXTERNAL_DATA.to_string()) {
+            wrong.push(format!("{kql}\n  the check: {:?}", verdict(kql)));
+        }
+    }
+}
+
 /// The check's verdict on `kql` for `check_sql` and for a run: the same, or both told apart.
 fn verdict(kql: &str) -> Result<(), String> {
     let one = check::one_statement(Engine::AzureLogs, kql).map(|_| ());
@@ -480,6 +647,14 @@ fn verdict(kql: &str) -> Result<(), String> {
         return Err(format!("check_sql {one:?}, run {run:?}"));
     }
     one.map_err(str::to_string)
+}
+
+/// Every plugin the check lets through has a query in [`ALLOWED`], which the test below runs, so
+/// that one added to the list later is looked at on the server too.
+#[test]
+fn every_allowed_plugin_has_a_query() {
+    let without: Vec<&&str> = SAFE_PLUGINS.iter().filter(|p| !ALLOWED.iter().any(|q| q.contains(&format!("evaluate {p}(")))).collect();
+    assert!(without.is_empty(), "no query for {without:?}");
 }
 
 #[test]
@@ -543,24 +718,33 @@ fn kustainer_shows_what_the_mcp_checks_refuse() {
             }
             Err(e) => wrong.push(format!("{q}\n  the server refused it: {e}")),
         }
+        // A run gives the client the names too: the ones its check gave.
+        if run_names(&kusto, q) != server_names(&kusto, q) {
+            wrong.push(format!("{q}\n  a run names its columns otherwise: {:?}", run_names(&kusto, q)));
+        }
         if let Err(e) = verdict(q) {
             wrong.push(format!("{q}\n  the check refused it: {e}"));
         }
     }
     second_review(&kusto, &mut wrong);
     hardening_review(&kusto, &mut wrong);
+    operators_without_a_pipe(&kusto, &mut wrong);
     eprintln!(
-        "{} queries naming columns after values, {} bracketed calls, {} allowed plugins, {} ways to a saved function, {} wildcards, \
-         {} functions a query may call, {} typed literals, {} ways behind options and digits, {} value-dependent forms",
+        "{} queries naming columns after values, {} bracketed calls, {} uses of the {} allowed plugins, {} ways to a saved function, {} wildcards, \
+         {} functions a query may call, {} typed literals, {} ways behind options and digits, {} value-dependent forms, \
+         {} branches in subqueries, {} names like them",
         VALUES_AS_NAMES.len(),
         BRACKETED.len(),
         ALLOWED.len(),
+        SAFE_PLUGINS.len(),
         ROUTES.len() + OPTION_ROUTES.len() + DIGIT_ROUTES.len(),
         WILDCARDS.len(),
         called_functions().len(),
         LITERAL_WORDS.len() * (OPENERS.len() + 1),
         OPTION_ROUTES.len() + DIGIT_ROUTES.len(),
-        VALUE_DEPENDENT.len()
+        VALUE_DEPENDENT.len(),
+        BRANCHES.len() + NO_OPERATOR.len(),
+        BRANCH_NAMES.len()
     );
     assert!(wrong.is_empty(), "{} disagreements:\n{}", wrong.len(), wrong.join("\n"));
 }

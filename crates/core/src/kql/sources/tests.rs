@@ -348,6 +348,28 @@ fn forms_outside_the_grammar_are_unclear() {
     }
 }
 
+/// The operators whose subquery would pass for a value, or for a call of one of the block's own
+/// functions: `mvapply`, the older spelling, is read as `mv-apply`; `__partitionby` and
+/// `make-graph`'s `partitioned-by`, which Kustainer runs too (2026-12-22), are refused.
+#[test]
+fn subqueries_of_the_rarer_operators_do_not_pass_as_values() {
+    let let_id = "let a = (x:long) { x }; ";
+    for block in [
+        "T | __partitionby a (union Hidden)".to_string(),
+        "T | __partitionby a id 1 (union Hidden)".to_string(),
+        format!("{let_id}T | __partitionby a (union Hidden)"),
+        format!("{let_id}T | make-graph b --> c with U on d partitioned-by a (graph-to-table nodes | union Hidden)"),
+        format!("{let_id}T | make-graph b --> c partitioned-by a (graph-to-table nodes)"),
+        "T | mvapply (union Hidden)".to_string(),
+    ] {
+        assert_eq!(walked(&block).refusal, Some(Refusal::Unclear), "{block}");
+    }
+    let w = walked("let on = (x:long) { x }; T | mvapply y = x on (union Hidden)");
+    assert_eq!((w.refusal, w.sources), (None, vec!["T".to_string(), "Hidden".to_string()]));
+    let wild = "let on = (x:long) { x }; T | mvapply y = x on (union *)";
+    assert_eq!(walked(wild).refusal, Some(Refusal::Wildcard));
+}
+
 /// Regression tests for the KQL gate bypasses found in review: malformed `evaluate` clauses,
 /// `join` / `lookup` calling the other condition keyword, non-parameter items in `let`
 /// function headers, shadowed `NOT_CALLED` functions in `invoke`, `mv-apply` without an

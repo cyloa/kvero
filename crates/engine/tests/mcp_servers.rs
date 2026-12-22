@@ -357,6 +357,22 @@ fn mysql_like(o: Other) {
     assert!(steps.iter().any(|s| s.relation.is_some()), "{steps:?}");
     sent.add(&Response::Plan(shape::plan(&my, "SELECT * FROM orders o JOIN customers c ON c.id = o.cust", false, &steps)));
 
+    // The locking service's locks belong to the session, so the rollback would keep them:
+    // preparing takes none, and the client's run is refused before it can.
+    if o == Other::Mysql {
+        rig.mysql(o, "CREATE FUNCTION service_get_write_locks RETURNS INT SONAME 'locking_service.so'");
+        let locks = || rig.mysql(o, "SELECT count(*) FROM performance_schema.metadata_locks WHERE object_type = 'LOCKING SERVICE'").trim().to_string();
+        let sql = "SELECT service_get_write_locks('ns', 'l', 1)";
+        check(&mut h, 20, "my", sql).unwrap();
+        assert!(estimate(&mut h, 21, "my", sql).unwrap().is_none(), "only what may run is planned");
+        let r = mcp_run(&mut h, 5, sql, false);
+        assert_eq!((r.refused, locks().as_str()), (Some(kvero_core::assist::refusal::NOT_A_READ), "0"));
+        // The user's own tab may take one, and it outlasts the user's rollback too.
+        let mine = h.run(6, &format!("START TRANSACTION READ ONLY; {sql}; ROLLBACK"), true);
+        assert!(mine.summary.error.is_none(), "{:?}", mine.summary.error);
+        assert_eq!(locks(), "1");
+    }
+
     // Protect's assumption: DESC ANALYZE of a multi-table DELETE writes (it is refused anyway).
     let r = mcp_run(&mut h, 5, "DESC ANALYZE DELETE o FROM orders o JOIN customers c ON c.id = o.cust", false);
     assert!(r.refused.is_some());
@@ -418,7 +434,9 @@ fn mssql() {
     let database_roles = names("SELECT name FROM erp.sys.database_principals WHERE type = 'R' AND is_fixed_role = 1 AND name <> 'public'");
     assert!(server_roles.len() >= 8 && database_roles.len() >= 9, "{server_roles:?} {database_roles:?}");
     let mut in_role: Vec<(String, String)> = Vec::new();
-    for (i, role) in server_roles.iter().enumerate() {
+    // SQL Server 2017 and 2019 on Linux take nobody into `bulkadmin`.
+    let no_bulk = matches!(names("SELECT SERVERPROPERTY('ProductMajorVersion')")[0].as_str(), "14" | "15");
+    for (i, role) in server_roles.iter().enumerate().filter(|(_, r)| !(no_bulk && *r == "bulkadmin")) {
         let user = format!("srv{i}");
         rig.sqlcmd(&format!(
             "CREATE LOGIN {user} WITH PASSWORD = '{MSSQL_PASSWORD}', CHECK_POLICY = OFF; ALTER SERVER ROLE [{role}] ADD MEMBER {user};
@@ -533,6 +551,331 @@ fn mssql() {
     let r = mcp_run(&mut h, 6, "SELECT 42 AS answer", false);
     assert_eq!(r.o.rows(0), [["42"]], "results again, not plans");
     sent.canary();
+}
+
+/// Statements of `sa` for a login, each with the database to run it in; `{u}` is the login's name.
+type Setup = &'static [(&'static str, &'static str)];
+
+/// Logins that can change something, each a reader of `erp` besides. (That each fixed role is
+/// looked at is in [`mssql`].)
+const CAN_WRITE: &[(&str, Setup)] = &[
+    // In another database than the session's.
+    ("xdb_writer", &[("other_db", "CREATE USER {u} FOR LOGIN {u}; ALTER ROLE db_datawriter ADD MEMBER {u}")]),
+    ("xdb_public", &[("public_db", "CREATE USER {u} FOR LOGIN {u}")]),
+    ("xp_exec", &[("master", "CREATE USER {u} FOR LOGIN {u}; GRANT EXECUTE ON xp_cmdshell TO {u}")]),
+    ("agent_u", &[("msdb", "CREATE USER {u} FOR LOGIN {u}; ALTER ROLE SQLAgentUserRole ADD MEMBER {u}")]),
+    // On the server.
+    ("srv_alt", &[("master", "GRANT ALTER SETTINGS TO {u}")]),
+    ("srv_owner", &[("master", "CREATE SERVER ROLE srv_owned AUTHORIZATION {u}")]),
+    ("alt_login", &[("master", "GRANT ALTER ON LOGIN::sa TO {u}")]),
+    (
+        "endpoint",
+        &[(
+            "master",
+            "CREATE SERVER ROLE inner_s; CREATE SERVER ROLE outer_s; GRANT ALTER ON ENDPOINT::[TSQL Default TCP] TO outer_s; ALTER SERVER ROLE outer_s ADD MEMBER inner_s; ALTER SERVER ROLE inner_s ADD MEMBER {u}",
+        )],
+    ),
+    ("srv_opt", &[("master", "GRANT VIEW SERVER STATE TO {u} WITH GRANT OPTION")]),
+    ("imp_login", &[("master", "GRANT IMPERSONATE ON LOGIN::sa TO {u}")]),
+    // On the database, a schema, and each kind of object.
+    ("ddl_u", &[("erp", "GRANT CREATE TABLE TO {u}")]),
+    ("sch_u", &[("erp", "GRANT INSERT ON SCHEMA::empty_s TO {u}")]),
+    ("seq_upd", &[("erp", "GRANT UPDATE ON OBJECT::dbo.seq TO {u}")]),
+    ("q_rcv", &[("erp", "GRANT RECEIVE ON OBJECT::dbo.q TO {u}")]),
+    ("svc_send", &[("erp", "GRANT SEND ON SERVICE::svc TO {u}")]),
+    ("proc_exec", &[("erp", "GRANT EXECUTE ON dbo.p TO {u}")]),
+    ("col_upd", &[("erp", "GRANT UPDATE ON crm.orders (total) TO {u}")]),
+    (
+        "col_left",
+        &[("erp", "CREATE ROLE left_r; GRANT UPDATE ON crm.orders TO left_r; ALTER ROLE left_r ADD MEMBER {u}; DENY UPDATE ON crm.orders (total) TO {u}")],
+    ),
+    ("ctl_left", &[("erp", "GRANT CONTROL ON crm.orders TO {u}; ALTER ROLE db_denydatawriter ADD MEMBER {u}")]),
+    ("odd_upd", &[("erp", "GRANT UPDATE ON [a.b]]c].[t.x\"y] TO {u}")]),
+    // On a synonym, and on the table in another database one stands for.
+    ("syn_own", &[("erp", "GRANT DELETE ON dbo.near_syn TO {u}")]),
+    ("syn_far", &[("erp", "GRANT SELECT ON dbo.far_syn TO {u}"), ("other_db", "CREATE USER {u} FOR LOGIN {u}; GRANT SELECT, INSERT ON dbo.t TO {u}")]),
+    // Through a role in a role.
+    (
+        "nested",
+        &[(
+            "erp",
+            "CREATE ROLE inner_r; CREATE ROLE outer_r; GRANT DELETE ON crm.orders TO outer_r; ALTER ROLE outer_r ADD MEMBER inner_r; ALTER ROLE inner_r ADD MEMBER {u}",
+        )],
+    ),
+    // Acting as somebody else, whatever the name.
+    ("imp_u", &[("erp", "GRANT IMPERSONATE ON USER::dbo TO {u}")]),
+    ("imp_dot", &[("erp", "GRANT IMPERSONATE ON USER::[a.b] TO {u}")]),
+    ("imp_open", &[("erp", "GRANT IMPERSONATE ON USER::[a[b] TO {u}")]),
+    ("imp_close", &[("erp", "GRANT IMPERSONATE ON USER::[a]]b] TO {u}")]),
+    ("imp_quote", &[("erp", "GRANT IMPERSONATE ON USER::[a\"b'c] TO {u}")]),
+    ("role_alt", &[("erp", "CREATE ROLE some_r; GRANT ALTER ON ROLE::some_r TO {u}")]),
+    // As the owner, and by passing a harmless right on.
+    ("sch_own", &[("erp", "EXEC('CREATE SCHEMA own_s AUTHORIZATION {u}')")]),
+    ("obj_own", &[("erp", "CREATE TABLE dbo.owned (id int); ALTER AUTHORIZATION ON OBJECT::dbo.owned TO {u}")]),
+    ("role_own", &[("erp", "CREATE ROLE own_r AUTHORIZATION {u}")]),
+    ("type_own", &[("erp", "CREATE TYPE dbo.own_t FROM int; ALTER AUTHORIZATION ON TYPE::dbo.own_t TO {u}")]),
+    ("grant_opt", &[("erp", "GRANT SELECT ON crm.orders TO {u} WITH GRANT OPTION")]),
+    // Kept from seeing what it can do: nothing says that it writes nowhere.
+    ("hid_any", &[("master", "DENY VIEW ANY DATABASE TO {u}")]),
+    ("hid_srv", &[("master", "DENY VIEW ANY DEFINITION TO {u}")]),
+    ("hid_srole", &[("master", "CREATE SERVER ROLE blind_s; ALTER SERVER ROLE blind_s ADD MEMBER {u}; DENY VIEW ANY DEFINITION TO blind_s")]),
+    ("hid_obj", &[("erp", "GRANT UPDATE ON crm.orders TO {u}; DENY VIEW DEFINITION ON crm.orders TO {u}")]),
+    ("hid_def", &[("erp", "DENY VIEW DEFINITION TO {u}; GRANT UPDATE ON crm.orders TO {u}")]),
+    ("hid_role", &[("erp", "CREATE ROLE blind_r; ALTER ROLE blind_r ADD MEMBER {u}; DENY VIEW DEFINITION TO blind_r")]),
+    ("hid_sch", &[("erp", "DENY VIEW DEFINITION ON SCHEMA::crm TO {u}")]),
+];
+
+/// Those of [`CAN_WRITE`] whose rights in `erp` show on its schemas, objects, users and roles.
+const BY_EFFECT: &[&str] = &[
+    "sch_u", "seq_upd", "q_rcv", "proc_exec", "ctl_left", "odd_upd", "syn_own", "nested", "imp_u", "imp_dot", "imp_open", "imp_close", "imp_quote", "role_alt",
+    "sch_own", "obj_own", "role_own",
+];
+
+/// Logins that only read, each a reader of `erp`.
+const ONLY_READS: &[(&str, Setup)] = &[
+    ("plain", &[]),
+    ("planner", &[("erp", "GRANT SHOWPLAN TO {u}")]),
+    // Three databases more, one with Turkish and case-sensitive names, one with a name to quote.
+    (
+        "wide",
+        &[
+            ("other_db", "CREATE USER {u} FOR LOGIN {u}; ALTER ROLE db_datareader ADD MEMBER {u}"),
+            ("turkish_db", "CREATE USER {u} FOR LOGIN {u}; ALTER ROLE db_datareader ADD MEMBER {u}"),
+            ("[a.b]]c'd]", "CREATE USER {u} FOR LOGIN {u}; ALTER ROLE db_datareader ADD MEMBER {u}"),
+        ],
+    ),
+    // Every database, by rights on the server, but the one where everybody can write.
+    (
+        "everywhere",
+        &[
+            ("master", "GRANT CONNECT ANY DATABASE TO {u}; GRANT SELECT ALL USER SECURABLES TO {u}"),
+            ("public_db", "CREATE USER {u} FOR LOGIN {u}; DENY CONNECT TO {u}"),
+        ],
+    ),
+    // Rights to look at definitions and state, and to declare a variable of a type.
+    (
+        "looker",
+        &[
+            ("master", "GRANT VIEW SERVER STATE TO {u}; GRANT VIEW ANY DEFINITION TO {u}"),
+            ("erp", "GRANT VIEW DEFINITION TO {u}; GRANT EXECUTE ON TYPE::dbo.money_t TO {u}; GRANT REFERENCES ON crm.orders TO {u}"),
+        ],
+    ),
+    // Rights that a deny takes back.
+    ("denied", &[("erp", "GRANT UPDATE ON crm.orders TO {u}; ALTER ROLE db_denydatawriter ADD MEMBER {u}")]),
+    (
+        "denied_obj",
+        &[(
+            "erp",
+            "CREATE ROLE writers_r; GRANT INSERT, UPDATE ON crm.orders TO writers_r; ALTER ROLE writers_r ADD MEMBER {u}; DENY INSERT, UPDATE ON crm.orders TO {u}",
+        )],
+    ),
+    // Users of databases the server lets nobody like them into.
+    ("shut_out", &[("offline_db", "CREATE USER {u} FOR LOGIN {u}"), ("owners_db", "CREATE USER {u} FOR LOGIN {u}; ALTER ROLE db_datawriter ADD MEMBER {u}")]),
+];
+
+/// The databases the logins of the rights tests are in, with what [`CAN_WRITE`] and [`ONLY_READS`]
+/// name in them.
+fn mssql_rights_rig() -> Rig {
+    let rig = Rig::start_with(&[], &[Other::Mssql]);
+    for db in ["erp", "other_db", "public_db", "offline_db", "owners_db", "turkish_db COLLATE Turkish_100_CS_AS", "[a.b]]c'd]"] {
+        rig.sqlcmd(&format!("CREATE DATABASE {db}"));
+    }
+    rig.sqlcmd(
+        "USE erp; EXEC('CREATE SCHEMA crm'); EXEC('CREATE SCHEMA empty_s'); EXEC('CREATE SCHEMA [a.b]]c]'); EXEC('CREATE PROCEDURE dbo.p AS SELECT 1');",
+    );
+    rig.sqlcmd(
+        "USE erp; CREATE TABLE crm.orders (id int PRIMARY KEY, total decimal(10,2)); INSERT INTO crm.orders VALUES (1, 10.5), (2, 300);
+         CREATE TABLE [a.b]]c].[t.x\"y] (id int);
+         CREATE SEQUENCE dbo.seq AS int START WITH 1 INCREMENT BY 1;
+         CREATE QUEUE dbo.q; CREATE SERVICE svc ON QUEUE dbo.q;
+         CREATE TYPE dbo.money_t FROM decimal(10,2);
+         CREATE SYNONYM dbo.near_syn FOR crm.orders; CREATE SYNONYM dbo.far_syn FOR other_db.dbo.t;
+         CREATE USER [a.b] WITHOUT LOGIN; CREATE USER [a[b] WITHOUT LOGIN; CREATE USER [a]]b] WITHOUT LOGIN; CREATE USER [a\"b'c] WITHOUT LOGIN;",
+    );
+    rig.sqlcmd("USE other_db; CREATE TABLE dbo.t (id int); INSERT INTO dbo.t VALUES (7);");
+    rig.sqlcmd("USE public_db; CREATE TABLE dbo.t (id int); GRANT UPDATE ON dbo.t TO public;");
+    rig.sqlcmd("USE turkish_db; CREATE TABLE dbo.Kisi (id int);");
+    rig
+}
+
+/// Adds a login that reads `erp`, with what `setup` gives it; its connection to `erp`.
+fn mssql_login(rig: &Rig, name: &str, setup: Setup) -> Connection {
+    rig.sqlcmd(&format!(
+        "CREATE LOGIN {name} WITH PASSWORD = '{MSSQL_PASSWORD}', CHECK_POLICY = OFF;
+         USE erp; CREATE USER {name} FOR LOGIN {name}; ALTER ROLE db_datareader ADD MEMBER {name};"
+    ));
+    for (db, sql) in setup {
+        rig.sqlcmd(&format!("USE {db}; {}", sql.replace("{u}", name)));
+    }
+    let mut c = opened(rig.other_connection(name, Other::Mssql), false);
+    c.user = Some(name.into());
+    c.database = Some("erp".into());
+    c
+}
+
+/// SQL Server runs nothing for a login that can change anything the client's SQL reaches, in
+/// whatever way it can, or that is kept from seeing whether it can. One that only reads runs, in
+/// each of its databases. For want of the others, this server also answers what Azure SQL
+/// Database and a Managed Instance are asked, and what is asked where a login may have rights
+/// through a group.
+#[test]
+#[ignore = "needs Docker; see the file header"]
+fn mssql_rights() {
+    let rig = mssql_rights_rig();
+    let logins: Vec<(&str, Setup, bool)> =
+        CAN_WRITE.iter().map(|(name, setup)| (*name, *setup, true)).chain(ONLY_READS.iter().map(|(name, setup)| (*name, *setup, false))).collect();
+    let mut conns: Vec<Connection> = logins.iter().map(|(name, setup, _)| mssql_login(&rig, name, setup)).collect();
+    // The session itself in the case-sensitive database.
+    let mut turkish = conns.iter().find(|c| c.id == "wide").unwrap().clone();
+    turkish.id = "turkish".into();
+    turkish.database = Some("turkish_db".into());
+    conns.push(turkish);
+    rig.sqlcmd("ALTER DATABASE offline_db SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE owners_db SET RESTRICTED_USER WITH ROLLBACK IMMEDIATE;");
+    let passwords: Vec<(&str, &str)> = logins.iter().map(|(name, ..)| (*name, MSSQL_PASSWORD)).chain([("turkish", MSSQL_PASSWORD)]).collect();
+    let mut h = harness(&rig, conns, &passwords);
+
+    let (single, managed) = (kvero_engine::testing::mssql_rights_batch(Some(5)), kvero_engine::testing::mssql_rights_batch(Some(8)));
+    let by_group = single.replace("IF @yes = 0 AND (EXISTS", "IF 1 = 1 OR (EXISTS");
+    assert_ne!(by_group, single);
+    // All are looked at before any is complained of.
+    let mut wrong = Vec::new();
+    for (i, (name, setup, writes)) in logins.iter().enumerate() {
+        let (tab, mine) = (100 + i as u64, 500 + i as u64);
+        h.send(Command::OpenMcp { tab, session: 0, connection: (*name).into() });
+        let r = mcp_run(&mut h, tab, "SELECT DB_NAME() AS db, @@LOCK_TIMEOUT AS wait", false);
+        let refused = r.refused == Some(kvero_core::assist::refusal::RIGHTS);
+        if refused != *writes || r.o.summary.error.is_some() || (!writes && r.o.rows(0) != [["erp", "-1"]]) {
+            wrong.push(format!("{name}: refused {:?}, {:?}", r.refused, r.o.summary.error));
+        }
+        h.send(Command::Close { tab });
+        // What the other editions are asked, by the login itself in a tab of the user's. A single
+        // database tells of the writers only that have their rights there, and so does the
+        // question for a group, which looks at the common kinds of things only.
+        h.open(mine, name);
+        let within = *name == "srv_alt" || setup.iter().all(|(db, _)| *db == "erp");
+        for (edition, sql, tells) in [("Azure", single, within), ("a group", &by_group, BY_EFFECT.contains(name)), ("a Managed Instance", managed, true)] {
+            let o = h.run(mine, sql, true);
+            let answer = if o.sets.len() == 1 { o.rows(0) } else { Vec::new() };
+            if o.summary.error.is_some() || (*writes && tells && answer != [["1"]]) || (!writes && answer != [["0"]]) {
+                wrong.push(format!("{name}, as in {edition}: {answer:?}, {:?}", o.summary.error));
+            }
+        }
+        h.send(Command::Close { tab: mine });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    h.send(Command::OpenMcp { tab: 5, session: 0, connection: "wide".into() });
+    let r = mcp_run(&mut h, 5, "SELECT (SELECT count(*) FROM crm.orders) AS here, id FROM other_db.dbo.t", false);
+    assert_eq!(r.o.rows(0), [["2", "7"]], "{:?} {:?}", r.refused, r.o.summary.error);
+    h.send(Command::OpenMcp { tab: 6, session: 0, connection: "turkish".into() });
+    let r = mcp_run(&mut h, 6, "SELECT count(*) AS n FROM dbo.Kisi", false);
+    assert_eq!(r.o.rows(0), [["0"]], "{:?} {:?}", r.refused, r.o.summary.error);
+}
+
+/// The rights are asked before each run and each explain: a session opened while its login only
+/// read is refused from when the login can write, as a new one is, and runs again on the same
+/// connection once the right is gone.
+#[test]
+#[ignore = "needs Docker; see the file header"]
+fn mssql_rights_given_and_taken() {
+    const RIGHTS: Option<&str> = Some(kvero_core::assist::refusal::RIGHTS);
+    let rig = mssql_rights_rig();
+    let reader = mssql_login(&rig, "reader", &[("erp", "GRANT SHOWPLAN TO {u}"), ("other_db", "CREATE USER {u} FOR LOGIN {u}")]);
+    let mut h = harness(&rig, vec![reader], &[("reader", MSSQL_PASSWORD)]);
+    let plan_of = "SELECT * FROM crm.orders WHERE id = 2";
+    let runs = |h: &mut Harness, after: &str| -> String {
+        let r = mcp_run(h, 5, "SELECT @@SPID AS id", false);
+        assert!(r.refused.is_none() && r.o.summary.error.is_none(), "after {after}: {:?} {:?}", r.refused, r.o.summary.error);
+        let id = r.o.rows(0)[0][0].clone();
+        let r = mcp_run(h, 5, plan_of, true);
+        assert!(r.refused.is_none() && matches!(r.plans[..], [Ok(_)]), "after {after}: {:?} {:?}", r.refused, r.plans);
+        id
+    };
+    h.send(Command::OpenMcp { tab: 5, session: 0, connection: "reader".into() });
+    let session = runs(&mut h, "opening");
+    let changes = [
+        ("erp", "GRANT UPDATE ON crm.orders TO reader", "REVOKE UPDATE ON crm.orders FROM reader"),
+        ("erp", "ALTER ROLE db_datawriter ADD MEMBER reader", "ALTER ROLE db_datawriter DROP MEMBER reader"),
+        ("other_db", "GRANT INSERT ON dbo.t TO reader", "REVOKE INSERT ON dbo.t FROM reader"),
+        ("public_db", "GRANT CONNECT TO guest", "REVOKE CONNECT FROM guest"),
+        ("master", "GRANT ALTER TRACE TO reader", "REVOKE ALTER TRACE FROM reader"),
+        ("master", "ALTER SERVER ROLE processadmin ADD MEMBER reader", "ALTER SERVER ROLE processadmin DROP MEMBER reader"),
+    ];
+    for (i, (db, give, take)) in changes.iter().enumerate() {
+        rig.sqlcmd(&format!("USE {db}; {give};"));
+        let fresh = 10 + i as u64;
+        h.send(Command::OpenMcp { tab: fresh, session: 0, connection: "reader".into() });
+        for tab in [5, fresh] {
+            let r = mcp_run(&mut h, tab, "SELECT 1 AS one", false);
+            assert_eq!(r.refused, RIGHTS, "a run in tab {tab} after {give}: {:?}", r.o.summary.error);
+            assert!(r.o.sets.is_empty() && r.o.statements.is_empty(), "nothing ran after {give}");
+            let r = mcp_run(&mut h, tab, plan_of, true);
+            assert_eq!(r.refused, RIGHTS, "an explain in tab {tab} after {give}: {:?}", r.o.summary.error);
+            assert!(r.plans.is_empty(), "no plan after {give}");
+        }
+        h.send(Command::Close { tab: fresh });
+        rig.sqlcmd(&format!("USE {db}; {take};"));
+        assert_eq!(runs(&mut h, take), session, "the same session after {take}");
+    }
+}
+
+/// A question about the rights that gets no answer says nothing of them: cancelled, the run ends
+/// as cancelled; with the connection lost, or the wait for somebody else's lock over, with that
+/// error. None is a refusal, which the app would remember of the login, and none lets the SQL
+/// through. The server is held up by a transaction that is granting a right.
+#[test]
+#[ignore = "needs Docker; see the file header"]
+fn mssql_rights_without_an_answer() {
+    let rig = mssql_rights_rig();
+    let reader = mssql_login(&rig, "reader", &[]);
+    let mut sa = opened(rig.other_connection("sa", Other::Mssql), false);
+    sa.database = Some("erp".into());
+    let mut h = harness(&rig, vec![reader, sa], &[("reader", MSSQL_PASSWORD), ("sa", MSSQL_PASSWORD)]);
+    let ran = |r: &McpOutcome| r.refused.is_none() && r.o.summary.error.is_none() && !r.o.summary.cancelled;
+    h.open(1, "sa");
+    h.open(2, "sa");
+    h.send(Command::OpenMcp { tab: 5, session: 0, connection: "reader".into() });
+    let r = mcp_run(&mut h, 5, "SELECT @@SPID AS id", false);
+    let session = r.o.rows(0)[0][0].clone();
+    // Starts a run and waits until the server holds its question up; the run's number.
+    let held = |h: &mut Harness| {
+        let run = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        h.send(Command::McpRun { tab: 5, run, sql: "SELECT 1 AS one".into(), purpose: Purpose::Run, source: HistorySource::McpApproved, range: None });
+        let waits = format!("SELECT count(*) FROM sys.dm_exec_requests WHERE session_id = {session} AND wait_type LIKE 'LCK%'");
+        let deadline = std::time::Instant::now() + T;
+        while h.run(2, &waits, true).rows(0) != [["1"]] {
+            assert!(std::time::Instant::now() < deadline, "the check waits for the lock");
+        }
+        run
+    };
+
+    // Somebody making or altering a table does not hold the check up.
+    h.run(1, "BEGIN TRAN; ALTER TABLE crm.orders ADD note int; CREATE TABLE crm.fresh (id int);", true);
+    let r = mcp_run(&mut h, 5, "SELECT 1 AS one", false);
+    assert!(ran(&r), "{:?} {:?}", r.refused, r.o.summary);
+    h.run(1, "ROLLBACK", true);
+
+    h.run(1, "BEGIN TRAN; GRANT SELECT ON crm.orders TO public;", true);
+    let run = held(&mut h);
+    h.send(Command::CancelMcp { tab: 5, run });
+    let r = mcp_outcome(&mut h, 5);
+    assert!(r.o.summary.cancelled && r.o.summary.error.is_none() && r.refused.is_none(), "{:?} {:?}", r.refused, r.o.summary);
+    assert!(r.o.sets.is_empty() && r.o.statements.is_empty(), "nothing of the client's ran");
+
+    let r = mcp_run(&mut h, 5, "SELECT 1 AS one", false);
+    let e = r.o.summary.error.as_ref().expect("the wait for the lock ends");
+    assert_eq!((e.server_code().as_deref(), e.position.as_ref(), r.refused), (Some("1222"), None, None), "{e:?}");
+    assert!(r.o.sets.is_empty(), "nothing of the client's ran");
+
+    held(&mut h);
+    h.run(2, &format!("KILL {session}"), true);
+    let r = mcp_outcome(&mut h, 5);
+    assert!(r.o.summary.error.is_some() && r.refused.is_none(), "{:?} {:?}", r.refused, r.o.summary);
+    assert!(r.o.sets.is_empty(), "nothing of the client's ran");
+
+    h.run(1, "ROLLBACK", true);
+    let r = mcp_run(&mut h, 5, "SELECT @@LOCK_TIMEOUT AS wait", false);
+    assert!(ran(&r) && r.o.rows(0) == [["-1"]], "{:?} {:?}", r.refused, r.o.summary);
 }
 
 /// A TCP proxy on a loopback port in front of `127.0.0.1:target`. Each time a client sends

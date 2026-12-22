@@ -62,7 +62,8 @@ pub enum Refusal {
     /// A statement that starts with `.`: a management command. The query APIs refuse them as
     /// syntax errors (A1); this catches one before the server, should that change.
     Management,
-    /// `externaldata` (or `external_data`): it reads the URLs the query names.
+    /// `externaldata` (or `external_data`, or `inline_external_table`): it reads the URLs the
+    /// query names.
     ExternalData,
     /// A function that reads another resource: `workspace()`, `app()`, `resource()`, `adx()`,
     /// `arg()`, and Azure Data Explorer's `cluster()` and `database()`, also by a bracketed name
@@ -91,7 +92,8 @@ pub enum Refusal {
     /// More than one tabular statement (a batch): `getschema` would check the last, and the
     /// ones before it would run in full.
     Batch,
-    /// `fork` or `facet`, which give several tables: their branches would run in full.
+    /// `fork` or `facet` where an operator stands, which give several tables: their branches
+    /// would run in full. A name that reads so (`sum(fork)`, `join (fork) on a`) is none.
     ForkOrFacet,
     /// A place the walk cannot read as the server does, refused rather than guessed at: an
     /// operator's option whose value is no name, number, string or literal call

@@ -534,8 +534,9 @@ pub mod refusal {
     pub const EMPTY: &str = "there is no SQL to run";
     pub const EXPLAIN_TAKES_THE_STATEMENT: &str = "explain takes the statement itself, without EXPLAIN";
     pub const GO_COUNT: &str = "GO with a count repeats the batch; it is not run over MCP";
-    pub const RIGHTS: &str = "the login of this SQL Server connection can write (INSERT, UPDATE, DELETE, EXECUTE or \
-        ALTER on the database), so run and explain are refused for it; a login that can only read is needed";
+    pub const RIGHTS: &str = "the login of this SQL Server connection can write (a permission beyond reading, in a database it \
+        can open or on the server), or may not see whether it can, so run and explain are refused for it; a login that can only \
+        read is needed";
     pub const BAD_ARGUMENTS: &str = "the arguments of the call are not what the tool takes";
     pub const UNKNOWN_CALL: &str = "the app does not know this request";
     pub const QUEUE_FULL: &str = "too many requests are waiting for the user; wait for the earlier ones";

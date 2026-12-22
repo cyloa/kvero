@@ -322,3 +322,36 @@ async fn a_read_only_session_cannot_write() {
     let count: i64 = rusqlite::Connection::open(&db).unwrap().query_row("SELECT count(*) FROM orders", [], |r| r.get(0)).unwrap();
     assert_eq!(count, 3);
 }
+
+/// The same backstop for a pragma that SQLite also runs as a table: `pragma_optimize` writes
+/// statistics of a table whose index the session has used. The check refuses the text, so this
+/// asks the sessions themselves: the client's is stopped by its read-only file, and one that may
+/// write, after the same lookup, shows that there was something to write.
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_only_session_writes_no_statistics() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("shop.sqlite");
+    shop(&db);
+    rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE INDEX orders_total ON orders (total)").unwrap();
+    let statistics = || {
+        let file = rusqlite::Connection::open(&db).unwrap();
+        file.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_stat1'", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    assert_eq!(statistics(), 0);
+    let mut sink = Last;
+    for sql in ["SELECT * FROM pragma_optimize", "SELECT * FROM 'pragma_optimize'(0x10002)"] {
+        assert_eq!(kvero_core::assist::check::check(Kind::Sqlite, sql, Purpose::Run), Err(kvero_core::assist::refusal::NOT_A_READ), "{sql}");
+        let mut s = DriverSession::Sqlite(SqliteSession::open(db.clone(), OpenMode::ReadOnly).await.unwrap());
+        let r = s.run("SELECT id FROM orders WHERE total = 20", &mut sink).await;
+        assert!(r.error.is_none(), "{:?}", r.error);
+        let e = s.run(sql, &mut sink).await.error.expect("stopped by SQLite");
+        assert_eq!(kvero_core::assist::errors::safe_error(Kind::Sqlite, &e, "").message, "a write on a read-only connection", "{sql}");
+        assert_eq!(statistics(), 0, "{sql}");
+    }
+    let mut s = DriverSession::Sqlite(SqliteSession::open(db.clone(), OpenMode::Existing).await.unwrap());
+    for sql in ["SELECT id FROM orders WHERE total = 20", "SELECT * FROM pragma_optimize"] {
+        let r = s.run(sql, &mut sink).await;
+        assert!(r.error.is_none(), "{sql}: {:?}", r.error);
+    }
+    assert_eq!(statistics(), 1, "a session that may write writes them");
+}

@@ -481,6 +481,54 @@ fn a_waiting_profile_change_applies_the_mcp_keys_at_once() {
     assert!(set.get("rows").is_none_or(Value::is_null) && set.get("more_rows").is_none_or(Value::is_null), "no counts: {v}");
 }
 
+/// The profile hides schemas and turns counts off while a run that a grant covers is going and a
+/// `check_sql` is on its way: the grant holds, no card comes, and both answers go by the profile
+/// as it is now, the run's also for the statement that ended before the change.
+#[test]
+fn answers_on_their_way_follow_a_changed_profile() {
+    use kvero::mcp_hub::GrantFor;
+    use kvero_core::driver::{Column, ColumnKind};
+    let file = "[[connection]]\nid = \"dev\"\nname = \"Shop dev\"\nengine = \"postgres\"\nenv = \"dev\"\nhost = \"db\"\nmcp = \"run\"\n";
+    let Some(mut r) = Rig::builder().connections(file).mcp("/home/me/shop-backend").scripted() else { return };
+    let dev = r.conns().get("dev").unwrap();
+    assert!(r.grant(&dev, GrantFor::Session));
+    let money = |name: &str| vec![Column::new(name, "finance.money", ColumnKind::Other)];
+    let c = r.request(Request::Run { connection: "Shop dev".into(), sql: "SELECT 1 AS a; SELECT 2 AS b".into(), note: String::new(), timespan: None });
+    assert_eq!(r.mcp_waiting(), 0, "the grant covers it");
+    let run = r.start(r.mcp_tab("dev"));
+    run.statement(&mut r, 0, 0..13);
+    run.send(&mut r, RunEvent::Columns { set: 0, columns: money("a").into() });
+    run.rows(&mut r, 0, &[1, 1, 1]);
+    run.result(&mut r, 0, ResultState::Complete);
+    run.statement_done(&mut r, 0, Summary { result_sets: 1, rows: 3, ..Summary::default() });
+    let check = r.request(Request::CheckSql { connection: "Shop dev".into(), sql: "SELECT total FROM orders".into() });
+    let job = r.rec.0.lock().unwrap().iter().rev().find_map(|c| match c {
+        Command::ForClient { command, .. } => match **command {
+            Command::Check { job, .. } => Some(job),
+            _ => None,
+        },
+        _ => None,
+    });
+
+    edit_profile(&mut r, "dev", |t| format!("{t}mcp_schemas = [\"public\"]\nmcp_counts = false\n"));
+    assert!(r.answer_to(c).is_none() && r.answer_to(check).is_none(), "both are still on their way");
+    r.event(Event::Checked { job: job.expect("the check went to the engine"), result: Ok(money("total")) });
+    assert_eq!(r.answer_to(check).unwrap()["columns"][0], serde_json::json!({ "name": "total", "type": "money" }));
+
+    run.statement(&mut r, 1, 15..28);
+    run.send(&mut r, RunEvent::Columns { set: 1, columns: money("b").into() });
+    run.rows(&mut r, 1, &[2]);
+    run.pause(&mut r, 1);
+    let v = r.answer_to(c).expect("answered at the pause");
+    for (i, name) in ["a", "b"].into_iter().enumerate() {
+        let set = &v["statements"][i]["result_sets"][0];
+        assert_eq!(set["columns"][0], serde_json::json!({ "name": name, "type": "money" }), "{v}");
+        assert!(set.get("rows").is_none() && set.get("more_rows").is_none(), "{v}");
+    }
+    assert_eq!((r.mcp_waiting(), r.answers_to(c)), (0, 1), "no card, one answer");
+    assert!(!r.answer_lines().join("\n").contains("finance"));
+}
+
 /// R6: the prod profile moves (another path to the file) and says dev while its MCP tab keeps a
 /// paused result. The tab still works on the session opened on prod, so until that session is
 /// replaced a grant covers nothing there, the card offers none and says prod. Afterwards, on

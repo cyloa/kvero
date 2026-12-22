@@ -136,6 +136,58 @@ const SCRIPTS: &[&[&str]] = &[
     &["EXEC @rc = dbo.p", "(SELECT 1 AS one)", "EXEC dbo.p @a = x", "(SELECT 2)", "INSERT INTO a EXEC dbo.p @a = x", "(SELECT 3)"],
     &["ALTER LOGIN rv WITH DEFAULT_DATABASE = master", "(SELECT 1 AS one)", "DENY SELECT ON a TO u, v", "(SELECT 2)"],
     &["SET @x = dbo.f((SELECT 1))", "DECLARE @y int = dbo.f((SELECT 1)), @z int = dbo.g((SELECT 2))", "UPDATE a SET n = dbo.f((SELECT 1)), m = 1"],
+    // Words that are keywords somewhere and names elsewhere: a statement ends with one as with
+    // any name, and a query in parentheses after it is the next statement.
+    &["SELECT 1 AS apply", "SELECT 1 first", "SELECT 1 AS next", "(SELECT 2 AS offset)", "SELECT 1 offset", "(SELECT 2)", "SELECT 1 ties", "SELECT a.using"],
+    &[
+        "SELECT 1 AS dump", "SELECT 1 AS load", "DELETE FROM first", "UPDATE next SET apply = 1", "DROP TABLE ties, using", "(SELECT 1)", "EXEC next",
+        "EXEC first",
+    ],
+    &["DECLARE next CURSOR FOR SELECT 1", "OPEN next", "FETCH next", "(SELECT 2)", "FETCH NEXT FROM next", "CLOSE next", "DEALLOCATE next"],
+    // A cursor's `FETCH` after a name `rows`, and the `FETCH` of a query after its `OFFSET`.
+    &[
+        "SELECT 1 AS rows", "FETCH NEXT FROM c", "SELECT 1 rows", "FETCH next", "(SELECT 2)", "SELECT 1 row", "FETCH c", "SELECT 1 AS n ORDER BY rows",
+        "FETCH FIRST FROM c",
+    ],
+    &[
+        "SELECT offset - 1 rows",
+        "FETCH NEXT FROM c",
+        "SELECT 2 * offset - 1 rows",
+        "FETCH next",
+        "SELECT * FROM a offset CROSS JOIN b rows",
+        "FETCH NEXT FROM c",
+    ],
+    &["GRANT SELECT ON offset TO rows", "FETCH NEXT FROM c", "ALTER PARTITION SCHEME offset NEXT USED rows", "FETCH NEXT FROM c"],
+    &[
+        "SELECT n FROM a ORDER BY next OFFSET (@x - 1) * 5 ROWS FETCH NEXT @x + 1 ROWS ONLY",
+        "SELECT offset FROM a ORDER BY offset DESC OFFSET (SELECT 1) * 2 ROW FETCH FIRST CASE WHEN @x > 1 THEN 1 ELSE 2 END ROW ONLY",
+        "SELECT rows FROM a ORDER BY rows OFFSET CASE WHEN @x > 1 THEN ISNULL(@x, 1) ELSE 0 END ROWS",
+        "SELECT load FROM a ORDER BY load OFFSET -@x ROWS FETCH NEXT ISNULL((SELECT @x), 1) ROWS ONLY",
+        "FETCH NEXT FROM c",
+    ],
+    &[
+        "SELECT * FROM a CROSS APPLY (SELECT 1 AS x) apply",
+        "SELECT * FROM a OUTER APPLY ((SELECT 1 AS x) UNION (SELECT 2)) b",
+        "SELECT * FROM a CROSS APPLY apply((SELECT 1)) x",
+        "SELECT TOP 5 WITH TIES (SELECT 1) ties FROM ties ORDER BY ties",
+        "SELECT TOP 10 PERCENT WITH TIES n FROM a ORDER BY n",
+        "SELECT 2",
+    ],
+    &[
+        "MERGE TOP (5) INTO a WITH (HOLDLOCK) AS t USING ((SELECT 1 AS n) UNION ALL (SELECT 2)) AS s ON t.n = s.n WHEN MATCHED THEN DELETE;",
+        "WITH c AS (SELECT 1 AS n) MERGE a USING (SELECT n FROM c) AS s ON a.n = s.n WHEN MATCHED THEN DELETE;",
+        "SELECT 1",
+        "MERGE range USING (SELECT 1 AS n) AS s ON range.n = s.n WHEN MATCHED THEN DELETE;",
+        "ALTER PARTITION FUNCTION pf () MERGE RANGE (1)",
+        "DROP TABLE t",
+    ],
+    &["SELECT 1 AS governor", "RECONFIGURE", "SELECT 1 governor", "RECONFIGURE WITH OVERRIDE", "ALTER RESOURCE GOVERNOR RECONFIGURE", "DROP TABLE t"],
+    &["ALTER RESOURCE GOVERNOR WITH (CLASSIFIER_FUNCTION = NULL)", "RECONFIGURE"],
+    // The `PERCENT` of a sample ends its statement, the one of a `TOP` does not.
+    &["UPDATE STATISTICS a WITH SAMPLE 10 PERCENT", "SELECT 1", "CREATE STATISTICS s ON a (n) WITH SAMPLE 10 PERCENT", "DROP STATISTICS a.s"],
+    // A column named `conversation` after the `END` of a `CASE`, which is no `END CONVERSATION`.
+    &["BEGIN SELECT CASE WHEN 1 = 1 THEN 1 END conversation END", "SELECT 2"],
+    &["SELECT CAST((SELECT 1) AS int)", "SELECT TRY_CAST((SELECT 1) AS int) AS n", "SELECT 2"],
     // Several actions in one `ALTER`: the events of an event session take a `,` between them.
     &[
         "ALTER EVENT SESSION s ON SERVER ADD EVENT sqlserver.error_reported (ACTION (sqlserver.sql_text) WHERE severity > 10), ADD EVENT sqlserver.lock_acquired",

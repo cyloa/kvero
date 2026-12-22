@@ -163,10 +163,12 @@ pub trait Driver {
         Ok(vec![FromSchema::default(); columns.len()])
     }
 
-    /// For a session that runs the client's SQL: whether its login can write. Only SQL Server's
-    /// sessions for the client are not read-only on the server, so only it has to ask.
-    async fn can_write(&mut self) -> bool {
-        false
+    /// For a session that runs the client's SQL, asked before each of its runs: whether its login
+    /// can write now. Only SQL Server's sessions for the client are not read-only on the server,
+    /// so only it has to ask; the others send nothing. An error when there was no answer: the
+    /// question was cancelled, or the connection lost.
+    async fn can_write(&mut self) -> Result<bool, DbError> {
+        Ok(false)
     }
 
     /// Work of the driver's own after the run's end was reported, which neither holds that end

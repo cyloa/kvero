@@ -246,6 +246,71 @@ pub(super) fn right_side(code: Code) -> (Code, Code) {
     (code.to(on), code.from(on))
 }
 
+/// `partition`'s column and the index of the group after it (`by Column (…)`, `by Column {…}`),
+/// from the tokens after its word, `at` the end of its options. `None` for any other form: the
+/// server takes a column's name there and nothing between it and the group.
+pub(super) fn partition_group(rest: Code, at: usize) -> Option<(Name, usize)> {
+    if !rest.word(at, &["by"]) {
+        return None;
+    }
+    let column = name_at(rest, at + 1)?;
+    let group = column.next;
+    (rest.kind_is(group, TokenKind::OpenParen) || rest.op(group, "{")).then_some((column, group))
+}
+
+/// The index of the `on` before `mv-apply`'s subquery, from the tokens after its word: `on (…)`
+/// ends the operator, so the last top-level `on (` after an item is it, not a call `x = on(1)`
+/// before it.
+pub(super) fn apply_on(rest: Code) -> Option<usize> {
+    let ends_item = |i: usize| {
+        rest.get(i).is_some_and(|t| {
+            matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent | TokenKind::Number | TokenKind::String | TokenKind::CloseParen)
+                || rest.op(i, "]")
+                || rest.op(i, "}")
+        })
+    };
+    rest.outside().into_iter().rev().find(|&i| i > 0 && ends_item(i - 1) && rest.word(i, &["on"]) && rest.kind_is(i + 1, TokenKind::OpenParen))
+}
+
+/// The index of `make-graph`'s `partitioned-by`, from the tokens after its word: after it come a
+/// column's name and, in parentheses, a subquery over each part's graph. The lexer reads the
+/// clause's word as three tokens.
+pub(super) fn graph_partition(rest: Code) -> Option<usize> {
+    rest.find_index(|i| rest.word(i, &["partitioned"]) && rest.op(i + 1, "-") && rest.word(i + 2, &["by"]))
+}
+
+/// The index in `seg`, an operator with what follows it up to the next `|`, of the bracket that
+/// opens its subquery: the operators whose group in parentheses starts with an operator instead
+/// of a table (`partition by a (take 1)`, `mv-apply … on (…)`), as Microsoft's published grammar
+/// has them. `fork`'s and `facet`'s own groups are not among them: a caller that looks for a
+/// subquery stops at the operator itself. `Ok(None)` for an operator that has none, a word that
+/// is a name here (`partition == 1`) among them; `Err` when it has one but where it opens cannot
+/// be told.
+pub(super) fn subquery_group(seg: Code) -> Result<Option<usize>, Unreadable> {
+    let Some(first) = seg.first().filter(|t| t.kind == TokenKind::Word) else { return Ok(None) };
+    let rest = seg.from(1);
+    match first.text(seg.src) {
+        "partition" => {
+            let opts = options(rest, Keys::Any)?;
+            if opts.end == 0 && !rest.word(0, &["by"]) {
+                return Ok(None);
+            }
+            partition_group(rest, opts.end).map(|(_, group)| Some(1 + group)).ok_or(Unreadable)
+        }
+        "mv-apply" | "mvapply" => apply_on(rest).map(|on| Some(1 + on + 1)).ok_or(Unreadable),
+        "make-graph" => match graph_partition(rest) {
+            Some(at) => {
+                let group = name_at(rest, at + 3).map(|n| n.next).filter(|&g| rest.kind_is(g, TokenKind::OpenParen));
+                group.map(|g| Some(1 + g)).ok_or(Unreadable)
+            }
+            None => Ok(None),
+        },
+        // Undocumented, the server's own `partition` (Kustainer takes it, 2026-12-22).
+        "__partitionby" => Err(Unreadable),
+        _ => Ok(None),
+    }
+}
+
 /// What a `let` binds after its `=`.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum LetBody<'a> {
@@ -363,6 +428,37 @@ mod tests {
         assert_eq!(side("U where x"), (1, 2));
         assert_eq!(side("U"), (1, 0));
         assert_eq!(side(""), (0, 0));
+    }
+
+    /// Where an operator's subquery opens, whatever stands before it, and that the operators
+    /// without one, and names that read like one, have none.
+    #[test]
+    fn subqueries_are_found_by_their_operator() {
+        // The group is told by the text it starts with.
+        let found = |text: &str| {
+            let buf = CodeBuf::new(text);
+            let seg = buf.code();
+            subquery_group(seg).map(|at| at.map(|i| text[seg[i].start..].to_string()))
+        };
+        let at = |group: &str| Ok(Some(group.to_string()));
+        assert_eq!(found("partition by a (take 1)"), at("(take 1)"));
+        assert_eq!(found("partition hint.concurrency=long(1) by [ 'a' ] { T }"), at("{ T }"));
+        assert_eq!(found("mv-apply x = on(1), y = b limit 2 on (take 1)"), at("(take 1)"));
+        assert_eq!(found("mvapply on = b on (take 1)"), at("(take 1)"));
+        assert_eq!(found("make-graph a --> b with (T) on c partitioned-by d (graph-match (e))"), at("(graph-match (e))"));
+        for none in ["", "(a)", "where (a)", "make-graph a --> b with (T) on c", "partition", "partition == (a)", "join (T) on a", "macro-expand X as Y (Y)"] {
+            assert_eq!(found(none), Ok(None), "{none}");
+        }
+        for unreadable in [
+            "partition by (a) (take 1)",
+            "partition by a in (b) (take 1)",
+            "partition hint.x=(1) by a (take 1)",
+            "mv-apply (take 1)",
+            "make-graph a --> b partitioned-by (c)",
+            "__partitionby a (take 1)",
+        ] {
+            assert_eq!(found(unreadable), Err(Unreadable), "{unreadable}");
+        }
     }
 
     #[test]

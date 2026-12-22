@@ -17,9 +17,10 @@ cargo run --release -p kvero --example measure               # start-up time and
 The snapshots go to `$KVERO_SNAPSHOT_DIR` (default `$TMPDIR/kvero-app-snapshots`). Tests that
 need Docker start their own `kvero-test-…` containers and remove them. No test uses your own
 connections, keys, agent or keyring: each brings a SQLite file in a temporary folder or its own
-containers. `CLAUDE.md` holds the rules for working on the code. The design notes and plans that
-some comments cite (`PLAN.md`, `PLAN-APPINSIGHTS.md` and the like) are kept outside this
-repository.
+containers. `KVERO_TEST_MSSQL_IMAGE` runs them against another version of SQL Server
+(`mcr.microsoft.com/mssql/server:2017-latest`). `CLAUDE.md` holds the rules for working on the
+code. The design notes and plans that some comments cite (`PLAN.md`, `PLAN-APPINSIGHTS.md` and the
+like) are kept outside this repository.
 
 ## Third-party licenses
 

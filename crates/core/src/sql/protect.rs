@@ -13,7 +13,7 @@
 
 use super::Dialect;
 use super::code::Code;
-use super::decode::ident_text;
+use super::decode::{ident_text, string_text};
 use super::head::Head;
 use super::lexer::{Quoting, Token, TokenKind};
 use super::script::{Script, Stmt};
@@ -29,10 +29,75 @@ const WRITE_WORDS: &[&str] = &[
 /// MSSQL table hints that take or keep locks a plain read does not (`WITH (UPDLOCK, HOLDLOCK)`).
 const MSSQL_LOCK_HINTS: &[&str] = &["HOLDLOCK", "REPEATABLEREAD", "SERIALIZABLE", "TABLOCK", "TABLOCKX", "UPDLOCK", "XLOCK"];
 
-/// Functions with side effects that a plain-looking `SELECT` can call.
+/// Functions with side effects that a plain-looking `SELECT` can call, of the servers and of the
+/// extensions, plugins and components that come with them. They are here for one of three
+/// reasons:
+///
+/// - They write, as a statement would: large objects, sequences, statistics, files, replication
+///   slots. A read-only transaction stops or undoes some of these, a production tab's session
+///   does neither.
+/// - They run SQL handed to them as text, or put into a statement as it is: `query_to_xml`,
+///   `ts_stat`, `crosstab`, `connectby`, MariaDB's `spider_direct_sql`. That SQL is a string
+///   here, so a function of this very list called in it, such as `dblink_exec`, goes unseen.
+/// - What they change is no part of the transaction, so that not even the rollback of a
+///   read-only one takes it back: locks held until the session ends, an index's or a table's
+///   pages (`heap_force_kill` removes rows), caches, the server's log, counters and settings,
+///   its replication.
+///
+/// A function that only reads what it names is not here (`table_to_xml`), nor one that sets no
+/// more than how its own session computes (`setseed`).
 const WRITE_FUNCTIONS: &[&str] = &[
+    "AUDIT_API_MESSAGE_EMIT_UDF",
+    "AUDIT_LOG_ENCRYPTION_PASSWORD_SET",
+    "AUDIT_LOG_FILTER_FLUSH",
+    "AUDIT_LOG_FILTER_REMOVE_FILTER",
+    "AUDIT_LOG_FILTER_REMOVE_USER",
+    "AUDIT_LOG_FILTER_SET_FILTER",
+    "AUDIT_LOG_FILTER_SET_USER",
+    "AUDIT_LOG_ROTATE",
+    "AUTOPREWARM_DUMP_NOW",
+    "AUTOPREWARM_START_WORKER",
     "BENCHMARK",
+    "BRIN_DESUMMARIZE_RANGE",
+    "BRIN_SUMMARIZE_NEW_VALUES",
+    "BRIN_SUMMARIZE_RANGE",
+    "CONNECTBY",
+    "CURSOR_TO_XML",
+    "CURSOR_TO_XMLSCHEMA",
+    "FIREWALL_GROUP_DELIST",
+    "FIREWALL_GROUP_ENLIST",
+    "GEN_DICTIONARY_DROP",
+    "GEN_DICTIONARY_LOAD",
     "GET_LOCK",
+    "GIN_CLEAN_PENDING_LIST",
+    "GROUP_REPLICATION_DISABLE_MEMBER_ACTION",
+    "GROUP_REPLICATION_ENABLE_MEMBER_ACTION",
+    "GROUP_REPLICATION_RESET_MEMBER_ACTIONS",
+    "GROUP_REPLICATION_SET_AS_PRIMARY",
+    "GROUP_REPLICATION_SET_COMMUNICATION_PROTOCOL",
+    "GROUP_REPLICATION_SET_WRITE_CONCURRENCY",
+    "GROUP_REPLICATION_SWITCH_TO_MULTI_PRIMARY_MODE",
+    "GROUP_REPLICATION_SWITCH_TO_SINGLE_PRIMARY_MODE",
+    "HEAP_FORCE_FREEZE",
+    "HEAP_FORCE_KILL",
+    "INNODB_REDO_LOG_ARCHIVE_FLUSH",
+    "INNODB_REDO_LOG_ARCHIVE_START",
+    "INNODB_REDO_LOG_ARCHIVE_STOP",
+    "INNODB_REDO_LOG_CONSUMER_ADVANCE",
+    "INNODB_REDO_LOG_CONSUMER_REGISTER",
+    "INNODB_REDO_LOG_CONSUMER_UNREGISTER",
+    "INNODB_REDO_LOG_SHARP_CHECKPOINT",
+    "INNODB_SET_OPEN_FILES_LIMIT",
+    "JFILE_BJSON",
+    "JFILE_CONVERT",
+    "JFILE_MAKE",
+    "KEYRING_AWS_ROTATE_CMK",
+    "KEYRING_AWS_ROTATE_KEYS",
+    "KEYRING_HASHICORP_UPDATE_CONFIG",
+    "KEYRING_KEY_GENERATE",
+    "KEYRING_KEY_REMOVE",
+    "KEYRING_KEY_STORE",
+    "LOAD_REWRITE_RULES",
     "LOWRITE",
     "LO_CREAT",
     "LO_CREATE",
@@ -44,6 +109,14 @@ const WRITE_FUNCTIONS: &[&str] = &[
     "LO_TRUNCATE",
     "LO_TRUNCATE64",
     "LO_UNLINK",
+    "MASKING_DICTIONARIES_FLUSH",
+    "MASKING_DICTIONARY_REMOVE",
+    "MASKING_DICTIONARY_TERM_ADD",
+    "MASKING_DICTIONARY_TERM_REMOVE",
+    "MROONGA_COMMAND",
+    "MYSQLBACKUP_PAGE_TRACK_PURGE_UP_TO",
+    "MYSQLBACKUP_PAGE_TRACK_SET",
+    "MYSQL_FIREWALL_FLUSH_STATUS",
     "NEXTVAL",
     "OPENDATASOURCE",
     "OPENQUERY",
@@ -51,6 +124,8 @@ const WRITE_FUNCTIONS: &[&str] = &[
     "PG_BACKUP_START",
     "PG_BACKUP_STOP",
     "PG_CANCEL_BACKEND",
+    "PG_CLEAR_ATTRIBUTE_STATS",
+    "PG_CLEAR_RELATION_STATS",
     "PG_COPY_LOGICAL_REPLICATION_SLOT",
     "PG_COPY_PHYSICAL_REPLICATION_SLOT",
     "PG_CREATE_LOGICAL_REPLICATION_SLOT",
@@ -62,9 +137,12 @@ const WRITE_FUNCTIONS: &[&str] = &[
     "PG_FILE_UNLINK",
     "PG_FILE_WRITE",
     "PG_IMPORT_SYSTEM_COLLATIONS",
+    "PG_LOGFILE_ROTATE",
     "PG_LOGICAL_EMIT_MESSAGE",
     "PG_LOGICAL_SLOT_GET_BINARY_CHANGES",
     "PG_LOGICAL_SLOT_GET_CHANGES",
+    "PG_LOG_BACKEND_MEMORY_CONTEXTS",
+    "PG_LOG_STANDBY_SNAPSHOT",
     "PG_NOTIFY",
     "PG_PROMOTE",
     "PG_RELOAD_CONF",
@@ -76,23 +154,62 @@ const WRITE_FUNCTIONS: &[&str] = &[
     "PG_REPLICATION_ORIGIN_XACT_RESET",
     "PG_REPLICATION_ORIGIN_XACT_SETUP",
     "PG_REPLICATION_SLOT_ADVANCE",
+    "PG_RESTORE_ATTRIBUTE_STATS",
+    "PG_RESTORE_RELATION_STATS",
     "PG_ROTATE_LOGFILE",
+    "PG_ROTATE_LOGFILE_OLD",
     "PG_START_BACKUP",
+    "PG_STAT_FORCE_NEXT_FLUSH",
+    "PG_STAT_STATEMENTS_RESET",
     "PG_STOP_BACKUP",
     "PG_SWITCH_WAL",
+    "PG_SYNC_REPLICATION_SLOTS",
     "PG_TERMINATE_BACKEND",
+    "PG_TRUNCATE_VISIBILITY_MAP",
     "PG_WAL_REPLAY_PAUSE",
     "PG_WAL_REPLAY_RESUME",
+    "POSTGRES_FDW_DISCONNECT",
+    "POSTGRES_FDW_DISCONNECT_ALL",
+    "PRAGMA_OPTIMIZE",
+    "QUERY_TO_XML",
+    "QUERY_TO_XMLSCHEMA",
+    "QUERY_TO_XML_AND_XMLSCHEMA",
+    "READ_FIREWALL_GROUPS",
+    "READ_FIREWALL_GROUP_ALLOWLIST",
+    "READ_FIREWALL_USERS",
+    "READ_FIREWALL_WHITELIST",
     "RELEASE_ALL_LOCKS",
     "RELEASE_LOCK",
+    "SERVICE_GET_READ_LOCKS",
+    "SERVICE_GET_WRITE_LOCKS",
+    "SERVICE_RELEASE_LOCKS",
     "SETVAL",
     "SET_CONFIG",
+    "SET_FIREWALL_GROUP_MODE",
+    "SET_FIREWALL_MODE",
+    "SPIDER_BG_DIRECT_SQL",
+    "SPIDER_COPY_TABLES",
+    "SPIDER_DIRECT_SQL",
+    "SPIDER_FLUSH_TABLE_MON_CACHE",
+    "TS_REWRITE",
+    "TS_STAT",
+    "VERSION_TOKENS_DELETE",
+    "VERSION_TOKENS_EDIT",
+    "VERSION_TOKENS_LOCK_EXCLUSIVE",
+    "VERSION_TOKENS_LOCK_SHARED",
+    "VERSION_TOKENS_SET",
+    "VERSION_TOKENS_UNLOCK",
+    "XPATH_TABLE",
 ];
 
 /// Families of functions that all have side effects: every `dblink` function can run any SQL
-/// on another connection, the advisory-lock functions take or drop locks, and the
-/// `pg_stat_reset` functions throw statistics away.
-const WRITE_FUNCTION_PREFIXES: &[&str] = &["DBLINK", "PG_ADVISORY_", "PG_STAT_RESET", "PG_TRY_ADVISORY_"];
+/// on another connection, every `crosstab` runs the SQL it is given (`crosstab2`, and those one
+/// makes for more columns), the advisory-lock functions take or drop locks, the
+/// `pg_stat_reset` functions throw statistics away, the `pg_buffercache_evict` ones throw
+/// cached pages out, and MySQL's `asynchronous_connection_failover_…` change which sources a
+/// replica may turn to.
+const WRITE_FUNCTION_PREFIXES: &[&str] =
+    &["ASYNCHRONOUS_CONNECTION_FAILOVER_", "CROSSTAB", "DBLINK", "PG_ADVISORY_", "PG_BUFFERCACHE_EVICT", "PG_STAT_RESET", "PG_TRY_ADVISORY_"];
 
 fn is_write_function(name: &str) -> bool {
     let starts = |p: &str| name.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
@@ -269,6 +386,16 @@ fn sets_off_effects(dialect: Dialect, src: &str, toks: &[Token]) -> bool {
                 if is_write_function(&inner.replace("\"\"", "\"")) {
                     return true;
                 }
+            }
+            // SQLite takes a string for the name of a table, and with it of a table-valued
+            // function: `FROM 'pragma_optimize'` runs the pragma.
+            TokenKind::String if dialect == Dialect::Sqlite && string_text(src, t).eq_ignore_ascii_case("pragma_optimize") => return true,
+            // SQLite's `optimize(ft)` merges the full-text index `ft`. The word is an ordinary
+            // name too, so only its call counts.
+            TokenKind::Word | TokenKind::QuotedIdent
+                if dialect == Dialect::Sqlite && c.kind(i + 1) == Some(TokenKind::OpenParen) && ident_text(src, t).eq_ignore_ascii_case("optimize") =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -515,6 +642,46 @@ mod tests {
         for (d, sql, want) in cases {
             assert_eq!(is_plain_read(*d, sql), *want, "{d:?}: {sql}");
         }
+    }
+
+    /// What a `SELECT` can change in a SQLite file that is open for writing, as a production
+    /// tab's is: `pragma_optimize` may write statistics, and it is the only pragma with a
+    /// table-valued function that changes anything; `optimize` merges a full-text index. SQLite
+    /// takes a table's name as a string too.
+    #[test]
+    fn sqlite_selects_that_write() {
+        for sql in [
+            "SELECT * FROM pragma_optimize",
+            "select * from Pragma_Optimize(0x10002)",
+            "SELECT * FROM main.pragma_optimize",
+            "SELECT * FROM \"pragma_optimize\"",
+            "SELECT * FROM [pragma_optimize]",
+            "SELECT * FROM `pragma_optimize`",
+            "SELECT * FROM 'pragma_optimize'",
+            "SELECT * FROM 'PRAGMA_optimize'(0x10002)",
+            "SELECT * FROM t, 'pragma_optimize'",
+            "SELECT 1 WHERE 1 IN pragma_optimize",
+            "WITH o AS (SELECT * FROM pragma_optimize) SELECT 1",
+            "SELECT optimize(ft) FROM ft LIMIT 1",
+            "SELECT \"Optimize\" (ft) FROM ft",
+        ] {
+            assert!(!is_plain_read(Dialect::Sqlite, sql), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM pragma_table_info('t')",
+            "SELECT * FROM 'pragma_table_info'('t')",
+            "SELECT * FROM pragma_integrity_check, pragma_foreign_key_check, pragma_quick_check",
+            "SELECT * FROM pragma_journal_mode, pragma_user_version",
+            "SELECT optimize, \"optimize\" FROM t WHERE step = 'optimize'",
+            "SELECT 'pragma_optimize_at' FROM t",
+            // Compiled, never run.
+            "EXPLAIN SELECT * FROM pragma_optimize",
+            "EXPLAIN QUERY PLAN SELECT * FROM 'pragma_optimize'",
+        ] {
+            assert!(is_plain_read(Dialect::Sqlite, sql), "{sql}");
+        }
+        // `optimize(…)` is SQLite's; elsewhere it is somebody's own function.
+        assert!(is_plain_read(Dialect::Postgres, "SELECT optimize(1), 'pragma_optimize'"));
     }
 
     /// What bug review 2 found (B13, B14, B15, B23), and the reads around them that stay plain.

@@ -686,7 +686,7 @@ impl AppState {
             }
             Event::Script(e) => self.script_event(e, now),
             Event::Checked { job, result } => {
-                self.mcp.checked(*job, result, &self.schemas);
+                self.mcp.checked(*job, result, &self.conns, &self.schemas);
                 false
             }
             Event::Described { job, result } => {

@@ -379,9 +379,9 @@ impl DriverSession {
         dispatch!(self, s => s.schema_in_transaction(columns).await)
     }
 
-    /// For a session that runs the client's SQL: whether its login can write (see
+    /// For a session that runs the client's SQL: whether its login can write now (see
     /// [`Driver::can_write`]).
-    pub async fn can_write(&mut self) -> bool {
+    pub async fn can_write(&mut self) -> Result<bool, DbError> {
         dispatch!(self, s => s.can_write().await)
     }
 

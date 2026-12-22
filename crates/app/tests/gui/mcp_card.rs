@@ -94,6 +94,39 @@ fn a_key_sets_no_switch_that_does_not_show() {
     assert!(r.card().unwrap().card.decision_shows());
 }
 
+/// The SQL on the card is numbered by its statements, as the verdict counts them, however they
+/// are parted: by a `;`, by a `GO` line, which also parts what is sent at once, or in T-SQL by
+/// nothing. A line that starts several shows the first and the last of them. What the verdict
+/// says of the rollback goes by what is sent at once: that has one transaction. A single
+/// statement, and a KQL query, have no number to tell apart.
+#[test]
+fn the_card_numbers_the_statements_its_verdict_counts() {
+    let conns = "[[connection]]\nid = \"ms\"\nname = \"ERP\"\nengine = \"mssql\"\nenv = \"dev\"\nhost = \"db\"\nuser = \"u\"\nmcp = \"run\"\n\n";
+    let Some(mut r) = Rig::builder().connections(&format!("{conns}{REPLICA}")).mcp("/home/me/shop").scripted() else { return };
+    let (one, each) = ("read-only, rolled back", "each read-only and rolled back");
+    let cases: &[(&str, &str, usize, &str, &[&str])] = &[
+        ("ERP", "SELECT 1;\nSELECT 2", 2, one, &["1", "2"]),
+        ("ERP", "SELECT 1\nGO\nSELECT 2", 2, each, &["1", "", "2"]),
+        ("ERP", "SELECT 1; SELECT 2", 2, one, &["1–2"]),
+        ("ERP", "SELECT 1 AS first SELECT 2\nSELECT 3\n  FROM t", 3, one, &["1–2", "3", ""]),
+        ("ERP", "SELECT 1; SELECT 2\nGO\n-- three\nSELECT 3 SELECT 4 SELECT 5;", 5, each, &["1–2", "", "3", "4–5"]),
+        ("ERP", "SELECT n FROM a\n ORDER BY n\nOFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY", 1, one, &["1", "", ""]),
+        ("ACME ERP reporting", "SELECT 1; SELECT 2;\nSELECT 3", 3, each, &["1–2", "3"]),
+    ];
+    for (connection, sql, count, rolled_back, marks) in cases {
+        r.request(Request::Run { connection: (*connection).into(), sql: (*sql).into(), note: String::new(), timespan: None });
+        r.open_card();
+        let card = &r.card().unwrap().card;
+        let detail = format!("SELECT, {count} statement{}, {rolled_back}", if *count == 1 { "" } else { "s" });
+        assert_eq!(card.verdict.as_ref().map(|v| v.detail.as_str()), Some(detail.as_str()), "{sql:?}");
+        assert_eq!(card.code.iter().map(|l| l.mark()).collect::<Vec<_>>(), *marks, "{sql:?}");
+        assert_eq!(card.code.iter().filter(|l| l.part.is_some()).map(|l| 1 + l.more).sum::<usize>(), *count, "{sql:?}");
+        r.wait_armed();
+        r.press("Reject");
+        assert_eq!(r.mcp_waiting(), 0);
+    }
+}
+
 /// The note of a `run`, an `explain` or a `propose` is a few sentences in characters that read
 /// as they are: a longer one, or one with invisible or reordering characters, is refused with
 /// the reason, and nothing waits for the user.
@@ -128,10 +161,17 @@ fn a_note_is_short_and_reads_as_it_is_written() {
 fn mcp_card_snapshots() {
     let short = "Counts orders per customer, to check the numbers of the dashboard.";
     let two = "SELECT c.name, count(*) AS orders\n  FROM customers c JOIN orders o ON o.cust = c.id\n GROUP BY c.name";
+    let parts = "SELECT count(*) FROM orders; SELECT count(*) FROM customers;\nSELECT max(day)\n  FROM orders;";
+    let many = format!("{}\n{}", "SELECT 1; ".repeat(9), "SELECT 2; ".repeat(3));
     for size in SIZES.into_iter().chain([(700, 480)]) {
-        for (what, sql, note) in
-            [("short", two, short), ("long-note", two, &long_note()), ("long-sql", &long_sql(), short), ("long-both", &long_sql(), &long_note())]
-        {
+        for (what, sql, note) in [
+            ("short", two, short),
+            ("parts", parts, short),
+            ("many", &many, short),
+            ("long-note", two, &long_note()),
+            ("long-sql", &long_sql(), short),
+            ("long-both", &long_sql(), &long_note()),
+        ] {
             let Some(mut r) = card_rig(size, sql, note) else { return };
             r.wait_armed();
             r.draw();

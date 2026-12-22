@@ -323,11 +323,14 @@ fn request_card(p: &Pending, on: On, estimate: Option<&Estimate>, place: (usize,
         };
         card.facts.push(Fact { label: "Time range".into(), value, pill: None });
     }
+    // Numbered by its statements, which the verdict counts, not by the batches they are sent
+    // in: SQL Server takes all between two `GO` lines as one.
+    let outline = outline(dialect, &p.sql);
+    card.code = crate::highlight::card_lines(dialect, &p.sql, &outline.ranges);
+    // What it does: an MCP run only ever reads, and is rolled back, each batch in a transaction
+    // of its own. A KQL query API only reads, so there is nothing to roll back.
     let batches = check::check(dialect, &p.sql, p.ask.purpose()).unwrap_or_default();
-    card.code = crate::highlight::card_lines(dialect, &p.sql, &batches);
-    // What it does: an MCP run only ever reads, and is rolled back. A KQL query API only
-    // reads, so there is nothing to roll back.
-    let mut verdict = crate::safety::verdict(dialect, &outline(dialect, &p.sql), false, false);
+    let mut verdict = crate::safety::verdict(dialect, &outline, false, false);
     match (p.ask, batches.len()) {
         (Ask::Explain, _) => verdict.detail = format!("{}: its estimated plan is fetched, it does not run", verdict.detail),
         (_, _) if dialect.language() == Language::Kql => verdict.detail.push_str(", read-only"),

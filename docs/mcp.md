@@ -112,7 +112,7 @@ desktop notification if the window is not focused). Press `Ctrl+Shift+A` or clic
 the approval card, which shows:
 - The requesting client's project directory
 - The target connection (in its environment color)
-- Syntax-highlighted SQL with numbered statements
+- Syntax-highlighted SQL with numbered statements (`1–2` beside a line that starts two)
 - The client's note, plus the query planner estimate for `run`
 
 The SQL comes first. Long SQL and a long note show a few rows each and say how many there are; `↑`,
@@ -151,9 +151,18 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
 - On engines that support it (PostgreSQL and MySQL), each statement is verified as a single
   statement via server-side prepare.
 - Queries execute inside a read-only transaction that is always rolled back.
-- On SQL Server, logins with any write permission are refused for MCP runs because
-  `BEGIN TRAN ... ROLLBACK` does not undo all side effects; use a login with `db_datareader` (and
-  `SHOWPLAN` for `explain`).
+- On SQL Server, logins that can write are refused for `run` and `explain`, because
+  `BEGIN TRAN ... ROLLBACK` does not undo all side effects. Kvero asks the server before each
+  request, so a right granted or revoked since the last one counts; one granted after the answer,
+  while the statement starts, is missed.
+  - What counts is a permission, role or ownership beyond reading, connecting and viewing
+    definitions or state: on the server, and in every database the login can open except `tempdb`.
+    On Azure SQL Database it is the connection's own database. A permission that a `DENY` takes
+    back does not count, nor do those everyone (`public`) has on SQL Server's own procedures.
+  - A login that cannot see all of its rights is refused as well: one denied `VIEW DEFINITION` or
+    reading the system catalog (`db_denydatareader`), one without `VIEW ANY DATABASE`, and a user
+    of a contained database that has no login.
+  - Use a login with `db_datareader` in the databases it needs, and `SHOWPLAN` for `explain`.
 - MCP tabs never prompt to approve pre-connect scripts; if a connection or its SSH profile uses a
   `before` script that has not been approved yet, the MCP connect fails until you open and approve
   it once in Kvero (see [`scripts.md`](scripts.md)). The same holds for an Azure CLI named in
@@ -168,6 +177,10 @@ You see the full result rows in the grid, while the MCP client receives only:
 - Whether more rows exist
 - Coarse execution duration
 - Outcome status
+
+An answer follows the connection's MCP settings as they are when it is sent: what you tighten while
+a request is under way applies to its whole answer, and what you loosen adds nothing to a run or
+plan already started.
 
 Errors return only the server error code, error position, and Kvero's own message, not raw server
 error text. Server messages are returned only as a count. Query history tags MCP runs and records
@@ -204,7 +217,7 @@ dynamically generated column names or external calls:
   `let pattern = ...; pattern;` counts as two queries and is rejected.)
 - **Disallowed operators and commands:**
   - `fork` and `facet` (branches cannot be statically validated)
-  - Management commands (starting with `.`) and `externaldata`
+  - Management commands (starting with `.`), `externaldata`, and `inline_external_table`
   - Cross-resource functions: `workspace()`, `app()`, `resource()`, `adx()`, `arg()`, `cluster()`,
     and `database()`, including bracketed forms (`['database'](...)`, `[@'database'](...)`)
   - Wildcard `union`, `search`, and `find` (`union *`, `find in (App*)`), as well as `search` or

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use kvero_core::assist::check::{self, Purpose};
-use kvero_core::assist::shape::{self, DescribeScope, LoadedTables, SchemaLimit};
+use kvero_core::assist::shape::{self, DescribeScope, LoadedTables};
 use kvero_core::assist::{NOTE_CHARS, Request, Response, refusal};
 use kvero_core::config::azure::fingerprint;
 use kvero_core::config::{Connection, Env, McpAccess};
@@ -20,7 +20,7 @@ use kvero_engine::{Command, HistorySource, TabId};
 use kvero_ui::widgets::Host;
 
 use crate::control::ControlLink;
-use crate::mcp_hub::{Active, Approved, Ask, CallRef, Job, Parked, ParkedAsk, Pending, RunSpec, Standing, Stop, grants_allowed};
+use crate::mcp_hub::{Active, Approved, Ask, CallRef, Job, Parked, ParkedAsk, Pending, RunSpec, Standing, Stop, grants_allowed, open_for_runs};
 use crate::state::AppState;
 use crate::state::mcp::card::asked_by;
 use crate::tab::{QueryTab, RunText, TabKind};
@@ -83,7 +83,8 @@ impl AppState {
             Request::Describe { connection, filter, page } => {
                 let Some(conn) = self.mcp_connection(call, &connection) else { return };
                 let scope = DescribeScope::new(&conn, filter.as_deref(), page);
-                let job = self.mcp.job(Job::Describe { call, connection: conn.id.clone(), scope });
+                let target = fingerprint(&conn, self.conns.file.ssh_profiles());
+                let job = self.mcp.job(Job::Describe { call, connection: conn.id.clone(), target, scope });
                 return self.send_for(call, Command::Describe { job, connection: conn.id, filter, page });
             }
             Request::CheckSql { connection, sql } => {
@@ -219,8 +220,8 @@ impl AppState {
                 // Sent without the mysql client's commands; the server gives MySQL's error
                 // positions as lines, which leaving them out keeps.
                 let stmt = b.text(&sql).into_owned();
-                let limit = SchemaLimit::of(conn);
-                let job = self.mcp.job(Job::Check { call, connection: conn.id.clone(), dialect: engine, asked: sql, start: b.sql.start, limit });
+                let target = fingerprint(conn, self.conns.file.ssh_profiles());
+                let job = self.mcp.job(Job::Check { call, connection: conn.id.clone(), target, dialect: engine, asked: sql, start: b.sql.start });
                 self.send_for(call, Command::Check { job, connection: conn.id.clone(), sql: stmt });
                 false
             }
@@ -470,11 +471,7 @@ impl AppState {
     /// Why a request on connection `id` does not run with the profiles as they are now, if it
     /// does not.
     fn mcp_closed_for_runs(&self, id: &str) -> Option<&'static str> {
-        match self.conns.get(id).map(|c| c.mcp) {
-            Some(McpAccess::Run) => None,
-            Some(McpAccess::Schema) => Some(refusal::NEEDS_RUN),
-            Some(McpAccess::Off) | None => Some(refusal::NOT_OPEN_TO_MCP),
-        }
+        open_for_runs(self.conns.find(id)).err()
     }
 
     /// Connection `id` as grants and the card take it: its profile, but production while its

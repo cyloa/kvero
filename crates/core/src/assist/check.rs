@@ -309,6 +309,69 @@ mod tests {
             (Engine::Mssql, "SELECT 1 END CONVERSATION @h", Run, no(refusal::NOT_A_READ)),
             (Engine::Mysql, "EXPLAIN SELECT 1 FROM dual WHERE 1 = (SELECT 1 FROM dual WHERE GET_LOCK('x', 0))", Run, no(refusal::NOT_A_READ)),
             (Engine::Mysql, "EXPLAIN SELECT * FROM t WHERE id = 5", Run, ok),
+            // PostgreSQL functions that run SQL handed to them as text, which is only a string
+            // here: whatever that SQL calls is as good as not checked.
+            (Engine::Postgres, "SELECT query_to_xml('SELECT pg_advisory_lock(1)', true, false, '')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT query_to_xmlschema('SELECT 1', true, false, '')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT query_to_xml_and_xmlschema('SELECT 1', true, false, '')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT cursor_to_xml('c', 1, true, false, '')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT cursor_to_xmlschema('c', true, false, '')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT * FROM ts_stat($$SELECT ''::tsvector$$)", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT ts_rewrite('a'::tsquery, 'SELECT t, s FROM aliases')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT * FROM crosstab('SELECT 1, 2, 3') AS ct(a int, b int)", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT * FROM crosstab3('SELECT 1, 2, 3')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT * FROM connectby('t', 'id', 'parent', '1', 0) AS c(id int, parent int, level int)", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT * FROM xpath_table('id', 'doc', 't', '/a', 'true') AS x(id int, a text)", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT \"query_to_xml\"('SELECT 1', true, false, '')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT query_to_xml('SELECT 1', true, false, '')", Explain, no(refusal::NOT_A_READ)),
+            // What a read-only transaction lets happen and its rollback leaves in place.
+            (Engine::Postgres, "SELECT brin_summarize_new_values('t_idx')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT brin_summarize_range('t_idx', 0)", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT brin_desummarize_range('t_idx', 0)", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT gin_clean_pending_list('t_idx')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT pg_log_backend_memory_contexts(pg_backend_pid())", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT pg_log_standby_snapshot()", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT pg_stat_force_next_flush()", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT pg_stat_statements_reset()", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT pg_sync_replication_slots()", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT heap_force_kill('t', ARRAY['(0,1)']::tid[])", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT heap_force_freeze('t', ARRAY['(0,1)']::tid[])", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT pg_truncate_visibility_map('t')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT pg_buffercache_evict(bufferid) FROM pg_buffercache", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT * FROM pg_buffercache_evict_relation('t')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT autoprewarm_dump_now()", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT postgres_fdw_disconnect_all()", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT pg_restore_relation_stats('schemaname', 'public', 'relname', 't', 'reltuples', 7::real)", Run, no(refusal::NOT_A_READ)),
+            (Engine::Mysql, "select service_get_write_locks('ns', 'l', 1)", Run, no(refusal::NOT_A_READ)),
+            (Engine::Mysql, "select service_get_read_locks('ns', 'l', 1)", Run, no(refusal::NOT_A_READ)),
+            (Engine::Mysql, "select service_release_locks('ns')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Mysql, "select version_tokens_lock_exclusive('a', 1)", Run, no(refusal::NOT_A_READ)),
+            (Engine::Mysql, "select asynchronous_connection_failover_add_source('ch', 'h', 3306, '', 50)", Run, no(refusal::NOT_A_READ)),
+            (Engine::Mysql, "select group_replication_disable_member_action('a', 'AFTER_PRIMARY_ELECTION')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Mysql, "select innodb_redo_log_archive_start('here', '')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Mysql, "select innodb_set_open_files_limit(777)", Run, no(refusal::NOT_A_READ)),
+            (Engine::Mysql, "select load_rewrite_rules()", Run, no(refusal::NOT_A_READ)),
+            (Engine::Mysql, "select spider_direct_sql('delete from t', '', 'srv \"far\"')", Run, no(refusal::NOT_A_READ)),
+            (Engine::Mysql, "explain select 1 from dual where 1 = (select service_get_write_locks('ns', 'l', 1))", Run, no(refusal::NOT_A_READ)),
+            (Engine::Sqlite, "SELECT * FROM pragma_optimize", Run, no(refusal::NOT_A_READ)),
+            // Functions beside them that only read. The XML ones read the tables they are given.
+            (Engine::Postgres, "SELECT table_to_xml('t', true, false, '')", Run, ok),
+            (Engine::Postgres, "SELECT schema_to_xml('public', true, false, '')", Run, ok),
+            (Engine::Postgres, "SELECT database_to_xml(true, false, '')", Run, ok),
+            (Engine::Postgres, "SELECT ts_rank(words, 'a'::tsquery), setseed(0.5) FROM t", Run, ok),
+            (Engine::Postgres, "SELECT count(*) FROM pg_buffercache, pg_stat_statements, pg_visibility_map_summary('t')", Run, ok),
+            (Engine::Postgres, "SELECT brin_page_type(get_raw_page('t_idx', 0)), xpath_string(doc, '/a') FROM t", Run, ok),
+            (Engine::Mysql, "SELECT version_tokens_show(), @@group_replication_group_name, @@innodb_redo_log_archive_dirs", Run, ok),
+            (Engine::Mysql, "SELECT group_replication_get_write_concurrency()", Run, ok),
+            (Engine::Mysql, "SELECT * FROM performance_schema.replication_asynchronous_connection_failover, performance_schema.innodb_redo_log_files", Run, ok),
+            (Engine::Sqlite, "SELECT * FROM pragma_table_info('t')", Run, ok),
+            (Engine::Sqlite, "SELECT * FROM pragma_integrity_check, pragma_journal_mode", Run, ok),
+            // The name counts wherever it stands, as that of every function of the list does, so
+            // a column called just that is refused. Around it, and in a string, it is no match.
+            (Engine::Postgres, "SELECT crosstab FROM t", Run, no(refusal::NOT_A_READ)),
+            (Engine::Postgres, "SELECT t.is_crosstab, \"cross tab\", ts_stats, query_to_xml_at FROM my_crosstab t", Run, ok),
+            (Engine::Postgres, "SELECT 'crosstab', 'query_to_xml' FROM t WHERE kind = 'ts_stat'", Run, ok),
+            (Engine::Mysql, "SELECT service, service_id, service_locks FROM services", Run, ok),
         ];
         for (d, sql, purpose, want) in cases {
             let got = check(*d, sql, *purpose).map(|_| ());
@@ -390,6 +453,63 @@ mod tests {
         assert_eq!(check(Engine::Mysql, "use shop\nSELECT 1", Purpose::Run), Err(refusal::NOT_A_READ));
         // Elsewhere a backslash is no command.
         assert!(one_statement(Engine::Postgres, "select 1 \\W").is_ok());
+    }
+
+    /// SQL Server takes as names some words that are keywords elsewhere. An alias, a table or a
+    /// cursor named as one hides no statement after it, from either check; as keywords they
+    /// keep what they belong to in one statement.
+    #[test]
+    fn tsql_aliases_do_not_hide_a_following_statement() {
+        for sql in [
+            "SELECT 1 AS governor RECONFIGURE",
+            "SELECT 1 governor RECONFIGURE WITH OVERRIDE",
+            "SELECT 1 AS rows FETCH NEXT FROM c",
+            "SELECT 1 rows FETCH NEXT FROM c",
+            "SELECT 1 rows FETCH next SELECT 2",
+            "SELECT 1 AS first DELETE FROM t",
+            "SELECT 1 MERGE range USING (SELECT 1 AS id) AS s ON range.id = s.id WHEN MATCHED THEN DELETE;",
+        ] {
+            for purpose in [Purpose::Run, Purpose::Explain] {
+                assert_eq!(check(Engine::Mssql, sql, purpose), Err(refusal::NOT_A_READ), "{sql}");
+            }
+            assert_eq!(one_statement(Engine::Mssql, sql), Err(refusal::ONE_STATEMENT), "{sql}");
+        }
+        for name in ["apply", "first", "next", "offset", "ties", "using"] {
+            for first in ["SELECT 1 AS @", "SELECT 1 @", "SELECT a.@", "SELECT 1 AS /* c */ @ -- c\n", "SELECT * FROM @", "SELECT * FROM a @"] {
+                let sql = format!("{} SELECT 2", first.replace('@', name));
+                assert_eq!(check(Engine::Mssql, &sql, Purpose::Explain), Err(refusal::ONE_STATEMENT), "{sql}");
+                assert_eq!(one_statement(Engine::Mssql, &sql), Err(refusal::ONE_STATEMENT), "{sql}");
+                // Two reads run, in the one batch they are written in.
+                assert_eq!(check(Engine::Mssql, &sql, Purpose::Run).map(|batches| batches.len()), Ok(1), "{sql}");
+            }
+            let sql = format!("SELECT 1 {name} (SELECT 2)");
+            assert_eq!(check(Engine::Mssql, &sql, Purpose::Explain), Err(refusal::ONE_STATEMENT), "{sql}");
+        }
+        for sql in [
+            "SELECT 1 AS dump SELECT 2",
+            "SELECT 1 AS load SELECT 2",
+            "UPDATE STATISTICS a WITH SAMPLE 10 PERCENT DELETE FROM t",
+            "BEGIN SELECT CASE WHEN 1 = 1 THEN 1 END conversation END DELETE FROM t",
+        ] {
+            assert_eq!(one_statement(Engine::Mssql, sql), Err(refusal::ONE_STATEMENT), "{sql}");
+        }
+        for sql in [
+            "SELECT 1 ORDER BY 1 OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
+            "SELECT n FROM a ORDER BY n OFFSET (SELECT 1) ROWS FETCH NEXT (SELECT 5) ROWS ONLY",
+            "SELECT * FROM a CROSS APPLY (SELECT 1 AS x) b",
+            "SELECT TOP 5 WITH TIES (SELECT 1) FROM a ORDER BY 1",
+            "SELECT first, next FROM ties ORDER BY offset",
+            "SELECT CAST((SELECT max(n) FROM a) AS int)",
+        ] {
+            assert!(check(Engine::Mssql, sql, Purpose::Explain).is_ok(), "{sql}");
+        }
+        for sql in [
+            "ALTER RESOURCE GOVERNOR RECONFIGURE",
+            "ALTER PARTITION FUNCTION pf() MERGE RANGE (10)",
+            "MERGE t USING (SELECT 1 AS id) AS s ON t.id = s.id WHEN MATCHED THEN DELETE;",
+        ] {
+            assert!(one_statement(Engine::Mssql, sql).is_ok(), "{sql}");
+        }
     }
 
     #[test]

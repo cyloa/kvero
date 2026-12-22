@@ -44,12 +44,14 @@
 //!
 //! The parts: `login.rs` connects and logs in, `response.rs` reads what the server answers,
 //! `values.rs` names the types and decodes the values, `schema.rs` answers the schema tree,
-//! `alias.rs` names a result's alias types, `browser.rs` asks the SQL Server Browser.
+//! `rights.rs` asks whether the login can write, `alias.rs` names a result's alias types,
+//! `browser.rs` asks the SQL Server Browser.
 
 mod alias;
 mod browser;
 mod login;
 mod response;
+mod rights;
 mod schema;
 mod values;
 
@@ -57,16 +59,21 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use kvero_core::assist::shape::PlanStep;
-use kvero_core::driver::{Column, DbError, Engine, Message, Stage};
+use kvero_core::driver::{Column, DbError, Engine, ErrorCode, Flow, Message, Sink, Stage};
+use kvero_core::result::Chunk;
+use kvero_core::value::Cell;
 use tiberius::{BatchItem, Client};
 use tokio_util::compat::Compat;
 
 pub(crate) use self::login::connect;
 use self::response::{Response, Verdict, column, failed};
+/// For the tests against a server, which cannot bring one of every edition.
+#[cfg(any(test, feature = "testing"))]
+pub use self::rights::can_write as rights_batch;
 use self::values::plain_text;
 use crate::cancel::Flag;
 use crate::delivery::ResultWriter;
-use crate::driver::{self, Driver, Shell, Tally};
+use crate::driver::{self, Driver, Shell, Tally, Work};
 use crate::session::{SessionInfo, Transport, TxState};
 use crate::watch::Watch;
 
@@ -225,6 +232,21 @@ impl Described {
     }
 }
 
+/// Keeps the number a question of the driver's own is answered with: the first cell.
+#[derive(Default)]
+struct Answer(Option<i64>);
+
+impl Sink for Answer {
+    fn columns(&mut self, _: &[Column]) {}
+    fn rows(&mut self, chunk: Chunk) -> Flow {
+        if let (None, true, Cell::Int(n)) = (self.0, chunk.rows() > 0, chunk.cell(0, 0)) {
+            self.0 = Some(n);
+        }
+        Flow::Continue
+    }
+    fn message(&mut self, _: Message) {}
+}
+
 impl Driver for MssqlSession {
     const ENGINE: Engine = Engine::Mssql;
 
@@ -349,12 +371,28 @@ impl Driver for MssqlSession {
     /// Whether the login can change anything, for a session that runs an MCP client's SQL
     /// (PLAN-MCP section 7); the other servers' sessions for the client are read-only. `BEGIN
     /// TRAN … ROLLBACK TRAN` undoes ordinary writes but not all of them, so such a login is
-    /// refused. What counts is [`schema::CAN_WRITE`]'s; a query left unanswered counts as yes,
-    /// which also refuses a member of `db_denydatareader`: it may not read `sys.objects`.
-    async fn can_write(&mut self) -> bool {
-        match self.query_text(&schema::CAN_WRITE).await {
-            Ok(rows) => rows.first().and_then(|r| r.first().cloned().flatten()).as_deref() != Some("0"),
-            Err(_) => true,
+    /// refused. What counts is [`rights`]'s. A question the server refuses counts as yes, which
+    /// also refuses a member of `db_denydatareader`: it may not read `sys.objects`. One that got
+    /// no answer (a cancel, a lost connection, a lock somebody else holds) says nothing of the
+    /// login, and is the error it ended with.
+    ///
+    /// It runs as any batch of the session's does ([`driver::counted`]), so a cancel reaches it,
+    /// and one the server does not answer ends it.
+    async fn can_write(&mut self) -> Result<bool, DbError> {
+        let mut answer = Answer::default();
+        let summary = driver::counted(self, Work::Run(rights::can_write(self.edition)), &mut answer).await;
+        if summary.cancelled {
+            return Err(DbError::new(Stage::Query, "the check of the login's rights was cancelled"));
+        }
+        match summary.error {
+            // 1222: the wait for a lock timed out. 1205: the batch was chosen to end a deadlock.
+            Some(mut e) if !self.is_alive() || matches!(e.code, Some(ErrorCode::Number(1222 | 1205))) => {
+                // Its line is one of the check's, not of the client's SQL.
+                e.position = None;
+                Err(e)
+            }
+            Some(_) => Ok(true),
+            None => Ok(answer.0 != Some(0)),
         }
     }
 

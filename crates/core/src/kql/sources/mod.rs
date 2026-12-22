@@ -44,7 +44,7 @@ use super::code::Code;
 use super::functions::{IN_LISTS, LOOKUP_PLUGINS, NOT_CALLED, OPERATOR_WORDS, SOURCE_OPERATORS, is_built_in, keyword_before_group};
 use super::gate::Refusal;
 use super::names::{Name, name_at};
-use super::syntax::{Keys, LetBody, Statement, let_body, options, param, right_side, statement_kind, statements};
+use super::syntax::{Keys, LetBody, Statement, apply_on, graph_partition, let_body, options, param, partition_group, right_side, statement_kind, statements};
 use super::words::STRING_OPERATORS;
 use crate::sql::TokenKind;
 
@@ -447,7 +447,19 @@ impl Walker {
                     self.scalar(rest.from(p.next + after), &[]);
                 }
             }
+            // The server's own `partition`, undocumented: its subquery may follow a literal
+            // (`__partitionby a id 1 (…)`) or a name that reads as a call, and would be walked
+            // as a value.
+            "__partitionby" => {
+                self.refuse(Refusal::Unclear);
+                self.scalar(rest, &[]);
+            }
             "make-graph" => {
+                // `… partitioned-by Column (subquery)`: not read, so it is refused rather than
+                // walked as the call it looks like.
+                if graph_partition(rest).is_some() {
+                    self.refuse(Refusal::Unclear);
+                }
                 // `make-graph Source --> Target [with Nodes on Id]`: past the arrow and Target,
                 // so a column named `with` does not hide the real `with` clause.
                 let arrow = rest.find_index(|i| rest.op(i, "-") && rest.op(i + 1, "-")).map(|i| if rest.op(i + 2, ">") { i + 3 } else { i + 2 });
@@ -474,17 +486,10 @@ impl Walker {
                 // `partition [options] by Column (subquery)`, or `{ query }`.
                 let Ok(opts) = options(rest, Keys::Any) else { return self.refuse(Refusal::Unclear) };
                 self.scalar(rest.to(opts.end), &[]);
-                let i = opts.end;
-                if !rest.word(i, &["by"]) {
-                    return self.refuse(Refusal::Unclear);
-                }
-                let Some(col) = self.name(rest, i + 1) else {
+                let Some((column, g)) = partition_group(rest, opts.end) else {
                     return self.refuse(Refusal::Unclear);
                 };
-                let g = col.next;
-                if !rest.kind_is(g, TokenKind::OpenParen) && !rest.op(g, "{") {
-                    return self.refuse(Refusal::Unclear);
-                }
+                self.sure(column);
                 let (inner, after) = rest.from(g).group();
                 if rest.kind_is(g, TokenKind::OpenParen) {
                     self.subquery(inner);
@@ -498,35 +503,23 @@ impl Walker {
                     self.scalar(rest.from(g + after), &[]);
                 }
             }
-            // `mv-apply … on (subquery)`: `on (…)` ends the operator, so the last top-level
-            // `on (` after an item is it (not a call `x = on(1)` before it), and nothing may
-            // follow.
-            "mv-apply" => {
-                let ends_item = |i: usize| {
-                    rest.get(i).is_some_and(|t| {
-                        matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent | TokenKind::Number | TokenKind::String | TokenKind::CloseParen)
-                            || rest.op(i, "]")
-                            || rest.op(i, "}")
-                    })
-                };
-                let on =
-                    rest.outside().into_iter().rev().find(|&i| i > 0 && ends_item(i - 1) && rest.word(i, &["on"]) && rest.kind_is(i + 1, TokenKind::OpenParen));
-                match on {
-                    Some(k) => {
-                        self.scalar(rest.to(k), &[]);
-                        let (inner, after) = rest.from(k + 1).group();
-                        self.subquery(inner);
-                        if k + 1 + after < rest.len() {
-                            self.refuse(Refusal::Unclear);
-                            self.scalar(rest.from(k + 1 + after), &[]);
-                        }
-                    }
-                    None => {
+            // `mv-apply … on (subquery)`, also in its older spelling: nothing may follow the
+            // subquery.
+            "mv-apply" | "mvapply" => match apply_on(rest) {
+                Some(k) => {
+                    self.scalar(rest.to(k), &[]);
+                    let (inner, after) = rest.from(k + 1).group();
+                    self.subquery(inner);
+                    if k + 1 + after < rest.len() {
                         self.refuse(Refusal::Unclear);
-                        self.scalar(rest, &[]);
+                        self.scalar(rest.from(k + 1 + after), &[]);
                     }
                 }
-            }
+                None => {
+                    self.refuse(Refusal::Unclear);
+                    self.scalar(rest, &[]);
+                }
+            },
             "macro-expand" => {
                 // `macro-expand [options] entity_group [T, …] as X (query)`, or a `let` entity
                 // group's name in place of `entity_group […]`.
