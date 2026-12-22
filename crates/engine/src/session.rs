@@ -124,9 +124,24 @@ pub(crate) struct ConnectCtx {
     /// What keeps the engine's requests to Azure Resource Graph within the account's quota,
     /// shared by "Find…" and the Azure view.
     pub graph: Arc<crate::azure_logs::graph::Limiter>,
+    /// An Azure Monitor Logs endpoint behind an SSH host may be `localhost`
+    /// ([`EngineOptions::endpoint_behind_ssh`](crate::EngineOptions::endpoint_behind_ssh)).
+    #[cfg(feature = "testing")]
+    pub endpoint_behind_ssh: bool,
 }
 
 impl ConnectCtx {
+    /// Whether a connect of `conn` may start at all ([`kvero_core::config::connect_check`]).
+    pub fn check(&self, conn: &Connection) -> Result<(), DbError> {
+        // A test's fake query API is behind the test's own SSH server: its endpoint is checked
+        // as that of a profile without `ssh`.
+        #[cfg(feature = "testing")]
+        if self.endpoint_behind_ssh && conn.engine == Engine::AzureLogs {
+            return kvero_core::config::connect_check(&Connection { ssh: None, ..conn.clone() });
+        }
+        kvero_core::config::connect_check(conn)
+    }
+
     /// The connection id what the connect is given or asked for (a password, a pasted token, a
     /// TLS choice) is kept under, and looked up by: none for a connection test with a typed
     /// password, which is the test's alone, nor for a connection without an id.
@@ -406,7 +421,7 @@ impl DriverSession {
 /// connection, TLS, the login. A connect that fails where an allow list stops it runs the
 /// scripts concerned again and tries once more ([`crate::script::retry`]).
 pub(crate) async fn connect(ctx: &ConnectCtx, conn: &Connection, progress: &mut (dyn FnMut(Stage) + Send)) -> Result<DriverSession, DbError> {
-    kvero_core::config::connect_check(conn)?;
+    ctx.check(conn)?;
     let noted = crate::script::before(ctx, conn, progress).await?;
     let e = match open(ctx, conn, progress).await {
         Ok(s) => return Ok(s),

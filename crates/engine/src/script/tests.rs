@@ -380,6 +380,8 @@ fn asking(dir: &Path, scripts: Vec<Script>, ssh: Vec<SshProfile>) -> (ConnectCtx
         script_runs: Arc::new(ScriptRuns::new(None, crate::runtime::script_env(dir), Some(dir.join("state").join("trusted-scripts")))),
         script_scopes: Arc::default(),
         graph: Arc::default(),
+        #[cfg(feature = "testing")]
+        endpoint_behind_ssh: false,
     };
     (ctx, asked)
 }

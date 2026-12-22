@@ -427,11 +427,12 @@ fn a_cancel_drops_the_find() {
     assert!(r.h.next(Duration::from_millis(200)).is_none());
 }
 
-/// Behind the form's SSH profile, `localhost` is the SSH host's own, so the loopback endpoint
-/// does not take the ARM token: the request goes through the SSH host to the cloud's Resource
-/// Manager. The test's SSH server forwards only its `localhost` port to the fake server and
-/// refuses a channel anywhere else without opening it, so nothing reaches Azure: the find
-/// fails at the channel to Resource Manager, and the fake server saw nothing.
+/// Behind the form's SSH profile, `localhost` is the SSH host's own, so a loopback endpoint is
+/// refused before `az` is asked for the ARM token. Without an endpoint the request goes through
+/// the SSH host to the cloud's Resource Manager. The test's SSH server forwards only its
+/// `localhost` port to the fake server and refuses a channel anywhere else without opening it,
+/// so nothing reaches Azure: the find fails at the channel to Resource Manager, and the fake
+/// server saw nothing.
 #[test]
 fn behind_ssh_it_goes_to_resource_manager_not_the_loopback_endpoint() {
     let fake = FakeHttps::start(|_| page(vec![row("a", true, WS)], 1, None));
@@ -461,7 +462,12 @@ fn behind_ssh_it_goes_to_resource_manager_not_the_loopback_endpoint() {
         via: Default::default(),
         before: None,
     };
-    let e = failed(find(&mut h, 1, c, vec![bastion]));
+    let e = failed(find(&mut h, 1, c.clone(), vec![bastion.clone()]));
+    assert!(e.contains("the endpoint cannot be used: behind the SSH profile \"bastion\", localhost is the SSH host's own"), "{e}");
+    assert!(az.runs().is_empty() && h.asked.is_empty(), "before az and the SSH host are asked: {:?}", h.asked);
+
+    c.endpoint = None;
+    let e = failed(find(&mut h, 2, c, vec![bastion]));
     assert!(h.asked.iter().any(|a| a == "ssh password"), "through the SSH host: {:?}", h.asked);
     assert!(e.contains("management.azure.com"), "a channel to Resource Manager: {e}");
     assert!(fake.requests().is_empty() && fake.connections() == 0, "nothing reached the loopback endpoint");

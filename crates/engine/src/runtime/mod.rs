@@ -106,6 +106,11 @@ pub struct EngineOptions {
     /// checked against: a test's fake server. Only a test sets it, and no file can.
     #[cfg(feature = "testing")]
     pub azure_base: Option<(String, Option<String>)>,
+    /// Lets the endpoint of an Azure Monitor Logs profile with `ssh` be `localhost`, which is
+    /// refused otherwise as the SSH host's own: a test's fake server behind the test's SSH
+    /// server. Only a test sets it, and no file can.
+    #[cfg(feature = "testing")]
+    pub endpoint_behind_ssh: bool,
 }
 
 impl EngineOptions {
@@ -131,6 +136,8 @@ impl EngineOptions {
             wake,
             #[cfg(feature = "testing")]
             azure_base: None,
+            #[cfg(feature = "testing")]
+            endpoint_behind_ssh: false,
         }
     }
 
@@ -166,6 +173,8 @@ impl EngineOptions {
             wake: Arc::new(|| {}),
             #[cfg(feature = "testing")]
             azure_base: None,
+            #[cfg(feature = "testing")]
+            endpoint_behind_ssh: false,
         }
     }
 }

@@ -183,7 +183,8 @@ env = "prod"
   `api.loganalytics.io`, `api.applicationinsights.io`; china: `api.loganalytics.azure.cn`,
   `api.applicationinsights.azure.cn`) or loopback addresses (`localhost`, `127.0.0.1`, `::1`, for
   local testing) are allowed, with any port and path. Other hosts, including the other cloud's API,
-  are rejected.
+  are rejected. So is a loopback address together with `ssh`: behind the SSH host it is that host's
+  own, and whatever listens there would get the token.
 - **HTTP proxy:** Connections without `ssh` honor `HTTPS_PROXY` (for `http://` proxies, including
   `user:password@`) and `NO_PROXY` (`*`, hostnames/subdomains, IP addresses, CIDR ranges like
   `10.0.0.0/8`, with optional `:port`), following `curl` rules. Both variables are read at startup.

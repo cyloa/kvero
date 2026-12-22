@@ -1208,6 +1208,7 @@ fn through_ssh() {
     c.ssh = Some("bastion".into());
     let mut o = options(dir.path(), vec![c], vec![bastion(server.port)]);
     o.settings.azure_cli = Some(az.path());
+    o.endpoint_behind_ssh = true;
     let mut h = Harness::start(
         o,
         Box::new(|k| match k {
@@ -1250,6 +1251,7 @@ fn through_the_rigs_sshd() {
     };
     let mut o = options(dir.path(), vec![c], vec![jump]);
     o.settings.azure_cli = Some(az.path());
+    o.endpoint_behind_ssh = true;
     let mut h = Harness::start(o, answers("unused"));
     h.open(1, "logs");
     let o = run_kql(&mut h, 1, "print 1", Some(TimeRange::default()));

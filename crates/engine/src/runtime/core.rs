@@ -85,6 +85,9 @@ pub(super) struct Core {
     /// A test's Resource Manager ([`EngineOptions::azure_base`]).
     #[cfg(feature = "testing")]
     azure_base: Option<(String, Option<String>)>,
+    /// A test's fake query API behind its SSH server ([`EngineOptions::endpoint_behind_ssh`]).
+    #[cfg(feature = "testing")]
+    endpoint_behind_ssh: bool,
     pub(super) tabs: RefCell<HashMap<super::TabId, Rc<Tab>>>,
     /// The schema session's task of each connection that has one, by the connection's id.
     pub(super) schema: RefCell<HashMap<String, mpsc::UnboundedSender<SchemaJob>>>,
@@ -145,6 +148,8 @@ impl Core {
             lists: RefCell::default(),
             #[cfg(feature = "testing")]
             azure_base: opts.azure_base,
+            #[cfg(feature = "testing")]
+            endpoint_behind_ssh: opts.endpoint_behind_ssh,
             tabs: RefCell::new(HashMap::new()),
             schema: RefCell::new(HashMap::new()),
             local,
@@ -177,6 +182,8 @@ impl Core {
             script_runs: self.script_runs.clone(),
             script_scopes: self.script_scopes.borrow().clone(),
             graph: self.graph.clone(),
+            #[cfg(feature = "testing")]
+            endpoint_behind_ssh: self.endpoint_behind_ssh,
         }
     }
 

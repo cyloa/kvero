@@ -9,8 +9,8 @@
 //!   and tenant, so neither token is ever sent in the other's place). That token reaches every
 //!   resource of the account, not only its logs, so it goes to the cloud's Resource Manager only,
 //!   or, for a profile without SSH, to this computer for the tests' fake server
-//!   ([`resource_graph_base`]; behind an SSH host `localhost` is that host's); an `endpoint` the
-//!   profile may not name is refused before `az` is asked. It goes with nothing but the Resource
+//!   ([`resource_graph_base`]); an `endpoint` the profile may not name, as `localhost` behind an
+//!   SSH host, whose own it is there, is refused before `az` is asked. It goes with nothing but the Resource
 //!   Graph read below, and into no error or log.
 //! - **The way there** is the queries': the profile's SSH host or the proxy of `HTTPS_PROXY`, and
 //!   the scripts that run before a connect through its SSH profile.
@@ -79,7 +79,7 @@ pub struct AzureResources {
 /// Lists the targets the Azure CLI's account can read for `conn`, an Azure Monitor Logs profile
 /// that need not name a target yet: its cloud, tenant, account, SSH host and endpoint count.
 pub(crate) async fn find(ctx: &ConnectCtx, conn: &Connection) -> Result<AzureResources, DbError> {
-    if let Some(why) = conn.endpoint.as_deref().and_then(|e| endpoint_problem(e, conn.cloud)) {
+    if let Some(why) = conn.endpoint.as_deref().and_then(|e| endpoint_problem(e, conn.cloud, conn.ssh.as_deref())) {
         return Err(DbError::new(Stage::Tcp, format!("the endpoint cannot be used: {why}")));
     }
     crate::script::before(ctx, conn, &mut |_| {}).await?;
