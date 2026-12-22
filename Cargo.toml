@@ -221,3 +221,4 @@ whoami = { opt-level = "s" }
 softbuffer = { path = "vendor/softbuffer" }
 russh = { path = "vendor/russh" }
 cosmic-text = { path = "vendor/cosmic-text" }
+mysql_async = { path = "vendor/mysql_async" }
