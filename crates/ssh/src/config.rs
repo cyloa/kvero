@@ -11,7 +11,9 @@
 //! (`/etc/ssh/ssh_known_hosts` and `ssh_known_hosts2`, as OpenSSH has them by default).
 //! `Include` is followed (glob(3) patterns, `~`, paths relative to the folder of the main file),
 //! also inside a `Host` or `Match` block, where what it brings in applies only when the block
-//! does.
+//! does. A file that an `Include` names and that is there but cannot be read ends the connection,
+//! as it ends `ssh`: what it revokes would be lost ([`SshConfig::unread`]). The files are read as
+//! bytes, as `ssh` reads them ([`crate::text`]).
 //!
 //! What `~`, the `%` tokens of the local side (`%u`, `%d`, `%i`, `%l`, `%L`, `%C`) and `${…}`
 //! stand for comes from the [`SshEnv`] the file is read and resolved for, never from this
@@ -34,13 +36,16 @@
 //! and goes on.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use kvero_platform::paths;
 
 use crate::SshEnv;
 use crate::pattern;
+use crate::text;
 
 mod matching;
 
@@ -55,6 +60,8 @@ pub struct SshConfig {
     blocks: Vec<Block>,
     /// The files the blocks come from, for the error texts ([`Block::file`]).
     files: Vec<String>,
+    /// The first `Include` that could not be followed, as [`SshConfig::unread`] says it.
+    unread: Option<String>,
     /// Whether a `Match` line has `final`: then `ssh` reads the files a second time.
     final_pass: bool,
     /// The local user of the environment the files were read for ([`SshEnv::local_user`]):
@@ -245,9 +252,11 @@ impl HostConfig {
     /// The `GlobalKnownHostsFile` files, `~` expanded to the home folder of `env`. `ssh`
     /// expands no `%` tokens and no variables in them. `None` when ssh_config does not say;
     /// empty for `none`.
-    pub(crate) fn global_known_hosts_paths(&self, env: &SshEnv) -> Option<Vec<PathBuf>> {
-        let files = self.global_known_hosts_files.as_ref()?;
-        expanded_paths("GlobalKnownHostsFile", files, env, None).ok()
+    pub(crate) fn global_known_hosts_paths(&self, env: &SshEnv) -> Result<Option<Vec<PathBuf>>, String> {
+        let Some(files) = &self.global_known_hosts_files else {
+            return Ok(None);
+        };
+        expanded_paths("GlobalKnownHostsFile", files, env, None).map(Some)
     }
 
     /// The `RevokedHostKeys` file, `~`, `${…}` and the `%` tokens expanded as `ssh -G` shows
@@ -397,10 +406,16 @@ fn check_ca_signature_entry(entry: &str) -> Result<(), String> {
 }
 
 /// The values of the option `option` as paths, each once in their order: `~` expanded to the
-/// home folder of `env`, and `${…}` and the `%` tokens when `tokens` are given.
+/// home folder of `env`, and `${…}` and the `%` tokens when `tokens` are given. A path that is
+/// not UTF-8 names another file than it did ([`text::read`]). For a file of host keys that is an
+/// error, since a file that is not there reads as one that revokes nothing; a key file that is
+/// not there is passed over anyway.
 fn expanded_paths(option: &str, files: &[String], env: &SshEnv, tokens: Option<&Tokens>) -> Result<Vec<PathBuf>, String> {
     let mut out: Vec<PathBuf> = Vec::new();
     for f in files {
+        if option != "IdentityFile" && f.contains(text::UNREADABLE) {
+            return Err(format!("ssh_config's {option} {f}: the path is not in UTF-8, so the file it names cannot be found"));
+        }
         let expanded = match tokens {
             Some(t) => expand_vars(env, f, |s| expand_tokens(s, t)).map_err(|why| format!("ssh_config's {option} {f}: {why}"))?,
             None => f.clone(),
@@ -458,12 +473,12 @@ fn expand_tokens(value: &str, t: &Tokens) -> String {
 impl SshConfig {
     /// Reads `path` and its includes as `env` sees them: `~` in `Include` is its home folder,
     /// `${…}` its variables, and [`SshConfig::resolve`] judges `Match` for its local user. A
-    /// missing file is an empty configuration; unreadable includes are left out, as OpenSSH
-    /// does for globs that match nothing.
-    pub fn load(path: &Path, env: &SshEnv) -> std::io::Result<Self> {
-        let text = match fs::read_to_string(path) {
+    /// missing file is an empty configuration, and a missing include is left out, as OpenSSH
+    /// does; one that is there and cannot be read is noted ([`SshConfig::unread`]).
+    pub fn load(path: &Path, env: &SshEnv) -> io::Result<Self> {
+        let text = match text::read(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e),
         };
         let base = path.parent().unwrap_or(Path::new("."));
@@ -482,6 +497,7 @@ impl SshConfig {
         let mut cfg = SshConfig {
             blocks: vec![Block { scope: Scope::Every, within: None, file: 0, options: Vec::new() }],
             files: vec![name.to_owned()],
+            unread: None,
             final_pass: false,
             local_user: env.local_user.clone(),
         };
@@ -529,14 +545,27 @@ impl SshConfig {
                                 continue;
                             }
                         };
-                        for path in expand_include(&arg, base, &env.home) {
-                            if let Ok(t) = fs::read_to_string(&path) {
-                                let inner = self.files.len();
-                                self.files.push(path.display().to_string());
-                                // The included file starts inside the including block.
-                                self.blocks.push(Block { scope: Scope::Every, within: Some(cur), file: inner, options: Vec::new() });
-                                self.parse_into(&t, base, env, depth + 1, Some(cur), inner);
+                        let paths = match expand_include(&arg, base, &env.home) {
+                            Ok(paths) => paths,
+                            Err((path, e)) => {
+                                self.note_unread(file, n + 1, &path, &e);
+                                continue;
                             }
+                        };
+                        for path in paths {
+                            let t = match text::read(&path) {
+                                Ok(t) => t,
+                                Err(e) if not_there(&e) => continue,
+                                Err(e) => {
+                                    self.note_unread(file, n + 1, &path, &e);
+                                    continue;
+                                }
+                            };
+                            let inner = self.files.len();
+                            self.files.push(path.display().to_string());
+                            // The included file starts inside the including block.
+                            self.blocks.push(Block { scope: Scope::Every, within: Some(cur), file: inner, options: Vec::new() });
+                            self.parse_into(&t, base, env, depth + 1, Some(cur), inner);
                         }
                     }
                     self.blocks.push(block(Scope::Resume(resume)));
@@ -548,6 +577,27 @@ impl SshConfig {
                 }
             }
         }
+    }
+
+    /// Notes that the `Include` on `line` of the file numbered `file` names `path`, which is
+    /// there but cannot be read, for `why`. The first one is kept.
+    fn note_unread(&mut self, file: usize, line: usize, path: &Path, why: &io::Error) {
+        let from = &self.files[file];
+        self.unread.get_or_insert_with(|| {
+            format!(
+                "ssh_config's Include on line {line} of {from} names {}, which cannot be read ({why}), so a key revoked there \
+                 would be missed; make it readable, or take it out of the Include",
+                path.display()
+            )
+        });
+    }
+
+    /// Why no connection may be made with this configuration: an `Include` names a file or folder
+    /// that is there and cannot be read, whichever host it is for. `ssh` ends on such a file too
+    /// ("Can't open user config file"); a folder it cannot look into it passes over without a
+    /// word, but a `RevokedHostKeys` in there would then be lost without a word as well.
+    pub(crate) fn unread(&self) -> Option<&str> {
+        self.unread.as_deref()
     }
 
     /// The settings that apply to `alias`, as `ssh alias` would see them, for the local user of
@@ -808,26 +858,47 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
     Some((key, args))
 }
 
+/// Whether reading a file failed because there is none.
+fn not_there(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
 /// The files an `Include` argument names: `~` expanded to `home`, relative to `base`, each
 /// path component with wildcards or sets matched against the folder contents as glob(3)
 /// matches it ([`pattern::glob`]: dot files only for a component that starts with `.`), in
 /// sorted order.
-fn expand_include(arg: &str, base: &Path, home: &Path) -> Vec<PathBuf> {
+///
+/// A file that cannot be looked at is among them, so that reading it says why. A folder that
+/// cannot be searched for the names of a wildcard is the error, with why. Past a folder that a
+/// wildcard found, neither is: nothing says there is anything in it for ssh, and an `Include` of
+/// `~/src/*/ssh` must not fail for one folder there of another user's, as it does not fail `ssh`.
+fn expand_include(arg: &str, base: &Path, home: &Path) -> Result<Vec<PathBuf>, (PathBuf, io::Error)> {
     let p = paths::expand_tilde_with(arg, home);
     let p = if p.is_absolute() { p } else { base.join(p) };
+    if arg.contains(text::UNREADABLE) {
+        return Err((p, io::Error::new(io::ErrorKind::InvalidData, "its name is not in UTF-8")));
+    }
     let mut found = vec![PathBuf::new()];
-    for comp in p.components() {
+    // Whether a wildcard found the folder looked into.
+    let mut guessed = false;
+    let mut comps = p.components().peekable();
+    while let Some(comp) = comps.next() {
         let name = comp.as_os_str().to_string_lossy();
+        // Only a name is a pattern: a drive and the root are where the path starts, and
+        // Windows writes its root `\`, which a pattern would read as an escape.
+        let wild = matches!(comp, Component::Normal(_)) && pattern::has_glob_magic(&name);
         let mut next = Vec::new();
         for dir in &found {
-            // Only a name is a pattern: a drive and the root are where the path starts, and
-            // Windows writes its root `\`, which a pattern would read as an escape.
-            if matches!(comp, Component::Normal(_)) && pattern::has_glob_magic(&name) {
-                let Ok(rd) = fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) else {
-                    continue;
+            if wild {
+                let rd = match fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) {
+                    Ok(rd) => rd,
+                    Err(e) if guessed || not_there(&e) => continue,
+                    Err(e) => return Err((dir.clone(), e)),
                 };
-                let mut names: Vec<String> =
-                    rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| pattern::glob(&name, n)).collect();
+                // Each name as the system has it: one that is not UTF-8 is matched as it reads,
+                // and opened as it is.
+                let mut names: Vec<OsString> =
+                    rd.filter_map(|e| e.ok()).map(|e| e.file_name()).filter(|n| pattern::glob(&name, &n.to_string_lossy())).collect();
                 names.sort();
                 next.extend(names.into_iter().map(|n| dir.join(n)));
             } else {
@@ -835,9 +906,13 @@ fn expand_include(arg: &str, base: &Path, home: &Path) -> Vec<PathBuf> {
             }
         }
         found = next;
+        guessed |= wild && comps.peek().is_some();
     }
-    found.retain(|f| f.is_file());
-    found
+    found.retain(|f| match fs::metadata(f) {
+        Ok(m) => m.is_file(),
+        Err(e) => !guessed && !not_there(&e),
+    });
+    Ok(found)
 }
 
 #[cfg(test)]

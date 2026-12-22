@@ -348,14 +348,15 @@ pub(crate) fn hop_names(cfg: &SshConfig, env: &SshEnv, p: &SshProfile) -> Vec<Ho
 /// Applies ssh_config to `p`. A host that ssh_config reaches through a `ProxyCommand` is
 /// refused: the built-in client cannot run one, and connecting to the name directly would reach
 /// whatever it means locally. So is one whose `RevokedHostKeys` or `CASignatureAlgorithms`
-/// sits under a `Match` this client cannot judge ([`HostConfig::match_refusal`]). A host name or
+/// sits under a `Match` this client cannot judge ([`HostConfig::match_refusal`]), and every host
+/// while an `Include` names what cannot be read ([`SshConfig::unread`]). A host name or
 /// `HostKeyAlias` that known_hosts would read as more than the one host is refused here, before
 /// anything is connected or asked ([`known_hosts::check_name`]). The system ssh is given only
 /// names plainer than that ([`crate::system`]).
 pub(crate) fn resolve(cfg: &SshConfig, env: &SshEnv, p: &SshProfile) -> Result<Hop, SshError> {
     let hc = resolve_config(cfg, env, p);
-    if let Some(message) = hc.match_refusal.clone() {
-        return Err(SshError::Config { profile: p.name.clone(), message });
+    if let Some(message) = cfg.unread().or(hc.match_refusal.as_deref()) {
+        return Err(SshError::Config { profile: p.name.clone(), message: message.to_owned() });
     }
     if p.jump.is_none() && hc.proxy_command.is_some() {
         return Err(SshError::Config {
@@ -395,7 +396,7 @@ pub(crate) fn resolve(cfg: &SshConfig, env: &SshEnv, p: &SshProfile) -> Result<H
     }
     let known_hosts = HostKeyFiles {
         user: hc.user_known_hosts_paths(&tokens).map_err(config_err)?.unwrap_or_else(|| vec![env.known_hosts.clone()]),
-        global: hc.global_known_hosts_paths(env).unwrap_or_else(|| env.global_known_hosts.clone()),
+        global: hc.global_known_hosts_paths(env).map_err(config_err)?.unwrap_or_else(|| env.global_known_hosts.clone()),
     };
     let revoked_host_keys = hc.revoked_host_keys_path(&tokens).map_err(config_err)?;
     let ca_signature_algorithms = hc.ca_signature_algorithms().map_err(config_err)?;

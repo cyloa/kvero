@@ -46,6 +46,11 @@ Environment variable expansion (`${NAME}`) is supported in `IdentityFile`, `User
 error (except in `Include`, which is skipped). Hosts configured with `ProxyCommand` are rejected by
 the built-in SSH client; use `via = "system"` instead. Other `ssh_config` directives are ignored.
 
+An `Include` that names a file that does not exist is skipped, as in OpenSSH. If the file (or the
+folder a wildcard is looked up in) exists but cannot be read, Kvero does not connect and names it,
+because a `RevokedHostKeys` in it would otherwise be missed. Files need not be UTF-8: a comment in
+another encoding does no harm.
+
 ## Host key verification
 
 Host keys are checked against `~/.ssh/known_hosts` and the system-wide files

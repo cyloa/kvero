@@ -27,7 +27,7 @@ use sha1::Sha1;
 use kvero_platform::paths;
 use kvero_platform::time::utc_date;
 
-use crate::{keys, pattern};
+use crate::{keys, pattern, text};
 
 /// What the known_hosts file says about a host and the key it presented.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,11 +208,12 @@ impl KnownHosts {
     /// Reads all of `files` as one, the user files first, so that a lookup checks every one of
     /// them, as `ssh` does. A missing file has no entries. A user file that cannot be read is
     /// an error, with its path: the user is told rather than asked about a key the file may
-    /// hold. A global file that cannot be read is passed over, as `ssh` does.
+    /// hold. A global file that cannot be read is passed over, as `ssh` does. A byte that is not
+    /// UTF-8 costs no file ([`text::read`]): the other lines count, the revoked keys among them.
     pub fn load_files(files: &HostKeyFiles) -> Result<Self, (PathBuf, io::Error)> {
         let mut out = KnownHosts::default();
         for (path, user) in files.user.iter().map(|p| (p, true)).chain(files.global.iter().map(|p| (p, false))) {
-            let text = match fs::read_to_string(path) {
+            let text = match text::read(path) {
                 Ok(t) => t,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) if user => return Err((path.clone(), e)),

@@ -243,6 +243,29 @@ fn several_files_are_read_as_one() {
     assert_eq!(e.0, folder);
 }
 
+/// A comment in Latin-1 costs no file, the machine's or the user's: what the other lines trust
+/// and revoke holds, under their own line numbers. Before, the machine's file was dropped
+/// without a word, its `@revoked` lines with it, and the user's refused every host. A user's
+/// file in UTF-16 (PowerShell's `>` writes one) is still an error, as nothing in it counts.
+#[test]
+fn a_file_that_is_not_utf8_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (user, global) = (dir.path().join("user"), dir.path().join("global"));
+    let latin1 = |line: String| [b"# J\xf6rgs Rechner\n", line.as_bytes(), b" j\xf6rg@laptop\n"].concat();
+    fs::write(&user, latin1(format!("a {ED_A}"))).unwrap();
+    fs::write(&global, latin1(format!("@revoked * {ED_B}"))).unwrap();
+    let files = HostKeyFiles { user: vec![user.clone()], global: vec![global.clone()] };
+    let kh = KnownHosts::load_files(&files).unwrap();
+    assert_eq!(kh.check("a", &key(ED_A)), HostKeyStatus::Known);
+    assert_eq!(kh.check("a", &key(ED_B)), HostKeyStatus::Revoked { file: global, line: 2 });
+
+    let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain(format!("a {ED_A}\r\n").bytes().flat_map(|b| [b, 0])).collect();
+    fs::write(&user, utf16).unwrap();
+    let (path, e) = KnownHosts::load_files(&files).unwrap_err();
+    assert_eq!(path, user);
+    assert!(e.to_string().contains("UTF-16"), "{e}");
+}
+
 #[test]
 fn fingerprint_format() {
     assert!(fingerprint(&key(ED_A)).starts_with("SHA256:"));
