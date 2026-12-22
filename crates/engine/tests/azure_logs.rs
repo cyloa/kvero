@@ -978,6 +978,44 @@ fn mcp_errors_keep_their_code_and_place() {
     assert!(!format!("{safe:?}").contains("could not be parsed"), "{safe:?}");
 }
 
+/// The program `[azure] cli` names runs only once the user let it. An MCP tab asks nothing and is
+/// refused, before a token goes anywhere; the user's tab asks, and "Run" holds for both, and for
+/// the next start of the app on the same folder.
+#[test]
+fn the_azure_cli_of_the_settings_runs_once_the_user_lets_it() {
+    let fake = FakeHttps::start(|_| recorded(200, "print-la.json"));
+    let az = FakeAz::numbered(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        let mut o = options(dir.path(), vec![profile(&fake, Target::Workspace)], Vec::new());
+        o.settings.azure_cli = Some(az.path());
+        Harness::start_asking(o, answers("unused"))
+    };
+    let mut h = start();
+    h.send(Command::OpenMcp { tab: 7, session: 0, connection: "logs".into() });
+    let mcp = |h: &mut Harness| {
+        let run = h.run_id();
+        let range = Some(RangeAsk::Tab(TimeRange::default()));
+        h.send(Command::McpRun { tab: 7, run, sql: "print 1".into(), purpose: Purpose::Run, source: HistorySource::McpApproved, range });
+        h.collect(7, false, T)
+    };
+    let e = error_of(&mcp(&mut h));
+    assert!(e.contains("has not been allowed to run yet: open the connection in Kvero once to allow it"), "{e}");
+    assert!(h.asked.is_empty() && az.runs().is_empty() && fake.requests().is_empty(), "{:?}", h.asked);
+
+    h.open(1, "logs");
+    ok(&run_kql(&mut h, 1, "print 1", None));
+    assert_eq!(h.asked, [format!("run azure cli {}", az.path())]);
+    ok(&mcp(&mut h));
+    h.stop();
+
+    let mut h = start();
+    h.open(1, "logs");
+    ok(&run_kql(&mut h, 1, "print 1", None));
+    assert!(h.asked.is_empty(), "kept: {:?}", h.asked);
+    assert_eq!(az.runs().len(), 2, "a token for each start");
+}
+
 /// The connection test: the token, the connection, then `print 1` proves the target; it says
 /// whom it signed in as and the target.
 #[test]

@@ -352,6 +352,17 @@ cli = "~/.local/bin/az"         # path to Azure CLI for entra-cli logins and the
 view = true                     # the Azure view in the activity bar; false hides it
 ```
 
+`cli` names a program that Kvero runs on this computer, so it needs your approval: Kvero shows the
+program and asks before it runs for the first time, and again when the setting names another one.
+Without the setting, `az` on `PATH` runs without a question. The approval is kept in
+`trusted-scripts` (see [File locations](#file-locations)), like those of
+[pre-connect scripts](scripts.md#trust-prompts-and-mcp). MCP tabs never ask: they fail until you
+have opened a connection that needs `az` in the window and approved it.
+
+To share profiles between machines, put only `connections.toml` in the synced folder (it can be a
+symbolic link there), not the whole config folder: `settings.toml` is for this machine, and anyone
+who can change it can name a program in it.
+
 `[azure]` here and the `[azure.<cloud>]` tables of `connections.toml` are not the same: this one
 holds how Kvero runs on this machine, those hold the Azure view's settings, which a synced
 `connections.toml` takes along.
@@ -400,7 +411,7 @@ State files:
 - `trusted-host-keys`: hostnames, fingerprints, and trust dates for SSH host keys saved via Kvero
   (if missing or corrupted, only the dates are lost)
 - `trusted-scripts`: approved pre-connect scripts per connection or SSH profile (see
-  [`scripts.md`](scripts.md))
+  [`scripts.md`](scripts.md)), and the approved Azure CLI of [`settings.toml`](#settingstoml)
 - `azure/global.json`: the Azure view's last listing, so its rows and connections are there at the
   next start (see [`azure.md`](azure.md))
 - Runtime files (including the **Local** scratch database) are removed on exit.

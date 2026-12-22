@@ -368,6 +368,29 @@ impl PromptDialog {
                     message: String::new(),
                 }
             }
+            // A program named in settings.toml, which may have changed in a synced folder too.
+            PromptKind::RunAzureCli { program } => {
+                blocks.push(Block::Text(
+                    "settings.toml ([azure] cli) names this program as the Azure CLI, which gives Kvero its sign-in tokens. It runs on this computer, as you:"
+                        .to_string(),
+                ));
+                blocks.push(Block::Code(program.clone()));
+                blocks.push(Block::Text(
+                    "Kvero asks again when the setting names another program. If you did not set it, choose \"Don't run\" and look at settings.toml."
+                        .to_string(),
+                ));
+                // As for a script, Enter must not run it.
+                form.add_button_left("Run", ButtonKind::Normal, Choice::AllowOnce);
+                let cancel = form.add_button("Don't run", ButtonKind::Normal, Choice::Cancel);
+                form.set_default(cancel);
+                wide = true;
+                Heading {
+                    title: "Azure CLI".to_string(),
+                    subtitle: "settings.toml".to_string(),
+                    question: "Run this program as the Azure CLI?".to_string(),
+                    message: String::new(),
+                }
+            }
         };
         let mut dialog = FormDialog::new(&heading.title, &heading.message, form);
         dialog.subtitle = heading.subtitle;
@@ -650,13 +673,15 @@ mod tests {
             reason: "protocol version".into(),
         };
         let script = PromptKind::RunScript { name: "ERP".into(), profile: None, scope: None, script: "vpn".into(), command: "vpn up".into(), kept: true };
+        let az = PromptKind::RunAzureCli { program: "/opt/az/bin/az".into() };
         let round = KeyboardInteractive { target: t.clone(), name: String::new(), instructions: String::new(), prompts: vec![("Code:".into(), true)] };
         let secret = "Secret { secret: Secret(***), remember: false }";
-        let cases: [(PromptKind, &[&str], &str, bool); 8] = [
+        let cases: [(PromptKind, &[&str], &str, bool); 9] = [
             (PromptKind::HostKey(key), &["HostKey(AcceptOnce)", "HostKey(AcceptAndSave)", "HostKey(Reject)"], "HostKey(Reject)", true),
             (tls(Some("erp")), &["Allow { remember: false }", "Allow { remember: true }", "Cancel"], "Cancel", true),
             (tls(None), &["Allow { remember: false }", "Allow { remember: true }", "Cancel"], "Cancel", true),
             (script, &["Allow { remember: false }", "Cancel"], "Cancel", true),
+            (az, &["Allow { remember: false }", "Cancel"], "Cancel", true),
             (PromptKind::SshPassword { target: t.clone(), can_remember: false }, &["Cancel", secret], "Cancel", false),
             (PromptKind::KeyPassphrase { target: t, key: "/keys/id".into(), can_remember: false }, &["Cancel", secret], "Cancel", false),
             (PromptKind::KeyboardInteractive(round), &["Cancel", "Secrets([Secret(***)])"], "Cancel", false),

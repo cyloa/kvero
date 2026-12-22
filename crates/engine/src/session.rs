@@ -158,7 +158,7 @@ pub(crate) enum ConnectFor {
     #[default]
     Tab,
     /// An MCP tab's session: a script the user has not let run yet is refused, not asked about
-    /// (PLAN-CONNECT-SCRIPT section 7).
+    /// (PLAN-CONNECT-SCRIPT section 7), and so is the Azure CLI the settings name.
     Mcp,
     /// The connection form's test ([`Command::Test`](crate::Command::Test)). `saved` is the id
     /// the form's connection is saved under, which a script's trust is recorded for (`None` for
@@ -193,8 +193,8 @@ impl ConnectFor {
         self.is_test()
     }
 
-    /// Whether a script the user has not let run yet is asked about: not for an MCP tab, which
-    /// refuses it.
+    /// Whether a script the user has not let run yet is asked about, and the Azure CLI the
+    /// settings name: not for an MCP tab, which refuses them.
     pub fn asks_scripts(&self) -> bool {
         !matches!(self, ConnectFor::Mcp)
     }

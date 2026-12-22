@@ -3,8 +3,9 @@
 //! the checks that must hold whatever reaches the driver (a read-only SQLite session cannot
 //! write). The feature also gives [`EngineOptions::isolated`](crate::EngineOptions::isolated),
 //! the one way the tests of this crate and of the app start an engine, with an Azure CLI that
-//! is not there ([`no_azure_cli`]).
+//! is not there ([`no_azure_cli`]), or a fake one the test lets run ([`allow_azure_cli`]).
 
 pub use crate::runtime::no_azure_cli;
+pub use crate::script::allow_azure_cli;
 pub use crate::session::DriverSession;
 pub use crate::sqlite::{OpenMode, SqliteSession};

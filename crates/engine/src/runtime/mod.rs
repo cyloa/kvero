@@ -78,8 +78,8 @@ pub struct EngineOptions {
     /// Variables set for every script on top of the app's environment; a test's own `HOME`
     /// and folders, so that no script it runs sees the user's.
     pub script_env: Vec<(String, std::ffi::OsString)>,
-    /// The record of the scripts the user let run (`trusted-scripts` in the state folder);
-    /// `None` keeps none, and asks about every script every time.
+    /// The record of the scripts the user let run, and of the Azure CLI the settings name
+    /// (`trusted-scripts` in the state folder); `None` keeps none, and asks every time.
     pub trusted_scripts: Option<PathBuf>,
     /// Where the Azure CLI keeps its configuration and sign-in for each cloud other than
     /// global Azure, a folder per cloud (`azure-cli` in the state folder), so that a sign-in to

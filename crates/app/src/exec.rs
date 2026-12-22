@@ -126,6 +126,14 @@ fn ask(kind: &PromptKind) -> Answer {
                 _ => Answer::Cancel,
             }
         }
+        PromptKind::RunAzureCli { program } => {
+            eprintln!("settings.toml ([azure] cli) names this program as the Azure CLI, to run on this computer:");
+            eprintln!("  {program}");
+            match terminal::read_line("Run it? [y/N]: ") {
+                Ok(a) if a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes") => Answer::Allow { remember: false },
+                _ => Answer::Cancel,
+            }
+        }
     }
 }
 

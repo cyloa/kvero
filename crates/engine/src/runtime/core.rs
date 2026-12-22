@@ -165,17 +165,22 @@ impl Core {
     }
 
     fn ctx(&self) -> ConnectCtx {
+        self.ctx_for(ConnectFor::Tab)
+    }
+
+    fn ctx_for(&self, purpose: ConnectFor) -> ConnectCtx {
+        let trust = crate::script::CliTrust::new(self.script_runs.clone(), self.prompts.clone(), purpose.asks_scripts());
         ConnectCtx {
             ssh: self.ssh.clone(),
             ssh_profiles: self.ssh_profiles.borrow().clone(),
             secrets: self.secrets.clone(),
             prompts: self.prompts.clone(),
-            purpose: ConnectFor::Tab,
+            purpose,
             paused_timeout: self.paused_timeout.or(self.settings.borrow().paused_timeout()),
             memory_budget: self.settings.borrow().memory_budget_bytes(),
             entra: crate::entra::Entra {
                 tokens: self.entra.clone(),
-                cli: crate::entra::AzCli::new(self.settings.borrow().azure_cli.as_deref(), self.azure_cli_dir.clone()),
+                cli: crate::entra::AzCli::new(self.settings.borrow().azure_cli.as_deref(), self.azure_cli_dir.clone(), trust),
             },
             proxy: self.proxy.clone(),
             scripts: self.scripts.borrow().clone(),
@@ -214,7 +219,7 @@ impl Core {
         if is_local(&conn.id) {
             return Err(DbError::new(Stage::Driver, refusal::NOT_RUNNABLE));
         }
-        let ctx = ConnectCtx { purpose: ConnectFor::Mcp, ..self.ctx() };
+        let ctx = self.ctx_for(ConnectFor::Mcp);
         session::connect_read_only(&ctx, conn, &mut |_| {}).await
     }
 

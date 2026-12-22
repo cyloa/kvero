@@ -96,7 +96,8 @@ Approved queries run in the connection's dedicated **MCP tab** (which keeps its 
   `SHOWPLAN` for `explain`).
 - MCP tabs never prompt to approve pre-connect scripts; if a connection or its SSH profile uses a
   `before` script that has not been approved yet, the MCP connect fails until you open and approve
-  it once in Kvero (see [`scripts.md`](scripts.md)).
+  it once in Kvero (see [`scripts.md`](scripts.md)). The same holds for an Azure CLI named in
+  `settings.toml` (see [`configuration.md`](configuration.md#settingstoml)).
 
 You see the full result rows in the grid, while the MCP client receives only:
 - Column names and types
