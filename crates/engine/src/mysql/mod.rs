@@ -516,18 +516,19 @@ fn place_of(row: &mysql_async::Row) -> Place {
     (get(0), get(1), get(2).to_lowercase())
 }
 
-/// The condition on `information_schema.COLUMNS` for the tables of `places`; None when none
-/// is a table's.
-fn tables_of<'a>(places: impl Iterator<Item = &'a Place>) -> Option<String> {
+/// The condition on `information_schema.COLUMNS` for the tables of `places`, with the values of
+/// its parameters; None when none is a table's. The names come from the server's description of a
+/// result, so they are never written into the text: how a string is quoted there depends on the
+/// session's `sql_mode` (`NO_BACKSLASH_ESCAPES`), and a quote in a name could end it.
+fn tables_of<'a>(places: impl Iterator<Item = &'a Place>) -> Option<(String, Vec<Value>)> {
     let mut tables: Vec<(&str, &str)> = places.filter(|p| !p.1.is_empty()).map(|p| (p.0.as_str(), p.1.as_str())).collect();
     tables.sort_unstable();
     tables.dedup();
     if tables.is_empty() {
         return None;
     }
-    let lit = |s: &str| Value::from(s).as_sql(false);
-    let which: Vec<String> = tables.iter().map(|(s, t)| format!("(TABLE_SCHEMA = {} AND TABLE_NAME = {})", lit(s), lit(t))).collect();
-    Some(which.join(" OR "))
+    let which = vec!["(TABLE_SCHEMA = ? AND TABLE_NAME = ?)"; tables.len()].join(" OR ");
+    Some((which, tables.iter().flat_map(|&(schema, table)| [Value::from(schema), Value::from(table)]).collect()))
 }
 
 /// Connects and logs in (see [`crate::login`]). A password the keyring does not have is asked
@@ -834,12 +835,12 @@ impl Driver for MysqlSession {
                 _ => None,
             })
             .collect();
-        let Some(which) = tables_of(places.iter().flatten()) else { return Ok(vec![FromSchema::default(); columns.len()]) };
+        let Some((which, names)) = tables_of(places.iter().flatten()) else { return Ok(vec![FromSchema::default(); columns.len()]) };
         let sql = format!(
             "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, COLLATION_NAME FROM information_schema.COLUMNS \
              WHERE (COLLATION_NAME IS NOT NULL OR DATA_TYPE IN ('enum', 'set')) AND ({which})"
         );
-        let rows = match self.conn.query::<mysql_async::Row, _>(sql).await {
+        let rows = match self.conn.exec::<mysql_async::Row, _, _>(sql, names).await {
             Ok(rows) => rows,
             Err(e) => return Err(self.error(&e, Stage::Query)),
         };
@@ -982,6 +983,19 @@ mod tests {
         assert_eq!(tx_after_error(LOCK_WAIT_TIMEOUT, false, TxState::Open), TxState::Open);
         assert_eq!(tx_after_error(LOCK_WAIT_TIMEOUT, true, TxState::Open), TxState::Idle);
         assert_eq!(tx_after_error(1062, true, TxState::Open), TxState::Open);
+    }
+
+    /// The names of a result's tables go to the server as parameters, never in the text, whatever
+    /// quotes and backslashes they hold; each table is asked for once.
+    #[test]
+    fn table_names_are_parameters() {
+        let place = |schema: &str, table: &str| (schema.to_string(), table.to_string(), "c".to_string());
+        let hostile = r"x\' OR 1=1) UNION SELECT 1; DROP TABLE moods; -- ";
+        let places = [place("app", "it's"), place("s'\\", hostile), place("app", "it's"), place("app", "")];
+        let (which, names) = tables_of(places.iter()).unwrap();
+        assert_eq!(which, "(TABLE_SCHEMA = ? AND TABLE_NAME = ?) OR (TABLE_SCHEMA = ? AND TABLE_NAME = ?)");
+        assert_eq!(names, ["app", "it's", "s'\\", hostile].map(Value::from));
+        assert!(tables_of([place("", "")].iter()).is_none());
     }
 
     /// Text that is not UTF-8 (a warning after `SET NAMES latin1`) is shown, not a panic.

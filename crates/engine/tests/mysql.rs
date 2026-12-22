@@ -29,7 +29,7 @@ use kvero_core::sql::Dialect;
 use kvero_core::value::Cell;
 use kvero_engine::{Command, Delivery, EngineOptions, Event, HistorySource, JobEnd, LOCAL_CONNECTION_ID, Split, TabEvent, TxState};
 
-use schema_session::{enums_get_their_order, temporary_shadows, text_rules};
+use schema_session::{enums_get_their_order, quoted_table_names, temporary_shadows, text_rules};
 
 const T: Duration = Duration::from_secs(30);
 
@@ -66,6 +66,7 @@ on_both! {
     schema: mysql_schema_introspection, mariadb_schema_introspection;
     round_trip_of: mysql_values_answer_the_same_in_local, mariadb_values_answer_the_same_in_local;
     enums_get_their_order: mysql_enums_get_their_order_from_the_schema_session, mariadb_enums_get_their_order_from_the_schema_session;
+    quoted_table_names: mysql_a_quote_in_a_table_name_stays_in_the_name, mariadb_a_quote_in_a_table_name_stays_in_the_name;
     text_rules: mysql_text_rules_come_from_the_schema_session, mariadb_text_rules_come_from_the_schema_session;
     temporary_shadows: mysql_a_temporary_table_never_takes_the_base_tables_order, mariadb_a_temporary_table_never_takes_the_base_tables_order;
 }
