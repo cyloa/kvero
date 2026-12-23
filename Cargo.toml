@@ -57,6 +57,16 @@ russh = { version = "0.66.2", default-features = false, features = [
     "hash-sha1",
 ] }
 
+# Every test program carries its own copy of the debug information, which was most of the size of
+# `target/`. Line tables keep file and line in panics and backtraces of our own crates; the
+# dependencies go without. For a debugger that shows variables, build with
+# `CARGO_PROFILE_DEV_DEBUG=true`.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = "fat"
